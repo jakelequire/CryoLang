@@ -7,23 +7,19 @@ namespace compiler::ast::expression;
 import compiler::diag;
 import compiler::ast::{ ArgBinding, LiteralKind, MemberPin, TypeAnnotation, WrittenPath };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::lex::{ Token, TokenType };
-import compiler::lex::lexer::{ Lexer };
+import compiler::lex::{ Token };
 import std::core::option::{ Option };
 import compiler::ast::node::{ Node };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::{ TypeKind };
-import compiler::types::arena::{ TypeArena };
-import compiler::types::type_base::{ Type };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::res::{ DefId, FamilyOwner, Res, ResBase, ResSlot };
+import compiler::resolver::res::{ DefId, FamilyOwner, ResSlot };
 import std::fmt;
-import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
+import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::ast::declaration::{ DeclarationNode, GenericParamDecl, ImplBlock, VarDecl };
+import compiler::ast::declaration::{ DeclarationNode, ImplBlock, VarDecl };
 import compiler::ast::pattern::{ MatchArmNode, StaticMatchArmNode };
 import compiler::ast::statement::{ Stmt };
 import compiler::ast::walk::{ Walk };
@@ -52,33 +48,6 @@ type enum CalleePin {
 }
 
 implement enum CalleePin {
-    /// Whether anything is pinned.
-    is_some(&this) -> boolean {
-        return match (&this) {
-            CalleePin::None => { false }
-            _               => { true }
-        };
-    }
-
-    /// The pinned entry; invalid for an `Instance` pin and for `None`.
-    decl_entry(&this) -> OverloadId {
-        return match (&this) {
-            CalleePin::Decl(e) => { e }
-            _                  => { OverloadId::invalid() }
-        };
-    }
-
-    /// The pinned entry, an `Instance` pin read as the entry its copy
-    /// registered; invalid for `None` and for an instance whose copy has not
-    /// registered one yet.
-    entry(&this, di: DeclarationIndex*) -> OverloadId {
-        return match (&this) {
-            CalleePin::None        => { OverloadId::invalid() }
-            CalleePin::Decl(e)     => { e }
-            CalleePin::Instance(i) => { di.entry_of_instance(i) }
-        };
-    }
-
 }
 
 /// Every expression: what all kinds share, and which kind of expression it
@@ -115,90 +84,6 @@ type struct ExpressionNode {
 
     /// Which expression this is.
     kind: ExprKind;
-
-    set_resolved_type(mut &this, t: TypeRef) -> void { this.resolved_type = t; }
-    has_resolved_type(&this) -> boolean        { return this.resolved_type.is_valid(); }
-
-    /// Whether a postfix operation written straight after this expression's
-    /// text (`.clone()`, `[i]`) applies to the whole expression: a name, a
-    /// path, a call, a member, an element, or a bracketed or braced literal.
-    /// Anything else - `*r`, `a + b`, a cast - binds looser than a postfix,
-    /// so a fix appending one must bracket the expression first.
-    takes_postfix_directly(&this) -> boolean {
-        return match (this.kind) {
-            ExprKind::Identifier(_)      => { true }
-            ExprKind::ScopeResolution(_) => { true }
-            ExprKind::Call(_)            => { true }
-            ExprKind::MemberAccess(_)    => { true }
-            ExprKind::ArrayAccess(_)     => { true }
-            ExprKind::Array(_)           => { true }
-            ExprKind::Tuple(_)           => { true }
-            _                            => { false }
-        };
-    }
-
-    /// The constant value of an index expression, or -1 when it is not a
-    /// plain integer literal that fits a `u32`.  A place's chain names one
-    /// slot by it, so an index decided at run time names no slot.
-    static constant_index_of(expr: ExpressionNode*) -> i64 {
-        const lit: LiteralExpr* = ExpressionNode::literal_of(expr);
-        if (lit == null || lit.literal_kind != LiteralKind::Integer) { return -1; }
-        const parsed: Option<u128> = Lexer::integer_literal_value(lit.value, lit.suffix);
-        if (parsed.is_none()) { return -1; }
-        const v: u128 = parsed.unwrap();
-        if (v > u32::MAX as u128) { return -1; }
-        return v as i64;
-    }
-
-    /// Decompose a place into the local it is rooted at plus its projection
-    /// chain, appended root-first to `out_kind` (0 a field, 1 a constant
-    /// index, 2 an explicit dereference) and `out_key` (the field's name id,
-    /// the index, or 0).  Returns the root binding's identity, or an invalid
-    /// one when the shape is not a chain of those over a local.
-    ///
-    /// Purely syntactic: whether the chain stays inside the local's own
-    /// storage is a question of the types along it, which a caller asks.
-    /// A failure never leaves a partial chain behind: every push happens
-    /// after the recursive call has already succeeded.
-    static place_chain(expr: ExpressionNode*, out_kind: mut [u8]*, out_key: mut [u32]*) -> SymbolID {
-        if (expr == null) { return SymbolID::invalid(); }
-        const id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
-        if (id != null) { return id.res.local_sym(); }
-        const ma: MemberAccessExpr* = ExpressionNode::member_access_of(expr);
-        if (ma != null) {
-            if (ma.object == null) { return SymbolID::invalid(); }
-            const root: SymbolID = ExpressionNode::place_chain(ma.object, out_kind, out_key);
-            if (!root.is_valid()) { return SymbolID::invalid(); }
-            out_kind.push(0 as u8);
-            out_key.push(ma.member.id);
-            return root;
-        }
-        // An index an `Index` implementation answers is a call, not a
-        // projection of the base's own storage.
-        const aa: ArrayAccessExpr* = ExpressionNode::array_access_of(expr);
-        if (aa != null) {
-            if (aa.array == null || aa.index == null || aa.desugared_call != null) { return SymbolID::invalid(); }
-            const index: i64 = ExpressionNode::constant_index_of(aa.index);
-            if (index < 0) { return SymbolID::invalid(); }
-            const root: SymbolID = ExpressionNode::place_chain(aa.array, out_kind, out_key);
-            if (!root.is_valid()) { return SymbolID::invalid(); }
-            out_kind.push(1 as u8);
-            out_key.push(index as u32);
-            return root;
-        }
-        // An explicit dereference, `*r`.  One a `Deref` implementation answers
-        // is a call, not a step through the operand's own address.
-        const deref: UnaryExpr* = ExpressionNode::unary_of(expr);
-        if (deref != null && deref.op.kind == TokenType::Star && deref.desugared_call == null) {
-            const root: SymbolID = ExpressionNode::place_chain(deref.operand, out_kind, out_key);
-            if (!root.is_valid()) { return SymbolID::invalid(); }
-            out_kind.push(2 as u8);
-            out_key.push(0);
-            return root;
-        }
-        return SymbolID::invalid();
-    }
-
     /// An expression of `kind` at `span`, with the header's defaults.
     static of(kind: ExprKind, span: SourceSpan) -> mut ExpressionNode* {
         return new ExpressionNode {
@@ -237,20 +122,6 @@ type struct ExpressionNode {
     /// `delete operand` at `span`.
     static delete_expr(operand: mut ExpressionNode*, span: SourceSpan) -> mut ExpressionNode* {
         return ExpressionNode::of(ExprKind::Delete(new DeleteExpr { operand: operand }), span);
-    }
-
-    /// `operand` converted to the trait object `object`, its value's type
-    /// `source` implementing the trait by `implementation`.  Made by sema
-    /// only, at the operand's span.
-    static object_conversion(operand: mut ExpressionNode*, source: TypeRef, implementation: ImplBlock*,
-                             object: TypeRef) -> mut ExpressionNode* {
-        mut c: mut ExpressionNode* = ExpressionNode::of(ExprKind::ObjectConversion(new ObjectConversionExpr {
-            operand:        operand,
-            source:         source,
-            implementation: implementation,
-        }), operand.span);
-        c.set_resolved_type(object);
-        return c;
     }
 
     /// `new type_name` at `span`, with nothing after the name yet; the
@@ -586,51 +457,6 @@ type struct ExpressionNode {
         return ExpressionNode::of(ExprKind::Yield(new YieldExpr { operand: operand }), span);
     }
 
-    /// The `sizeof` expression `e` is, or null.
-    static sizeof_of(e: ExpressionNode*) -> mut SizeofExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Sizeof(s) => { s }
-            _                   => { null }
-        };
-    }
-
-    /// The `alignof` expression `e` is, or null.
-    static alignof_of(e: ExpressionNode*) -> mut AlignofExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Alignof(a) => { a }
-            _                    => { null }
-        };
-    }
-
-    /// The `typeof` expression `e` is, or null.
-    static typeof_of(e: ExpressionNode*) -> TypeofExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Typeof(t) => { t }
-            _                   => { null }
-        };
-    }
-
-    /// The conversion to a trait object `e` is, or null.
-    static object_conversion_of(e: ExpressionNode*) -> mut ObjectConversionExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::ObjectConversion(c) => { c }
-            _                             => { null }
-        };
-    }
-
-    /// The `delete` expression `e` is, or null.
-    static delete_of(e: ExpressionNode*) -> mut DeleteExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Delete(d) => { d }
-            _                   => { null }
-        };
-    }
-
     /// The `new` expression `e` is, or null.
     static new_of(e: ExpressionNode*) -> mut NewExpr* {
         if (e == null) { return null; }
@@ -647,14 +473,6 @@ type struct ExpressionNode {
             ExprKind::Literal(l) => { l }
             _                    => { null }
         };
-    }
-
-    /// Whether `e` is the literal `null`, which says nothing of what it
-    /// points at: its own type is `void*`, and it takes the pointer type of
-    /// where it is written, so nothing is inferred from it.
-    static is_null_literal(e: ExpressionNode*) -> boolean {
-        const literal: LiteralExpr* = ExpressionNode::literal_of(e);
-        return literal != null && literal.literal_kind == LiteralKind::Null;
     }
 
     /// The struct literal `e` is, or null.
@@ -684,33 +502,6 @@ type struct ExpressionNode {
         };
     }
 
-    /// The `?:` expression `e` is, or null.
-    /// The pipe `e` is, or null.
-    static pipe_of(e: ExpressionNode*) -> mut PipeExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Pipe(p) => { p }
-            _                 => { null }
-        };
-    }
-
-    static ternary_of(e: ExpressionNode*) -> mut TernaryExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Ternary(t) => { t }
-            _                    => { null }
-        };
-    }
-
-    /// The `if` expression `e` is, or null.
-    static if_of(e: ExpressionNode*) -> mut IfExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::If(i) => { i }
-            _               => { null }
-        };
-    }
-
     /// The `as` cast `e` is, or null.
     static cast_of(e: ExpressionNode*) -> mut CastExpr* {
         if (e == null) { return null; }
@@ -720,30 +511,12 @@ type struct ExpressionNode {
         };
     }
 
-    /// The `await` `e` is, or null.
-    static await_of(e: ExpressionNode*) -> mut AwaitExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Await(a) => { a }
-            _                  => { null }
-        };
-    }
-
     /// The lambda `e` is, or null.
     static lambda_of(e: ExpressionNode*) -> mut LambdaExpr* {
         if (e == null) { return null; }
         return match (e.kind) {
             ExprKind::Lambda(l) => { l }
             _                   => { null }
-        };
-    }
-
-    /// The indexing `e` is, or null.
-    static array_access_of(e: ExpressionNode*) -> mut ArrayAccessExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::ArrayAccess(a) => { a }
-            _                        => { null }
         };
     }
 
@@ -860,15 +633,6 @@ type struct ExpressionNode {
     static spell_operand(e: ExpressionNode*, intern: InternTable*) -> string {
         if (ExpressionNode::binary_of(e) == null) { return ExpressionNode::spell(e, intern); }
         return fmt::format("(%s)", ExpressionNode::spell(e, intern)).into_raw();
-    }
-
-    /// The `?` expression `e` is, or null.
-    static try_of(e: ExpressionNode*) -> mut TryExpr* {
-        if (e == null) { return null; }
-        return match (e.kind) {
-            ExprKind::Try(t) => { t }
-            _                => { null }
-        };
     }
 }
 
@@ -989,53 +753,12 @@ type struct IdentifierExpr {
     /// meet without a search.
     res:                 ResSlot;
 
-    set_value_instance(mut &this, template: TypeRef, args: [TypeRef]) -> void {
-        this.value_template  = template;
-        this.value_type_args = args;
-    }
-
     static walk_children<V>(n: IdentifierExpr*, v: mut &V) -> void where V: Walk {
         v.walk_annotations(&n.generic_args);
     }
 
-    /// Record what this name refers to.  The first answer wins, for the reason
-    /// `ScopeResolutionExpr::set_scope_res` gives: a `Res` states what the file
-    /// that WROTE the name can see.
-    set_res(mut &this, r: Res) -> void {
-        this.res.answer(r);
-    }
-
-    /// Name a different LOCAL binding than the one this use was answered with.
-    ///
-    /// For a lowering that moves a use into a body where another declaration
-    /// stands for the binding the writer named - the async lowering's `poll`,
-    /// where a parameter is read through a shadow declared from the future's
-    /// field, and a carried local is re-declared in every state that needs it.
-    /// A binding is one declaration's storage, so after the move the use names
-    /// the stand-in; left on the original, it names nothing in the body it now
-    /// lives in.  A use answered with anything but a local is not a binding
-    /// and keeps its answer.
-    rebind_local(mut &this, sym: SymbolID) -> void {
-        match (this.res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Local(_) => { }
-                    _             => { return; }
-                }
-            }
-            ResSlot::Pending  => { }
-            ResSlot::Lang(_)  => { return; }
-            ResSlot::Alias(_) => { return; }
-        }
-        this.res = ResSlot::Answered(Res::Local(sym));
-    }
-
     set_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
         this.generic_args = args;
-    }
-
-    set_resolved_callee(mut &this, pin: CalleePin) -> void {
-        this.resolved_callee = pin;
     }
 }
 
@@ -1542,88 +1265,8 @@ type struct CallExpr {
         this.arguments.push(arg);
     }
 
-    /// The method declaration this call names: the one it is pinned to once
-    /// it is bound to the code it runs, and until then the definition sema
-    /// selected where the call is written (`template_method`) or the pass
-    /// that generated it named (`named_method`).  A generic owner's method
-    /// is pinned only when monomorphization mints the owner, so a pass that
-    /// runs before then reads the definition, whose signature every copy
-    /// shares.  Null for a call that names no method.
-    method_named(&this, index: DeclarationIndex*) -> DeclarationNode* {
-        if (index == null) { return null; }
-        if (this.resolved_callee.is_some()) {
-            return index.entry_method(this.resolved_callee.entry(index));
-        }
-        if (this.template_method.is_valid()) { return index.method_decl_of(this.template_method); }
-        return index.method_decl_of(this.named_method);
-    }
-
-    /// Record how each argument binds to the parameter it lands on.
-    ///
-    /// Two separate answers come out of the same parameter type:
-    ///   - `arg_binding` is the OWNERSHIP answer the move passes need.  A `&T`
-    ///     or `T*` parameter only ever receives an address, so the callee takes
-    ///     no ownership of the pointee; a bare `T` parameter receives the value
-    ///     and drops its own copy.
-    ///   - `autoref` is the narrower CODEGEN directive: take the address of a
-    ///     by-value argument standing in a `&T` slot.  A `T*` parameter needs no
-    ///     such fixup (the argument is already an address), which is why it must
-    ///     not be used to answer the ownership question - doing so classified
-    ///     every pointer-parameter argument as a by-value transfer.  An
-    ///     argument that is itself a reference or pointer is passed as it is,
-    ///     unless it is the `T` of the slot: a `&i64` handed to a `&&i64`
-    ///     parameter (a generic `&T` with `T` a reference) is borrowed like
-    ///     any other value, or the callee reads the `i64` as an address.
-    ///
-    /// Arguments past the declared parameters (a variadic tail) are left
-    /// unclassified, which the move passes read as a transfer.  Binding
-    /// again answers for the new parameters alone.
-    bind_arguments(&this, arena: TypeArena*, param_types: &[TypeRef]) -> void {
-        const lim: i64 = if (param_types.length() < this.arguments.length()) {
-            param_types.length()
-        } else {
-            this.arguments.length()
-        };
-        for (mut j: i64 = 0; j < lim; j++) {
-            const arg: mut ExpressionNode* = this.arguments[j];
-            if (arg == null) { continue; }
-            const pt: Type* = arena.lookup(param_types[j]);
-            if (pt == null) { continue; }
-            arg.autoref = false;
-            if (pt.kind != TypeKind::Reference && pt.kind != TypeKind::Pointer) {
-                arg.arg_binding = ArgBinding::ByValue;
-                continue;
-            }
-            arg.arg_binding = ArgBinding::Borrowed;
-            const address_of: mut UnaryExpr* = ExpressionNode::unary_of(arg);
-            if (pt.kind == TypeKind::Pointer && address_of != null
-                && address_of.op.kind == TokenType::Amp && address_of.desugared_call == null) {
-                address_of.borrowed_as_pointer = true;
-            }
-            if (pt.kind == TypeKind::Reference) {
-                const at: Type* = arena.lookup(arg.resolved_type);
-                if (at == null || (at.kind != TypeKind::Reference && at.kind != TypeKind::Pointer)
-                        || arg.resolved_type == pt.as_reference().referent) {
-                    arg.autoref = true;
-                }
-            }
-        }
-    }
-
     set_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
         this.generic_args = args;
-    }
-
-    set_resolved_callee(mut &this, pin: CalleePin) -> void {
-        this.resolved_callee = pin;
-    }
-
-    set_resolved_type_args(mut &this, args: [TypeRef]) -> void {
-        this.resolved_type_args = args;
-    }
-
-    set_resolved_template(mut &this, template_type: TypeRef) -> void {
-        this.resolved_template = template_type;
     }
 }
 
@@ -1682,25 +1325,9 @@ type struct NewExpr {
         v.walk_expr(n.struct_init);
     }
 
-    /// Record what the expression's type name refers to.  First answer wins.
-    set_res(mut &this, r: Res) -> void {
-        this.res.answer(r);
-    }
-
     has_array_size(&this) -> boolean { return this.array_size != null; }
     has_struct_init(&this) -> boolean { return this.struct_init != null; }
-    has_variant(&this) -> boolean { return this.variant_name.is_valid(); }
     has_value(&this) -> boolean { return this.value != null; }
-
-    set_resolved_member(mut &this, pin: MemberPin) -> void {
-        this.resolved_member = pin;
-        this.pin_carried     = false;
-    }
-
-    /// Keep the pin a clone inherited and mark it carried.
-    carry_resolved_member(mut &this) -> void {
-        this.pin_carried = this.resolved_member.is_some();
-    }
 
     set_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
         this.generic_args = args;
@@ -1708,10 +1335,6 @@ type struct NewExpr {
 
     set_array_size(mut &this, size: mut ExpressionNode*) -> void {
         this.array_size = size;
-    }
-
-    set_variant_name(mut &this, name: SymbolStr) -> void {
-        this.variant_name = name;
     }
 }
 
@@ -1737,8 +1360,6 @@ type struct SizeofExpr {
     /// 8 - the width of `u64` - anywhere sema walked.
     operand_type: TypeRef;
 
-    set_operand_type(mut &this, ty: TypeRef) -> void { this.operand_type = ty; }
-
     static walk_children<V>(n: SizeofExpr*, v: mut &V) -> void where V: Walk {
         v.walk_annotation(n.type_ann);
     }
@@ -1759,8 +1380,6 @@ type struct AlignofExpr {
     /// The OPERAND's type, kept apart from the header's `resolved_type` as
     /// `SizeofExpr.operand_type` is.
     operand_type: TypeRef;
-
-    set_operand_type(mut &this, ty: TypeRef) -> void { this.operand_type = ty; }
 
     static walk_children<V>(n: AlignofExpr*, v: mut &V) -> void where V: Walk {
         v.walk_annotation(n.type_ann);
@@ -1783,12 +1402,6 @@ type struct CastExpr {
     static walk_children<V>(n: CastExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.expression);
         v.walk_annotation(n.target_annotation);
-    }
-
-    has_resolved_target(&this) -> boolean { return this.resolved_target.is_valid(); }
-
-    set_resolved_target(mut &this, t: TypeRef) -> void {
-        this.resolved_target = t;
     }
 }
 
@@ -1835,28 +1448,6 @@ type struct StructExpr {
     static walk_children<V>(n: StructExpr*, v: mut &V) -> void where V: Walk {
         v.walk_annotations(&n.generic_args);
         for (mut i: i64 = 0; i < n.field_inits.length(); i++) { v.walk_expr(n.field_inits[i].value); }
-    }
-
-    /// Record what the literal's type name refers to.  First answer wins.
-    set_res(mut &this, r: Res) -> void {
-        this.res.answer(r);
-    }
-
-    /// Record what a SYNTHESIZED literal's type name refers to.
-    ///
-    /// A pass that builds a path-bearing node owes it a `Res`, for the reason
-    /// `ScopeResolutionExpr::set_synthesized_ref` gives: name resolution has
-    /// already run by the time the node exists, so the synthesizer is the only
-    /// place the referent is known without a lookup, and a consumer left to
-    /// guess for synthesized nodes keeps the guess alive for written ones too.
-    ///
-    /// `def_name` is the canonical name the pass registered the type under, not
-    /// the spelling it happened to write.  An empty one leaves the slot
-    /// unanswered rather than inventing a base, so the stage that needed the
-    /// answer reports it instead of this absorbing it.
-    set_synthesized_res(mut &this, def: DefId) -> void {
-        if (!def.is_valid()) { return; }
-        this.set_res(Res::Def(def));
     }
 
     set_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
@@ -1977,49 +1568,12 @@ type struct LambdaExpr {
         this.parameters.push(param);
     }
 
-    set_return_type(mut &this, t: TypeRef) -> void {
-        this.return_type = t;
-    }
-
     set_return_type_ann(mut &this, ann: TypeAnnotation*) -> void {
         this.return_type_ann = ann;
     }
 
     set_body(mut &this, b: Stmt*) -> void {
         this.body = b;
-    }
-
-    /// Record a free-variable use of an outer-scope binding.  Idempotent:
-    /// a binding already in `captured_syms` is not re-added (the body may
-    /// reference the same outer local multiple times).
-    add_capture(mut &this, name: SymbolStr, sym: SymbolID, ty: TypeRef, span: SourceSpan,
-                by_reference: boolean) -> void {
-        for (mut i: i64 = 0; i < this.captured_syms.length(); i++) {
-            if (this.captured_syms[i] == sym) { return; }
-        }
-        this.captured_names.push(name);
-        this.captured_syms.push(sym);
-        this.captured_types.push(ty);
-        this.captured_spans.push(span);
-        this.captured_by_reference.push(by_reference);
-    }
-
-    is_capturing(&this) -> boolean {
-        return this.captured_names.length() > 0;
-    }
-
-    /// Whether the closure holds capture `i` by reference - it borrows the
-    /// binding, which stays its owner's.
-    borrows_capture(&this, i: i64) -> boolean {
-        return i < this.captured_by_reference.length() && this.captured_by_reference[i];
-    }
-
-    /// Whether the closure borrows any of its captures.
-    borrows_any(&this) -> boolean {
-        for (mut i: i64 = 0; i < this.captured_by_reference.length(); i++) {
-            if (this.captured_by_reference[i]) { return true; }
-        }
-        return false;
     }
 }
 
@@ -2130,26 +1684,6 @@ type struct MemberAccessExpr {
 
     set_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
         this.generic_args = args;
-    }
-
-    set_resolved_trait(mut &this, t: DefId) -> void {
-        this.resolved_trait = t;
-    }
-
-    /// The trait and the position of its declared method the call names.
-    set_resolved_trait_item(mut &this, t: DefId, slot: i64) -> void {
-        this.resolved_trait      = t;
-        this.resolved_trait_slot = slot;
-    }
-
-    set_resolved_member(mut &this, pin: MemberPin) -> void {
-        this.resolved_member = pin;
-        this.pin_carried     = false;
-    }
-
-    /// Keep the pin a clone inherited and mark it carried.
-    carry_resolved_member(mut &this) -> void {
-        this.pin_carried = this.resolved_member.is_some();
     }
 }
 
@@ -2290,150 +1824,13 @@ type struct ScopeResolutionExpr {
         v.walk_annotation(n.impl_trait);
     }
 
-    set_resolved_trait(mut &this, t: DefId) -> void {
-        this.resolved_trait = t;
-    }
-
-    /// Record the declaration the member segment names.  The first answer
-    /// wins, as the scope segment's does.
-    set_member_def(mut &this, d: DefId) -> void {
-        if (!this.member_def.is_valid()) { this.member_def = d; }
-    }
-
-    set_resolved_callee(mut &this, pin: CalleePin) -> void {
-        this.resolved_callee = pin;
-    }
-
-    set_resolved_member(mut &this, pin: MemberPin) -> void {
-        this.resolved_member = pin;
-        this.pin_carried     = false;
-    }
-
-    /// Keep the pin a clone inherited and mark it carried.
-    carry_resolved_member(mut &this) -> void {
-        this.pin_carried = this.resolved_member.is_some();
-    }
-
     /// Where the scope is written, from its first segment to its last.
     written_scope(&this) -> SourceSpan {
         return if (this.scope.is_empty()) { this.scope_span } else { this.scope.span() };
     }
 
-    set_segment_spans(mut &this, scope_span: SourceSpan, member_span: SourceSpan) -> void {
-        this.scope_span  = scope_span;
-        this.member_span = member_span;
-    }
-
-    /// Record what the scope segment refers to.  The first answer wins: a
-    /// `Res` states what the file that WROTE the path can see, so a later walk
-    /// standing in a different module must not be able to replace it.
-    set_scope_res(mut &this, r: Res) -> void {
-        this.scope_res.answer(r);
-    }
-
-    /// Claim the scope segment for the type alias `alias`, to be answered
-    /// with the alias's target (`ResSlot::Alias`).  False when the segment
-    /// was already answered.
-    defer_to_alias(mut &this, alias: DefId) -> boolean {
-        match (this.scope_res) {
-            ResSlot::Pending => { this.scope_res = ResSlot::Alias(alias); return true; }
-            _                => { return false; }
-        }
-    }
-
-    /// Record BOTH answers a synthesized `Type::member` reference has: the type
-    /// it names, written on `e`, the path's header, and the name-layer `Res`
-    /// derived from that type.
-    ///
-    /// A pass that builds a path-bearing node owes it a `Res`, because the
-    /// synthesizer is the only place the referent is known without a lookup.
-    /// Carrying only the type pushes every later consumer back to matching the
-    /// bare spelling against an index, which is the re-derivation the slot
-    /// exists to end - and a consumer that has to guess for synthesized nodes
-    /// keeps the guess alive for written ones too.
-    ///
-    /// `def` is the DEFINITION, which the caller derives from `ty`; it is not
-    /// read off the spelling the node was built with, since a synthesizer
-    /// holds a bare one. The trailing count is 1: the base is what `ty` names
-    /// and the member segment is the type layer's to finish.
-    ///
-    /// An invalid `def` leaves the slot unanswered rather than inventing a
-    /// base. A synthesized reference to a type that names no declaration is a
-    /// defect in the synthesizer, and an unanswered slot is what reports it -
-    /// against the stage that needed the answer, with a site - instead of being
-    /// absorbed here.
-    set_synthesized_ref(mut &this, e: mut ExpressionNode*, ty: TypeRef, def: DefId) -> void {
-        e.set_resolved_type(ty);
-        this.set_synthesized_res(def);
-    }
-
-    /// The `Res` half alone, for a synthesizer that knows WHAT it is referring
-    /// to before it knows the type - a lowering that names a stdlib type and
-    /// lets the following resolution walk supply the instantiation.
-    set_synthesized_res(mut &this, def: DefId) -> void {
-        if (def.is_valid()) {
-            this.set_scope_res(Res::TypeRelative(ResBase::Def(def), 1));
-        }
-    }
-
-    /// What this node's scope segment refers to, for a stage that needs it.
-    ///
-    /// `Pending` here means no resolver and no synthesizer claimed a node a
-    /// later stage depends on. It is an internal error in both cases and never
-    /// a licence to search: a node built by a pass owes its own `Res`
-    /// (`set_synthesized_ref`), so "this one was synthesized" is a defect
-    /// report and not an exemption.
-    require_scope_res(&this, site: string) -> Res {
-        return this.scope_res.require(site);
-    }
-
     set_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
         this.generic_args = args;
-    }
-
-    set_scope_generic_args(mut &this, args: [mut TypeAnnotation*]) -> void {
-        this.scope_generic_args = args;
-    }
-
-    /// Answer a `This::member` path's scope segment with the self type
-    /// `owner`, its arguments the parameters `params` it is written with
-    /// (`Pair::<T>::member` in `implement struct Pair<T>`), each stamped
-    /// with the parameter it is: the owner's name is never written into the
-    /// path to be looked up a second time.
-    name_self_type(mut &this, owner: ResBase, params: &[DeclarationNode*], span: SourceSpan) -> void {
-        mut args: [mut TypeAnnotation*] = [];
-        for (mut i: i64 = 0; i < params.length(); i++) {
-            const p: GenericParamDecl* = DeclarationNode::generic_param_of(params[i]);
-            args.push(TypeAnnotation::answered(p.name, Res::GenericParam(p.sym_id), span));
-        }
-        this.set_scope_generic_args(args);
-        this.set_scope_res(Res::TypeRelative(owner, 1));
-    }
-
-    /// In an implementation's copy of a trait's default body, answer a
-    /// `This::member` the trait's own body stamped as "the implementor"
-    /// with the implementing type, as `name_self_type` does.  The one
-    /// answer a copy replaces: the trait's stamp says only that the type
-    /// is not known where the default is written.  False, and nothing
-    /// changed, for any other path.
-    name_implementor(mut &this, owner: ResBase, params: &[DeclarationNode*], span: SourceSpan) -> boolean {
-        match (this.scope_res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::TypeRelative(b, _) => {
-                        match (b) {
-                            ResBase::TraitThis(_) => { }
-                            _                     => { return false; }
-                        }
-                    }
-                    _ => { return false; }
-                }
-            }
-            _ => { return false; }
-        }
-        this.scope_res = ResSlot::Pending;
-        this.name_self_type(owner, params, span);
-        return true;
     }
 }
 
@@ -2550,47 +1947,6 @@ type struct TryExpr {
 
     static walk_children<V>(n: TryExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.operand);
-    }
-
-    set_desugared(mut &this, d: mut ExpressionNode*) -> void { this.desugared = d; }
-
-    /// The expression a `?` actually evaluates to.
-    ///
-    /// Sema replaces `expr?` with an equivalent `match` and stores it on
-    /// `desugared`; every pass downstream reads that and never the operand
-    /// (THIR lowering lowers it, the move check walks it), so the
-    /// async lowering must too. Walking BOTH would visit the operand twice,
-    /// because the desugared `match` takes the very same operand node as its
-    /// subject.
-    ///
-    /// The desugar carries a `return` in its `Err`/`None` arm and may hold an
-    /// `await` in its subject, so a walk that stopped at the `?` node would
-    /// leave that `return` unwrapped and that `await` uncounted.
-    ///
-    /// A null `desugared` means sema rejected the operand and has already
-    /// reported it; the operand is walked so the traversal stays total.
-    live(&this) -> ExpressionNode* {
-        if (this.desugared != null) { return this.desugared; }
-        return this.operand;
-    }
-
-    /// Re-point `operand` at the desugared `match`'s subject.
-    ///
-    /// `build_try_desugar` seeds the `match` with `operand` ITSELF, so the two
-    /// slots name one expression.  A pass that rewrites the desugar in place
-    /// replaces that subject node, and `operand` is then the only reference
-    /// left to the pre-rewrite tree - which is still walked, because call
-    /// specialization, dispatch annotation and `resolve_try_expr` all read
-    /// `operand` and never `desugared`.  A stale one resolves an `await` that
-    /// no longer runs and names locals that no longer exist where it sits.
-    ///
-    /// Every in-place rewrite of the desugar must call this.  The async
-    /// lowering has two: hoisting an `await` out of the subject, and promoting
-    /// a carried local there to a frame field.
-    resync_operand(mut &this) -> void {
-        const m: MatchExpr* = ExpressionNode::match_of(this.desugared);
-        if (m == null) { return; }
-        this.operand = m.subject;
     }
 }
 

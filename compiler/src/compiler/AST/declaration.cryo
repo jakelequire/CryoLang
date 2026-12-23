@@ -15,14 +15,9 @@ namespace compiler::ast::declaration;
 import compiler::diag;
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::ast::{
-    expression, GenericAnnotation, ImportStyle, NamedAnnotation, WrittenPath, node, pattern, ReferenceAnnotation, statement, TraitBound,
-    TraitRef, TypeAnnotation, Visibility
+    expression, ImportStyle, node, pattern, statement, TraitBound, TraitRef, TypeAnnotation, Visibility
 };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::arena::{ TypeArena };
-import compiler::types::{ RefMutability, TypeKind };
-import compiler::types::type_base::{ Type };
-import compiler::types::substitution::{ TypeSubstitution };
 import std::fmt;
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
@@ -30,7 +25,6 @@ import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::resolver::intern_table::{ InternTable };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{ DirectiveNode };
 import compiler::ast::statement::{ Stmt };
@@ -229,10 +223,7 @@ type struct DeclarationNode {
         };
     }
 
-    has_name_span(&this) -> boolean     { return this.name_span.has_location(); }
-
     set_documentation(mut &this, doc_text: string) -> void  { const doc: string = doc_text; this.documentation = doc; }
-    set_source_file(mut &this, file: string) -> void  { this.source_file = file; }
     set_name_span(mut &this, span: SourceSpan) -> void { this.name_span = span; }
     add_directive(mut &this, d: DirectiveNode*) -> void {
         if (d != null) { this.attached_directives.push(d); }
@@ -417,48 +408,12 @@ type struct VarDecl {
     /// Whether this parameter is the receiver, in either form.
     is_receiver(&this) -> boolean { return this.receiver.is_receiver(); }
 
-    /// Whether this parameter is a BORROWING receiver (`&this`), as opposed
-    /// to a by-value one (`this`) or no receiver at all.
-    is_ref_receiver(&this) -> boolean {
-        return match (&this.receiver) {
-            ReceiverForm::ByReference => { true }
-            _                         => { false }
-        };
-    }
-
-    /// Whether this parameter is a BY-VALUE receiver (`this`).
-    is_value_receiver(&this) -> boolean {
-        return match (&this.receiver) {
-            ReceiverForm::ByValue => { true }
-            _                     => { false }
-        };
-    }
-
-    /// Rename this declaration.  The receiver mark goes with the spelling:
-    /// a renamed parameter is no longer the one the language named.
-    set_name(mut &this, n: SymbolStr) -> void {
-        this.name     = n;
-        this.receiver = ReceiverForm::NotReceiver;
-    }
-
     has_initializer(&this) -> boolean     { return this.initializer != null; }
-    has_type_annotation(&this) -> boolean { return this.type_annotation != null; }
-    has_resolved_type(&this) -> boolean   { return this.resolved_type.is_valid(); }
-
     set_initializer(mut &this, expr: mut ExpressionNode*) -> void { this.initializer = expr; }
     set_mutable(mut &this, v: boolean) -> void                 { this.is_mutable = v; }
-    set_auto(mut &this, v: boolean) -> void                    { this.is_auto = v; }
     set_global(mut &this, v: boolean) -> void                  { this.is_global = v; }
     set_type_annotation(mut &this, a: mut TypeAnnotation*) -> void { this.type_annotation = a; }
-    set_resolved_type(mut &this, t: TypeRef) -> void           { this.resolved_type = t; }
     set_kw_span(mut &this, s: SourceSpan) -> void              { this.kw_span = s; }
-    set_capture_alias(mut &this, v: boolean) -> void           { this.is_capture_alias = v; }
-    set_capture(mut &this, v: boolean) -> void                 { this.is_capture = v; }
-    /// Record the binding this declaration introduced.  Written once, by the
-    /// resolver that declared the name; a second answer would mean two
-    /// resolvers disagreeing about which binding this is.
-    set_sym_id(mut &this, s: SymbolID) -> void                 { this.sym_id = s; }
-
     static walk_children<V>(n: VarDecl*, v: mut &V) -> void where V: Walk {
         v.walk_annotation(n.type_annotation);
         v.walk_expr(n.initializer);
@@ -576,23 +531,8 @@ type struct DestructureDecl {
     }
 
     has_initializer(&this) -> boolean   { return this.initializer != null; }
-    has_resolved_type(&this) -> boolean { return this.resolved_type.is_valid(); }
-
     /// Whether the pattern is a tuple pattern rather than a struct pattern.
     is_tuple(&this) -> boolean { return this.tuples.length() > 0; }
-
-    /// The span of element `position` of tuple pattern `tuple_index`: a
-    /// name, `_` or a tuple pattern of its own.  No location when there is none.
-    tuple_element_span(&this, tuple_index: i64, position: i64) -> SourceSpan {
-        for (mut i: i64 = 0; i < this.bindings.length(); i++) {
-            const binding: DestructureBinding = this.bindings[i];
-            if (binding.tuple == tuple_index && binding.field_index == position) { return binding.span; }
-        }
-        for (mut k: i64 = 0; k < this.tuples.length(); k++) {
-            if (this.tuples[k].parent == tuple_index && this.tuples[k].position == position) { return this.tuples[k].span; }
-        }
-        return SourceSpan::none();
-    }
 
     /// Where binding `index`'s part lies in the destructured value: the
     /// position at each level, the outermost first.  A struct field's path
@@ -852,20 +792,6 @@ type struct FunctionDecl {
     }
 
     has_body(&this) -> boolean                 { return this.body != null; }
-    is_generic(&this) -> boolean               { return this.generic_params.length() > 0; }
-    has_resolved_return_type(&this) -> boolean { return this.resolved_return_type.is_valid(); }
-
-    /// The definition the code of `f` was written as: for a synthesized
-    /// function the one it was made from, for a copy (a specialization, a
-    /// placed trait default) the definition it copies - `def` is invalid
-    /// there - and otherwise its own.
-    static written_in_of(f: FunctionDecl*) -> DefId {
-        if (f == null) { return DefId::invalid(); }
-        if (f.written_in.is_valid()) { return f.written_in; }
-        if (f.copy_of.is_valid()) { return f.copy_of; }
-        return f.def;
-    }
-
     /// Whether `decl`, a function's or a method's declaration, carries
     /// `![caller_location]`.
     static caller_located(decl: DeclarationNode*) -> boolean {
@@ -892,46 +818,13 @@ type struct FunctionDecl {
     add_trait_bound(mut &this, bound: TraitBound) -> void {
         this.trait_bounds.push(bound);
     }
-
-    set_name(mut &this, n: SymbolStr) -> void                          { this.name = n; }
     set_body(mut &this, b: Stmt*) -> void                              { this.body = b; }
     set_visibility(mut &this, v: Visibility) -> void                   { this.visibility = v; }
     set_static(mut &this, v: boolean) -> void                          { this.is_static = v; }
     set_async(mut &this, v: boolean) -> void                           { this.is_async = v; }
     set_variadic(mut &this, v: boolean) -> void                        { this.is_variadic = v; }
-
-    /// The parameters a call binds by position: a variadic function's
-    /// trailing name-only parameter (`args...`) is the bucket its body reads
-    /// the rest through, a local in scope there but no parameter a call
-    /// passes an argument to, and an LLVM function type does not list it.
-    fixed_param_count(&this) -> u32 {
-        mut count: u32 = this.parameters.length() as u32;
-        if (this.is_variadic && count > 0) {
-            const last: VarDecl* = DeclarationNode::var_of(this.parameters[count - 1]);
-            if (last.type_annotation == null) {
-                count -= 1;
-            }
-        }
-        return count;
-    }
-
-    set_synthesized_body(mut &this, v: boolean) -> void                { this.is_synthesized_body = v; }
-    set_synth_default(mut &this, v: boolean) -> void                   { this.is_synth_default = v; }
     set_intrinsic(mut &this, v: boolean) -> void                       { this.is_intrinsic = v; }
-    set_self_returning_default(mut &this, v: boolean) -> void          { this.is_self_returning_default = v; }
-    set_lazy_self_growing(mut &this, v: boolean) -> void               { this.is_lazy_self_growing = v; }
-
-    /// The type parameters the function's declaration writes: its own, not
-    /// those it takes from its implementation (`inherited_params`).
-    written_params(&this) -> i64 { return this.generic_params.length() - this.inherited_params; }
-
     set_return_type_annotation(mut &this, a: mut TypeAnnotation*) -> void { this.return_type_annotation = a; }
-    set_resolved_return_type(mut &this, t: TypeRef) -> void            { this.resolved_return_type = t; }
-    set_origin_trait(mut &this, t: DefId) -> void                      { this.origin_trait = t; }
-    set_async_fut_slot(mut &this, s: i64) -> void                      { this.async_fut_slot = s; }
-    set_spec_type_args(mut &this, a: [TypeRef]) -> void                { this.spec_type_args = a; }
-    set_overload_entry(mut &this, e: OverloadId) -> void               { this.overload_entry = e; }
-
     static walk_children<V>(n: FunctionDecl*, v: mut &V) -> void where V: Walk {
         for (mut i: i64 = 0; i < n.parameters.length(); i++) { v.walk_decl(n.parameters[i]); }
         v.walk_generic_param_defaults(&n.generic_params);
@@ -975,69 +868,6 @@ type struct MethodDecl {
 
     static walk_children<V>(n: MethodDecl*, v: mut &V) -> void where V: Walk {
         v.walk_decl(n.func);
-    }
-
-    /// Whether the very method `m` is one of the methods `decl` holds: a
-    /// struct's or union's own, or an impl block's.  Compared by identity,
-    /// never by name.
-    static is_method_of(m: DeclarationNode*, decl: DeclarationNode*) -> boolean {
-        const methods: [DeclarationNode*]* = MethodDecl::methods_in(decl);
-        if (methods == null) { return false; }
-        for (mut k: i64 = 0; k < (*methods).length(); k++) {
-            if ((*methods)[k] == m) { return true; }
-        }
-        return false;
-    }
-
-    /// Whether `func_decl` is the function of one of the methods `decl`
-    /// holds, as `is_method_of` asks of a method.  Compared by identity.
-    static holds_function(decl: DeclarationNode*, func_decl: DeclarationNode*) -> boolean {
-        const methods: [DeclarationNode*]* = MethodDecl::methods_in(decl);
-        if (methods == null || func_decl == null) { return false; }
-        for (mut k: i64 = 0; k < (*methods).length(); k++) {
-            const m: MethodDecl* = DeclarationNode::method_of((*methods)[k]);
-            if (m != null && m.func == func_decl) { return true; }
-        }
-        return false;
-    }
-
-    /// The types of the parameters a call passes arguments to, after the
-    /// receiver, as the declaration resolved them; an invalid type where
-    /// one is not resolved.
-    call_parameter_types(&this) -> [TypeRef] {
-        mut types: [TypeRef] = [];
-        const func: FunctionDecl* = DeclarationNode::fn_of(this.func);
-        if (func == null) { return types; }
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            const p: VarDecl* = DeclarationNode::var_of(func.parameters[i]);
-            if (p != null && p.is_receiver()) { continue; }
-            types.push(if (p != null && p.has_resolved_type()) { p.resolved_type } else { TypeRef::invalid() });
-        }
-        return types;
-    }
-
-    /// The methods `decl` holds - a struct's or union's own, or an impl
-    /// block's - or null for any other declaration.
-    static methods_in(decl: DeclarationNode*) -> [DeclarationNode*]* {
-        if (decl == null) { return null; }
-        if (DeclarationNode::struct_of(decl) != null) { return &(DeclarationNode::struct_of(decl)).methods; }
-        if (DeclarationNode::union_of(decl) != null) { return &(DeclarationNode::union_of(decl)).methods; }
-        if (DeclarationNode::impl_of(decl) != null) { return &(DeclarationNode::impl_of(decl)).methods; }
-        return null;
-    }
-
-    /// The method named `name` that `decl` - a struct's or union's body, or
-    /// an implement block - declares, or null.
-    static method_named(decl: DeclarationNode*, name: SymbolStr) -> DeclarationNode* {
-        const methods: [DeclarationNode*]* = MethodDecl::methods_in(decl);
-        if (methods == null) { return null; }
-        for (mut k: i64 = 0; k < (*methods).length(); k++) {
-            const m: MethodDecl* = DeclarationNode::method_of((*methods)[k]);
-            if (m != null && m.func != null && DeclarationNode::fn_of(m.func).name == name) {
-                return (*methods)[k];
-            }
-        }
-        return null;
     }
 }
 
@@ -1096,20 +926,6 @@ type struct IntrinsicDecl {
             is_variadic:            false,
             signature_end:          SourceSpan::none(),
         };
-    }
-
-    /// The parameters an LLVM function type takes: a variadic intrinsic's
-    /// trailing untyped parameter stands for the variadic arguments.
-    fixed_param_count(&this) -> u32 {
-        mut count: u32 = this.parameters.length() as u32;
-        if (this.is_variadic && count > 0) {
-            const last_decl: DeclarationNode* = this.parameters[count - 1];
-            const last: VarDecl* = DeclarationNode::var_of(last_decl);
-            if (last.type_annotation == null) {
-                count -= 1;
-            }
-        }
-        return count;
     }
 
     static walk_children<V>(n: IntrinsicDecl*, v: mut &V) -> void where V: Walk {
@@ -1224,12 +1040,6 @@ type struct ImportDecl {
         this.specific_aliases.push(alias);
         this.specific_spans.push(span);
         this.specific_alias_spans.push(alias_span);
-    }
-
-    /// Records that the entry at `entry` names `def`.
-    add_entry_def(mut &this, entry: i64, def: DefId) -> void {
-        this.specific_defs.push(def);
-        this.specific_def_entries.push(entry);
     }
 
     add_path_segment(mut &this, name: SymbolStr, span: SourceSpan) -> void {
@@ -1559,12 +1369,6 @@ type struct TraitDecl {
         return -1;
     }
 
-    /// How many positional slots the trait has: its generic parameters, then
-    /// its associated types.
-    slot_count(&this) -> i64 {
-        return this.generic_params.length() + this.assoc_types.length();
-    }
-
     static walk_children<V>(n: TraitDecl*, v: mut &V) -> void where V: Walk {
         v.walk_generic_param_defaults(&n.generic_params);
         for (mut i: i64 = 0; i < n.methods.length(); i++) { v.walk_decl(n.methods[i] as DeclarationNode*); }
@@ -1613,8 +1417,6 @@ type struct TypeAliasDecl {
     }
 
     is_generic(&this) -> boolean          { return this.generic_params.length() > 0; }
-    has_resolved_target(&this) -> boolean { return this.resolved_target.is_valid(); }
-
     static walk_children<V>(n: TypeAliasDecl*, v: mut &V) -> void where V: Walk {
         v.walk_generic_param_defaults(&n.generic_params);
         v.walk_annotation(n.target_annotation);
@@ -1677,24 +1479,6 @@ type struct EnumDecl {
     }
 
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
-
-    /// A compile-time constant written `E::V` is
-    /// folded off the enum's declaration, which is what the constant table
-    /// holds, and meets the variant only by the leaf written past the
-    /// enum's path; this is where that leaf becomes the variant's position
-    /// among the declared variants, the index `ConstEval::variant_tag`
-    /// answers by.
-    ///
-    /// The position of the first declared variant named `leaf`, or -1.
-    variant_position(&this, leaf: SymbolStr) -> i64 {
-        for (mut i: i64 = 0; i < this.variants.length(); i++) {
-            const v: EnumVariant* = DeclarationNode::variant_of(this.variants[i]);
-            if (v != null && v.name.id == leaf.id) {
-                return i;
-            }
-        }
-        return -1;
-    }
 
     static walk_children<V>(n: EnumDecl*, v: mut &V) -> void where V: Walk {
         v.walk_generic_param_defaults(&n.generic_params);
@@ -1979,30 +1763,6 @@ type struct ImplBlock {
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
     is_trait_impl(&this) -> boolean { return this.trait_annotation != null; }
 
-    /// This implementation's copy for the instantiation `value` whose table
-    /// a conversion names (`object_instances`); null when there is none.
-    object_instance(&this, value: TypeRef) -> ImplBlock* {
-        for (mut i: i64 = 0; i < this.object_instances.length(); i++) {
-            if (this.object_instances[i].value == value) { return this.object_instances[i].block; }
-        }
-        return null;
-    }
-
-    /// The implementation holding the table of an object borrowing a value
-    /// of type `value` through this one: this one when it has a table, else
-    /// its copy for `value`; null when there is neither.
-    object_table(&this, value: TypeRef) -> ImplBlock* {
-        if (this.object_table_symbol.is_valid()) { return &this; }
-        return this.object_instance(value);
-    }
-
-    /// The type `This::` names in this block's body - the type the head is
-    /// for, by the head's answer - written to `*out`; false while the head
-    /// is unanswered or names no type.
-    self_type(&this, out: mut ResBase*) -> boolean {
-        return ImplBlock::self_type_answered(this.res, out);
-    }
-
     /// `self_type`, for a head answered `head`.
     static self_type_answered(head: ResSlot, out: mut ResBase*) -> boolean {
         match (head) {
@@ -2012,253 +1772,6 @@ type struct ImplBlock {
         }
     }
 
-    /// The method this block provides for its trait's `slot`-th declared
-    /// method, or null when it provides none or the table is not filled.
-    trait_item_method(&this, slot: i64) -> DeclarationNode* {
-        if (slot < 0 || slot >= this.trait_item_methods.length()) { return null; }
-        const at: i64 = this.trait_item_methods[slot];
-        if (at < 0 || at >= this.methods.length()) { return null; }
-        return this.methods[at];
-    }
-
-    /// Whether a method of the block takes the block's parameter `param` as
-    /// one of its own (`FunctionDecl.inherited_params`): each call binds it,
-    /// and no instantiation of the target does.
-    lends_param(&this, param: SymbolID) -> boolean {
-        for (mut mi: i64 = 0; mi < this.methods.length(); mi++) {
-            const method: MethodDecl* = DeclarationNode::method_of(this.methods[mi]);
-            if (method == null || method.func == null) { continue; }
-            const f: FunctionDecl* = DeclarationNode::fn_of(method.func);
-            for (mut g: i64 = f.written_params(); g < f.generic_params.length(); g++) {
-                const gp: GenericParamDecl* = DeclarationNode::generic_param_of(f.generic_params[g]);
-                if (gp != null && gp.sym_id == param) { return true; }
-            }
-        }
-        return false;
-    }
-
-    /// Whether the block is a template its target's instantiations copy:
-    /// it has a parameter its methods do not take as their own.  A block
-    /// whose every parameter is lent (`implement<K> trait Scale<K> for
-    /// Meter`) is its target's own, as a block with none is; its methods
-    /// that take the parameters are generic, and the instances its calls
-    /// ask for are added to it.
-    is_template(&this) -> boolean {
-        for (mut i: i64 = 0; i < this.generic_params.length(); i++) {
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(this.generic_params[i]);
-            if (gp == null || !this.lends_param(gp.sym_id)) { return true; }
-        }
-        return false;
-    }
-
-    /// The head's target as one annotation, answered as the head's target
-    /// was: `Outcome<T, F>` for `for Outcome<T, F>`, `T` for a head whose
-    /// target is a parameter of its own.  Built for comparing two heads'
-    /// targets whole (`GenericRegistry::heads_overlap`); null for a head
-    /// with no answered target.
-    target_annotation(&this) -> TypeAnnotation* {
-        const answered: boolean = match (this.res) {
-            ResSlot::Answered(_) => { true }
-            _                    => { false }
-        };
-        if (!answered) { return null; }
-        const base: mut TypeAnnotation* = new TypeAnnotation::Named(new NamedAnnotation {
-            id: NodeNumbering::take(),
-            path: WrittenPath::empty(),
-            name: this.target_type, span: SourceSpan::none(),
-            pre_resolved: TypeRef::invalid(), res: this.res,
-        });
-        mut target: mut TypeAnnotation* = base;
-        if (this.target_args.length() > 0) {
-            mut args: [mut TypeAnnotation*] = [];
-            for (mut i: i64 = 0; i < this.target_args.length(); i++) { args.push(this.target_args[i]); }
-            target = new TypeAnnotation::Generic(new GenericAnnotation {
-                id: NodeNumbering::take(),
-                base: base, args: args, span: SourceSpan::none(), refused: false,
-            });
-        }
-        if (!this.target_reference) { return target; }
-        return new TypeAnnotation::Reference(new ReferenceAnnotation {
-            inner: target, is_mutable: this.target_reference_mutable, span: SourceSpan::none(),
-        });
-    }
-
-    /// The parameter of the block's own that the head's target is, `T` in
-    /// `implement<T> trait From<T> for T`; invalid for a head whose target is
-    /// a type.
-    target_param(&this) -> SymbolID {
-        return match (this.res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::GenericParam(s) => { s }
-                    _                    => { SymbolID::invalid() }
-                }
-            }
-            _ => { SymbolID::invalid() }
-        };
-    }
-
-    /// What the head's own parameter stands for when the head is asked
-    /// about `subject`, for a head whose target is that parameter
-    /// (`target_param`): `subject` itself for `for T`; for `for &T` and
-    /// `for mut &T` the type `subject` refers to, when it is a reference of
-    /// the head's mutability.  Invalid when it is not: the head does not
-    /// apply to it.
-    target_parameter_binding(&this, arena: TypeArena*, subject: TypeRef) -> TypeRef {
-        if (!this.target_reference) { return subject; }
-        const t: Type* = arena.lookup(subject);
-        if (t == null || t.kind != TypeKind::Reference) { return TypeRef::invalid(); }
-        const mutable: boolean = t.as_reference().mutability == RefMutability::Mutable;
-        if (mutable != this.target_reference_mutable) { return TypeRef::invalid(); }
-        return t.as_reference().referent;
-    }
-
-    /// The substitution that binds the parameter a head for every type is
-    /// written for (`target_param`) to what it stands for when the head is
-    /// asked about `subject` (`target_parameter_binding`).
-    parameter_substitution(&this, arena: mut TypeArena*, subject: TypeRef) -> TypeSubstitution {
-        mut params: [TypeRef] = [];
-        mut types: [TypeRef] = [];
-        const target: SymbolID = this.target_param();
-        const bound_to: TypeRef = this.target_parameter_binding(arena, subject);
-        for (mut i: i64 = 0; i < this.generic_params.length(); i++) {
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(this.generic_params[i]);
-            if (gp == null || gp.sym_id != target) { continue; }
-            params.push(arena.create_generic_param(gp.sym_id, gp.name, i as u64));
-            types.push(bound_to);
-        }
-        return TypeSubstitution::from_params(&params, &types);
-    }
-
-    /// The type a head whose target is a parameter of its own is written
-    /// for, as its methods' `This`: the parameter for `for T`, a reference
-    /// to it for `for &T` and `for mut &T`.  Invalid for any other head.
-    parameter_target_type(&this, arena: mut TypeArena*) -> TypeRef {
-        const target: SymbolID = this.target_param();
-        if (!target.is_valid()) { return TypeRef::invalid(); }
-        for (mut i: i64 = 0; i < this.generic_params.length(); i++) {
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(this.generic_params[i]);
-            if (gp == null || gp.sym_id != target) { continue; }
-            const param: TypeRef = arena.create_generic_param(gp.sym_id, gp.name, i as u64);
-            if (!this.target_reference) { return param; }
-            return arena.get_reference_to(param,
-                RefMutability::of(this.target_reference_mutable));
-        }
-        return TypeRef::invalid();
-    }
-
-    /// The definition the head's target names, off its stamp; invalid for a
-    /// primitive (declared nowhere) and for a monomorphized clone (whose
-    /// head carries no stamp - a specialization is not a definition).
-    target_def(&this) -> DefId {
-        return match (this.res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Def(d) => { d }
-                    _           => { DefId::invalid() }
-                }
-            }
-            _ => { DefId::invalid() }
-        };
-    }
-
-    /// Whether the head accepts every instance of its target: it writes no
-    /// arguments, or a distinct parameter of its own at each position.
-    accepts_every_instance(&this) -> boolean {
-        for (mut i: i64 = 0; i < this.target_args.length(); i++) {
-            const sym: SymbolID = match (*this.target_args[i]) {
-                TypeAnnotation::Named(n) => { n.param_sym() }
-                _                        => { SymbolID::invalid() }
-            };
-            if (!sym.is_valid()) { return false; }
-            for (mut j: i64 = 0; j < i; j++) {
-                const earlier: SymbolID = match (*this.target_args[j]) {
-                    TypeAnnotation::Named(n) => { n.param_sym() }
-                    _                        => { SymbolID::invalid() }
-                };
-                if (earlier == sym) { return false; }
-            }
-        }
-        return true;
-    }
-
-    /// The name the target is registered under, and so the key every
-    /// registry keyed by a type's name answers to - what codegen declares
-    /// this block's methods under and what it emits their bodies against,
-    /// which must be one name or the methods are declared under one key and
-    /// defined under another.
-    ///
-    /// Three answers and no fourth: the stamp's canonical name for a declared
-    /// type (which puts a cross-module impl under the DEFINING module's key:
-    /// `implement trait FormatWrite for struct Stdout` written in `fmt::write`
-    /// belongs to `io::stdio::Stdout`); a primitive's own spelling (a
-    /// primitive is declared nowhere, so its spelling is its key); and, for a
-    /// head the name layer did not stamp - a monomorphized clone, whose
-    /// cloner withholds `res` because a specialization is not a definition
-    /// and no `Res` can name one - the specialization the monomorphizer
-    /// placed it under, by arena id (`spec_owner`), resolved to its
-    /// registered name.  A head with none of the three names nothing; there
-    /// is no spelling to fall back to, because a spelling looked up by the
-    /// module the compiler is standing in is the ambient-cursor defect.
-    target_key(&this, arena: TypeArena*) -> SymbolStr {
-        mut answer: SymbolStr = SymbolStr::empty();
-        mut stamped: boolean = false;
-        match (this.res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Def(d)    => { answer = arena.defs.path_of(d).spelling(); stamped = true; }
-                    Res::PrimTy(n) => { answer = n; stamped = true; }
-                    _              => { }
-                }
-            }
-            _ => { }
-        }
-        if (!stamped && this.spec_owner.is_valid() && arena != null) {
-            answer = arena.get_qualified_name(this.spec_owner).spelling();
-        }
-        return answer;
-    }
-
-    /// Record a concrete trait-element binding recovered at impl-spec time.
-    /// See `derived_param_names` / `derived_param_types`.
-    add_derived_param(mut &this, sym: SymbolID, name: SymbolStr, ty: TypeRef) -> void {
-        this.derived_param_syms.push(sym);
-        this.derived_param_names.push(name);
-        this.derived_param_types.push(ty);
-    }
-
-    /// Concrete element type previously cached for the parameter `sym`, or
-    /// invalid.
-    lookup_derived_param(&this, sym: SymbolID) -> TypeRef {
-        for (mut i: i64 = 0; i < this.derived_param_syms.length(); i++) {
-            if (this.derived_param_syms[i] == sym) {
-                return this.derived_param_types[i];
-            }
-        }
-        return TypeRef::invalid();
-    }
-
-    /// The head as written, `Trait<Args> for Target<Args>`, for a diagnostic
-    /// that names this implementation beside another; the where-clause is
-    /// not part of it, because a head is what selects and a bound only
-    /// narrows.  Shapes `TypeAnnotation::spell` does not spell read as `..`.
-    spell_head(&this, intern: InternTable*) -> string {
-        mut out: string = if (this.trait_annotation != null) {
-            TypeAnnotation::spell(this.trait_annotation, intern) + " for "
-        } else { "" };
-        if (this.target_reference) { out = out + if (this.target_reference_mutable) { "mut &" } else { "&" }; }
-        out = out + intern.resolve(this.target_type);
-        if (this.target_args.length() > 0) {
-            out = out + "<";
-            for (mut i: i64 = 0; i < this.target_args.length(); i++) {
-                if (i > 0) { out = out + ", "; }
-                out = out + TypeAnnotation::spell(this.target_args[i], intern);
-            }
-            out = out + ">";
-        }
-        return out;
-    }
-
     /// Record an associated-type binding (`type Item = T;` or desugared from
     /// the positional header). The annotation is stored as written; it is
     /// resolved against the impl's generic params during type resolution.
@@ -2266,57 +1779,6 @@ type struct ImplBlock {
         this.assoc_binding_names.push(name);
         this.assoc_binding_slots.push(-1);
         this.assoc_binding_annotations.push(ann);
-    }
-
-    /// Record a binding for the trait's `slot`-th associated type, by a
-    /// writer that holds the position (the positional header, a lowering
-    /// that minted the type).
-    bind_assoc_slot(mut &this, slot: i64, ann: mut TypeAnnotation*) -> void {
-        this.assoc_binding_names.push(SymbolStr::empty());
-        this.assoc_binding_slots.push(slot);
-        this.assoc_binding_annotations.push(ann);
-    }
-
-    /// The annotation this block binds `tdecl`'s `slot`-th associated type
-    /// to, or null when it binds none.  `tdecl` is the block's trait; a
-    /// written binding is placed through the `assoc-type` door here, and one
-    /// naming no associated type of the trait stays unplaced - the trait may
-    /// still gain the type it names (an `async` method's future is declared
-    /// on the trait by a later desugar).
-    assoc_binding_at(mut &this, tdecl: TraitDecl*, slot: i64) -> TypeAnnotation* {
-        if (tdecl == null || slot < 0) { return null; }
-        for (mut i: i64 = 0; i < this.assoc_binding_slots.length(); i++) {
-            if (this.assoc_binding_slots[i] < 0 && this.assoc_binding_names[i].is_valid()) {
-                this.assoc_binding_slots[i] = tdecl.assoc_type_index(this.assoc_binding_names[i]);
-            }
-            if (this.assoc_binding_slots[i] == slot) { return this.assoc_binding_annotations[i]; }
-        }
-        return null;
-    }
-
-    /// The annotation this impl gives `tdecl`'s positional slot `slot`: the
-    /// trait's generic parameters first, then its associated types in
-    /// declaration order - the order a bound's trait arguments are written in
-    /// (`where I: Iterator<A>` names `Item` at slot 0).  An associated slot is
-    /// the header's argument when the header writes one (`Iterator<i32>`),
-    /// else the body's `type Item = i32;`; both are the one binding, spelled
-    /// in either of the two places the language allows.  Reading the header
-    /// alone left a body-bound impl with no answer, so an adapter over it
-    /// (`TakeIterator<Count>`) derived nothing and was never specialized.
-    trait_slot_annotation(mut &this, tdecl: TraitDecl*, slot: i64) -> TypeAnnotation* {
-        if (tdecl == null || slot < 0) { return null; }
-        if (this.trait_annotation != null) {
-            match (*this.trait_annotation) {
-                TypeAnnotation::Generic(g) => {
-                    if (slot < g.args.length()) { return g.args[slot]; }
-                }
-                _ => {}
-            }
-        }
-        const assoc_idx: i64 = slot - tdecl.generic_params.length();
-        if (assoc_idx < 0 || assoc_idx >= tdecl.assoc_types.length()) { return null; }
-        if (tdecl.assoc_types[assoc_idx] == null) { return null; }
-        return this.assoc_binding_at(tdecl, assoc_idx);
     }
 
     static walk_children<V>(n: ImplBlock*, v: mut &V) -> void where V: Walk {

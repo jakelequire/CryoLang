@@ -20,6 +20,7 @@ import compiler::thir::expression::{
 import compiler::thir::builder::{ LoweringFailure };
 import compiler::typeck::{ CalledFunction, ConvertedText, EarlyReturn, MemberAnswer, NarrowedArm, PatternAnswer, TypeckResults };
 import compiler::types::{ RefMutability, TypeKind, TypeRef };
+import compiler::types::trait_checker::{ TraitChecker };
 
 /// The value a pattern tests.
 type struct TestedValue {
@@ -107,6 +108,7 @@ implement struct ThirBuilder {
     static_match(mut &this, written: &HirStaticMatch, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         if (!this.results.is_open) { return this.block_value(written.arms[0].body, result); }
         const subject: TypeRef = this.written_type(written.subject);
+        if (!this.arena.contains_generic_param(subject)) { return this.arm_for(written, subject, result, span); }
         mut arms: [ThirStaticArm] = [];
         for (mut i: i64 = 0; i < written.arms.length(); i++) {
             const body: HirExpressionId = written.arms[i].body;
@@ -127,6 +129,40 @@ implement struct ThirBuilder {
             }
         }
         return Result::Ok(this.add(ThirExpressionKind::StaticMatch(ThirStaticMatch { subject: subject, arms: arms }), result, span));
+    }
+
+    /// The value, of type `result`, of the one arm of the `static match`
+    /// `written` that takes `subject`: the default of a field is checked in
+    /// the struct's parameters, and built where a literal says what they
+    /// are.  No arm that takes it, or several, is refused (E0645).
+    private arm_for(mut &this, written: &HirStaticMatch, subject: TypeRef, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut taken: [i64] = [];
+        mut named: [TypeRef] = [];
+        mut other: Option<i64> = Option::None;
+        for (mut i: i64 = 0; i < written.arms.length() && other.is_none(); i++) {
+            if (written.arms[i].types.is_empty()) { other = Option::Some(i); }
+            for (mut k: i64 = 0; k < written.arms[i].types.length(); k++) {
+                const listed: TypeRef = this.written_type(written.arms[i].types[k]);
+                named.push(listed);
+                if (listed == subject) { taken.push(i); }
+            }
+        }
+        if (taken.is_empty()) {
+            match (other) {
+                Option::Some(arm) => { taken.push(arm); }
+                Option::None      => { }
+            }
+        }
+        if (taken.length() != 1) {
+            const checker: TraitChecker = TraitChecker::new(this.arena, this.ctx.generic_registry, this.ctx.intern_table, this.ctx.diagnostics, this.ctx.type_resolver);
+            this.ctx.emit_diagnostic(if (taken.is_empty()) { checker.no_arm_for(subject, &named, span) } else { checker.several_arms_for(subject, span) });
+            return this.unbuilt("static match that was refused", span);
+        }
+        const body: HirExpressionId = written.arms[taken[0]].body;
+        return match (this.results.narrowed_for(body, subject)) {
+            Option::Some(narrowed) => { this.narrowed_arm(narrowed, subject, result) }
+            Option::None           => { this.block_value(body, result) }
+        };
     }
 
     /// The body of `arm`, of a `static match` on the parameter `subject`

@@ -16,7 +16,6 @@ import compiler::command_line::help::{ CommandKind, Program };
 import compiler::resolver::demangler;
 import compiler::mir::body::{ MirPhase };
 import compiler::mir::optimization::{ MirPass };
-import compiler::interpret::interpreter::{ Interpreter };
 import compiler::interpret::machine::{ Machine };
 import compiler::interpret::mir_interpreter::{ MirInterpreter };
 import compiler::interpret::outcome::{ Stop };
@@ -124,18 +123,11 @@ type struct SuiteFlags {
     /// `-Werror=`'s names, for a project's commands alone; `-Werror` is not
     /// passed on, since a project may assert the warnings it reports.
     private promoted: String;
-    /// `--front-end=`, for a command that names none of its own.
-    private front_end: String;
 
     static of(args: &ParsedArgs) -> SuiteFlags {
         return SuiteFlags {
-            promoted:  SuiteFlags::written(args, "Werror", "-Werror="),
-            front_end: SuiteFlags::written(args, "front-end", "--front-end="),
+            promoted: if (args.has_arg("Werror")) { f"-Werror={args.get_value("Werror")}" } else { String::new() },
         };
-    }
-
-    private static written(args: &ParsedArgs, name: string, spelled: string) -> String {
-        return if (args.has_arg(name)) { f"{spelled}{args.get_value(name)}" } else { String::new() };
     }
 
     /// Add to `arguments` those a project's command `verb` takes: every
@@ -143,17 +135,6 @@ type struct SuiteFlags {
     add_to(&this, verb: Str, arguments: mut &[String]) -> void {
         const compiles: boolean = verb == "build" || verb == "run" || verb == "test" || verb == "interpret";
         if (!this.promoted.is_empty() && compiles) { arguments.push(this.promoted.clone()); }
-        if (compiles || verb == "check") { this.add_front_end(arguments); }
-    }
-
-    /// Add the front end to `arguments`, those of a command that compiles,
-    /// where they name none.
-    add_front_end(&this, arguments: mut &[String]) -> void {
-        if (this.front_end.is_empty()) { return; }
-        for (argument in arguments.iterate_references()) {
-            if (argument.as_str().starts_with("--front-end=")) { return; }
-        }
-        arguments.push(this.front_end.clone());
     }
 }
 
@@ -687,7 +668,6 @@ type struct Executor {
                 return false;
             }
         }
-        if (!Executor::apply_front_end(config, args)) { return false; }
         if (args.has_arg("mir-phase")) {
             const written: string = args.get_value("mir-phase");
             config.mir_phase = match (written) {
@@ -1852,7 +1832,6 @@ type struct Executor {
                 job_of.push(cmds.length() as i64);
                 mut arguments: [String] = [String::from_str(Str::new("check")), String::from_str(full.as_path().as_str())];
                 if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
-                flags.add_front_end(&arguments);
                 cmds.push([SuiteAction::Run(ProgramRun {
                     program: String::from_str(self_exe), arguments: arguments, directory: String::new(),
                     environment: [], output: out_path, appends: false, errors: String::new(),
@@ -3364,21 +3343,6 @@ type struct Executor {
         return written.difference(&expected);
     }
 
-    /// Read `--front-end=` into `config`; false, with the reason on stderr,
-    /// when it names none.
-    static apply_front_end(config: mut instance::CompilerConfig*, args: &ParsedArgs) -> boolean {
-        if (!args.has_arg("front-end")) { return true; }
-        const written: string = args.get_value("front-end");
-        match (compile_mode::FrontEnd::named(written)) {
-            Option::Some(named) => { config.front_end = named; }
-            Option::None        => {
-                fmt::eprintln(f"Error: --front-end={written}: write `--front-end=legacy` or `--front-end=hir`.");
-                return false;
-            }
-        }
-        return true;
-    }
-
     /// `cryo check <file>`: frontend + semantic analysis, no codegen.
     static cmd_check(args: ParsedArgs) -> int {
         const file: string = args.input_file();
@@ -3396,7 +3360,6 @@ type struct Executor {
         if (args.has_arg("target")) {
             config.target_triple_override = args.get_value("target");
         }
-        if (!Executor::apply_front_end(&config, &args)) { return 1; }
 
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
         const result: instance::CompilationResult = compiler.compile_for_check(file);
@@ -3418,9 +3381,8 @@ type struct Executor {
     }
 
     /// `cryo interpret <file>`: the `check` front end, then the program's
-    /// `main` run by the interpreter - of the THIR, of the MIR with
-    /// `--mir-phase=`, which names the phase of it that runs, or of the
-    /// typed tree with `--front-end=legacy`.  The program's output is written as
+    /// `main` run by the interpreter - of the THIR, or of the MIR with
+    /// `--mir-phase=`, which names the phase of it that runs.  The program's output is written as
     /// it would write it; the exit code is `main`'s, the front end's
     /// refusal's (1), or the interpreter's for a stop (one line on stderr).
     static cmd_interpret(args: ParsedArgs) -> int {
@@ -3468,13 +3430,8 @@ type struct Executor {
     /// name: its exit code.
     private static interpret(ctx: mut CompilationContext*, step_limit: u64) -> int {
         return match (ctx.options.mir_phase) {
-            Option::None if (ctx.thir_program != null) => {
-                mut interpreter: ThirInterpreter = ThirInterpreter::new(ctx, step_limit);
-                const ending: Result<i32, Stop> = interpreter.run();
-                Executor::report_run(&interpreter.machine, &ending)
-            }
             Option::None => {
-                mut interpreter: Interpreter = Interpreter::new(ctx, step_limit);
+                mut interpreter: ThirInterpreter = ThirInterpreter::new(ctx, step_limit);
                 const ending: Result<i32, Stop> = interpreter.run();
                 Executor::report_run(&interpreter.machine, &ending)
             }

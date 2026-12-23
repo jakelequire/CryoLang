@@ -15,11 +15,11 @@
 
 namespace compiler::codegen::ops::declaration_emitter;
 
-import compiler::codegen::{ abi, llvm, llvm_types, type_map, util };
+import compiler::codegen::{ abi, llvm, llvm_types, type_map };
 import compiler::codegen::state::{ function_registry, global_registry, string_cache, diag_sink };
 import compiler::codegen::ops::{ ir_flow_emitter, symbol_resolver, intrinsic_emitter, expr_ops };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::resolver::const_table::{ ConstEval, StaticData };
+import compiler::resolver::const_table::{ StaticData, StaticForm };
 import compiler::modules::module_graph::{ ModuleInfo };
 import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::resolver::decl_index::{ DeclarationIndex, GlobalEntry };
@@ -47,7 +47,6 @@ import compiler::codegen::module_contents::{ FunctionForm, ModuleContents, Modul
 import compiler::codegen::type_map::{ TypeMapper };
 import compiler::declarations::effects::{ FunctionEffects, Inlining };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::codegen::util::{ CodegenUtil };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::mangled_name::{ MangledName };
 import compiler::resolver::qualified_name::{ QualifiedName };
@@ -187,19 +186,9 @@ type struct DeclarationEmitter {
         return c.type_arena;
     }
 
-    get_decl_index(&this) -> mut DeclarationIndex* {
-        const c: CompilationContext* = this.ctx;
-        return c.decl_index;
-    }
-
     resolve(&this, sym: SymbolStr) -> string {
         const i: InternTable* = this.get_intern();
         return i.resolve(sym);
-    }
-
-    intern_str(&this, text: string) -> SymbolStr {
-        const i: mut InternTable* = this.get_intern();
-        return i.intern(text);
     }
 
     arena_type(&this, ty: TypeRef) -> Type* {
@@ -683,14 +672,6 @@ type struct DeclarationEmitter {
     // dispatched by name through `try_emit_intrinsic_call`).
 
 
-    /// The compile-time integer folder, reading names as the module that WROTE
-    /// this initializer sees them.
-    ///
-    const_eval(&this) -> ConstEval {
-        return ConstEval::new(this.ctx.const_table, this.ctx.intern_table,
-                              this.ctx.type_arena);
-    }
-
     /// The constant `data` is as a value of the Cryo type `held`, whose LLVM
     /// type is `ty`.
     static_data(&this, data: &StaticData, held: TypeRef, ty: LType) -> LValue {
@@ -699,7 +680,7 @@ type struct DeclarationEmitter {
             StaticData::Real(value)        => { LType::const_real(ty, value) }
             StaticData::Null               => { LType::const_pointer_null(ty) }
             StaticData::Text(text, length) => { this.str_cache.get_or_create(text, length, this.llvm_module) }
-            StaticData::Function(named)    => { this.resolver.resolve_pinned(named) }
+            StaticData::Function(named)    => { this.resolver.resolve_decl(named) }
             StaticData::Array(elements)    => { this.static_array(&elements, held, ty) }
             StaticData::Record(fields)     => { this.static_record(&fields, held, ty) }
         };
@@ -708,7 +689,7 @@ type struct DeclarationEmitter {
     /// The constant array of `elements`, or of the one that each is.  The type
     /// says how many there are.
     static_array(&this, elements: &[StaticData], held: TypeRef, ty: LType) -> LValue {
-        const element: TypeRef = this.const_eval().representation(held).as_array().element;
+        const element: TypeRef = StaticForm::stored_type(held, this.ctx.type_arena).as_array().element;
         const element_type: LType = LType { raw: llvm::LLVMGetElementType(ty.raw) };
         const count: i64 = llvm::LLVMGetArrayLength(ty.raw) as i64;
         mut values: [mut void*] = [];
@@ -723,7 +704,7 @@ type struct DeclarationEmitter {
     /// it: a body may have elements of padding, which are zero, and none for a
     /// field that takes no storage.
     static_record(&this, fields: &[StaticData], held: TypeRef, ty: LType) -> LValue {
-        const record: Type* = this.const_eval().representation(held);
+        const record: Type* = StaticForm::stored_type(held, this.ctx.type_arena);
         const count: u32 = llvm::LLVMCountStructElementTypes(ty.raw);
         if (count == 0) { return LType::const_null(ty); }
         mut values: [mut void*] = [];

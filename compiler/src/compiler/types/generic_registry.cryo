@@ -1,20 +1,10 @@
 ///! Generic Registry
 ///!
-///! Unified registry for all generic/template infrastructure.  Consolidates the
-///! previous GenericRegistry (instantiation cache + mono tracking) and
-///! TemplateRegistry (generic AST declarations + metadata) into a single
-///! source of truth.
-///!
-///! Three responsibilities:
-///!   1. **Template storage**: Stores TemplateEntry records (AST + param
-///!      metadata) for every generic declaration.  The TemplateRegistration
-///!      pass populates these.
-///!   2. **Instantiation cache**: When the TypeResolver encounters
-///!      `Array<i32>`, it calls `instantiate(base, [i32_ref])` which
-///!      deduplicates and returns a stable TypeRef.
-///!   3. **Monomorphization tracking**: The Monomorphizer queries
-///!      `collect_unmonomorphized()` to find instantiations that still need
-///!      specialization, and marks them done via `mark_monomorphized()`.
+///! What a program declares that is generic, and what its implementations
+///! say of its types: the entry of each generic declaration
+///! (`TemplateEntry`), the head of each trait implementation, by trait and by
+///! target, and the declarations the language items name.  An instance of a
+///! generic type is the arena's (`TypeArena::create_instantiation`).
 
 namespace compiler::types::generic_registry;
 
@@ -23,24 +13,16 @@ import compiler::types::{ generic, type_base, arena, type_ref };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::decl_name::{ DeclName };
 import compiler::resolver::lang_item::{ LangItem };
-import compiler::resolver::res::{ DefId, DefKey, DefKind, DefTable, FamilyOwner };
+import compiler::resolver::res::{ DefId, DefKey, DefKind, DefTable };
 import std::core::hash::{ Hash };
-import compiler::resolver::res::{ Res };
 import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::ast::{ TypeAnnotation, GenericAnnotation };
-import compiler::types::{ TypeKind };
 import compiler::types::compound::{ PointerType, ReferenceType };
-import compiler::types::type_base::{ Type };
 import std::core::option::{ Option };
 import std::collections::{ hashmap };
 import std::core::{ pair };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::const_table::{ ConstantTable };
 import compiler::resolver::resolutions::{ Resolutions };
-import compiler::ast::declaration::{
-    DeclarationNode, FieldDecl, FunctionDecl, GenericParamDecl,
-    ImplBlock, MethodDecl, StructDecl, TraitDecl, UnionDecl, VarDecl
-};
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, StructDecl, TraitDecl, UnionDecl };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::futures::{ AsyncFutures };
 import compiler::resolver::decl_index::{ DeclarationIndex };
@@ -58,9 +40,7 @@ import std::alloc::allocator::{ GlobalAllocator };
 
 // TemplateEntry: Metadata for a single generic declaration
 
-/// What a template declares: which declaration its `ast_node` is, and so
-/// how it is specialized.  The registry's own answer, independent of how
-/// the syntax tree spells a declaration's kind.
+/// What a template declares.
 type enum TemplateKind {
     Function;
     Struct;
@@ -93,22 +73,20 @@ type struct TemplateEntry {
     param_syms:     [SymbolID];
     param_types:    [TypeRef];          // The GenericParamType of each parameter
     param_count:    i64;
-    ast_node:       DeclarationNode*;           // Original generic declaration
     kind:           TemplateKind;
     base_type:      TypeRef;            // The uninstantiated generic type in arena
-    impl_blocks:    [DeclarationNode*]; // Associated impl blocks' declarations
     /// The fields of a struct or a union, their types in the template's own
-    /// parameters, recorded by the front end that reads HIR.
+    /// parameters.
     fields:         [FieldInfo];
     /// The type each parameter of a struct, a union or an enum defaults to,
-    /// in the template's own parameters, recorded by the front end that reads
-    /// HIR; invalid for a parameter with no default.
+    /// in the template's own parameters; invalid for a parameter with no
+    /// default.
     defaults:       [TypeRef];
 
     /// Create a new template entry.
     static new(name: SymbolStr, qualified_name: SymbolStr, def: DefId, declared_in: ModulePath,
                param_names: [SymbolStr], param_syms: [SymbolID], param_types: [TypeRef],
-               ast_node: DeclarationNode*, kind: TemplateKind,
+               kind: TemplateKind,
                base_type: TypeRef) -> TemplateEntry {
         const param_count_val: i64 = param_names.length();
         return TemplateEntry {
@@ -120,41 +98,20 @@ type struct TemplateEntry {
             param_syms:     param_syms,
             param_types:    param_types,
             param_count:    param_count_val,
-            ast_node:       ast_node,
             kind:           kind,
             base_type:      base_type,
-            impl_blocks:    [],
             fields:         [],
             defaults:       [],
         };
     }
 
     /// The types of a struct's or a union's fields, in the template's own
-    /// parameters; none for a template of another kind, and when one is not
-    /// resolved yet.
+    /// parameters; none for a template of another kind.
     field_types(&this) -> Option<[TypeRef]> {
         mut types: [TypeRef] = [];
-        if (this.ast_node == null) {
-            for (mut i: i64 = 0; i < this.fields.length(); i++) { types.push(this.fields[i].field_type); }
-            return if (this.kind == TemplateKind::Struct || this.kind == TemplateKind::Union) { Option::Some(types) } else { Option::None };
-        }
-        const declared: [DeclarationNode*]* = match (this.kind) {
-            TemplateKind::Struct => { &(DeclarationNode::struct_of(this.ast_node)).fields }
-            TemplateKind::Union  => { &(DeclarationNode::union_of(this.ast_node)).fields }
-            _                    => { return Option::None; }
-        };
-        for (mut i: i64 = 0; i < (*declared).length(); i++) {
-            const field: FieldDecl* = DeclarationNode::field_of((*declared)[i]);
-            if (field == null || !field.resolved_type.is_valid()) { return Option::None; }
-            types.push(field.resolved_type);
-        }
+        if (this.kind != TemplateKind::Struct && this.kind != TemplateKind::Union) { return Option::None; }
+        for (mut i: i64 = 0; i < this.fields.length(); i++) { types.push(this.fields[i].field_type); }
         return Option::Some(types);
-    }
-
-    /// The template's unqualified name as text, for a message.  Never a key:
-    /// the registry is asked by definition.
-    display_name(&this, table: InternTable*) -> string {
-        return table.resolve(this.name);
     }
 
     /// The template's unqualified name, sealed: what a specialization's
@@ -163,59 +120,6 @@ type struct TemplateEntry {
         return DeclName::of(this.name);
     }
 
-    /// The `where` bounds written on this template's own declaration - a
-    /// struct, union or enum; null for anything else, a function template's
-    /// bounds being its declaration's.
-    declared_where_bounds(&this) -> [ast::TraitBound]* {
-        if (this.ast_node == null) { return null; }
-        match (this.kind) {
-            TemplateKind::Struct    => { return &(DeclarationNode::struct_of(this.ast_node)).where_bounds; }
-            TemplateKind::Union     => { return &(DeclarationNode::union_of(this.ast_node)).where_bounds; }
-            TemplateKind::Enum      => { return &DeclarationNode::enum_of(this.ast_node).where_bounds; }
-            TemplateKind::Function  => { return null; }
-            TemplateKind::Trait     => { return null; }
-            TemplateKind::TypeAlias => { return null; }
-        }
-    }
-
-    /// The generic parameter list of the underlying AST declaration, lent
-    /// from that declaration, which keeps owning it.  Used by
-    /// default-type-parameter substitution to access each param's
-    /// `default_annotation`.  Empty with no ast_node.
-    get_generic_params(&this) -> &Slice<DeclarationNode*> {
-        if (this.ast_node == null) { return Slice::from_raw(null, 0); }
-        match (this.kind) {
-            TemplateKind::Struct => {
-                return &DeclarationNode::struct_of(this.ast_node).generic_params;
-            }
-            TemplateKind::Union => {
-                return &DeclarationNode::union_of(this.ast_node).generic_params;
-            }
-            TemplateKind::Enum => {
-                return &DeclarationNode::enum_of(this.ast_node).generic_params;
-            }
-            TemplateKind::Function => {
-                return &DeclarationNode::fn_of(this.ast_node).generic_params;
-            }
-            TemplateKind::Trait => {
-                return &DeclarationNode::trait_of(this.ast_node).generic_params;
-            }
-            TemplateKind::TypeAlias => {
-                return &DeclarationNode::alias_of(this.ast_node).generic_params;
-            }
-        }
-    }
-
-    /// Whether every parameter has a default, so that the template's name
-    /// with no argument written is an instance.  False with no parameter.
-    every_parameter_defaults(&this) -> boolean {
-        const params: &Slice<DeclarationNode*> = this.get_generic_params();
-        for (mut i: i64 = 0; i < params.length(); i++) {
-            const parameter: GenericParamDecl* = DeclarationNode::generic_param_of(params[i]);
-            if (parameter == null || !parameter.has_default_annotation()) { return false; }
-        }
-        return params.length() > 0;
-    }
 }
 
 
@@ -288,7 +192,7 @@ type struct HeadTerms {
     /// position in the trait; invalid for one the implementation does not
     /// bind.
     associated:      [TypeRef];
-    /// The where-clause, recorded by the front end that reads HIR.
+    /// The where-clause.
     bounds:          [HeadBound];
 
     /// The parameters the type the head is for does not name.
@@ -306,33 +210,9 @@ type struct HeadTerms {
 type struct TraitImplHead {
     trait_id:   DefId;
     target:     TypeRef;
-    /// The implement block's declaration; null for a head read from HIR.
-    block:      DeclarationNode*;
     /// Where the block is written.
     span:       SourceSpan;
-    /// None for a block registered before its head's types are resolved,
-    /// and for a monomorphized clone, whose types its template's head says.
-    terms:      Option<HeadTerms>;
-
-    static of_block(trait_id: DefId, target: TypeRef, block: DeclarationNode*) -> TraitImplHead {
-        return TraitImplHead { trait_id: trait_id, target: target, block: block, span: block.span, terms: Option::None };
-    }
-}
-
-/// A method a trait declares, by the trait and the method's position among
-/// that trait's declared methods (`GenericRegistry::trait_item_slot`).
-type struct TraitMember {
-    trait_def: DefId;
-    slot:      i64;
-}
-
-/// One binding made while two impl heads are unified: a parameter of one
-/// head stands for a written argument of the other.  The parameter is the
-/// symbol its declaration bound, so the two heads' parameters are distinct
-/// variables however they are spelled - `T` on each side is two `T`s.
-type struct HeadBinding {
-    param: SymbolID;
-    term:  TypeAnnotation*;
+    terms:      HeadTerms;
 }
 
 type struct GenericRegistry {
@@ -349,9 +229,6 @@ type struct GenericRegistry {
 
     // -- Template storage --
     entries:     [TemplateEntry];
-    // Secondary data arrays for TypeID->index (kept for iteration)
-    tmpl_type_ids:    [u64];
-    tmpl_type_indices: [i64];
 
     // -- HashMap indices for O(1) lookup --
     // The entry each definition's template is, by the definition's slot in
@@ -360,22 +237,6 @@ type struct GenericRegistry {
     // definitions and two entries.
     def_entries: [i64];
     type_index: HashMap<TypeKey, i64, GlobalAllocator, FnvHasher>;  // a template's own type -> entry index
-
-    // -- Instantiation cache --
-    //
-    // Keyed by the CANONICAL instantiation id: `arena.create_instantiation`
-    // interns by (base, args), so the TypeRef it returns is the one identity
-    // for that instantiation and its id is the key.  This replaced a
-    // `make_cache_key` that built a `"base<a,b>"` STRING mirroring the arena's
-    // own key - one of three byte-identical copies of that format.
-    //
-    // Kept as arrays for ordered iteration in collect_unmonomorphized
-    cache_keys: [TypeKey];
-    cache_refs: [TypeRef];
-    cache_index: HashMap<TypeKey, i64, GlobalAllocator, FnvHasher>; // canonical instantiation -> index in cache_refs
-
-    // -- Monomorphization tracking --
-    mono_set: HashMap<TypeKey, boolean, GlobalAllocator, FnvHasher>; // canonical instantiation -> true
 
     // -- Trait-impl heads, by (trait identity, target type) --
 
@@ -388,9 +249,6 @@ type struct GenericRegistry {
     /// subject gets is decided by `select_trait_impl`, never by which
     /// registered last.
     trait_heads:      [TraitImplHead];
-    /// Whether the heads were read from HIR: each says what it gives its
-    /// trait in its `terms`, and none has a block to read.
-    heads_from_hir:   boolean;
     /// The questions being answered from the heads, each asked for the one
     /// before it.
     open_questions:   [HeadQuestion];
@@ -406,32 +264,6 @@ type struct GenericRegistry {
     /// order.  Such a head is for every type, so it is filed under no target
     /// and offered for each subject after the subject's own heads.
     blanket_heads:    [TraitImplHead];
-    /// The written heads whose overlap check has run, in that order: a
-    /// pair of heads one of which is for every type is compared once, when
-    /// the second of the two is checked (`overlapping_blanket`).
-    overlap_checked:  [TraitImplHead];
-
-
-    // -- Trait-impl coherence index --
-    // Separate from `trait_heads` because that table holds every head a
-    // subject may select among, including the monomorphizer's placed clones
-    // under their specializations.  This index is keyed on the impl head's
-    // identities (`coherence_key_of`: trait and target with their type
-    // arguments, where-bounds, the impl's own parameters by position) and
-    // is written once per source-level trait impl, so a second distinct
-    // node under one key is a true conflict - same file or across modules.
-    // Every record's key is the run `coh_pool[coh_start[i] .. + coh_len[i]]`;
-    // records whose keys hash alike are chained through `coh_next` from
-    // `coh_heads`, and a key is matched by comparing it whole.  A record's
-    // node is nulled once its conflict is reported, so a re-run of the pass
-    // reports nothing more.
-    coh_pool:   [u64];
-    coh_start:  [i64];
-    coh_len:    [i64];
-    coh_node:   [DeclarationNode*];
-    coh_next:   [i64];
-    coh_heads:  HashMap<u64, i64, GlobalAllocator, FnvHasher>;
-
     // -- Trait declarations --
     // Every trait's declaration (generic or not; a non-generic trait is no
     // template), by the trait's definition: default-method synthesis clones
@@ -446,31 +278,6 @@ type struct GenericRegistry {
     // that finds a node by walking cannot hand its caller a key this table
     // accepts without it.
     trait_decl_keys:    [DefId];
-
-    // -- Inherent-owner registry --
-    // Maps a type's arena id to the StructDecl* that owns inline generic
-    // methods on a NON-generic
-    // type.  Lets `try_infer_method_call` find the AST for receivers like
-    // `Request` or `Response` whose generic method declarations
-    // (`parse<R>`, `write_to<W>`) live inline on the struct rather than
-    // in an `implement` block; those never go through monomorphization
-    // themselves and therefore have no spec_entries row to walk.
-    // Populated during TemplateRegistration for any non-generic
-    // struct that has at least one generic method (static or not).
-    inherent_owner_index: HashMap<TypeKey, i64, GlobalAllocator, FnvHasher>;
-    inherent_owner_nodes: [DeclarationNode*];
-
-    // Inherent (non-trait) `implement T { ... }` blocks whose target `T`
-    // is NON-generic, and therefore has no TemplateEntry to hang its
-    // `impl_blocks` on.  Parallel arrays: `inherent_impl_keys[i]` is the
-    // target's type - a declared type's, or a primitive's, which is declared
-    // nowhere and so has no name to be keyed by but its one arena type -
-    // `inherent_impl_nodes[i]` the block's declaration.
-    // Lets ownership classification see a `drop` declared in a separate
-    // impl block rather than inline in the type body - without this the
-    // type is wrongly treated as Copy and never dropped.
-    inherent_impl_keys:  [TypeRef];
-    inherent_impl_nodes: [DeclarationNode*];
 
     // -- Well-known trait identities --
     // The language names a fixed set of traits itself: the `Copy`/`Send`/`Sync`
@@ -488,8 +295,7 @@ type struct GenericRegistry {
     // entry reclassifies every type at once, so callers distinguish the two.
     wellknown_claims: [Pair<LangItem, DefId>];
 
-    /// The futures the program's `async` functions give, recorded by the
-    /// front end that reads HIR.
+    /// The futures the program's `async` functions give.
     futures: AsyncFutures;
 
 
@@ -500,35 +306,17 @@ type struct GenericRegistry {
             names:             names,
             type_resolver:     null,
             entries:           [],
-            tmpl_type_ids:     [],
-            tmpl_type_indices: [],
             def_entries:       [],
             type_index:        HashMap::<TypeKey, i64, GlobalAllocator, FnvHasher>::new(),
-            cache_keys:        [],
-            cache_refs:        [],
-            cache_index:       HashMap::<TypeKey, i64, GlobalAllocator, FnvHasher>::new(),
-            mono_set:          HashMap::<TypeKey, boolean, GlobalAllocator, FnvHasher>::new(),
             trait_heads:       [],
-            heads_from_hir:    false,
             futures:           AsyncFutures::new(),
             open_questions:    [],
             trait_head_index:  HashMap::<TraitImplKey, [i64], GlobalAllocator, FnvHasher>::new(),
             target_head_index: HashMap::<TypeKey, [i64], GlobalAllocator, FnvHasher>::new(),
             blanket_heads:     [],
-            overlap_checked:   [],
-            coh_pool:  [],
-            coh_start: [],
-            coh_len:   [],
-            coh_node:  [],
-            coh_next:  [],
-            coh_heads: HashMap::<u64, i64, GlobalAllocator, FnvHasher>::new(),
             trait_decl_slots:  [],
             trait_decl_nodes:  [],
             trait_decl_keys:   [],
-            inherent_owner_index: HashMap::<TypeKey, i64, GlobalAllocator, FnvHasher>::new(),
-            inherent_owner_nodes: [],
-            inherent_impl_keys:   [],
-            inherent_impl_nodes:  [],
             wellknown_claims: [],
         };
     }
@@ -546,7 +334,7 @@ type struct GenericRegistry {
         if (existing >= 0) {
             this.entries[existing] = entry;
             if (base_type.is_valid()) {
-                this.update_type_index(base_type, existing);
+                this.type_index.insert(base_type.table_key(), existing);
             }
             return;
         }
@@ -561,34 +349,8 @@ type struct GenericRegistry {
         }
 
         if (base_type.is_valid()) {
-            this.tmpl_type_ids.push(base_type.key());
-            this.tmpl_type_indices.push(idx);
             this.type_index.insert(base_type.table_key(), idx);
         }
-    }
-
-    /// Associate an impl block with the template its head's target names.
-    /// `target` is the head's stamp (`ImplBlock::target_def`); a
-    /// primitive or a monomorphized clone carries none and names no
-    /// template, so nothing is attached.
-    /// Uses pointer-based access to avoid value-copy semantics on the
-    /// array subscript; without this, push() would modify a temporary.
-    ///
-    /// Idempotent: a block already on the entry is not pushed again.  A head
-    /// is offered twice by design - once by TemplateRegistration, which runs
-    /// before the target's template exists whenever the declaring module
-    /// comes later in pass order and so attaches nothing for it, and once by
-    /// TypeResolution, where every template exists - and whether the first
-    /// offer took is a fact of the entry, not of any name the caller could
-    /// compute.
-    register_impl_block(mut &this, target: DefId, block: DeclarationNode*) -> void {
-        const idx: i64 = this.entry_index_of(target);
-        if (idx < 0) { return; }
-        mut entry_ptr: mut TemplateEntry* = &this.entries[idx];
-        for (mut i: i64 = 0; i < entry_ptr.impl_blocks.length(); i++) {
-            if (entry_ptr.impl_blocks[i] == block) { return; }
-        }
-        entry_ptr.impl_blocks.push(block);
     }
 
     /// The position of the entry the definition `def`'s template is, or -1
@@ -600,32 +362,6 @@ type struct GenericRegistry {
         return this.def_entries[slot];
     }
 
-    /// Record an inherent (non-trait) impl block under its target's type so
-    /// ownership classification can find a `drop` (or other method)
-    /// declared in a separate `implement T { ... }` block on a NON-generic
-    /// type.  Generic targets already capture their blocks on the
-    /// TemplateEntry; this is the fallback for the template-less case.
-    register_inherent_impl_block(mut &this, owner: TypeRef,
-                                 block: DeclarationNode*) -> void {
-        if (block == null || !owner.is_valid()) { return; }
-        this.inherent_impl_keys.push(owner);
-        this.inherent_impl_nodes.push(block);
-    }
-
-    /// Every inherent impl block registered under `owner`, in registration
-    /// order: the method set of a target that has no arena method list (a
-    /// primitive), for overload selection.
-    inherent_impl_blocks(&this, owner: TypeRef) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (!owner.is_valid()) { return out; }
-        for (mut i: i64 = 0; i < this.inherent_impl_keys.length(); i++) {
-            if (this.inherent_impl_keys[i] != owner) { continue; }
-            if (this.inherent_impl_nodes[i] == null) { continue; }
-            out.push(this.inherent_impl_nodes[i]);
-        }
-        return out;
-    }
-
     /// The key of a `(trait, target)` pair: the trait's definition and the
     /// target type, so two pairs share a key only when both identities do.
     static trait_impl_key(defs: DefTable*, trait_def: DefId, target: TypeRef) -> TraitImplKey {
@@ -633,61 +369,6 @@ type struct GenericRegistry {
     }
 
 
-    /// Trait-impl coherence by the head's identity key: the first impl
-    /// filed under `key` is kept; a second, distinct one is the conflict,
-    /// answered with the first (the caller reports E0308) and the record
-    /// cleared so a re-run or a third impl reports nothing more.  Null for a
-    /// first filing and for the same node seen again.
-    register_coherence_head(mut &this, key: &[u64], node: DeclarationNode*) -> DeclarationNode* {
-        if (node == null) { return null; }
-        mut h: u64 = 1469598103934665603;
-        for (mut i: i64 = 0; i < key.length(); i++) {
-            h = (h ^ key[i]).wrapping_multiply(1099511628211);
-        }
-        mut at: i64 = match (this.coh_heads.get(&h)) {
-            Option::Some(first) => { first }
-            Option::None        => { -1 }
-        };
-        while (at >= 0) {
-            if (this.coh_len[at] == key.length()) {
-                mut same: boolean = true;
-                const s: i64 = this.coh_start[at];
-                for (mut i: i64 = 0; i < key.length(); i++) {
-                    if (this.coh_pool[s + i] != key[i]) { same = false; break; }
-                }
-                if (same) {
-                    const prior: DeclarationNode* = this.coh_node[at];
-                    if (prior == null || prior == node) { return null; }
-                    this.coh_node[at] = null;
-                    return prior;
-                }
-            }
-            at = this.coh_next[at];
-        }
-        const idx: i64 = this.coh_node.length();
-        this.coh_start.push(this.coh_pool.length());
-        this.coh_len.push(key.length());
-        for (mut i: i64 = 0; i < key.length(); i++) { this.coh_pool.push(key[i]); }
-        this.coh_node.push(node);
-        this.coh_next.push(match (this.coh_heads.get(&h)) {
-            Option::Some(first) => { first }
-            Option::None        => { -1 }
-        });
-        this.coh_heads.insert(h, idx);
-        return null;
-    }
-
-
-    /// Register a head under `(trait_id, target)`.  A block already under
-    /// that key is not pushed twice: a head is offered by TemplateRegistration
-    /// and again by TypeResolution, and once more by the specialization walk
-    /// under its clone's key, and whether an offer took is a fact of the table.
-    register_trait_impl(mut &this, trait_id: DefId, target: TypeRef,
-                        block: DeclarationNode*) -> void {
-        if (block == null || !trait_id.is_valid() || !target.is_valid()) { return; }
-        if (this.head_position(trait_id, target, block) >= 0) { return; }
-        this.register_head(TraitImplHead::of_block(trait_id, target, block));
-    }
 
     /// File `head` under its trait and target, or under its trait alone when
     /// it has no target: a head for every type.
@@ -743,171 +424,6 @@ type struct GenericRegistry {
         return positions;
     }
 
-    /// The position of `block`'s head in `trait_heads`, among those under
-    /// `(trait_id, target)`; -1 when it is not registered there.
-    private head_position(&this, trait_id: DefId, target: TypeRef, block: DeclarationNode*) -> i64 {
-        const positions: [i64] = this.head_positions(trait_id, target);
-        for (mut i: i64 = 0; i < positions.length(); i++) {
-            if (this.trait_heads[positions[i]].block == block) { return positions[i]; }
-        }
-        return -1;
-    }
-
-    /// Record what the registered head of `block` says of its trait, its
-    /// types resolved.  `target` is the type it is filed under, invalid for a
-    /// head for every type.
-    record_head_terms(mut &this, trait_id: DefId, target: TypeRef, block: DeclarationNode*, terms: HeadTerms) -> void {
-        if (target.is_valid()) {
-            const at: i64 = this.head_position(trait_id, target, block);
-            if (at >= 0) { this.trait_heads[at].terms = Option::Some(terms); }
-            return;
-        }
-        for (mut i: i64 = 0; i < this.blanket_heads.length(); i++) {
-            if (this.blanket_heads[i].block == block) {
-                this.blanket_heads[i].terms = Option::Some(terms);
-                return;
-            }
-        }
-    }
-
-    /// Register a head whose target is a parameter of its own under its
-    /// trait; a block already held is not pushed twice.
-    register_blanket_impl(mut &this, trait_id: DefId, block: DeclarationNode*) -> void {
-        if (block == null || !trait_id.is_valid()) { return; }
-        for (mut i: i64 = 0; i < this.blanket_heads.length(); i++) {
-            if (this.blanket_heads[i].block == block) { return; }
-        }
-        this.register_head(TraitImplHead::of_block(trait_id, TypeRef::invalid(), block));
-    }
-
-    /// The heads of `trait_id` whose target is a parameter of their own, in
-    /// registration order.
-    blanket_heads_of(&this, trait_id: DefId) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        for (mut i: i64 = 0; i < this.blanket_heads.length(); i++) {
-            if (this.blanket_heads[i].trait_id == trait_id) { out.push(this.blanket_heads[i].block); }
-        }
-        return out;
-    }
-
-    /// Whether the head `block` of `trait_def`, whose target is a parameter
-    /// of its own, binds the trait at `args` for `subject`: the parameter
-    /// stands for `subject` (for what it refers to, under a head for every
-    /// reference), so a trait argument that is the parameter itself must be
-    /// that type (`From<T> for T` gives `i32` `From<i32>` and no other
-    /// `From`); any other argument unifies as `binds_trait_arguments`'s do.
-    blanket_binds(&this, block: mut ImplBlock*, trait_def: DefId, args: &[TypeRef], subject: TypeRef, intern: mut InternTable*) -> boolean {
-        if (block == null) { return false; }
-        const target: SymbolID = block.target_param();
-        const bound_to: TypeRef = block.target_parameter_binding(this.arena, subject);
-        if (!bound_to.is_valid()) { return false; }
-        const decl: TraitDecl* = this.get_trait_decl(trait_def);
-        if (decl == null) { return false; }
-        for (mut i: i64 = 0; i < args.length(); i++) {
-            if (!args[i].is_valid()) { continue; }
-            const ann: TypeAnnotation* = block.trait_slot_annotation(decl, i);
-            if (ann == null) {
-                if (!this.defaulted_slot_binds(block, decl, i, args[i], bound_to, intern)) { return false; }
-                continue;
-            }
-            const param: SymbolID = GenericRegistry::head_param_of(ann);
-            if (param.is_valid() && param == target) {
-                if (args[i] != bound_to) { return false; }
-                continue;
-            }
-            if (!this.annotation_unifies(ann, args[i], intern)) { return false; }
-        }
-        return true;
-    }
-
-    /// The heads of `trait_id` checked before `block` that overlap it, when
-    /// one of the two is for every type (a target that is a parameter of
-    /// its own), added to `out` in the order they were checked.  Heads with
-    /// the same target are `overlapping_heads`'s; a head for every type
-    /// meets every head of the trait, whatever its target, and is compared
-    /// with each once, by whichever of the two is checked second, so the
-    /// order the modules are checked in decides only which of the two the
-    /// report is at.
-    overlapping_blankets(&this, trait_id: DefId, block: ImplBlock*, out: mut &[DeclarationNode*]) -> void {
-        if (block == null || block.spec_owner.is_valid()) { return; }
-        const blanket: boolean = block.target_param().is_valid();
-        for (mut i: i64 = 0; i < this.overlap_checked.length(); i++) {
-            if (this.overlap_checked[i].trait_id != trait_id) { continue; }
-            const other: ImplBlock* = DeclarationNode::impl_of(this.overlap_checked[i].block);
-            if (other == null || other == block) { continue; }
-            if (!blanket && !other.target_param().is_valid()) { continue; }
-            if (GenericRegistry::heads_overlap(other, block)) { out.push(this.overlap_checked[i].block); }
-        }
-    }
-
-    /// Record that `block`'s overlap check has run.
-    mark_overlap_checked(mut &this, trait_id: DefId, block: DeclarationNode*) -> void {
-        if (block == null || !trait_id.is_valid()) { return; }
-        this.overlap_checked.push(TraitImplHead::of_block(trait_id, TypeRef::invalid(), block));
-    }
-
-    /// The heads under `(trait_id, target)`, in registration order.
-    heads_under(&this, trait_id: DefId, target: TypeRef) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        const positions: [i64] = this.head_positions(trait_id, target);
-        for (mut i: i64 = 0; i < positions.length(); i++) { out.push(this.trait_heads[positions[i]].block); }
-        return out;
-    }
-
-    /// The impl of `trait_id` for `subject`, or null when no head selects
-    /// for it - by unification of the head's self type against the
-    /// subject, with its where-clause checked by the caller that needs it
-    /// (`TraitChecker::type_implements_trait`).  A post-mono concrete - a
-    /// specialization, a type of its own beside its template's -
-    /// selects among the clones the monomorphizer placed under it and
-    /// nothing else: those are the template's heads that unified AND whose
-    /// bounds held, so a template head absent there was refused, not missed.
-    /// Every other subject (a pre-mono instantiation, a declared type, a
-    /// primitive) selects the first head under its template whose
-    /// written target arguments unify with its own (`head_matches`).  Two
-    /// heads unifying with one subject is an overlap, refused where the
-    /// later head is declared (`overlapping_head`, type resolution's impl
-    /// arm) - a registration-time report, not one per use - so the first
-    /// registered answering here is the only head in a program that
-    /// compiles.
-    select_trait_impl(&this, trait_id: DefId, subject: TypeRef,
-                      intern: mut InternTable*) -> DeclarationNode* {
-        const heads: [DeclarationNode*] = this.heads_for(trait_id, subject, intern);
-        if (heads.length() == 0) { return null; }
-        return heads[0];
-    }
-
-    /// Every head of `trait_id` that selects for `subject`, in registration
-    /// order: the placed clones of a post-mono concrete, else the template
-    /// heads that unify.  Several answer when the trait is generic and the
-    /// subject implements it at several arguments (`From<i8>` and `From<u8>`
-    /// for `u64`), which is one trait identity and as many impls.
-    heads_for(&this, trait_id: DefId, subject: TypeRef,
-              intern: mut InternTable*) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (!trait_id.is_valid() || !subject.is_valid() || intern == null) { return out; }
-        const target: TypeRef = this.impl_target_of(subject);
-        if (target != subject) {
-            const placed: [DeclarationNode*] = this.heads_under(trait_id, subject);
-            if (placed.length() > 0) { return placed; }
-        }
-        const heads: [DeclarationNode*] = this.heads_under(trait_id, target);
-        for (mut i: i64 = 0; i < heads.length(); i++) {
-            if (this.head_matches(DeclarationNode::impl_of(heads[i]), subject, intern)) {
-                out.push(heads[i]);
-            }
-        }
-        // A head for every type is for this one too, after its own; a head
-        // for the references only for a reference of its mutability.
-        const blanket: [DeclarationNode*] = this.blanket_heads_of(trait_id);
-        for (mut i: i64 = 0; i < blanket.length(); i++) {
-            const head: ImplBlock* = DeclarationNode::impl_of(blanket[i]);
-            if (head == null || !head.target_parameter_binding(this.arena, subject).is_valid()) { continue; }
-            out.push(blanket[i]);
-        }
-        return out;
-    }
-
     /// The head at `position` among those for every type, or among the
     /// others.
     recorded_head(&this, for_every_type: boolean, position: i64) -> const TraitImplHead* {
@@ -931,18 +447,13 @@ type struct GenericRegistry {
     /// `subject`, its where-clause not asked; a parameter `subject` names
     /// may stand for any type.
     has_head_for(&this, trait_id: DefId, subject: TypeRef, intern: mut InternTable*) -> boolean {
-        if (!this.heads_from_hir) { return this.heads_for(trait_id, subject, intern).length() > 0; }
         mut open: [TypeRef] = [];
         this.arena.generic_params_in(subject, &open);
         const candidates: [const TraitImplHead*] = this.recorded_candidates(trait_id, subject);
         for (mut i: i64 = 0; i < candidates.length(); i++) {
-            match (&candidates[i].terms) {
-                Option::Some(terms) => {
-                    mut unifier: HeadUnifier = HeadUnifier::meeting(this.arena, &terms.parameters, &open);
-                    if (unifier.unify(terms.subject, subject)) { return true; }
-                }
-                Option::None => { }
-            }
+            const terms: &HeadTerms = &candidates[i].terms;
+            mut unifier: HeadUnifier = HeadUnifier::meeting(this.arena, &terms.parameters, &open);
+            if (unifier.unify(terms.subject, subject)) { return true; }
         }
         return false;
     }
@@ -971,707 +482,6 @@ type struct GenericRegistry {
         if (base.is_valid()) { return base; }
         return ty;
     }
-
-    /// Every head that selects for `subject`, of every trait, in registration
-    /// order - the candidate set a method call on `subject` binds against.
-    /// The candidates a caller used to gather one trait at a time, with the selection
-    /// done rather than left to the caller.
-    trait_impls_of(&this, subject: TypeRef, intern: mut InternTable*) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (!subject.is_valid() || intern == null) { return out; }
-        const target: TypeRef = this.impl_target_of(subject);
-        const under: [i64] = this.heads_registered_under(subject, target);
-        mut seen: [DefId] = [];
-        for (mut i: i64 = 0; i < under.length(); i++) {
-            const h: const TraitImplHead* = &this.trait_heads[under[i]];
-            mut dup: boolean = false;
-            for (mut s: i64 = 0; s < seen.length(); s++) {
-                if (seen[s] == h.trait_id) { dup = true; break; }
-            }
-            if (dup) { continue; }
-            seen.push(h.trait_id);
-            const heads: [DeclarationNode*] = this.heads_for(h.trait_id, subject, intern);
-            for (mut k: i64 = 0; k < heads.length(); k++) { out.push(heads[k]); }
-        }
-        return out;
-    }
-
-    /// The written head of `trait_id` for `subject` binding the trait at
-    /// `trait_args` - the first under its template whose target arguments
-    /// unify with the subject's and whose trait arguments with
-    /// `trait_args` (`binds_trait_arguments`; an invalid one, or an empty
-    /// list, fixes nothing) - never a placed clone.  For the readers that
-    /// substitute the head's WRITTEN trait and target arguments against the
-    /// subject's own, which a clone has already substituted away.
-    template_head_for(&this, trait_id: DefId, trait_args: &[TypeRef], subject: TypeRef,
-                      intern: mut InternTable*) -> DeclarationNode* {
-        if (!trait_id.is_valid() || !subject.is_valid() || intern == null) { return null; }
-        const heads: [DeclarationNode*] = this.heads_under(trait_id, this.impl_target_of(subject));
-        for (mut i: i64 = 0; i < heads.length(); i++) {
-            const block: mut ImplBlock* = DeclarationNode::impl_of(heads[i]);
-            if (this.head_matches(block, subject, intern)
-                && this.binds_trait_arguments(block, trait_id, trait_args, intern)) {
-                return heads[i];
-            }
-        }
-        return null;
-    }
-
-    /// The TEMPLATE heads that select for `subject`: the written heads under
-    /// its template whose arguments unify, never a clone the monomorphizer
-    /// placed under the specialization.  For the readers that substitute the
-    /// head's written target arguments against the subject's, which a placed
-    /// clone has already substituted away.
-    template_trait_impls_of(&this, subject: TypeRef, intern: mut InternTable*) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (!subject.is_valid() || intern == null) { return out; }
-        const target: TypeRef = this.impl_target_of(subject);
-        const under: [i64] = this.heads_registered_under(target, target);
-        for (mut i: i64 = 0; i < under.length(); i++) {
-            const h: const TraitImplHead* = &this.trait_heads[under[i]];
-            if (!this.head_matches(DeclarationNode::impl_of(h.block), subject, intern)) { continue; }
-            out.push(h.block);
-        }
-        return out;
-    }
-
-    /// The positions in `trait_heads` of every trait's heads registered for
-    /// `first` or for `second` (the same type when only one is asked for), in
-    /// registration order.
-    heads_registered_under(&this, first: TypeRef, second: TypeRef) -> [i64] {
-        mut out: [i64] = [];
-        const first_key: TypeKey = first.table_key();
-        const second_key: TypeKey = second.table_key();
-        mut a: [i64]* = null;
-        mut a_length: i64 = 0;
-        match (this.target_head_index.get_reference(&first_key)) {
-            Option::Some(slot) => { a = slot; a_length = (*slot).length(); }
-            _ => { }
-        }
-        mut b: [i64]* = null;
-        mut b_length: i64 = 0;
-        if (first_key != second_key) {
-            match (this.target_head_index.get_reference(&second_key)) {
-                Option::Some(slot) => { b = slot; b_length = (*slot).length(); }
-                _ => { }
-            }
-        }
-        mut i: i64 = 0;
-        mut k: i64 = 0;
-        while (i < a_length || k < b_length) {
-            mut at: i64 = 0;
-            if (k >= b_length || (i < a_length && (*a)[i] < (*b)[k])) {
-                at = (*a)[i];
-                i++;
-            } else {
-                at = (*b)[k];
-                k++;
-            }
-            const target: TypeRef = this.trait_heads[at].target;
-            if (target == first || target == second) { out.push(at); }
-        }
-        return out;
-    }
-
-    /// Whether `block`'s head is for `subject`: its written target arguments,
-    /// position by position, unify with the subject's instantiation
-    /// arguments.  A head with no written arguments is for every subject
-    /// under its key; a subject that carries no arguments (a template asked
-    /// before any instantiation exists, a non-generic type) cannot refute
-    /// one, so every head under its key is for it.
-    head_matches(&this, block: ImplBlock*, subject: TypeRef, intern: mut InternTable*) -> boolean {
-        if (block == null) { return false; }
-        if (block.target_args.length() == 0) { return true; }
-        const n: i64 = this.arena.inst_type_arg_count(subject);
-        if (n == 0) { return true; }
-        mut args: [TypeRef] = [];
-        for (mut i: i64 = 0; i < n; i++) { args.push(this.arena.inst_type_arg_at(subject, i)); }
-        return this.head_matches_args(block, &args, intern);
-    }
-
-    /// `head_matches` over an argument list already in hand (the
-    /// monomorphizer's, before it has a subject type to ask by).  An arity
-    /// disagreement is no match: the head names a different template shape.
-    head_matches_args(&this, block: ImplBlock*, args: &[TypeRef], intern: mut InternTable*) -> boolean {
-        if (block == null) { return false; }
-        if (block.target_args.length() == 0) { return true; }
-        if (block.target_args.length() != args.length()) { return false; }
-        for (mut i: i64 = 0; i < args.length(); i++) {
-            if (!this.annotation_unifies(block.target_args[i], args[i], intern)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /// Whether the trait arguments `block`'s head writes (`Conv<i32>` in
-    /// `implement trait Conv<i32> for S`) unify, position by position, with
-    /// `args`, each position the head leaves to the trait's default by the
-    /// argument the default gave it (`defaulted_slot_binds`).  A head
-    /// writing more arguments than `args` is not for them.
-    trait_args_unify(&this, block: ImplBlock*, args: &[TypeRef], intern: mut InternTable*) -> boolean {
-        if (block == null || block.trait_annotation == null) { return false; }
-        const written: i64 = match (*block.trait_annotation) {
-            TypeAnnotation::Generic(g) => { g.args.length() }
-            _                          => { 0 }
-        };
-        if (written > args.length()) { return false; }
-        match (*block.trait_annotation) {
-            TypeAnnotation::Generic(g) => {
-                for (mut i: i64 = 0; i < written; i++) {
-                    if (!this.annotation_unifies(g.args[i], args[i], intern)) { return false; }
-                }
-            }
-            _ => { }
-        }
-        if (written == args.length()) { return true; }
-        // The head leaves the trailing parameters to the trait's defaults.
-        const decl: TraitDecl* = this.get_trait_decl(TypeAnnotation::trait_def(block.trait_annotation));
-        if (decl == null) { return false; }
-        for (mut i: i64 = written; i < args.length(); i++) {
-            if (!this.defaulted_slot_binds(block, decl, i, args[i], TypeRef::invalid(), intern)) { return false; }
-        }
-        return true;
-    }
-
-    /// Whether the implementation `block` of `trait_def` binds the trait at
-    /// `args`, the arguments an object type, a bound, or a subtrait naming
-    /// the trait as a supertrait, gives it: position by position, the
-    /// trait's parameters as the head writes them, then each associated type
-    /// as the head or the body binds it (`ImplBlock::trait_slot_annotation`).
-    /// An invalid argument, a position left unbound, matches any binding.
-    /// The trait is the one the head was found under: a head is registered
-    /// under its trait before its own stamp of it is set, and a bound on a
-    /// type annotation is checked in between.
-    binds_trait_arguments(&this, block: mut ImplBlock*, trait_def: DefId, args: &[TypeRef], intern: mut InternTable*) -> boolean {
-        if (block == null) { return false; }
-        const decl: TraitDecl* = this.get_trait_decl(trait_def);
-        if (decl == null) { return false; }
-        for (mut i: i64 = 0; i < args.length(); i++) {
-            if (!args[i].is_valid()) { continue; }
-            const ann: TypeAnnotation* = block.trait_slot_annotation(decl, i);
-            if (ann == null) {
-                if (!this.defaulted_slot_binds(block, decl, i, args[i], TypeRef::invalid(), intern)) { return false; }
-                continue;
-            }
-            if (!this.annotation_unifies(ann, args[i], intern)) { return false; }
-        }
-        return true;
-    }
-
-    /// Whether `block` binds the trait parameter at `slot`, which its head
-    /// leaves to the trait's default, at `arg`: the default as the head's
-    /// own arguments gave it (`ImplBlock::trait_arg_types`), compared as a
-    /// written type is.  Under a head for every type (`for T`, `bound_to`
-    /// what `T` stands for) a default that is the parameter itself must be
-    /// that type, as a written `T` must.  False for a slot past the trait's
-    /// parameters, and before the head's arguments are resolved.
-    defaulted_slot_binds(&this, block: ImplBlock*, decl: TraitDecl*, slot: i64, arg: TypeRef,
-                         bound_to: TypeRef, intern: mut InternTable*) -> boolean {
-        if (slot >= decl.generic_params.length() || slot >= block.trait_arg_types.length()) { return false; }
-        const given: TypeRef = block.trait_arg_types[slot];
-        if (bound_to.is_valid()) {
-            const t: Type* = this.arena.lookup(given);
-            if (t != null && t.kind == TypeKind::GenericParam
-                    && t.as_generic_param().param_sym == block.target_param()) {
-                return arg == bound_to;
-            }
-        }
-        return this.type_unifies(given, arg, intern);
-    }
-
-    /// One written argument of a head against one argument of the subject.
-    /// A name stamped as a parameter of the head binds to anything; one
-    /// stamped as a declaration must name the definition the subject's
-    /// argument is (an instantiation's, its template's); one naming a
-    /// primitive must be that primitive, and a nested instantiation is
-    /// compared recursively.  A subject argument that is still
-    /// abstract (a type parameter of the enclosing template) cannot refute a
-    /// concrete one: the question is deferred to the concrete instantiation,
-    /// as a where-bound over an abstract argument is.  A name that already
-    /// holds its type (`NamedAnnotation::pre_resolved`, which the compiler
-    /// attaches to annotations it writes itself) is that type, as the type
-    /// layer reads it, and is compared as one (`type_unifies`).  A written
-    /// argument the name layer did not stamp is recorded through `require`
-    /// and refutes nothing, so a head is never lost to a missing stamp.
-    annotation_unifies(&this, ann: TypeAnnotation*, arg: TypeRef, intern: mut InternTable*) -> boolean {
-        return this.annotation_matches(ann, arg, intern, false);
-    }
-
-    /// Whether `block`'s head is for EVERY instantiation of `args`: as
-    /// `head_matches_args`, except that an argument still holding a type
-    /// parameter of the enclosing template is covered only where the head
-    /// writes a parameter of its own, since nothing later decides it.  An
-    /// inherent block for some instances (`implement<T> struct
-    /// Wrap<Wrap<T>>`) lends its methods to a generic body's `Wrap<U>` only
-    /// if it would lend them to every `U`, which it does not.
-    head_covers_args(&this, block: ImplBlock*, args: &[TypeRef], intern: mut InternTable*) -> boolean {
-        if (block == null) { return false; }
-        if (block.target_args.length() == 0) { return true; }
-        if (block.target_args.length() != args.length()) { return false; }
-        for (mut i: i64 = 0; i < args.length(); i++) {
-            if (!this.annotation_matches(block.target_args[i], args[i], intern, true)) { return false; }
-        }
-        return true;
-    }
-
-    /// `annotation_unifies`, with `abstract_refutes` deciding an abstract
-    /// subject argument: deferred (true) when false, covered only by a
-    /// parameter of the head when true.
-    annotation_matches(&this, ann: TypeAnnotation*, arg: TypeRef, intern: mut InternTable*,
-                       abstract_refutes: boolean) -> boolean {
-        if (ann == null) { return true; }
-        const at: Type* = this.arena.lookup(arg);
-        if (at != null && at.kind == TypeKind::GenericParam) {
-            if (!abstract_refutes) { return true; }
-            return match (*ann) {
-                TypeAnnotation::Named(n) => {
-                    match (n.res.require("generic_registry:impl head argument")) {
-                        Res::GenericParam(_) => { true }
-                        _                    => { false }
-                    }
-                }
-                _ => { false }
-            };
-        }
-        match (*ann) {
-            TypeAnnotation::Named(n) => {
-                if (n.pre_resolved.is_valid()) { return this.type_unifies(n.pre_resolved, arg, intern); }
-                match (n.res.require("generic_registry:impl head argument")) {
-                    Res::GenericParam(_) => { return true; }
-                    Res::Def(d)          => { return d == this.decls.def_of(arg, this.arena); }
-                    Res::PrimTy(p)       => {
-                        const k: SymbolStr = this.arena.primitive_key_of(arg, intern);
-                        return k.is_valid() && k == p;
-                    }
-                    _                    => { return true; }
-                }
-            }
-            TypeAnnotation::Primitive(p) => {
-                // A keyword annotation carries no stamp, so an alias keyword
-                // (`int`) is compared as the primitive it spells.
-                const k: SymbolStr = this.arena.primitive_key_of(arg, intern);
-                return k.is_valid() && intern.resolve(k).eq(ConstantTable::keyword_primitive(p.name, intern));
-            }
-            TypeAnnotation::Generic(g) => {
-                if (!this.annotation_matches(g.base, arg, intern, abstract_refutes)) { return false; }
-                const n: i64 = this.arena.inst_type_arg_count(arg);
-                if (n == 0) { return true; }
-                if (g.args.length() > n) { return false; }
-                // A position written without an argument holds its
-                // parameter's default (`Array<u8>` is `Array<u8, GlobalAllocator>`,
-                // the type `[u8]` is), so the default is what it unifies.
-                mut params: &Slice<DeclarationNode*> = Slice::from_raw(null, 0);
-                if (g.args.length() < n) {
-                    const template: const TemplateEntry* = this.template_of(this.decls.def_of(arg, this.arena));
-                    if (template == null) { return false; }
-                    params = template.get_generic_params();
-                    if (params.length() != n) { return false; }
-                }
-                for (mut j: i64 = 0; j < n; j++) {
-                    mut written: TypeAnnotation* = null;
-                    if (j < g.args.length()) {
-                        written = g.args[j];
-                    } else {
-                        const param: GenericParamDecl* = DeclarationNode::generic_param_of(params[j]);
-                        if (param == null || !param.has_default_annotation()) { return false; }
-                        written = param.default_annotation;
-                    }
-                    if (!this.annotation_matches(written, this.arena.inst_type_arg_at(arg, j), intern, abstract_refutes)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            TypeAnnotation::Pointer(pa) => {
-                if (at == null || at.kind != TypeKind::Pointer) { return false; }
-                return this.annotation_matches(pa.inner, at.as_pointer().pointee, intern, abstract_refutes);
-            }
-            TypeAnnotation::Reference(ra) => {
-                if (at == null || at.kind != TypeKind::Reference) { return false; }
-                return this.annotation_matches(ra.inner, at.as_reference().referent, intern, abstract_refutes);
-            }
-            _ => { return true; }
-        }
-    }
-
-    /// `annotation_unifies` for a written argument that is already a type:
-    /// a type parameter on either side cannot refute the other; a type of
-    /// a declaration must be one of the same declaration, its arguments
-    /// unifying position by position; a primitive must be that primitive,
-    /// and a pointer or reference one of the same form over a unifying type.
-    type_unifies(&this, written: TypeRef, arg: TypeRef, intern: mut InternTable*) -> boolean {
-        if (written == arg) { return true; }
-        const at: Type* = this.arena.lookup(arg);
-        const wt: Type* = this.arena.lookup(written);
-        if (at == null || wt == null) { return false; }
-        if (at.kind == TypeKind::GenericParam || wt.kind == TypeKind::GenericParam) { return true; }
-        const def: DefId = this.decls.def_of(written, this.arena);
-        if (def.is_valid()) {
-            if (def != this.decls.def_of(arg, this.arena)) { return false; }
-            const n: i64 = this.arena.inst_type_arg_count(written);
-            if (n != this.arena.inst_type_arg_count(arg)) { return false; }
-            for (mut j: i64 = 0; j < n; j++) {
-                if (!this.type_unifies(this.arena.inst_type_arg_at(written, j),
-                        this.arena.inst_type_arg_at(arg, j), intern)) { return false; }
-            }
-            return true;
-        }
-        const key: SymbolStr = this.arena.primitive_key_of(written, intern);
-        if (key.is_valid()) { return key == this.arena.primitive_key_of(arg, intern); }
-        if (wt.kind == TypeKind::Pointer && at.kind == TypeKind::Pointer) {
-            return this.type_unifies(wt.as_pointer().pointee, at.as_pointer().pointee, intern);
-        }
-        if (wt.kind == TypeKind::Reference && at.kind == TypeKind::Reference) {
-            return this.type_unifies(wt.as_reference().referent, at.as_reference().referent, intern);
-        }
-        return false;
-    }
-
-
-    // -- Overlap between two written heads --
-
-    /// The heads registered before `block` whose heads unify with it, in
-    /// order: those under `(trait_id, target)`, then the trait's heads for
-    /// every type (`overlapping_blankets`).  Only written heads are
-    /// compared: a clone the monomorphizer placed (`spec_owner` valid) is
-    /// one written head's instantiation, and two clones under one
-    /// specialization are the two template heads' overlap seen again.  The
-    /// caller reports the first a bound does not keep apart, so a third
-    /// overlapping head is reported against the first and not once per
-    /// pair.
-    overlapping_heads(&this, trait_id: DefId, target: TypeRef, block: ImplBlock*) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (block == null || block.spec_owner.is_valid()) { return out; }
-        const heads: [DeclarationNode*] = this.heads_under(trait_id, target);
-        for (mut i: i64 = 0; i < heads.length(); i++) {
-            const other: ImplBlock* = DeclarationNode::impl_of(heads[i]);
-            if (other == block) { break; }
-            if (other.spec_owner.is_valid()) { continue; }
-            if (GenericRegistry::heads_overlap(other, block)) { out.push(heads[i]); }
-        }
-        this.overlapping_blankets(trait_id, block, &out);
-        return out;
-    }
-
-    /// Whether two written heads under one `(trait, target)` key unify:
-    /// some subject would select both, unless a bound keeps them apart
-    /// (`TypeResolutionPasses::overlap_excused`).  The rule: each impl's
-    /// own parameters stand as variables that may bind to any written
-    /// argument of the other head.  The trait's written arguments and the
-    /// target's unify under ONE substitution, so `From<i8> for u64` and
-    /// `From<u8> for u64` do not overlap while `Show for Wrap<T>` and
-    /// `Show for Wrap<i32>` do, and `Show for Pair<T, T>` and `Show for
-    /// Pair<i32, u8>` do not.
-    static heads_overlap(a: ImplBlock*, b: ImplBlock*) -> boolean {
-        mut bindings: [HeadBinding] = [];
-        return GenericRegistry::heads_unify(a, b, &bindings);
-    }
-
-    /// `heads_overlap`, leaving in `bindings` what each head's parameters
-    /// stand for where the two heads meet.
-    static heads_unify(a: ImplBlock*, b: ImplBlock*, bindings: mut &[HeadBinding]) -> boolean {
-        if (a == null || b == null || a == b) { return false; }
-        const ga: GenericAnnotation* = GenericRegistry::trait_generic_of(a.trait_annotation);
-        const gb: GenericAnnotation* = GenericRegistry::trait_generic_of(b.trait_annotation);
-        const na: i64 = if (ga == null) { 0 } else { ga.args.length() };
-        const nb: i64 = if (gb == null) { 0 } else { gb.args.length() };
-        if (na != nb) { return false; }
-        for (mut i: i64 = 0; i < na; i++) {
-            if (!GenericRegistry::head_unify(ga.args[i], gb.args[i], bindings)) { return false; }
-        }
-        // A head for every type is compared with the other's whole target,
-        // under the bindings its trait arguments made: `From<T> for T` and
-        // `From<i8> for i16` bind `T` to `i8`, which is not `i16`, while
-        // `From<Mine> for Mine` overlaps it.
-        if (a.target_param().is_valid() || b.target_param().is_valid()) {
-            return GenericRegistry::head_unify(a.target_annotation(), b.target_annotation(), bindings);
-        }
-        if (a.target_args.length() != b.target_args.length()) { return false; }
-        for (mut i: i64 = 0; i < a.target_args.length(); i++) {
-            if (!GenericRegistry::head_unify(a.target_args[i], b.target_args[i], bindings)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /// The trait annotation's generic node, through a reference or pointer
-    /// wrapper, as `TypeAnnotation::trait_identity` peels it; null for a
-    /// trait written with no arguments.  The node, never a copy of its
-    /// `args`: that array owns its elements.
-    static trait_generic_of(ann: TypeAnnotation*) -> GenericAnnotation* {
-        if (ann == null) { return null; }
-        return match (*ann) {
-            TypeAnnotation::Generic(g)   => { g }
-            TypeAnnotation::Reference(r) => { GenericRegistry::trait_generic_of(r.inner) }
-            TypeAnnotation::Pointer(p)   => { GenericRegistry::trait_generic_of(p.inner) }
-            _                            => { null }
-        };
-    }
-
-    /// The parameter a written argument names, or an invalid id when it
-    /// names a type.
-    static head_param_of(ann: TypeAnnotation*) -> SymbolID {
-        if (ann == null) { return SymbolID::invalid(); }
-        return match (*ann) {
-            TypeAnnotation::Named(n) => {
-                match (n.res.require("generic_registry:overlap head argument")) {
-                    Res::GenericParam(s) => { s }
-                    _                    => { SymbolID::invalid() }
-                }
-            }
-            _ => { SymbolID::invalid() }
-        };
-    }
-
-    /// What the written argument `ann` stands for under `bindings`: a
-    /// parameter the unification bound is followed to its term, as often as
-    /// the terms are themselves bound parameters; anything else is itself.
-    static head_term(ann: TypeAnnotation*, bindings: &[HeadBinding]) -> TypeAnnotation* {
-        mut term: TypeAnnotation* = ann;
-        while (true) {
-            const param: SymbolID = GenericRegistry::head_param_of(term);
-            if (!param.is_valid()) { return term; }
-            const bound: i64 = GenericRegistry::head_binding_of(param, bindings);
-            if (bound < 0) { return term; }
-            term = bindings[bound].term;
-        }
-        return term;
-    }
-
-    /// The binding of `param`, or -1 when it is unbound.
-    static head_binding_of(param: SymbolID, bindings: &[HeadBinding]) -> i64 {
-        for (mut i: i64 = 0; i < bindings.length(); i++) {
-            if (bindings[i].param == param) { return i; }
-        }
-        return -1;
-    }
-
-    /// Whether the variable `p` occurs in the term `t`, through the bindings
-    /// made so far.  A variable bound to a term that contains itself would
-    /// name no finite type, so the unification that would make that binding
-    /// fails instead.
-    static head_occurs(p: SymbolID, t: TypeAnnotation*, bindings: &[HeadBinding]) -> boolean {
-        if (t == null) { return false; }
-        const q: SymbolID = GenericRegistry::head_param_of(t);
-        if (q.is_valid()) {
-            if (q == p) { return true; }
-            const bi: i64 = GenericRegistry::head_binding_of(q, bindings);
-            if (bi < 0) { return false; }
-            return GenericRegistry::head_occurs(p, bindings[bi].term, bindings);
-        }
-        return match (*t) {
-            TypeAnnotation::Generic(g) => {
-                if (GenericRegistry::head_occurs(p, g.base, bindings)) { return true; }
-                for (mut i: i64 = 0; i < g.args.length(); i++) {
-                    if (GenericRegistry::head_occurs(p, g.args[i], bindings)) { return true; }
-                }
-                false
-            }
-            TypeAnnotation::Pointer(pa)   => { GenericRegistry::head_occurs(p, pa.inner, bindings) }
-            TypeAnnotation::Reference(ra) => { GenericRegistry::head_occurs(p, ra.inner, bindings) }
-            TypeAnnotation::Array(aa)     => { GenericRegistry::head_occurs(p, aa.element, bindings) }
-            TypeAnnotation::Tuple(ta) => {
-                for (mut i: i64 = 0; i < ta.elements.length(); i++) {
-                    if (GenericRegistry::head_occurs(p, ta.elements[i], bindings)) { return true; }
-                }
-                false
-            }
-            TypeAnnotation::Function(fa) => {
-                for (mut i: i64 = 0; i < fa.parameters.length(); i++) {
-                    if (GenericRegistry::head_occurs(p, fa.parameters[i], bindings)) { return true; }
-                }
-                GenericRegistry::head_occurs(p, fa.return_type, bindings)
-            }
-            _ => { false }
-        };
-    }
-
-    /// Unify one written argument of each head, extending `bindings`.  A
-    /// parameter already bound stands for its term; an unbound one binds to
-    /// the other side's argument, if that argument does not contain it.  Two
-    /// types unify when they are the same declaration or primitive with
-    /// unifying arguments, the same pointer or reference shape over unifying
-    /// pointees, the same array, tuple or function shape element by element.
-    /// A written argument that names no type of its own - a projection, a
-    /// `This`, a `typeof`, an opaque `implement Trait` - refutes nothing.
-    static head_unify(x: TypeAnnotation*, y: TypeAnnotation*,
-                      bindings: mut &[HeadBinding]) -> boolean {
-        mut xa: TypeAnnotation* = x;
-        mut ya: TypeAnnotation* = y;
-        // A bound parameter stands for its term.
-        while (true) {
-            const xp: SymbolID = GenericRegistry::head_param_of(xa);
-            if (!xp.is_valid()) { break; }
-            const bi: i64 = GenericRegistry::head_binding_of(xp, bindings);
-            if (bi < 0) { break; }
-            xa = bindings[bi].term;
-        }
-        while (true) {
-            const yp: SymbolID = GenericRegistry::head_param_of(ya);
-            if (!yp.is_valid()) { break; }
-            const bi: i64 = GenericRegistry::head_binding_of(yp, bindings);
-            if (bi < 0) { break; }
-            ya = bindings[bi].term;
-        }
-        if (xa == null || ya == null) { return true; }
-        const xp: SymbolID = GenericRegistry::head_param_of(xa);
-        const yp: SymbolID = GenericRegistry::head_param_of(ya);
-        if (xp.is_valid() && yp.is_valid() && xp == yp) { return true; }
-        if (xp.is_valid()) {
-            if (GenericRegistry::head_occurs(xp, ya, bindings)) { return false; }
-            bindings.push(HeadBinding { param: xp, term: ya });
-            return true;
-        }
-        if (yp.is_valid()) {
-            if (GenericRegistry::head_occurs(yp, xa, bindings)) { return false; }
-            bindings.push(HeadBinding { param: yp, term: xa });
-            return true;
-        }
-        if (GenericRegistry::head_is_opaque(xa) || GenericRegistry::head_is_opaque(ya)) { return true; }
-        return match (*xa) {
-            TypeAnnotation::Named(n) => {
-                match (*ya) {
-                    TypeAnnotation::Named(m) => {
-                        GenericRegistry::head_names_agree(n.res.require("generic_registry:overlap head argument"),
-                                                          m.res.require("generic_registry:overlap head argument"))
-                    }
-                    TypeAnnotation::Primitive(q) => {
-                        match (n.res.require("generic_registry:overlap head argument")) {
-                            Res::PrimTy(p) => { p == q.name }
-                            _              => { false }
-                        }
-                    }
-                    TypeAnnotation::Generic(h) => {
-                        h.args.length() == 0 && GenericRegistry::head_unify(xa, h.base, bindings)
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Primitive(p) => {
-                match (*ya) {
-                    TypeAnnotation::Primitive(q) => { p.name == q.name }
-                    TypeAnnotation::Named(m) => {
-                        match (m.res.require("generic_registry:overlap head argument")) {
-                            Res::PrimTy(q) => { q == p.name }
-                            _              => { false }
-                        }
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Generic(g) => {
-                match (*ya) {
-                    TypeAnnotation::Generic(h) => {
-                        if (g.args.length() != h.args.length()) { return false; }
-                        if (!GenericRegistry::head_unify(g.base, h.base, bindings)) { return false; }
-                        for (mut i: i64 = 0; i < g.args.length(); i++) {
-                            if (!GenericRegistry::head_unify(g.args[i], h.args[i], bindings)) {
-                                return false;
-                            }
-                        }
-                        true
-                    }
-                    TypeAnnotation::Named(_) => {
-                        g.args.length() == 0 && GenericRegistry::head_unify(g.base, ya, bindings)
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Pointer(pa) => {
-                match (*ya) {
-                    TypeAnnotation::Pointer(pb) => {
-                        pa.is_const == pb.is_const
-                            && GenericRegistry::head_unify(pa.inner, pb.inner, bindings)
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Reference(ra) => {
-                match (*ya) {
-                    TypeAnnotation::Reference(rb) => {
-                        ra.is_mutable == rb.is_mutable
-                            && GenericRegistry::head_unify(ra.inner, rb.inner, bindings)
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Array(aa) => {
-                match (*ya) {
-                    TypeAnnotation::Array(ab) => {
-                        aa.size == ab.size
-                            && GenericRegistry::head_unify(aa.element, ab.element, bindings)
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Tuple(ta) => {
-                match (*ya) {
-                    TypeAnnotation::Tuple(tb) => {
-                        if (ta.elements.length() != tb.elements.length()) { return false; }
-                        for (mut i: i64 = 0; i < ta.elements.length(); i++) {
-                            if (!GenericRegistry::head_unify(ta.elements[i], tb.elements[i], bindings)) {
-                                return false;
-                            }
-                        }
-                        true
-                    }
-                    _ => { false }
-                }
-            }
-            TypeAnnotation::Function(fa) => {
-                match (*ya) {
-                    TypeAnnotation::Function(fb) => {
-                        if (fa.parameters.length() != fb.parameters.length()) { return false; }
-                        for (mut i: i64 = 0; i < fa.parameters.length(); i++) {
-                            if (!GenericRegistry::head_unify(fa.parameters[i], fb.parameters[i], bindings)) {
-                                return false;
-                            }
-                        }
-                        GenericRegistry::head_unify(fa.return_type, fb.return_type, bindings)
-                    }
-                    _ => { false }
-                }
-            }
-            _ => { false }
-        };
-    }
-
-    /// Whether a written argument names no type of its own to refute another.
-    static head_is_opaque(ann: TypeAnnotation*) -> boolean {
-        return match (*ann) {
-            TypeAnnotation::Projection(_) => { true }
-            TypeAnnotation::ThisType(_)   => { true }
-            TypeAnnotation::Typeof(_)     => { true }
-            TypeAnnotation::ImplTrait(_)  => { true }
-            _                             => { false }
-        };
-    }
-
-    /// Two written names stand for one type: the same declaration, or the
-    /// same primitive.  An answer that is neither (an error stamp) refutes
-    /// nothing - the program is refused for the name already.
-    static head_names_agree(x: Res, y: Res) -> boolean {
-        return match (x) {
-            Res::Def(d) => {
-                match (y) {
-                    Res::Def(e) => { d == e }
-                    Res::Err    => { true }
-                    _           => { false }
-                }
-            }
-            Res::PrimTy(p) => {
-                match (y) {
-                    Res::PrimTy(q) => { p == q }
-                    Res::Err       => { true }
-                    _              => { false }
-                }
-            }
-            _ => { true }
-        };
-    }
-
 
     /// Register a trait declaration's AST under the trait's definition, so
     /// default-method synthesis can find it cross-module when an impl block
@@ -1706,34 +516,6 @@ type struct GenericRegistry {
         const at: i64 = this.trait_decl_position(name);
         if (at < 0) { return null; }
         return this.trait_decl_nodes[at];
-    }
-
-    /// Why the trait method `method` cannot be called through a trait
-    /// object's table, or "" when it can: its signature must name the
-    /// concrete type as its receiver alone - a `&this` or `mut &this`
-    /// receiver, no type parameters of its own, and `This` in no other
-    /// parameter and not in the return, except as the base of an
-    /// associated-type projection (`This::Item`), which the object's type
-    /// arguments bind (`TypeResolver::object_method_type`; a call whose
-    /// object leaves one unbound is refused there).  The table's slot for a method with
-    /// a reason is empty, and a call of it through an object is refused
-    /// with the reason, so the two cannot disagree.
-    method_object_unavailable(&this, method: DeclarationNode*) -> string {
-        const func: FunctionDecl* = DeclarationNode::fn_of(method);
-        const receiver: VarDecl* = if (func == null || func.parameters.length() == 0) { null } else {
-            DeclarationNode::var_of(func.parameters[0])
-        };
-        const has_receiver: boolean = receiver != null && !func.is_static && receiver.is_receiver();
-        mut parameters: [TypeRef] = [];
-        if (has_receiver) {
-            for (mut i: i64 = 1; i < func.parameters.length(); i++) {
-                const p: VarDecl* = DeclarationNode::var_of(func.parameters[i]);
-                parameters.push(if (p == null) { TypeRef::invalid() } else { p.resolved_type });
-            }
-        }
-        return GenericRegistry::kept_from_objects(this.arena, has_receiver, has_receiver && receiver.is_value_receiver(),
-            has_receiver && func.generic_params.length() > 0, &parameters,
-            if (has_receiver) { func.resolved_return_type } else { TypeRef::invalid() });
     }
 
     /// `method_object_unavailable` for a method by what it declares: whether
@@ -1778,81 +560,6 @@ type struct GenericRegistry {
         return -1;
     }
 
-    /// The trait `trait_def`'s declared method under `leaf`, by the
-    /// trait-method door: the first the trait declares of that leaf, or
-    /// null when it declares none.
-    trait_method_by_leaf(&this, trait_def: DefId, leaf: SymbolStr) -> DeclarationNode* {
-        const slot: i64 = this.trait_item_slot(trait_def, leaf);
-        if (slot < 0) { return null; }
-        return this.get_trait_decl(trait_def).methods[slot];
-    }
-
-    /// The method trait implementation `block` provides under `leaf`: the
-    /// trait's declared method of that leaf, by the trait-method door, then
-    /// the block's method at its position.  Null when the trait declares no
-    /// such method or the block provides none.
-    impl_method_by_leaf(&this, block: mut ImplBlock*, leaf: SymbolStr) -> DeclarationNode* {
-        if (block == null || !block.is_trait_impl()) { return null; }
-        const slot: i64 = this.trait_item_slot(block.trait_def, leaf);
-        if (slot < 0) { return null; }
-        return this.trait_item_method(block, slot);
-    }
-
-    /// Every method trait implementation `block` holds for the trait's
-    /// method under `leaf`, in the block's order: each of its methods the
-    /// trait-method door places at that method's position - a method
-    /// written for it, the copy of its default, and the copies the
-    /// monomorphizer appends.  Empty when the trait declares no such method.
-    impl_methods_at_leaf(&this, block: ImplBlock*, leaf: SymbolStr) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (block == null || !block.is_trait_impl()) { return out; }
-        const slot: i64 = this.trait_item_slot(block.trait_def, leaf);
-        if (slot < 0) { return out; }
-        for (mut mi: i64 = 0; mi < block.methods.length(); mi++) {
-            const m_decl: DeclarationNode* = block.methods[mi];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || m.func == null) { continue; }
-            if (this.trait_item_slot(block.trait_def, DeclarationNode::fn_of(m.func).name) == slot) { out.push(m_decl); }
-        }
-        return out;
-    }
-
-    /// Whether implementation `block` of the trait `trait_def` writes a
-    /// method the trait-method door places at the trait's `slot`-th declared
-    /// method.  Asked before the block's defaults are copied in, so the
-    /// block's position table (`trait_item_method`) is not filled here.
-    writes_trait_item(&this, block: ImplBlock*, trait_def: DefId, slot: i64) -> boolean {
-        if (block == null || slot < 0) { return false; }
-        for (mut mi: i64 = 0; mi < block.methods.length(); mi++) {
-            const m_decl: DeclarationNode* = block.methods[mi];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || m.func == null) { continue; }
-            if (this.trait_item_slot(trait_def, DeclarationNode::fn_of(m.func).name) == slot) { return true; }
-        }
-        return false;
-    }
-
-    /// The return the trait `trait_def` declares for its `slot`-th method
-    /// (`trait_item_slot`), or invalid when there is no such method or its
-    /// return was never resolved.  Asked by identity and position.
-    trait_item_return(&this, trait_def: DefId, slot: i64) -> TypeRef {
-        const decl: TraitDecl* = this.get_trait_decl(trait_def);
-        if (slot < 0 || decl == null || slot >= decl.methods.length()) { return TypeRef::invalid(); }
-        const m_decl: DeclarationNode* = decl.methods[slot];
-        const m: FunctionDecl* = DeclarationNode::fn_of(m_decl);
-        if (m == null || !m.has_resolved_return_type()) { return TypeRef::invalid(); }
-        return m.resolved_return_type;
-    }
-
-    /// Whether the trait `trait_def` declares its `slot`-th method
-    /// (`trait_item_slot`) static; false when there is no such method.
-    trait_item_is_static(&this, trait_def: DefId, slot: i64) -> boolean {
-        const decl: TraitDecl* = this.get_trait_decl(trait_def);
-        if (slot < 0 || decl == null || slot >= decl.methods.length()) { return false; }
-        const m: FunctionDecl* = DeclarationNode::fn_of(decl.methods[slot]);
-        return m != null && m.is_static;
-    }
-
     /// The definition of the trait `trait_def`'s `slot`-th declared method;
     /// invalid when it declares none there.
     trait_item_definition(&this, trait_def: DefId, slot: i64) -> DefId {
@@ -1873,41 +580,6 @@ type struct GenericRegistry {
             if (decl.methods[i] != null && this.names.definition(decl.methods[i].id) == d) { return i; }
         }
         return -1;
-    }
-
-    /// The method trait implementation `block` provides for its trait's
-    /// `slot`-th declared method - written there, or the copy of its
-    /// default - or null when it provides none.  Found by position in the
-    /// block's table (`ImplBlock.trait_item_methods`), which is filled
-    /// the first time the block is asked: by then every trait is registered
-    /// and every default the block receives is copied in, which is not true
-    /// when the block is first seen - its module may be walked before its
-    /// trait's.
-    trait_item_method(&this, block: mut ImplBlock*, slot: i64) -> DeclarationNode* {
-        if (block == null || !block.is_trait_impl()) { return null; }
-        if (block.trait_item_methods.length() == 0) { this.fill_trait_item_table(block); }
-        return block.trait_item_method(slot);
-    }
-
-    /// Map each method `block`'s trait declares to the position in
-    /// `block.methods` of the method answering it, -1 for none.  Each of the
-    /// block's methods is placed by the trait-method door; the first method
-    /// the block holds for a position keeps it, as the defaults' copying
-    /// decided which the block writes.  A method the monomorphizer appends
-    /// later - a specialization of one of them - comes after its template,
-    /// so it never takes a position.
-    fill_trait_item_table(&this, block: mut ImplBlock*) -> void {
-        const trait_def: DefId = TypeAnnotation::trait_def(block.trait_annotation);
-        const decl: TraitDecl* = this.get_trait_decl(trait_def);
-        if (decl == null) { return; }
-        for (mut ti: i64 = 0; ti < decl.methods.length(); ti++) { block.trait_item_methods.push(-1); }
-        for (mut mi: i64 = 0; mi < block.methods.length(); mi++) {
-            const m_decl: DeclarationNode* = block.methods[mi];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || m.func == null) { continue; }
-            const slot: i64 = this.trait_item_slot(trait_def, DeclarationNode::fn_of(m.func).name);
-            if (slot >= 0 && block.trait_item_methods[slot] < 0) { block.trait_item_methods[slot] = mi; }
-        }
     }
 
     /// `trait_def` followed by every trait it inherits, directly or through
@@ -1935,32 +607,6 @@ type struct GenericRegistry {
             }
         }
         return out;
-    }
-
-    /// Every trait among `trait_def` and its supertraits that declares a
-    /// method under `leaf`, nearest first (`trait_and_supertraits`'s
-    /// order), each with the method's position in it.  This is the one
-    /// answer to which traits a receiver bounded by `trait_def` reaches a
-    /// method of that name through; a caller choosing among the
-    /// answers - the first with a resolved return, the first taking a given
-    /// number of arguments - reads them in this order.
-    trait_members_declaring(&this, trait_def: DefId, leaf: SymbolStr) -> [TraitMember] {
-        mut out: [TraitMember] = [];
-        const chain: [DefId] = this.trait_and_supertraits(trait_def);
-        for (mut k: i64 = 0; k < chain.length(); k++) {
-            const slot: i64 = this.trait_item_slot(chain[k], leaf);
-            if (slot >= 0) { out.push(TraitMember { trait_def: chain[k], slot: slot }); }
-        }
-        return out;
-    }
-
-    /// Whether `block` is a template monomorphization copies for each
-    /// instantiation of its type: a generic implementation, or one for an
-    /// instantiation of a generic type (`implement trait Sink for struct
-    /// Box<i64>`), which has a copy of the methods as each instantiation
-    /// does.  Such a block holds no trait-object table; its copy does.
-    implementation_is_copied(&this, block: ImplBlock*) -> boolean {
-        return block.is_generic() || this.template_of(block.target_def()) != null;
     }
 
     /// The traits whose methods the table of an object of `trait_def` holds,
@@ -2076,73 +722,6 @@ type struct GenericRegistry {
         return slot >= 0 && slot == this.trait_item_position(d);
     }
 
-    /// The declaration of the trait that claimed `item`, or null when no such
-    /// trait is in this program's module graph.
-    lang_trait_decl(&this, item: LangItem) -> TraitDecl* {
-        return this.get_trait_decl(this.wellknown(item));
-    }
-
-    /// Walk all registered trait decls looking for one that defines a
-    /// method named `method_name`. Returns the trait's IDENTITY, or
-    /// `DefId::invalid()` when no trait declares the method.  A HINT, not
-    /// an answer: the first trait declaring the leaf, whatever its receiver
-    /// or asyncness, for sema's "no method found" note (`note: method 'X'
-    /// is defined on trait 'Y'`) and its help.  Nothing that decides
-    /// behaviour may read it - a decision has the trait's identity in hand
-    /// (`trait_decl_of`).
-    find_trait_defining_method(&this, method_name: SymbolStr) -> DefId {
-        if (!method_name.is_valid()) { return DefId::invalid(); }
-        for (mut i: i64 = 0; i < this.trait_decl_nodes.length(); i++) {
-            const td: TraitDecl* = this.trait_decl_nodes[i];
-            if (td == null) { continue; }
-            // The registration key, not `td.name`: the node's own name
-            // is the written leaf, which this table no longer accepts.
-            if (this.trait_item_slot(this.trait_decl_keys[i], method_name) >= 0) {
-                return this.trait_decl_keys[i];
-            }
-        }
-        return DefId::invalid();
-    }
-
-    /// Register a non-generic struct declaration as an "inherent
-    /// owner": a type whose inline `methods[]` array carries one or
-    /// more generic methods.  Indexed by the type itself, so an inference
-    /// path holding a receiver's TypeRef asks by it and a same-leaf type in
-    /// another module is a different key.  Idempotent: the latest
-    /// registration wins (matches register_template's overwrite policy).
-    register_inherent_owner(mut &this, owner: TypeRef,
-                             node: DeclarationNode*) -> void {
-        if (node == null || !owner.is_valid()) { return; }
-        const existing: Option<i64> = this.inherent_owner_index.get(&owner.table_key());
-        if (existing.is_some()) {
-            this.inherent_owner_nodes[existing.unwrap()] = node;
-            return;
-        }
-        const idx: i64 = this.inherent_owner_nodes.length();
-        this.inherent_owner_nodes.push(node);
-        this.inherent_owner_index.insert(owner.table_key(), idx);
-    }
-
-    /// Look up an inherent-owner AST by its type. Returns null
-    /// when nothing matches, most commonly because the receiver type
-    /// is generic (those go through spec_entries instead) or the type
-    /// has no inline generic methods to register.
-    lookup_inherent_owner(&this, owner: TypeRef) -> DeclarationNode* {
-        if (!owner.is_valid()) { return null; }
-        const opt: Option<i64> = this.inherent_owner_index.get(&owner.table_key());
-        if (opt.is_some()) {
-            return this.inherent_owner_nodes[opt.unwrap()];
-        }
-        return null;
-    }
-
-    /// The owner type definition `def`'s own methods are registered under:
-    /// the template itself for a template, the definition otherwise.
-    methods_owner_of(&this, def: DefId) -> FamilyOwner {
-        if (this.template_of(def) != null) { return FamilyOwner::Template(def); }
-        return FamilyOwner::Def(def);
-    }
-
     /// The template a definition IS, or null when that definition is not a
     /// template (or is invalid: a primitive, a clone).
     template_of(&this, def: DefId) -> const TemplateEntry* {
@@ -2168,87 +747,5 @@ type struct GenericRegistry {
         return this.type_index.contains_key(&ty.table_key());
     }
 
-    /// Number of registered templates.
-    template_count(&this) -> i64 {
-        return this.entries.length();
-    }
 
-
-    //  Instantiation cache
-
-    /// Get or create an InstantiatedType for the given base + type args.
-    /// Deduplicates via string key so the same instantiation always returns
-    /// the same TypeRef.
-    instantiate(mut &this, base: TypeRef, args: &[TypeRef]) -> TypeRef {
-        // Symbolic generic-body walk: build arena-only, never recording demand
-        // (the walk is an additive check; real demands come from the real passes).
-        // The arena tags the node `is_symbolic` so GenericValidation skips it.
-        if (this.arena.symbolic_no_demand_active) {
-            return this.arena.create_instantiation(base, args);
-        }
-        // The arena interns by (base, args), so this both finds-or-creates the
-        // canonical instantiation AND yields the key to record it under.
-        const inst: TypeRef = this.arena.create_instantiation(base, args);
-        const key: TypeKey = inst.table_key();
-
-        const cached: Option<i64> = this.cache_index.get(&key);
-        if (cached.is_some()) {
-            return this.cache_refs[cached.unwrap()];
-        }
-
-        const idx: i64 = this.cache_keys.length();
-        this.cache_keys.push(key);
-        this.cache_refs.push(inst);
-        this.cache_index.insert(key, idx);
-        return inst;
-    }
-
-
-
-    //  Monomorphization tracking
-
-
-    /// Mark an instantiation as monomorphized (specialization completed).
-    ///
-    /// Resolves through `create_instantiation`, not the pure lookup: this must
-    /// mark unconditionally, exactly as the old string key did.  In every real
-    /// flow the instantiation already exists, so this is an interner hit and
-    /// mints nothing - but keying off a lookup that can MISS would silently
-    /// drop the mark and leave the instantiation on the worklist forever.
-    mark_monomorphized(mut &this, base: TypeRef, args: &[TypeRef]) -> void {
-        const inst: TypeRef = this.arena.create_instantiation(base, args);
-        if (!this.mono_set.contains_key(&inst.table_key())) {
-            this.mono_set.insert(inst.table_key(), true);
-        }
-    }
-
-    /// Collect all cached instantiations that have not yet been monomorphized.
-    /// Returns the TypeRefs of unprocessed InstantiatedTypes.
-    collect_unmonomorphized(&this) -> [TypeRef] {
-        mut result: [TypeRef] = [];
-        for (mut i: i64 = 0; i < this.cache_keys.length(); i++) {
-            if (!this.mono_set.contains_key(&this.cache_keys[i])) {
-                result.push(this.cache_refs[i]);
-            }
-        }
-        return result;
-    }
-
-
-    /// Update the secondary type index for an existing entry.
-    update_type_index(mut &this, ty: TypeRef, entry_idx: i64) -> void {
-        const type_id: u64 = ty.key();
-        // Update or insert in HashMap
-        this.type_index.insert(ty.table_key(), entry_idx);
-        // Also update parallel arrays for consistency
-        for (mut i: i64 = 0; i < this.tmpl_type_ids.length(); i++) {
-            if (this.tmpl_type_ids[i] == type_id) {
-                this.tmpl_type_indices[i] = entry_idx;
-                return;
-            }
-        }
-        // Not found: add new mapping
-        this.tmpl_type_ids.push(type_id);
-        this.tmpl_type_indices.push(entry_idx);
-    }
 }

@@ -1,49 +1,10 @@
-///! Compile-time integer constant values.
+///! Compile-time constant values.
 ///!
-///! Cryo `const` declarations are emitted as runtime globals, so their values
-///! are not otherwise available to the frontend.  A fixed array size
-///! (`[u8; CHUNK]`) has to know the value at type-resolution time - a size that
-///! never resolves produces an array descriptor with no storage behind it -
-///! so module-level integer constants are recorded here during name
-///! declaration and folded on demand.
-///!
-///! Folding is DEFERRED rather than done at the declaration: an initializer
-///! may name a constant or an enum that a later module declares, and the
-///! declaration pass runs over every module before anything is walked.  A
-///! constant folded eagerly at its own declaration could only ever see what
-///! preceded it in source order.
-///!
-///! This lives outside `DeclIndex` on purpose: the name resolver populates the
-///! table and `DeclIndex` already imports the resolver, so hanging it off the
-///! declaration index would close an import cycle.
-///!
-///! Naming: entries are keyed by CANONICAL qualified name
-///! (`std::io::traits::CHUNK`), which is what `Res::Def` carries, so a
-///! qualified use is a single exact lookup and never a search.  A written
-///! qualifier is NOT a key: a use site may spell a module by any whole-segment
-///! suffix of its namespace, so the spelling does not identify a module and
-///! matching against it would find a module by searching for its spelling,
-///! which name lookup forbids.  The resolver already decided what the qualifier names, with the
-///! writer's imports in hand; this reads that answer.
-///!
-///! A bare name is read the same way: an `IdentifierExpr` carries the
-///! resolver's answer for it, and a `Def` is the constant's canonical name.
-///! A `Local` is the binding the resolver bound the name to: a local `const`
-///! is recorded under its binding's symbol where it is declared, so a use
-///! reaches the binding the scope rules chose - an inner block's `const`
-///! shadowing an outer one is another symbol - and a `mut` local, which is
-///! never recorded, is no constant.  A type parameter or an unanswered slot
-///! names no constant, and no leaf map stands in for them - a program-wide
-///! leaf index answers from any module with no import in hand, so it would
-///! answer a constant the writing module cannot see.
-///!
-///! `ConstEval` is the ONE folder for every position that wants a compile-time
-///! integer: an array size, a `[value; N]` repeat count, an enum discriminant
-///! and a `static_assert` condition.  They differ only in which capabilities
-///! exist at their point in the pipeline - an array size and a discriminant
-///! are fixed before any layout is computed, so `sizeof` is not a constant
-///! there - and a capability is passed as a
-///! pointer that may be null rather than as a separate folder.
+///! `ConstantTable` holds the constants a type declares (`i32::MAX`,
+///! `Point::ORIGIN`) and the value each constant folds to once it has been
+///! folded (`HirConstants`).  Both are keyed by the constant's definition, a
+///! local `const`'s by its binding's symbol: what the name layer answered at
+///! the use, so a use is one exact lookup and never a search by spelling.
 ///!
 ///! A folded value is a `FoldedInteger`: wide enough for every value of every
 ///! integer type at once, so `u128::MAX` and `i128::MIN` are both constants,
@@ -53,12 +14,11 @@
 
 namespace compiler::resolver::const_table;
 
-import compiler::ast::{ declaration, expression, LiteralKind, MemberPin, node, TypeAnnotation };
-import compiler::resolver::{ symbol_str, intern_table };
-import compiler::resolver::res::{ Res, ResBase, ResSlot, DefTable, DefId, DefKey };
+import compiler::ast::{ declaration, LiteralKind };
+import compiler::resolver::{ intern_table, OverloadId, symbol_str };
+import compiler::resolver::res::{ Res, ResBase, DefTable, DefId, DefKey };
 import compiler::types::{ type_ref, arena, IntegerKind, TypeKind };
-import compiler::types::compound::{ ArrayType, ReferenceType };
-import compiler::types::user_defined::{ StructType };
+import compiler::types::compound::{ ReferenceType };
 import compiler::types::generic::{ InstantiatedType };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::diagnostic::{ Diagnostic };
@@ -67,11 +27,6 @@ import std::core::option::{ Option };
 import std::core::cmp::{ Ord, Ordering };
 import std::collections::hashmap::{ HashMap };
 import std::fmt;
-import compiler::ast::declaration::{ DeclarationNode, EnumDecl, EnumVariant };
-import compiler::ast::expression::{
-    AlignofExpr, BinaryExpr, CalleePin, CastExpr, ExpressionNode, IdentifierExpr,
-    LiteralExpr, ScopeResolutionExpr, SizeofExpr, UnaryExpr, StructExpr, ArrayExpr
-};
 import compiler::lex::{ TokenType };
 import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::intern_table::{ InternTable };
@@ -83,82 +38,18 @@ import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
 
-/// Fold states for one entry.  Only a SUCCESS is memoized: a fold can fail
-/// for want of a capability that a later position supplies, so caching the
-/// failure would make the answer depend on which position asked first.
-/// `Folding` is the cycle guard - a constant whose initializer names itself,
-/// directly or through another constant, is not a compile-time integer.
-const CONST_PENDING: i32 = 0;
-const CONST_FOLDING: i32 = 1;
-const CONST_FOLDED:  i32 = 2;
-
-
-/// One module-level `const`, with the initializer it is folded from.
-///
-/// `init` is borrowed from the AST, which outlives the table.
-type struct ConstEntry {
-    init:      ExpressionNode*;
-    value:     ConstantValue;
-    state:     i32;
-    /// The same initializer folded as a REAL, memoized separately.
-    ///
-    /// Separate slots rather than one numeric slot because the two folds accept
-    /// different expressions and must not answer for each other: `1 / 2` is 0
-    /// as an integer and 0.5 as a real, so a value cached by one question would
-    /// be a wrong answer to the other. The INDEX is shared - a constant is
-    /// named the same ways whatever its type - and only the interpretation
-    /// differs.
-    real_value: f64;
-    real_state: i32;
-    /// Whether the declaration named an INTEGER primitive.
-    ///
-    /// The reading of an initializer is the DECLARED TYPE's to choose, not the
-    /// expression's: `1 / 2` is 0 in `const H: i64` and 0.5 in `const H: f64`,
-    /// so a real fold that re-interprets the initializer of an integer constant
-    /// answers with a value that constant never had.  False for a real, for a
-    /// non-primitive, and for an absent annotation - all of which leave the
-    /// choice to the expression, which is what an unannotated constant wants.
-    int_typed: boolean;
-    /// The primitive the declaration names, or "" for any other annotation
-    /// and for none.  An integer-typed constant's value is in that type
-    /// (`ConstantValue::in_type`), so the compile-time value is the one the
-    /// program reads.
-    declared: string;
-    /// Whether the declaration is annotated.  An unannotated constant has
-    /// its initializer's type, and one made only of literals the type such a
-    /// value has where nothing expects one (`default_primitive`).
-    annotated: boolean;
-}
-
-
 type struct ConstantTable {
     /// The compilation's definitions, for a definition's slot.  Borrowed;
     /// set by `CompilationContext`, which owns it.
     defs: mut DefTable*;
-    entries: [ConstEntry];
-    /// The constant's definition -> index into `entries`.
-    by_def: HashMap<DefKey, i64, GlobalAllocator, FnvHasher>;
-    /// A local `const` binding's symbol -> index into `entries`.
-    by_local: HashMap<SymbolKey, i64, GlobalAllocator, FnvHasher>;
 
-    /// Module-level `type enum` declarations, so `Enum::Variant` folds to its
-    /// discriminant.  Keyed by the enum's definition: the resolver says which
-    /// type a written scope names, so there is nothing here for a spelling to
-    /// be matched against.
-    enums: [EnumDecl*];
-    enums_by_def: HashMap<DefKey, i64, GlobalAllocator, FnvHasher>;
-    /// The variants whose written discriminant is being folded: one reached
-    /// again from inside its own fold names itself, directly or through
-    /// another variant or constant, and is no compile-time integer.
-    folding_discriminants: [EnumVariant*];
-
-    /// The values constants written in HIR fold to, by the constant's
+    /// The value each constant folds to, by the constant's
     /// definition, a local `const`'s by its binding's symbol: an index into
     /// `folded`.  Only a success is kept.
     folded_by_def: HashMap<DefKey, i64, GlobalAllocator, FnvHasher>;
     folded_by_local: HashMap<SymbolKey, i64, GlobalAllocator, FnvHasher>;
     folded:        [ConstantValue];
-    /// The constants and variants whose HIR expression is being folded: one
+    /// The constants and variants whose expression is being folded: one
     /// reached again from inside its own fold names itself, directly or
     /// through another, and is no compile-time integer.
     folding:       [DefId];
@@ -176,12 +67,6 @@ public:
     static new(defs: mut DefTable*) -> ConstantTable {
         return ConstantTable {
             defs: defs,
-            entries:      [],
-            by_def:       HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(),
-            by_local:     HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new(),
-            enums:        [],
-            enums_by_def: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(),
-            folding_discriminants: [],
             folded_by_def: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(),
             folded_by_local: HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new(),
             folded:        [],
@@ -227,70 +112,6 @@ public:
         return DefId::invalid();
     }
 
-    /// Record the constant `answer` names - a declaration's definition
-    /// (`Def`) or a local `const` binding's symbol (`Local`), the answer
-    /// every use of it is stamped with - as initialized from `init`.
-    ///
-    /// Re-registering the same constant replaces its initializer rather
-    /// than adding a second entry, which keeps repeated passes over a module
-    /// idempotent.  Any other answer, and an invalid id, records nothing.
-    /// `declared` is the primitive the declaration names (`declared_primitive`),
-    /// and `annotated` whether it names a type at all.
-    register(mut &this, answer: Res, init: ExpressionNode*,
-             declared: string, annotated: boolean) -> void {
-        const int_typed: boolean = ConstantTable::holds_integer(declared);
-        const existing: i64 = this.index_of(answer);
-        if (existing >= 0) {
-            this.entries[existing].init       = init;
-            this.entries[existing].value      = ConstantValue::untyped(FoldedInteger::unsigned(0));
-            this.entries[existing].state      = CONST_PENDING;
-            this.entries[existing].real_value = 0.0;
-            this.entries[existing].real_state = CONST_PENDING;
-            this.entries[existing].int_typed  = int_typed;
-            this.entries[existing].declared   = declared;
-            this.entries[existing].annotated  = annotated;
-            return;
-        }
-
-        const idx: i64 = this.entries.length();
-        match (answer) {
-            Res::Def(d) => {
-                if (!d.is_valid()) { return; }
-                this.by_def.insert(this.defs.table_key(d), idx);
-            }
-            Res::Local(binding) => {
-                if (!binding.is_valid()) { return; }
-                this.by_local.insert(binding.table_key(), idx);
-            }
-            _ => { return; }
-        }
-        this.entries.push(ConstEntry {
-            init:           init,
-            value:          ConstantValue::untyped(FoldedInteger::unsigned(0)),
-            state:          CONST_PENDING,
-            real_value:     0.0,
-            real_state:     CONST_PENDING,
-            int_typed:      int_typed,
-            declared:       declared,
-            annotated:      annotated,
-        });
-    }
-
-    /// Record a module-level enum declaration under its definition - the
-    /// one `Res::TypeRelative`'s base carries.  Re-registering the same
-    /// definition replaces the node.
-    register_enum(mut &this, def: DefId, node: EnumDecl*) -> void {
-        if (node == null || !def.is_valid()) { return; }
-        const key: DefKey = this.defs.table_key(def);
-        match (this.enums_by_def.get(&key)) {
-            Option::Some(existing) => { this.enums[existing] = node; return; }
-            Option::None => { }
-        }
-        const idx: i64 = this.enums.length();
-        this.enums.push(node);
-        this.enums_by_def.insert(key, idx);
-    }
-
     /// The value the constant `answer` names was recorded as folding to.
     folded_value(&this, answer: Res) -> Option<ConstantValue> {
         const at: Option<i64> = match (answer) {
@@ -312,37 +133,6 @@ public:
             _                   => { return; }
         }
         this.folded.push(value);
-    }
-
-    /// The entry of the constant `answer` names, or -1 when it names no
-    /// constant this table holds.
-    index_of(&this, answer: Res) -> i64 {
-        mut found: Option<i64> = Option::None;
-        match (answer) {
-            Res::Def(d) => {
-                if (d.is_valid()) { found = this.by_def.get(&this.defs.table_key(d)); }
-            }
-            Res::Local(binding) => {
-                if (binding.is_valid()) { found = this.by_local.get(&binding.table_key()); }
-            }
-            _ => { }
-        }
-        return match (found) {
-            Option::Some(i) => { i }
-            Option::None    => { -1 }
-        };
-    }
-
-    /// The primitive `ann` names, which decides how the declaration's
-    /// initializer is READ and what its folded value is wrapped to; "" for
-    /// anything that is not a primitive - a type name, an alias, an absent
-    /// annotation - which leaves the choice to the expression's own shape.
-    static declared_primitive(ann: TypeAnnotation*, intern: InternTable*) -> string {
-        if (ann == null || intern == null) { return ""; }
-        return match (*ann) {
-            TypeAnnotation::Primitive(p) => { ConstantTable::keyword_primitive(p.name, intern) }
-            _ => { "" }
-        };
     }
 
     /// Whether a constant declared with the primitive `declared` holds an
@@ -533,6 +323,44 @@ type struct FoldedInteger with [Eq] {
         return FoldedInteger::checked(~this.bits, !this.negative);
     }
 
+    /// The value wrapped to the width and signedness of the primitive `prim`,
+    /// the way the emitted cast will, so `Slot::B as u8` folds to what the program
+    /// observes rather than to the unwrapped operand.
+    ///
+    /// None for a float, which a folded integer cannot carry.  A `char` is a
+    /// 32-bit unsigned scalar.
+    wrapped_to(&this, prim: string) -> Option<FoldedInteger> {
+        if (prim == "boolean") { return Option::Some(FoldedInteger::truth(!this.is_zero())); }
+
+        mut bits: u128 = 0;
+        mut is_signed: boolean = true;
+        if (prim == "char") { bits = 32; is_signed = false; }
+        else if (prim == "i8")   { bits = 8;  is_signed = true; }
+        else if (prim == "i16")   { bits = 16; is_signed = true; }
+        else if (prim == "i32")   { bits = 32; is_signed = true; }
+        else if (prim == "i64" || prim == "isize") { bits = 64; is_signed = true; }
+        else if (prim == "i128")  { bits = 128; is_signed = true; }
+        else if (prim == "u8")    { bits = 8;  is_signed = false; }
+        else if (prim == "u16")   { bits = 16; is_signed = false; }
+        else if (prim == "u32")   { bits = 32; is_signed = false; }
+        else if (prim == "u64" || prim == "usize") { bits = 64; is_signed = false; }
+        else if (prim == "u128")  { bits = 128; is_signed = false; }
+        if (bits == 0) { return Option::None; }
+
+        if (bits == 128) {
+            if (is_signed) { return Option::Some(FoldedInteger::of(this.bits as i128)); }
+            return Option::Some(FoldedInteger::unsigned(this.bits));
+        }
+
+        const mask: u128 = ((1 as u128) << bits) - 1;
+        const low: u128 = this.bits & mask;
+        const sign_bit: u128 = (1 as u128) << (bits - 1);
+        if (is_signed && (low & sign_bit) != 0) {
+            return Option::Some(FoldedInteger { bits: low | ~mask, negative: true });
+        }
+        return Option::Some(FoldedInteger::unsigned(low));
+    }
+
     /// `this <op> other` for a binary operator a fold accepts; None for any
     /// other operator and for a result out of range.  A comparison or
     /// logical operator answers 0 or 1.
@@ -584,29 +412,6 @@ type trait FoldedOperation {
     operand(&this, left: boolean) -> string;
     /// The spelling of that last operand as a call's argument.
     argument(&this) -> string;
-}
-
-/// An operation in the syntax tree.
-type struct SyntaxOperation {
-    node:   ExpressionNode*;
-    intern: InternTable*;
-}
-
-implement trait FoldedOperation for struct SyntaxOperation {
-    location(&this) -> SourceSpan { return this.node.span; }
-
-    written(&this) -> string { return ExpressionNode::spell(this.node, this.intern); }
-
-    operand(&this, left: boolean) -> string {
-        const binary: BinaryExpr* = ExpressionNode::binary_of(this.node);
-        if (binary != null) { return ExpressionNode::spell_operand(if (left) { binary.left } else { binary.right }, this.intern); }
-        return ExpressionNode::spell_operand(ExpressionNode::unary_of(this.node).operand, this.intern);
-    }
-
-    argument(&this) -> string {
-        const binary: BinaryExpr* = ExpressionNode::binary_of(this.node);
-        return ExpressionNode::spell(if (binary != null) { binary.right } else { ExpressionNode::unary_of(this.node).operand }, this.intern);
-    }
 }
 
 /// An integer `+`, `-`, `*`, `/` or `%`, or a negation, whose value the type
@@ -775,7 +580,7 @@ type struct ConstantValue {
     /// The value cast to the primitive `target`: wrapped to it, in its type;
     /// none for a target that holds no integer, and for "".
     cast_to(&this, target: string) -> Option<ConstantValue> {
-        return match (ConstEval::wrap_to_primitive(target, this.value)) {
+        return match (this.value.wrapped_to(target)) {
             Option::Some(wrapped) => {
                 Option::Some(ConstantValue {
                     value: wrapped,
@@ -798,7 +603,7 @@ type struct ConstantValue {
     declared_as(&this, declared: string, annotated: boolean) -> Option<ConstantValue> {
         if (ConstantValue::integer_kind_of(declared).is_some()) { return Option::Some(this.in_type(declared)); }
         if (ConstantTable::holds_integer(declared)) {
-            return match (ConstEval::wrap_to_primitive(declared, this.value)) {
+            return match (this.value.wrapped_to(declared)) {
                 Option::Some(truth) => { Option::Some(ConstantValue::untyped(truth)) }
                 Option::None        => { Option::None }
             };
@@ -862,7 +667,7 @@ type struct ConstantValue {
         return match (ConstantValue::integer_kind_of(primitive)) {
             Option::Some(kind) => {
                 if (!this.value.held_in(kind.bit_width(), !kind.is_signed())) { return converted; }
-                match (ConstEval::wrap_to_primitive(primitive, this.value)) {
+                match (this.value.wrapped_to(primitive)) {
                     Option::Some(pattern) => {
                         ConstantValue { value: pattern, primitive: primitive, overflow: this.overflow }
                     }
@@ -899,7 +704,7 @@ type struct ConstantValue {
         if (op == TokenType::Tilde) { result = this.value.bitwise_not(); }
         if (result.is_none()) { return Option::None; }
         if (op == TokenType::Tilde && ConstantValue::integer_kind_of(this.primitive).is_some()) {
-            result = ConstEval::wrap_to_primitive(this.primitive, result.unwrap());
+            result = result.unwrap().wrapped_to(this.primitive);
         }
         mut folded: ConstantValue = ConstantValue {
             value: result.unwrap(), primitive: this.primitive, overflow: this.overflow };
@@ -924,8 +729,7 @@ type struct ConstantValue {
             mut shifted: Option<FoldedInteger> = Option::None;
             if (op == TokenType::LessLess && ConstantValue::integer_kind_of(this.primitive).is_some()) {
                 if (other.value.negative || other.value.bits >= 128) { return Option::None; }
-                shifted = ConstEval::wrap_to_primitive(this.primitive,
-                    FoldedInteger::unsigned(this.value.bits << other.value.bits));
+                shifted = FoldedInteger::unsigned(this.value.bits << other.value.bits).wrapped_to(this.primitive);
             } else {
                 shifted = this.value.apply(op, other.value);
             }
@@ -964,7 +768,7 @@ type struct ConstantValue {
 
 
 /// How a global's type is represented, as far as static data is concerned
-/// (`ConstEval.static_form_of`).
+/// (`StaticForm::of`).
 type enum StaticForm {
     Integer;
     Floating;
@@ -974,343 +778,16 @@ type enum StaticForm {
     Other;
 }
 
-/// What a global starts from, as the program image carries it.
-type enum StaticData {
-    Integer(FoldedInteger);
-    Real(f64);
-    Null;
-    /// The address of a string literal's bytes: its text as written, and how
-    /// many bytes it is once its escapes are read.
-    Text(string, i64);
-    /// The address of a function.
-    Function(CalleePin);
-    /// An array's elements in order, or the one that each of them is.
-    Array([StaticData]);
-    /// A struct's fields, in the order the type declares them.
-    Record([StaticData]);
-}
-
-implement enum StaticData {
-    /// The address a literal is; none for one that is a number.
-    static address_of_literal(kind: LiteralKind, text: string, byte_length: i64) -> Option<StaticData> {
-        return match (kind) {
-            LiteralKind::Null   => { Option::Some(StaticData::Null) }
-            LiteralKind::String => { Option::Some(StaticData::Text(text, byte_length)) }
-            _                   => { Option::None }
-        };
-    }
-}
-
-/// Everything a compile-time integer fold is allowed to consult.
-///
-/// A null capability is a NARROWER ENVIRONMENT, not a different rule.  Sema
-/// selects an integer literal's width before any name is bound, so it folds
-/// with no table and an identifier is simply not a constant there; an array
-/// size is fixed before TypeLowering computes a single layout, so `sizeof` is
-/// not a constant there either.  The positions that share this folder must
-/// share its answers wherever they share its capabilities - that is the
-/// property that keeps `[T; N]` and `[v; N]` agreeing about `N`.
-type struct ConstEval {
-    table:  mut ConstantTable*;
-    intern: InternTable*;
-    /// Layouts, for `sizeof`/`alignof`.  Null until TypeLowering has run.
-    arena:  TypeArena*;
-
-    static new(table: mut ConstantTable*, intern: InternTable*, arena: TypeArena*) -> ConstEval {
-        return ConstEval { table: table, intern: intern, arena: arena };
-    }
-
-    /// A folder with no name binding and no layouts: literal arithmetic only.
-    static literals_only() -> ConstEval {
-        return ConstEval { table: null, intern: null, arena: null };
-    }
-
-    /// Fold a compile-time integer expression to its value.
-    ///
-    /// None for anything non-constant, for any step that would leave the
-    /// range of every integer type (`i128::MIN` through `u128::MAX`) or
-    /// divide by a constant zero, and for a name this environment cannot
-    /// bind.  Bailing is always safe: callers either leave a width unchanged
-    /// or report the position as non-constant.
-    ///
-    /// Booleans fold as 0/1 so a comparison composes with arithmetic; a caller
-    /// that wants a count rejects a negative result itself.
-    fold(&this, expr: ExpressionNode*) -> Option<FoldedInteger> {
-        return match (this.fold_value(expr)) {
-            Option::Some(folded) => { Option::Some(folded.value) }
-            Option::None         => { Option::None }
-        };
-    }
-
-    /// `fold`, with the type the value is computed in and the operation
-    /// that overflowed in it, if one did (`ConstantValue`).
-    fold_value(&this, expr: ExpressionNode*) -> Option<ConstantValue> {
-        if (expr == null) { return Option::None; }
-        const node: ExpressionNode* = expr;
-
-        const lit: LiteralExpr* = ExpressionNode::literal_of(expr);
-        if (lit != null) {
-            return ConstantValue::of_literal(lit.literal_kind, lit.value, lit.suffix);
-        }
-
-        const id: IdentifierExpr* = ExpressionNode::identifier_of(node);
-        if (id != null) {
-            return this.fold_named(id);
-        }
-
-        const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(node);
-        if (sr != null) {
-            return this.fold_scoped(sr);
-        }
-
-        // A cast's value is its operand's wrapped to the target, in the
-        // target's type.
-        const fold_cast: CastExpr* = ExpressionNode::cast_of(node);
-        if (fold_cast != null) {
-            const target: string = this.primitive_name_of(fold_cast.target_annotation);
-            return match (this.fold_value(fold_cast.expression)) {
-                Option::Some(v) => { v.cast_to(target) }
-                Option::None => { Option::None }
-            };
-        }
-
-        const sz: SizeofExpr* = ExpressionNode::sizeof_of(node);
-        if (sz != null) {
-            // `operand_type`, never `resolved_type`: the latter is the type of
-            // the `sizeof` EXPRESSION (`u64`), so reading it here measures the
-            // count instead of the thing being counted.
-            if (this.arena == null || !sz.operand_type.is_valid()) { return Option::None; }
-            const t: Type* = this.arena.lookup(sz.operand_type);
-            if (t == null) { return Option::None; }
-            return Option::Some(ConstantValue::typed(FoldedInteger::unsigned(t.size_bytes() as u128), "u64"));
-        }
-
-        const al: AlignofExpr* = ExpressionNode::alignof_of(node);
-        if (al != null) {
-            if (this.arena == null || !al.operand_type.is_valid()) { return Option::None; }
-            const t: Type* = this.arena.lookup(al.operand_type);
-            if (t == null) { return Option::None; }
-            return Option::Some(ConstantValue::typed(FoldedInteger::unsigned(t.alignment() as u128), "u64"));
-        }
-
-        const u: UnaryExpr* = ExpressionNode::unary_of(node);
-        if (u != null) {
-            return match (this.fold_value(u.operand)) {
-                Option::Some(a) => { a.apply_unary(&SyntaxOperation { node: node, intern: this.intern }, u.op.kind) }
-                Option::None    => { Option::None }
-            };
-        }
-
-        const b: BinaryExpr* = ExpressionNode::binary_of(node);
-        if (b != null) {
-            // The right operand is not folded when the left is not a constant.
-            return match (this.fold_value(b.left)) {
-                Option::Some(x) => {
-                    match (this.fold_value(b.right)) {
-                        Option::Some(y) => { x.apply(&SyntaxOperation { node: node, intern: this.intern }, b.op.kind, y) }
-                        Option::None    => { Option::None }
-                    }
-                }
-                Option::None => { Option::None }
-            };
-        }
-
-        return Option::None;
-    }
-
-    /// Fold a compile-time REAL expression to its `f64` value.
-    ///
-    /// The same environment and the same index as `fold`, interpreting the
-    /// expression as a real instead of an integer.  It exists because a real
-    /// initializer reaches exactly the same dead end an integer one did: an
-    /// unfolded module-level initializer is not diagnosed, it is emitted as
-    /// zero, so a folder that cannot read a name publishes 0.0 for
-    /// `const D: f64 = A * B;`.
-    ///
-    /// An INTEGER-valued subexpression folds here too, promoted - that is what
-    /// makes `2.0 * 3` and `RADIUS * COUNT` mean what they read as. The integer
-    /// folder is asked for those rather than duplicated, so a shape either
-    /// folder accepts has one implementation and cannot drift.
-    ///
-    /// Division needs no signedness detour as it does in the integer folder:
-    /// `/` is exact-in-kind for reals, and it is the operator a derived real
-    /// constant is most often written with.
-    fold_real(&this, expr: ExpressionNode*) -> Option<f64> {
-        if (expr == null) { return Option::None; }
-        const node: ExpressionNode* = expr;
-
-        const lit: LiteralExpr* = ExpressionNode::literal_of(expr);
-        if (lit != null) {
-            if (lit.literal_kind == LiteralKind::Float) {
-                return Lexer::float_literal_value(lit.value);
-            }
-            // A non-float literal is an integer-valued constant; fall through.
-        }
-
-        const id: IdentifierExpr* = ExpressionNode::identifier_of(node);
-        if (id != null) {
-            const named: Option<f64> = this.fold_named_real(id);
-            if (named.is_some()) { return named; }
-            // Not a real constant - it may still be an integer one.
-        }
-
-        // Terminal, unlike the bare-name case above: the qualifier's own
-        // answer says which kind of thing the member is, so one dispatch
-        // settles both the real and the integer reading and there is no
-        // second question left for the promotion below to ask.
-        const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(node);
-        if (sr != null) {
-            return this.fold_scoped_real(sr);
-        }
-
-        // The cast's own width is applied by the emitter against the global's
-        // type, so the operand folds once and converts once.
-        const real_cast: CastExpr* = ExpressionNode::cast_of(node);
-        if (real_cast != null) {
-            return this.fold_real(real_cast.expression);
-        }
-
-        const u: UnaryExpr* = ExpressionNode::unary_of(node);
-        if (u != null) {
-            if (u.op.kind != TokenType::Minus) { return Option::None; }
-            return match (this.fold_real(u.operand)) {
-                Option::Some(a) => { Option::Some(0.0 - a) }
-                Option::None    => { Option::None }
-            };
-        }
-
-        const b: BinaryExpr* = ExpressionNode::binary_of(node);
-        if (b != null) {
-            const x: Option<f64> = this.fold_real(b.left);
-            if (x.is_none()) { return Option::None; }
-            const y: Option<f64> = this.fold_real(b.right);
-            if (y.is_none()) { return Option::None; }
-            const op: TokenType = b.op.kind;
-            if (op == TokenType::Plus) { return Option::Some(x.unwrap() + y.unwrap()); }
-            if (op == TokenType::Minus) { return Option::Some(x.unwrap() - y.unwrap()); }
-            if (op == TokenType::Star) { return Option::Some(x.unwrap() * y.unwrap()); }
-            // Division by zero is NOT refused: IEEE gives it an answer, and it
-            // is the same answer the emitted code would compute, so declining
-            // would replace an infinity with the zero the fallback publishes.
-            if (op == TokenType::Slash) { return Option::Some(x.unwrap() / y.unwrap()); }
-            return Option::None;
-        }
-
-        // Anything else this environment can evaluate is integer-valued
-        // (a named integer constant, an enum variant, `sizeof`), promoted.
-        return ConstEval::promoted(this.fold_value(expr));
-    }
-
-    /// What a global of type `ty` starts from, where `expr` initializes it
-    /// with a value the program image carries; none where the value is one
-    /// computed when the program starts.  Analysis refuses a thread-local or
-    /// a freestanding program's global by the answer, and code generation
-    /// writes the global from it.
-    ///
-    /// A cast around a literal is looked through (`"..." as u8*`).  Needs the
-    /// arena: the answer depends on the type's representation, and `sizeof`
-    /// on its layout.
-    static_value(&this, expr: ExpressionNode*, ty: TypeRef) -> Option<StaticData> {
-        if (expr == null || this.arena == null) { return Option::None; }
-        mut value: ExpressionNode* = expr;
-        const cast: CastExpr* = ExpressionNode::cast_of(value);
-        if (cast != null && ExpressionNode::literal_of(cast.expression) != null) {
-            value = cast.expression;
-        }
-        if (this.static_form_of(ty) == StaticForm::Record) {
-            return this.static_record(ExpressionNode::struct_of(value), this.arena.lookup(ty));
-        }
-        return this.static_element(value, ty);
-    }
-
-    /// `expr` as an element of type `ty` of static data: an integer or a real
-    /// the folders answer, an address the link fixes, or an array or struct
-    /// literal whose every element is static data.
-    static_element(&this, expr: ExpressionNode*, ty: TypeRef) -> Option<StaticData> {
-        if (expr == null) { return Option::None; }
-        return match (this.static_form_of(ty)) {
-            StaticForm::Integer  => { Option::Some(StaticData::Integer(this.fold(expr)?)) }
-            StaticForm::Floating => { Option::Some(StaticData::Real(this.fold_real(expr)?)) }
-            StaticForm::Pointer  => { ConstEval::static_address(expr) }
-            StaticForm::Array    => { this.static_array(ExpressionNode::array_of(expr), ty) }
-            StaticForm::Record   => { this.static_record(ExpressionNode::struct_of(expr), this.arena.lookup(expr.resolved_type)) }
-            StaticForm::Other    => { Option::None }
-        };
-    }
-
-    /// The address `expr` is, where the link fixes it: a `null` or string
-    /// literal, or a function's name, one cast around it looked through.
-    static static_address(expr: ExpressionNode*) -> Option<StaticData> {
-        mut value: ExpressionNode* = expr;
-        const cast: CastExpr* = ExpressionNode::cast_of(value);
-        if (cast != null) { value = cast.expression; }
-        const named: CalleePin = ConstEval::named_function(value);
-        if (named.is_some()) { return Option::Some(StaticData::Function(named)); }
-        const literal: LiteralExpr* = ExpressionNode::literal_of(value);
-        if (literal == null) { return Option::None; }
-        return StaticData::address_of_literal(literal.literal_kind, literal.value, literal.byte_length);
-    }
-
-    /// The function `expr` names as a value - a bare or a qualified name
-    /// sema pinned to one - or `None` for any other expression.
-    static named_function(expr: ExpressionNode*) -> CalleePin {
-        const identifier: IdentifierExpr* = ExpressionNode::identifier_of(expr);
-        if (identifier != null) { return identifier.resolved_callee; }
-        const path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
-        if (path != null) { return path.resolved_callee; }
-        return CalleePin::None;
-    }
-
-    /// The struct literal `literal` as static data for `layout`: a struct
-    /// (not a union, whose storage is one block no field literal fills), every
-    /// field written once.  Each value is the field's sema pinned it to, since
-    /// a literal may write its fields in any order.
-    static_record(&this, literal: StructExpr*, layout: Type*) -> Option<StaticData> {
-        if (literal == null || layout == null || layout.kind != TypeKind::Struct) { return Option::None; }
-        const record: StructType* = layout.as_struct();
-        const field_count: i64 = record.fields.length();
-        if (literal.field_inits.length() != field_count) { return Option::None; }
-        if (record.is_union && field_count > 0) { return Option::None; }
-        mut fields: [StaticData] = [];
-        for (mut field: i64 = 0; field < field_count; field++) {
-            mut written: i64 = -1;
-            for (mut i: i64 = 0; i < field_count; i++) {
-                match (literal.field_inits[i].pin) {
-                    MemberPin::Field(index) if (index == field) => { written = i; }
-                    _                                           => { }
-                }
-            }
-            if (written < 0) { return Option::None; }
-            fields.push(this.static_element(literal.field_inits[written].value, record.fields[field].field_type)?);
-        }
-        return Option::Some(StaticData::Record(fields));
-    }
-
-    /// The array literal `literal` as static data for the array type `ty`:
-    /// one element repeated, or as many as the type's length.  An array of no
-    /// elements declines.
-    static_array(&this, literal: ArrayExpr*, ty: TypeRef) -> Option<StaticData> {
-        const t: Type* = this.representation(ty);
-        if (literal == null || t == null || t.kind != TypeKind::Array) { return Option::None; }
-        const array: ArrayType* = t.as_array();
-        if (array.size <= 0) { return Option::None; }
-        const repeated: boolean = literal.repeat_count_expr != null || literal.repeat_count > 0;
-        const written: i64 = if (repeated) { 1 } else { array.size as i64 };
-        if (literal.elements.length() != written) { return Option::None; }
-        mut elements: [StaticData] = [];
-        for (mut i: i64 = 0; i < written; i++) { elements.push(this.static_element(literal.elements[i], array.element)?); }
-        return Option::Some(StaticData::Array(elements));
-    }
-
+implement enum StaticForm {
     /// How a value of type `ty` is represented, as far as static data is
     /// concerned: an integer (a boolean, a `char` and an enum stored as its
     /// tag among them), a real, a pointer (a string, a function value and a
     /// borrow among them), an array, a struct, or something else.
-    static_form_of(&this, ty: TypeRef) -> StaticForm {
-        const t: Type* = this.representation(ty);
+    static of(ty: TypeRef, arena: TypeArena*) -> StaticForm {
+        const t: Type* = StaticForm::stored_type(ty, arena);
         if (t == null) { return StaticForm::Other; }
         if (t.kind == TypeKind::Reference && t.as_reference().wide) {
-            return this.static_form_of(t.as_reference().referent);
+            return StaticForm::of(t.as_reference().referent, arena);
         }
         if (t.kind == TypeKind::Enum && !t.as_enum().lowers_to_its_tag()) {
             return StaticForm::Other;
@@ -1328,319 +805,40 @@ type struct ConstEval {
     /// The type a value of type `ty` is stored as: `ty` with every alias and
     /// every generic instantiation it names followed to the type it stands
     /// for, or null when one of them stands for nothing yet.
-    representation(&this, ty: TypeRef) -> Type* {
-        mut t: Type* = this.arena.lookup(this.arena.follow_alias(ty));
+    static stored_type(ty: TypeRef, arena: TypeArena*) -> Type* {
+        mut t: Type* = arena.lookup(arena.follow_alias(ty));
         while (t != null && t.kind == TypeKind::InstantiatedType) {
             const instance: InstantiatedType* = t.as_instantiated();
             if (!instance.has_resolved_type()) { return null; }
-            t = this.arena.lookup(this.arena.follow_alias(instance.resolved_type));
+            t = arena.lookup(arena.follow_alias(instance.resolved_type));
         }
         return t;
     }
+}
 
-    /// A folded integer as a real.
-    static promoted(value: Option<ConstantValue>) -> Option<f64> {
-        return match (value) {
-            Option::Some(v) => { Option::Some(v.value.to_f64()) }
-            Option::None    => { Option::None }
+/// What a global starts from, as the program image carries it.
+type enum StaticData {
+    Integer(FoldedInteger);
+    Real(f64);
+    Null;
+    /// The address of a string literal's bytes: its text as written, and how
+    /// many bytes it is once its escapes are read.
+    Text(string, i64);
+    /// The address of a function.
+    Function(OverloadId);
+    /// An array's elements in order, or the one that each of them is.
+    Array([StaticData]);
+    /// A struct's fields, in the order the type declares them.
+    Record([StaticData]);
+}
+
+implement enum StaticData {
+    /// The address a literal is; none for one that is a number.
+    static address_of_literal(kind: LiteralKind, text: string, byte_length: i64) -> Option<StaticData> {
+        return match (kind) {
+            LiteralKind::Null   => { Option::Some(StaticData::Null) }
+            LiteralKind::String => { Option::Some(StaticData::Text(text, byte_length)) }
+            _                   => { Option::None }
         };
-    }
-
-    /// The entry a bare name's STAMP denotes, or -1.  A `Def` is the
-    /// constant's definition and a `Local` a local `const` binding, the keys
-    /// the table is built under; every other answer - a type parameter, a
-    /// type, no answer - names no constant.
-    stamped_index_of(&this, id: IdentifierExpr*) -> i64 {
-        if (this.table == null) { return -1; }
-        return match (id.res) {
-            ResSlot::Answered(r) => { this.table.index_of(r) }
-            _ => { -1 }
-        };
-    }
-
-    /// Fold a bare name: the constant its stamp names.
-    fold_named(&this, id: IdentifierExpr*) -> Option<ConstantValue> {
-        const idx: i64 = this.stamped_index_of(id);
-        if (idx < 0) { return Option::None; }
-        return this.fold_entry(idx);
-    }
-
-    /// Fold `scope::member`, from what the RESOLVER said the scope names.
-    ///
-    /// The written qualifier is not consulted.  A use site may spell a module
-    /// by any whole-segment suffix of its namespace, so the spelling does not
-    /// identify a module and matching against it would find a module by
-    /// searching for its spelling.  `scope_res` already carries the
-    /// canonical answer, decided once by the pass that had the writer's imports
-    /// in hand, and this reads it.
-    ///
-    /// Two answers are meaningful here and they are different questions:
-    /// `Def` means the scope named a MODULE, so the member is the constant
-    /// the name layer bound in that module (`member_def`); `TypeRelative`
-    /// means it named a TYPE, so the member is a constant the type declares
-    /// (`u8::MAX`, `Point::LIMIT`) or an enum variant of it.  Anything else
-    /// is not a compile-time integer.
-    fold_scoped(&this, sr: ScopeResolutionExpr*) -> Option<ConstantValue> {
-        if (this.table == null || this.intern == null) { return Option::None; }
-        return this.fold_scoped_res(
-            sr.scope_res.require("ConstEval::fold_scoped"), sr);
-    }
-
-    /// `fold_scoped`, from an answer already read off the node.
-    ///
-    /// Split from the read so that a real fold can dispatch on the SAME answer
-    /// without requiring the slot a second time: `require` records a pending
-    /// bug for an unstamped node, so asking twice would count one unstamped
-    /// path as two.
-    fold_scoped_res(&this, r: Res, sr: ScopeResolutionExpr*) -> Option<ConstantValue> {
-        if (this.table == null || this.intern == null) { return Option::None; }
-
-        return match (r) {
-            Res::Def(_) => {
-                const i: i64 = this.table.index_of(Res::Def(sr.member_def));
-                if (i < 0) { return Option::None; }
-                return this.fold_entry(i);
-            }
-            Res::TypeRelative(base, trailing) => {
-                // A type's constant or `Enum::Variant`, one trailing segment
-                // past the type.
-                if (trailing != 1) { return Option::None; }
-                const constant: i64 = this.table.index_of(Res::Def(this.table.type_constant(
-                    this.table.type_constant_owner(base), sr.member_name)));
-                if (constant >= 0) { return this.fold_entry(constant); }
-                return match (base) {
-                    ResBase::Def(q) => {
-                        return match (this.table.enums_by_def.get(&this.table.defs.table_key(q))) {
-                            Option::Some(ei) => {
-                                match (this.variant_tag_of(this.table.enums[ei], sr.member_name)) {
-                                    Option::Some(tag) => { Option::Some(ConstantValue::untyped(tag)) }
-                                    Option::None      => { Option::None }
-                                }
-                            }
-                            Option::None => { Option::None }
-                        };
-                    }
-                    _ => { Option::None }
-                };
-            }
-            _ => { Option::None }
-        };
-    }
-
-    /// The discriminant `decl` gives `member`, or None when it has no such
-    /// variant.  A variant carrying a payload is a constructor, not a value,
-    /// so it is not a compile-time integer.
-    variant_tag_of(&this, decl: EnumDecl*, member: SymbolStr) -> Option<FoldedInteger> {
-        if (decl == null) { return Option::None; }
-        const i: i64 = decl.variant_position(member);
-        if (i < 0) { return Option::None; }
-        if (DeclarationNode::variant_of(decl.variants[i]).associated_types.length() > 0) { return Option::None; }
-        return this.variant_tag(decl, i);
-    }
-
-    /// The discriminant of the variant at `position` in `decl`, or None when
-    /// it is not a compile-time integer.
-    ///
-    /// A written discriminant is its folded value; a variant with none takes
-    /// the one after its predecessor's, and the first such variant 0.  That
-    /// is what makes `{ A = 4; B; }` 4 and 5.  A null slot keeps its position
-    /// without taking a tag.  The type arena's tags and a constant written
-    /// `Enum::Variant` are both read here, so the two cannot disagree.
-    variant_tag(&this, decl: EnumDecl*, position: i64) -> Option<FoldedInteger> {
-        if (decl == null || position < 0 || position >= decl.variants.length()) { return Option::None; }
-        if (DeclarationNode::variant_of(decl.variants[position]) == null) { return Option::None; }
-        mut after: i128 = 0;
-        for (mut k: i64 = position; k >= 0; k--) {
-            const v: EnumVariant* = DeclarationNode::variant_of(decl.variants[k]);
-            if (v == null) { continue; }
-            if (v.discriminant != null) {
-                return match (this.discriminant_of(v)) {
-                    Option::Some(written) => { written.value.add(FoldedInteger::of(after)) }
-                    Option::None          => { Option::None }
-                };
-            }
-            after += 1;
-        }
-        return Option::Some(FoldedInteger::of(after - 1));
-    }
-
-    /// The value of `v`'s written discriminant, with the type it is computed
-    /// in and the operation that overflowed in it, if one did; None when it
-    /// has none or it does not fold.
-    discriminant_of(&this, v: EnumVariant*) -> Option<ConstantValue> {
-        if (v == null || v.discriminant == null) { return Option::None; }
-        if (this.table == null) { return this.fold_value(v.discriminant); }
-        for (mut i: i64 = 0; i < this.table.folding_discriminants.length(); i++) {
-            if (this.table.folding_discriminants[i] == v) { return Option::None; }
-        }
-        this.table.folding_discriminants.push(v);
-        const written: Option<ConstantValue> = this.fold_value(v.discriminant);
-        this.table.folding_discriminants.pop();
-        return written;
-    }
-
-    /// Fold one entry's initializer and memoize the value.
-    ///
-    /// Only success is memoized - a fold that failed for want of a capability
-    /// must be able to succeed at a position that has one.  `Folding` is the
-    /// cycle guard: a constant reached from its own initializer is not a
-    /// compile-time integer, and without the guard the recursion has no floor.
-    /// The value is the initializer's as the declaration holds it
-    /// (`ConstantValue::declared_as`).
-    fold_entry(&this, idx: i64) -> Option<ConstantValue> {
-        if (this.table == null) { return Option::None; }
-        if (idx < 0 || idx >= this.table.entries.length()) { return Option::None; }
-
-        const state: i32 = this.table.entries[idx].state;
-        if (state == CONST_FOLDED)  { return Option::Some(this.table.entries[idx].value); }
-        if (state == CONST_FOLDING) { return Option::None; }
-
-        const init: ExpressionNode* = this.table.entries[idx].init;
-        if (init == null) { return Option::None; }
-
-        this.table.entries[idx].state = CONST_FOLDING;
-        mut folded: Option<ConstantValue> = this.fold_value(init);
-        if (folded.is_some()) {
-            const v: ConstantValue = folded.unwrap();
-            folded = v.declared_as(this.table.entries[idx].declared, this.table.entries[idx].annotated);
-        }
-        return match (folded) {
-            Option::Some(v) => {
-                this.table.entries[idx].value = v;
-                this.table.entries[idx].state = CONST_FOLDED;
-                Option::Some(v)
-            }
-            Option::None => {
-                this.table.entries[idx].state = CONST_PENDING;
-                Option::None
-            }
-        };
-    }
-
-    /// `fold_named`, as a real.
-    fold_named_real(&this, id: IdentifierExpr*) -> Option<f64> {
-        const idx: i64 = this.stamped_index_of(id);
-        if (idx < 0) { return Option::None; }
-        return this.fold_entry_real(idx);
-    }
-
-    /// `fold_scoped`, as a real.
-    ///
-    /// A module's constant is folded as a real in its own right, because that
-    /// is the only reading under which a float initializer is a value at all:
-    /// asking the integer folder for `Scalar::PI` and promoting its answer
-    /// fails at the float literal inside, and a global initializer that fails
-    /// to fold is not diagnosed - it is emitted as zero.
-    ///
-    /// Everything else a scope can name is integer-valued - an enum variant's
-    /// discriminant - so it is decoded once by the integer arm and promoted,
-    /// rather than given a second decoder here that could disagree with it.
-    fold_scoped_real(&this, sr: ScopeResolutionExpr*) -> Option<f64> {
-        if (this.table == null || this.intern == null) { return Option::None; }
-
-        const r: Res = sr.scope_res.require("ConstEval::fold_scoped_real");
-        return match (r) {
-            Res::Def(_) => {
-                const i: i64 = this.table.index_of(Res::Def(sr.member_def));
-                if (i < 0) { return Option::None; }
-                return this.fold_entry_real(i);
-            }
-            Res::TypeRelative(base, 1) => {
-                const constant: i64 = this.table.index_of(Res::Def(this.table.type_constant(
-                    this.table.type_constant_owner(base), sr.member_name)));
-                if (constant >= 0) { return this.fold_entry_real(constant); }
-                return ConstEval::promoted(this.fold_scoped_res(r, sr));
-            }
-            _ => {
-                return ConstEval::promoted(this.fold_scoped_res(r, sr));
-            }
-        };
-    }
-
-    /// `fold_entry`, as a real, memoized in the entry's own real slots and
-    /// guarded against cycles the same way.
-    fold_entry_real(&this, idx: i64) -> Option<f64> {
-        if (this.table == null) { return Option::None; }
-        if (idx < 0 || idx >= this.table.entries.length()) { return Option::None; }
-
-        const state: i32 = this.table.entries[idx].real_state;
-        if (state == CONST_FOLDED)  { return Option::Some(this.table.entries[idx].real_value); }
-        if (state == CONST_FOLDING) { return Option::None; }
-
-        const init: ExpressionNode* = this.table.entries[idx].init;
-        if (init == null) { return Option::None; }
-
-        this.table.entries[idx].real_state = CONST_FOLDING;
-        // An integer-typed constant is folded as an INTEGER and promoted, never
-        // re-read as a real.  Its value is what its own declaration produced -
-        // `const H: i64 = 1 / 2;` is 0 - and a real reading of the same
-        // initializer answers 0.5, a number that constant never held at any
-        // position.  The declared type is the only thing that can settle this;
-        // the initializer looks identical either way.
-        const folded: Option<f64> = if (this.table.entries[idx].int_typed) {
-            ConstEval::promoted(this.fold_entry(idx))
-        } else {
-            this.fold_real(init)
-        };
-        return match (folded) {
-            Option::Some(v) => {
-                this.table.entries[idx].real_value = v;
-                this.table.entries[idx].real_state = CONST_FOLDED;
-                Option::Some(v)
-            }
-            Option::None => {
-                this.table.entries[idx].real_state = CONST_PENDING;
-                Option::None
-            }
-        };
-    }
-
-    /// The primitive name a cast targets, or "" when the target is anything
-    /// else.  Only a primitive target has a width known without resolving a
-    /// name, and a cast to a user type is not an integer anyway.
-    primitive_name_of(&this, ann: TypeAnnotation*) -> string {
-        if (ann == null || this.intern == null) { return ""; }
-        return match (*ann) {
-            TypeAnnotation::Primitive(p) => { ConstantTable::keyword_primitive(p.name, this.intern) }
-            _ => { "" }
-        };
-    }
-
-    /// Wrap `v` to the width and signedness of the primitive `prim`, the way
-    /// the emitted cast will, so `Slot::B as u8` folds to what the program
-    /// observes rather than to the unwrapped operand.
-    ///
-    /// None for a float, which a folded integer cannot carry.  A `char` is a
-    /// 32-bit unsigned scalar.
-    static wrap_to_primitive(prim: string, v: FoldedInteger) -> Option<FoldedInteger> {
-        if (prim == "boolean") { return Option::Some(FoldedInteger::truth(!v.is_zero())); }
-
-        mut bits: u128 = 0;
-        mut is_signed: boolean = true;
-        if (prim == "char") { bits = 32; is_signed = false; }
-        else if (prim == "i8")   { bits = 8;  is_signed = true; }
-        else if (prim == "i16")   { bits = 16; is_signed = true; }
-        else if (prim == "i32")   { bits = 32; is_signed = true; }
-        else if (prim == "i64" || prim == "isize") { bits = 64; is_signed = true; }
-        else if (prim == "i128")  { bits = 128; is_signed = true; }
-        else if (prim == "u8")    { bits = 8;  is_signed = false; }
-        else if (prim == "u16")   { bits = 16; is_signed = false; }
-        else if (prim == "u32")   { bits = 32; is_signed = false; }
-        else if (prim == "u64" || prim == "usize") { bits = 64; is_signed = false; }
-        else if (prim == "u128")  { bits = 128; is_signed = false; }
-        if (bits == 0) { return Option::None; }
-
-        if (bits == 128) {
-            if (is_signed) { return Option::Some(FoldedInteger::of(v.bits as i128)); }
-            return Option::Some(FoldedInteger::unsigned(v.bits));
-        }
-
-        const mask: u128 = ((1 as u128) << bits) - 1;
-        const low: u128 = v.bits & mask;
-        const sign_bit: u128 = (1 as u128) << (bits - 1);
-        if (is_signed && (low & sign_bit) != 0) {
-            return Option::Some(FoldedInteger { bits: low | ~mask, negative: true });
-        }
-        return Option::Some(FoldedInteger::unsigned(low));
     }
 }

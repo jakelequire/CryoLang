@@ -13,11 +13,8 @@ module {
     Expression;
     Statement;
     Declaration;
-    Bodies;
     Pattern;
     Walk;
-    Cloner;
-    Substituter;
     Dumper;
     NodeLocator;
     NodeArena;
@@ -165,13 +162,6 @@ type enum MemberPin {
 }
 
 implement enum MemberPin {
-    /// Whether anything is pinned.
-    is_some(&this) -> boolean {
-        return match (&this) {
-            MemberPin::None => { false }
-            _               => { true }
-        };
-    }
 }
 
 
@@ -222,8 +212,7 @@ type enum TypeAnnotation {
 /// What the name layer answered about written types, for a reader of an
 /// annotation: what each written name refers to, and which written types
 /// were refused where they are written.  The name layer's table holds them
-/// (`AnswersRead`), and the tree the legacy front end reads carries them on
-/// its nodes (`AnswersOnNodes`).
+/// (`Resolutions`).
 type trait WrittenTypeAnswers {
     /// What the written name `n` refers to.
     name_of(&this, n: NamedAnnotation*) -> ResSlot;
@@ -232,39 +221,14 @@ type trait WrittenTypeAnswers {
     refused_at(&this, id: NodeId, flag: boolean) -> boolean;
 }
 
-/// The answers the written types carry on their nodes.
-type struct AnswersOnNodes {}
-
-implement trait WrittenTypeAnswers for struct AnswersOnNodes {
-    name_of(&this, n: NamedAnnotation*) -> ResSlot { return n.res; }
-    refused_at(&this, id: NodeId, flag: boolean) -> boolean { return flag; }
-}
-
-
-// TypeAnnotation deep-copy
-
 implement enum TypeAnnotation {
-    /// The trait this annotation names, by the identity the module that WROTE
-    /// it resolved the name to, for a trait spelled in annotation position (an
-    /// impl head, an `implement Trait` binding) rather than in a where-clause
-    /// bound.
-    ///
-    /// The leaf a spelling ends in is a search key: folding it back to a
-    /// declaration searches the program, and so answers only while that leaf
-    /// is unique program-wide. The annotation already carries what the name
-    /// refers to, so this reads the answer rather than re-deriving one.
-    static trait_def(ann: TypeAnnotation*) -> DefId {
-        const on_nodes: AnswersOnNodes = AnswersOnNodes {};
-        return TypeAnnotation::trait_def_in(ann, &on_nodes);
-    }
-
     /// `trait_def`, reading what the names refer to from `answers`.
     static trait_def_in<A>(ann: TypeAnnotation*, answers: &A) -> DefId where A: WrittenTypeAnswers {
         const head: TypeAnnotation* = TypeAnnotation::head_base(ann);
         if (head == null) { return DefId::invalid(); }
         return match (*head) {
             TypeAnnotation::Named(n) => {
-                answers.name_of(n).require("TypeAnnotation::trait_identity").def_id()
+                answers.name_of(n).require("TypeAnnotation::trait_def_in").def_id()
             }
             _ => { DefId::invalid() }
         };
@@ -272,7 +236,7 @@ implement enum TypeAnnotation {
 
     /// The annotation node a head's NAME lives on, peeled through the
     /// wrappers a written reference may carry - the node whose `res`
-    /// `trait_identity` reads, so asking it is asking about that name and
+    /// `trait_def_in` reads, so asking it is asking about that name and
     /// no other.
     static head_base(ann: TypeAnnotation*) -> TypeAnnotation* {
         if (ann == null) { return null; }
@@ -282,17 +246,6 @@ implement enum TypeAnnotation {
             TypeAnnotation::Pointer(p)   => { TypeAnnotation::head_base(p.inner) }
             _ => { ann }
         };
-    }
-
-    /// Whether a written name anywhere in `ann` was refused by the name
-    /// layer: reported once, where it was written, so a consumer that finds
-    /// the annotation unresolved reports nothing more.  Every written leaf
-    /// is read through `require` - one the name layer never answered is a
-    /// defect, recorded there - except a leaf its synthesizer resolved
-    /// outright, which carries a type and no written name to answer for.
-    static refused(ann: TypeAnnotation*) -> boolean {
-        const on_nodes: AnswersOnNodes = AnswersOnNodes {};
-        return TypeAnnotation::refused_in(ann, &on_nodes);
     }
 
     /// `refused`, reading what the names refer to, and which written types
@@ -606,19 +559,6 @@ implement enum TypeAnnotation {
         });
     }
 
-    /// A one-segment type at `span` that the name layer builds already
-    /// answered with `res`; `name` is only its text.
-    static answered(name: SymbolStr, res: Res, span: SourceSpan) -> mut TypeAnnotation* {
-        return new TypeAnnotation::Named(new NamedAnnotation {
-            id: NodeNumbering::take(),
-            path:         WrittenPath::empty(),
-            name:         name,
-            span:         span,
-            pre_resolved: TypeRef::invalid(),
-            res:          ResSlot::Answered(res),
-        });
-    }
-
     /// Whether `ann` is the placeholder `_`, a type argument left to
     /// inference.
     static is_inferred(ann: TypeAnnotation*) -> boolean {
@@ -627,17 +567,6 @@ implement enum TypeAnnotation {
             TypeAnnotation::Inferred(_) => { true }
             _                           => { false }
         };
-    }
-
-    /// Whether a written list of type arguments names every argument, none
-    /// of them `_`: the list is then the instance, and nothing is inferred.
-    /// An empty list names none.
-    static names_every_argument(args: &[mut TypeAnnotation*]) -> boolean {
-        if (args.length() == 0) { return false; }
-        for (mut i: i64 = 0; i < args.length(); i++) {
-            if (TypeAnnotation::is_inferred(args[i])) { return false; }
-        }
-        return true;
     }
 }
 
@@ -686,26 +615,11 @@ type struct NamedAnnotation {
     /// not exported anything yet. It is never a licence to search.
     res: ResSlot;
 
-    /// The type parameter this name refers to, or an invalid symbol when it
-    /// names anything else.  What a substitution table is asked with: the
-    /// spelling is what the writer typed, and two parameters may share it.
-    param_sym(&this) -> SymbolID {
-        return this.res.generic_param_sym();
-    }
-
     /// The name's text to show: the path while it is there, the text
     /// written for it afterwards.
     text(&this, intern: InternTable*) -> string {
         if (!this.path.is_empty()) { return this.path.text(intern); }
         return intern.resolve(this.name);
-    }
-
-    /// The type parameter a FLAT type-relative spelling (`I::Item`) is
-    /// rooted at, or an invalid symbol.  Only `This::Member` parses as a
-    /// projection node; a parameter's member is a `Named` whose stamp says
-    /// the type layer owns the rest of the path.
-    relative_param_sym(&this) -> SymbolID {
-        return this.res.relative_param_sym();
     }
 }
 
@@ -905,19 +819,6 @@ type struct ProjectionAnnotation {
     resolved:     TypeRef;
     span:         SourceSpan;
     refused:      boolean;
-
-    /// The type parameter the projection is written on, whose bounds say
-    /// which trait's member it means: `rooted_at` once a pass has
-    /// substituted the base, else the parameter the base itself names (`C`
-    /// of `where C::Item: Put`).  Invalid for `This::Member` and for a
-    /// projection written on a type.
-    written_on(&this) -> SymbolID {
-        if (this.rooted_at.is_valid()) { return this.rooted_at; }
-        return match (*this.base) {
-            TypeAnnotation::Named(n) => { n.param_sym() }
-            _                        => { SymbolID::invalid() }
-        };
-    }
 }
 
 /// `implement Trait + Trait2 + ...` in return / binding position. Each bound
@@ -1105,22 +1006,6 @@ type struct TraitRef {
     /// projection.
     argument_types: [TypeRef];
 
-    /// The trait's identity.  One accessor so a consumer never re-derives it
-    /// from `path`; its path, where text is wanted, is the definition
-    /// table's `path_of`.
-    ///
-    /// A bound the name layer could not place has no identity: the written
-    /// leaf is a search key, not a trait, and a consumer keyed by it would
-    /// reach whichever declaration happens to share the spelling.  The
-    /// unstamped case is recorded as a missing answer and given none, so the
-    /// consumer stops as it would for a bound nothing satisfies; the build is
-    /// refused at its end if nothing else reported it.
-    definition(&this) -> DefId {
-        if (this.resolved.is_valid()) { return this.resolved; }
-        compiler::resolver::res::record_pending_bug("trait bound identity");
-        return DefId::invalid();
-    }
-
 }
 
 /// A deep copy into independently-owned arrays (SymbolStr and the
@@ -1184,35 +1069,6 @@ type struct TraitBound {
     /// the bounds of the thread scope's methods, whose threads are all
     /// joined before the scope's body returns to the frame they borrow.
     admits_frame_borrow: boolean;
-
-    /// True when the subject is an associated-type projection.
-    has_projection_subject(&this) -> boolean {
-        if (this.subject == null) { return false; }
-        return match (*this.subject) {
-            TypeAnnotation::Projection(_) => { true }
-            _                             => { false }
-        };
-    }
-
-    /// The projection the subject is (`This::Item`), or null when the
-    /// subject is any other type.
-    projection_subject(&this) -> ProjectionAnnotation* {
-        if (this.subject == null) { return null; }
-        return match (*this.subject) {
-            TypeAnnotation::Projection(pj) => { pj }
-            _                              => { null }
-        };
-    }
-
-    /// The type parameter the subject is, by the symbol its declaration
-    /// bound; invalid when the subject is any other type.
-    subject_param(&this) -> SymbolID {
-        if (this.subject == null) { return SymbolID::invalid(); }
-        return match (*this.subject) {
-            TypeAnnotation::Named(n) => { n.param_sym() }
-            _                        => { SymbolID::invalid() }
-        };
-    }
 }
 
 /// A deep copy: each (owning) TraitRef is cloned into an independent buffer,

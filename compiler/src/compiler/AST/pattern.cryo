@@ -16,10 +16,9 @@ import compiler::ast::node_arena::{ cryo_ast_arena_alloc };
 import compiler::ast::node_id::{ NodeId, NodeNumbering };
 import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::resolver::res::{ Res, ResSlot };
+import compiler::resolver::res::{ ResSlot };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::arena::{ TypeArena };
 import std::fmt;
 import compiler::ast::node::{ Node };
 import compiler::utils::keyword::{ Keyword };
@@ -70,14 +69,6 @@ type struct Pattern {
         };
     }
 
-    /// The tuple pattern this is, or null for another kind.
-    tuple_payload(&this) -> mut TuplePattern* {
-        return match (this.kind) {
-            PatternKind::Tuple(t) => { t }
-            _                     => { null }
-        };
-    }
-
     /// How many elements an enum or tuple pattern writes; 0 for another kind.
     element_count(&this) -> i64 {
         return match (this.kind) {
@@ -102,86 +93,6 @@ type struct Pattern {
             PatternKind::Enum(e)  => { e.sub_at(i) }
             PatternKind::Tuple(t) => { t.sub_at(i) }
             _                     => { null }
-        };
-    }
-
-    /// Make element `i` of an enum or tuple pattern `element`.
-    set_element(&this, i: i64, element: PatternElement) -> void {
-        match (this.kind) {
-            PatternKind::Enum(e)  => { if (i >= 0 && i < e.elements.length()) { e.elements[i] = element; } }
-            PatternKind::Tuple(t) => { if (i >= 0 && i < t.elements.length()) { t.elements[i] = element; } }
-            _                     => { }
-        }
-    }
-
-    /// The span of element `i` of an enum or tuple pattern when it is `_`;
-    /// no location otherwise.
-    wildcard_element(&this, i: i64) -> SourceSpan {
-        mut element: PatternElement = PatternElement::Sub(null);
-        match (this.kind) {
-            PatternKind::Enum(e)  => { if (i >= 0 && i < e.elements.length()) { element = e.elements[i]; } }
-            PatternKind::Tuple(t) => { if (i >= 0 && i < t.elements.length()) { element = t.elements[i]; } }
-            _                     => { }
-        }
-        return match (element) {
-            PatternElement::Wildcard(w) => { w.span }
-            _                           => { SourceSpan::none() }
-        };
-    }
-
-    /// The types of an enum or tuple pattern's elements matched against a
-    /// value of type `value_ty`: the matched variant's payloads, or the
-    /// tuple's elements.  Empty for another kind, or for a value of neither
-    /// shape.
-    element_types(&this, arena: TypeArena*, value_ty: TypeRef) -> [TypeRef] {
-        return match (this.kind) {
-            PatternKind::Enum(e) => {
-                match (e.resolved_member) {
-                    MemberPin::Variant(v) => { arena.variant_payload_types(value_ty, v) }
-                    _                     => { [] }
-                }
-            }
-            PatternKind::Tuple(_) => { arena.tuple_element_types(value_ty) }
-            _                     => { [] }
-        };
-    }
-
-    /// The names this pattern binds, at any depth, in the order written: a
-    /// name binding the whole subject, or each element's.
-    bound_names(&this, out: mut &[BoundName]) -> void {
-        match (this.kind) {
-            PatternKind::Binding(b) => {
-                out.push(BoundName {
-                    sym: b.binding_sym, name: b.name, ty: b.binding_type,
-                    written_mut: false, span: this.span,
-                });
-                return;
-            }
-            _ => { }
-        }
-        for (mut j: i64 = 0; j < this.element_count(); j++) {
-            const pb: PatternBinding* = this.binding_element(j);
-            if (pb != null) {
-                out.push(BoundName {
-                    sym: pb.sym_id, name: pb.name, ty: pb.resolved_type,
-                    written_mut: pb.written_mut, span: pb.span,
-                });
-                continue;
-            }
-            const sub: Pattern* = this.sub_element(j);
-            if (sub != null) { sub.bound_names(out); }
-        }
-    }
-
-    /// Whether this pattern accepts every value without a test: `_`, a name
-    /// that binds, or a tuple pattern whose elements are all names, `_` or
-    /// such tuple patterns.
-    is_irrefutable(&this) -> boolean {
-        return match (this.kind) {
-            PatternKind::Wildcard   => { true }
-            PatternKind::Binding(_) => { true }
-            PatternKind::Tuple(t)   => { t.elements_irrefutable() }
-            _                       => { false }
         };
     }
 }
@@ -238,13 +149,6 @@ type struct LiteralPattern {
             value: value, literal_kind: literal_kind, suffix: suffix,
             equals: null, subject: SymbolID::invalid(),
         };
-    }
-
-    /// Test this pattern by `equals`, which reads the subject as the local
-    /// `subject`.
-    set_equals(mut &this, equals: mut ExpressionNode*, subject: SymbolID) -> void {
-        this.equals = equals;
-        this.subject = subject;
     }
 
     /// The value of an integer pattern written `text` (a lexeme, after a `-`
@@ -331,10 +235,6 @@ type struct ConstantPattern {
     /// and typed by sema as one - which is where reaching a constant the
     /// writer may not see is refused.  Null for a bare name.
     path: mut ExpressionNode*;
-
-    static new(name: SymbolStr) -> mut ConstantPattern* {
-        return new ConstantPattern { name: name, res: ResSlot::Pending, path: null };
-    }
 }
 
 /// `Enum::Variant` or `Enum::Variant(elements)`.
@@ -408,21 +308,6 @@ type struct EnumPattern {
         this.written_path = ExpressionNode::written_path_expr(scope, this.variant_name, this.variant_span, span);
     }
 
-    /// Record what the pattern's enum name refers to.  First answer wins.
-    set_res(mut &this, r: Res) -> void {
-        this.res.answer(r);
-    }
-
-    set_resolved_member(mut &this, pin: MemberPin) -> void {
-        this.resolved_member = pin;
-        this.pin_carried     = false;
-    }
-
-    /// Keep the pin a clone inherited and mark it carried.
-    carry_resolved_member(mut &this) -> void {
-        this.pin_carried = this.resolved_member.is_some();
-    }
-
     set_segment_spans(mut &this, enum_span: SourceSpan, variant_span: SourceSpan) -> void {
         this.enum_span    = enum_span;
         this.variant_span = variant_span;
@@ -488,38 +373,12 @@ type struct TuplePattern {
         };
     }
 
-    /// Whether every element accepts any value: a name, `_`, or a nested
-    /// pattern that is irrefutable itself.
-    elements_irrefutable(&this) -> boolean {
-        for (mut i: i64 = 0; i < this.elements.length(); i++) {
-            const accepts: boolean = match (this.elements[i]) {
-                PatternElement::Binding(_)  => { true }
-                PatternElement::Wildcard(_) => { true }
-                PatternElement::Sub(ps)     => { ps.pattern != null && ps.pattern.is_irrefutable() }
-                _                           => { false }
-            };
-            if (!accepts) { return false; }
-        }
-        return true;
-    }
-
     /// The nested pattern at element-position `i`, or null for a name or `_`.
     sub_at(&this, i: i64) -> mut Pattern* {
         if (i < 0 || i >= this.elements.length()) { return null; }
         return match (this.elements[i]) {
             PatternElement::Sub(ps) => { ps.pattern }
             _                       => { null }
-        };
-    }
-
-    /// The span of element `i`; no location when there is none.
-    element_span(&this, i: i64) -> SourceSpan {
-        if (i < 0 || i >= this.elements.length()) { return SourceSpan::none(); }
-        return match (this.elements[i]) {
-            PatternElement::Binding(pb) => { pb.span }
-            PatternElement::Wildcard(w) => { w.span }
-            PatternElement::Sub(ps)     => { ps.span }
-            _                           => { SourceSpan::none() }
         };
     }
 

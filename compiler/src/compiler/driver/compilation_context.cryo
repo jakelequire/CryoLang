@@ -14,22 +14,17 @@ import compiler::driver::{ compile_mode, artifacts };
 import compiler::project::{ project_config };
 import compiler::modules::{ module_graph };
 import compiler::diag::{ config, diagnostic, ErrorCode, renderer, severity, sink, snapshot };
-import compiler::passes::pass_id::{ ProvisionSet };
 import compiler::types::{ type_ref, arena, resolver, generic_registry };
-import compiler::mono::monomorphizer::{ Monomorphizer };
-import compiler::mono::state::{ SettledObjectConversion };
 import compiler::resolver::{ decl_index, const_table, symbol_str, intern_table, qualified_name, resolver };
-import compiler::resolver::res::{ DeclVisibility, DefId, DefTable, DefKind, FamilyOwner, ResBase, ResSlot };
-import compiler::ast::bodies::{ ProgramBodies };
+import compiler::resolver::res::{ DeclVisibility, DefId, DefTable, DefKind, FamilyOwner, ResSlot };
 import compiler::codegen::module_contents::{ ModuleContents };
 import compiler::declarations::{ InstanceTypes };
 import compiler::types::compound::{ ObjectType };
 import compiler::mir::bodies::{ MirBodies };
 import compiler::mir::body::{ MirPhase };
 import compiler::mir::optimization::{ MirPass };
-import compiler::ast::node::{ ProgramNode };
 import compiler::ast::{ NamedAnnotation, Visibility };
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl, ObjectTableInstance, StructDecl };
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl, StructDecl };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{ DirectiveArgKind, DirectiveNode };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -49,7 +44,7 @@ import std::fmt;
 import std::fmt::display::{ Display };
 import compiler::driver::artifacts::{ PhaseArtifacts };
 import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
-import compiler::driver::compile_mode::{ CompileMode, EmittedForm, FrontEnd };
+import compiler::driver::compile_mode::{ CompileMode, EmittedForm };
 import compiler::resolver::const_table::{ ConstantTable };
 import compiler::resolver::resolutions::{ Resolutions };
 import compiler::resolver::decl_index::{ DeclarationIndex, GlobalEntry, OverloadId };
@@ -76,8 +71,6 @@ import compiler::types::generic_registry::{ GenericRegistry };
 import compiler::types::user_defined::{ FieldInfo };
 import compiler::types::ownership::{ OwnershipAnswers, OwnershipQuery };
 import compiler::types::resolver::{ TypeResolver };
-import compiler::types::trait_checker::{ TraitChecker };
-import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::codegen::llvm_types::{ LTargetMachine };
 
@@ -95,13 +88,6 @@ type enum OutputKind {
     Asm;
     IRText;
     Exe;
-}
-
-/// An expression the checker of the syntax tree gave a type, and what the
-/// `static match` arms it stands in make the type parameters.
-type struct TypedExpression {
-    expression: ExpressionNode*;
-    narrowed:   TypeSubstitution;
 }
 
 /// A single-file `-o PATH`: the artifact kind comes with its path.
@@ -191,12 +177,6 @@ type struct SourceOverride {
     }
 }
 
-/// An injected specialization and the module its template is declared in.
-type struct InjectedOrigin {
-    node:   DeclarationNode*;
-    module: ModulePath;
-}
-
 /// Where a language item's claiming declaration says so.
 type struct LangClaim {
     item: LangItem;
@@ -206,27 +186,6 @@ type struct LangClaim {
 /// A type alias's declaration, which the list refers to without owning it.
 type struct AliasDeclRef {
     decl: DeclarationNode*;
-}
-
-/// A trait implementation some conversion to a trait object names, which the
-/// list refers to without owning it, and the source file of the module that
-/// emits its table: the one holding the implementation, or for a copy of a
-/// generic one, the one its specialization is placed in.
-type struct ObjectTableRef {
-    decl:         DeclarationNode*;
-    owner_source: SymbolStr;
-}
-
-/// A conversion to a trait object of a value whose type implements the trait
-/// by a generic implementation, which has no table until monomorphization
-/// copies it for the value's type: the implementation, the value's type, and
-/// the implementation of each trait the table holds methods of, in the
-/// table's order, any of them a template too.  The list refers to the blocks
-/// without owning them.
-type struct ObjectInstanceDemand {
-    implementation: DeclarationNode*;
-    value:          TypeRef;
-    blocks:         [mut ImplBlock*];
 }
 
 /// A path whose scope segment names a type alias, which the list refers to
@@ -276,14 +235,12 @@ public:
     /// and, on a POSIX host, the linked dump beside the executable.
     emit_llvm:     boolean;
     /// `--mir-phase=`, when it is written: the phase of MIR the build writes
-    /// as text, or `cryo interpret` runs in place of the typed tree.
+    /// as text, or `cryo interpret` runs in place of the THIR.
     mir_phase:     Option<MirPhase>;
     /// `--skip-mir-pass=`: the passes over MIR the build leaves out.
     skipped_mir_passes: [MirPass];
     /// `--emit=`: the intermediate form written as text.
     emitted_form:  EmittedForm;
-    /// `--front-end=`: what decides the declarations and checks the bodies.
-    front_end:     FrontEnd;
     /// `--trace-releases`: the program writes the functions it enters and
     /// the values it releases to its standard error (`ReleaseTrace`).
     trace_releases: boolean;
@@ -321,7 +278,6 @@ public:
             mir_phase:       Option::None,
             skipped_mir_passes: [],
             emitted_form:    EmittedForm::None,
-            front_end:       FrontEnd::Hir,
             trace_releases:  false,
             warnings_as_errors: false,
             promoted_warnings: [],
@@ -342,11 +298,7 @@ public:
     /// where the interpreter runs the program from that phase.  A build that
     /// generates code decides the releases whatever phase it writes as text.
     leaves_drops_conditional(&this) -> boolean {
-        const is_left: boolean = match (this.front_end) {
-            FrontEnd::Hir    => { this.interprets_mir() }
-            FrontEnd::Legacy => { true }
-        };
-        return is_left && this.names_built_mir();
+        return this.interprets_mir() && this.names_built_mir();
     }
 
     /// Whether the MIR written as text is each body's as it is first built.
@@ -454,10 +406,6 @@ public:
             EmittedForm::Thir  => { 512 }
             EmittedForm::Mir  => { 1024 }
         };
-        switches = switches | match (this.front_end) {
-            FrontEnd::Legacy => { 0 }
-            FrontEnd::Hir    => { 65536 }
-        };
         if (this.trace_releases) { switches = switches | 2048; }
         if (this.leaves_drops_conditional()) { switches = switches | 4096; }
         if (this.optimizes_mir()) { switches = switches | 262144; }
@@ -489,8 +437,7 @@ public:
     /// that is made to drive an `async` one.
     written_main:      DefId;
     /// The module the unit being compiled declares: set when the
-    /// orchestrator switches to a module, and, while sema walks a
-    /// specialization placed from another module, that template's module.
+    /// orchestrator switches to a module.
     /// None for a unit declaring no namespace.
     unit_module:       ModulePath;
     /// How many closures the check on HIR has given a definition, in each
@@ -501,8 +448,6 @@ public:
 
     diagnostics:   mut DiagnosticSink*;
     diag_renderer: mut DiagRenderer*;
-
-    provisions: ProvisionSet;
 
     module_graph: mut ModuleGraph*;
 
@@ -528,11 +473,7 @@ public:
     /// check of bodies on HIR finds them.
     closure_forms: ClosureForms;
 
-    /// Every function body of the program, listed once monomorphization has
-    /// placed each instance in its module; empty until then.
-    bodies: ProgramBodies;
-
-    /// What owning says of the types of those bodies.
+    /// What owning says of the types of the program's bodies.
     ownership: mut OwnershipAnswers*;
 
     /// The MIR of those bodies, when the pipeline runs or compiles it.
@@ -545,10 +486,6 @@ public:
     /// Folded module-level integer constants, shared across modules: a fixed
     /// array size may name a constant declared in an imported module.
     const_table: mut ConstantTable*;
-
-    /// Injected specializations, with the module each one's template is
-    /// declared in; sema stands in that module to walk them.
-    injected_origins: [InjectedOrigin];
 
     /// The `![language]` directive of each claimed item's declaration, for
     /// a second claim's refusal to point at the first.
@@ -564,16 +501,6 @@ public:
     /// References a C import made to its own records before the name layer
     /// declared anything (`NameDeclarationPass::settle_c_refs` answers them).
     c_refs: [CRecordRef];
-
-    /// The trait implementations a conversion to a trait object names, each
-    /// once.  The module holding each one emits its table, so it is rebuilt
-    /// whenever the build's demand may have changed, as a module owning a
-    /// specialization is.
-    object_tables: [ObjectTableRef];
-    /// The conversions naming a generic implementation, each pair of
-    /// implementation and value type once, settled into `object_tables`
-    /// after monomorphization (`settle_object_instances`).
-    object_instance_demands: [ObjectInstanceDemand];
 
     // -- Inactive-region tracking (LSP tooling) --
     // Source spans of top-level declarations, methods, and inline `![dir] { }`
@@ -615,10 +542,6 @@ public:
     /// links nothing.
     runtime_archive: String;
 
-    /// Every expression the checker of the syntax tree gives a type, when
-    /// the build writes the types it gave.
-    typed_expressions: [TypedExpression];
-
     /// How this build writes source files' names into the program.
     program_file_names: ProgramFileNames;
 
@@ -629,7 +552,6 @@ public:
     resolver:             mut Resolver*;
     type_resolver:        mut TypeResolver*;
     generic_registry:     mut GenericRegistry*;
-    monomorphizer:        mut Monomorphizer*;
 
     static new(options: BuildOptions, source_file: string,
                project_config: mut ProjectConfig*) -> CompilationContext {
@@ -648,7 +570,7 @@ public:
         const resolutions: mut Resolutions* = new Resolutions::new();
         const registry: mut GenericRegistry* = new GenericRegistry::new(arena, decls, resolutions);
         const type_resolver: mut TypeResolver* = new TypeResolver::new(
-            arena, intern, registry, resolver, decls, consts, graph);
+            arena, intern, registry, resolver, decls, consts);
         type_resolver.set_diagnostics(diagnostics);
         registry.type_resolver = type_resolver;
 
@@ -665,7 +587,6 @@ public:
             artifacts:     artifacts,
             diagnostics:   diagnostics,
             diag_renderer: renderer,
-            provisions:    ProvisionSet::empty(),
             module_graph:  graph,
             intern_table:  intern,
             defs:          defs,
@@ -674,18 +595,14 @@ public:
             checked_program: null,
             thir_program:    null,
             closure_forms:   ClosureForms::new(),
-            bodies:        ProgramBodies::none(),
             ownership:     new OwnershipAnswers::new(arena, registry, intern),
             mir_bodies:    MirBodies::new(defs, decls),
             contents:      [],
             const_table:   consts,
-            injected_origins:     [],
             lang_claims:          [],
             alias_decls:          [],
             alias_paths:          [],
             c_refs:               [],
-            object_tables:        [],
-            object_instance_demands: [],
             inactive_spans:       [],
             frontend_complete:    false,
             modules_discovered:   false,
@@ -696,13 +613,11 @@ public:
             active_order_position: -1,
             prebuilt_stdlib:     null,
             runtime_archive:     String::new(),
-            typed_expressions:   [],
             program_file_names:  ProgramFileNames::new(""),
 
             resolver:             resolver,
             type_resolver:        type_resolver,
             generic_registry:     registry,
-            monomorphizer:        null,
         };
 
         diagnostics.set_renderer(renderer);
@@ -791,10 +706,6 @@ public:
         return this.resolver;
     }
 
-    get_generic_registry(&this) -> mut GenericRegistry* {
-        return this.generic_registry;
-    }
-
     /// Record `path` among the files a C import read, once however many
     /// imports read it.
     note_imported_header(mut &this, path: Str) -> void {
@@ -878,113 +789,9 @@ public:
         this.alias_paths.push(AliasPathRef { path: path });
     }
 
-    /// Record that a conversion names `implementation`'s table: the block
-    /// takes the table's symbol, which its module's codegen emits and every
-    /// conversion names, and the implementations whose methods the table
-    /// holds (`blocks`, in the table's order); its declaration is listed
-    /// once for the build cache, with the source file of the module that
-    /// emits the table (`owner_source`).
-    note_object_table(mut &this, implementation: DeclarationNode*, blocks: [mut ImplBlock*],
-                      owner_source: SymbolStr) -> void {
-        const block: mut ImplBlock* = DeclarationNode::impl_of(implementation);
-        if (block == null || block.object_table_symbol.is_valid()) { return; }
-        block.object_table_blocks = blocks;
-        const owner: TypeRef = this.decl_index.impl_owner(block, this.type_arena, "trait-object table");
-        const trait_qname: QualifiedName = QualifiedName::from_symbol(this.defs.path_of(block.trait_def).spelling());
-        const owner_qname: QualifiedName = QualifiedName::from_symbol(this.decl_index.lookup_type_name(owner));
-        const symbol: MangledName = MangledName::for_object_table(this.intern_table, this.type_arena,
-            trait_qname, &block.trait_arg_types, owner_qname);
-        block.object_table_symbol = this.intern_table.intern(symbol.as_string());
-        this.object_tables.push(ObjectTableRef { decl: implementation, owner_source: owner_source });
-    }
-
-    /// Record that a conversion names `implementation` for a value of
-    /// `value`'s type: its table, or for a generic implementation the table
-    /// of its copy for that type, which monomorphization makes.  `blocks` as
-    /// `note_object_table` takes them.
-    note_object_conversion(mut &this, implementation: DeclarationNode*, value: TypeRef, blocks: [mut ImplBlock*]) -> void {
-        if (this.generic_registry.implementation_is_copied(DeclarationNode::impl_of(implementation))) {
-            this.note_object_instance(implementation, value, blocks);
-            return;
-        }
-        this.note_object_table(implementation, blocks, this.intern_table.intern(implementation.source_file));
-    }
-
-    /// Record that a conversion names the generic `implementation` for a
-    /// value of `value`'s type; `blocks` as `note_object_table` takes them.
-    note_object_instance(mut &this, implementation: DeclarationNode*, value: TypeRef, blocks: [mut ImplBlock*]) -> void {
-        for (mut i: i64 = 0; i < this.object_instance_demands.length(); i++) {
-            const held: ObjectInstanceDemand* = &this.object_instance_demands[i];
-            if (held.implementation == implementation && held.value == value) { return; }
-        }
-        this.object_instance_demands.push(ObjectInstanceDemand {
-            implementation: implementation,
-            value:          value,
-            blocks:         blocks,
-        });
-    }
-
-    /// Give each generic implementation a conversion names the table of its
-    /// copy for the value's type, now that monomorphization has made and
-    /// placed the copies: the copy takes the table, built from the copies
-    /// of the other blocks the table holds methods of (a block that is not
-    /// generic stands for itself), and is emitted with the specialization
-    /// in the module the specialization is placed in.  A value's type that
-    /// no specialization copied leaves the implementation without a copy,
-    /// and code generation of a conversion naming it is an internal error.
-    ///
-    /// The conversions monomorphization settled in copies of generic bodies
-    /// are recorded first, as sema records its own.
-    settle_object_instances(mut &this) -> void {
-        if (this.monomorphizer == null) { return; }
-        for (mut i: i64 = 0; i < this.monomorphizer.state.settled_objects.length(); i++) {
-            const settled: SettledObjectConversion* = &this.monomorphizer.state.settled_objects[i];
-            mut blocks: [mut ImplBlock*] = [];
-            for (mut k: i64 = 0; k < settled.blocks.length(); k++) { blocks.push(settled.blocks[k]); }
-            this.note_object_conversion(settled.implementation, settled.value, blocks);
-        }
-        for (mut i: i64 = 0; i < this.object_instance_demands.length(); i++) {
-            const demand: ObjectInstanceDemand* = &this.object_instance_demands[i];
-            const template: mut ImplBlock* = DeclarationNode::impl_of(demand.implementation);
-            mut owner_source: SymbolStr = SymbolStr::empty();
-            const copy: DeclarationNode* = this.monomorphizer.copy_of_implementation(template, demand.value,
-                &owner_source);
-            if (copy == null) { continue; }
-            mut blocks: [mut ImplBlock*] = [];
-            mut complete: boolean = true;
-            for (mut k: i64 = 0; k < demand.blocks.length(); k++) {
-                const block: mut ImplBlock* = demand.blocks[k];
-                if (!this.generic_registry.implementation_is_copied(block)) { blocks.push(block); continue; }
-                mut ignored: SymbolStr = SymbolStr::empty();
-                const block_copy: DeclarationNode* = this.monomorphizer.copy_of_implementation(block, demand.value, &ignored);
-                if (block_copy == null) { complete = false; break; }
-                blocks.push(DeclarationNode::impl_of(block_copy));
-            }
-            if (!complete) {
-                this.diagnostics.emit(Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                    fmt::format("the specialization `%s` copied an implementation a trait-object table needs and not every other one it holds methods of",
-                        this.type_arena.resolve_display_name(demand.value))));
-                continue;
-            }
-            this.note_object_table(copy, blocks, owner_source);
-            template.object_instances.push(ObjectTableInstance { value: demand.value, block: DeclarationNode::impl_of(copy) });
-        }
-    }
-
-    /// The implementation that holds the table of a trait object of type
-    /// `object` borrowing a value of type `value`; null where nothing
-    /// implements the trait for it or no conversion was recorded.
-    object_table_of(&this, object: TypeRef, value: TypeRef) -> ImplBlock* {
-        const checker: TraitChecker = TraitChecker::new(this.type_arena, this.generic_registry,
-            this.intern_table, this.diagnostics, this.type_resolver);
-        const implementation: DeclarationNode* = checker.object_implementation(this.type_arena.lookup(object).as_object(), value);
-        return if (implementation == null) { null } else { DeclarationNode::impl_of(implementation).object_table(value) };
-    }
-
     /// The symbol of the table of a trait object of type `object` borrowing a
     /// value of type `value`.
     object_table_symbol(mut &this, object: TypeRef, value: TypeRef) -> SymbolStr {
-        if (!this.generic_registry.heads_from_hir) { return this.object_table_of(object, value).object_table_symbol; }
         // What follows the trait's arguments are the object's associated
         // types.
         const held: ObjectType* = this.type_arena.lookup(object).as_object();
@@ -998,21 +805,17 @@ public:
 
     /// Whether the function `entry` names is written in Cryo.
     has_body(&this, entry: OverloadId) -> boolean {
-        if (this.generic_registry.heads_from_hir) {
-            if (this.future_polled_by(entry).is_some()) { return true; }
-            return match (this.thir_program.program.owner_of(this.defs.table_key(this.decl_index.entry_definition(entry)))) {
-                Option::Some(owner) => { this.thir_program.program.owner(owner).body.is_some() }
-                // What a closure's call runs is no item.
-                Option::None        => {
-                    match (this.decl_index.entry_owner(entry)) {
-                        FamilyOwner::Type(owner) => { this.thir_program.closure_body(owner) != null }
-                        _                        => { false }
-                    }
+        if (this.future_polled_by(entry).is_some()) { return true; }
+        return match (this.thir_program.program.owner_of(this.defs.table_key(this.decl_index.entry_definition(entry)))) {
+            Option::Some(owner) => { this.thir_program.program.owner(owner).body.is_some() }
+            // What a closure's call runs is no item.
+            Option::None        => {
+                match (this.decl_index.entry_owner(entry)) {
+                    FamilyOwner::Type(owner) => { this.thir_program.closure_body(owner) != null }
+                    _                        => { false }
                 }
-            };
-        }
-        const function_: FunctionDecl* = this.decl_index.entry_function(entry);
-        return function_ != null && function_.has_body();
+            }
+        };
     }
 
     /// The future whose `poll` is `entry`; none for any other function.
@@ -1069,41 +872,8 @@ public:
     /// None where no implementation is, or `method` is no definition.
     method_given_to(mut &this, method: DefId, t: TypeRef) -> Option<ThirFunctionUse> {
         if (!method.is_valid()) { return Option::None; }
-        if (this.generic_registry.heads_from_hir) {
-            return FunctionInstances::new(&this, &this.thir_program.program, &this.thir_program.heads).given_to(method, t);
-        }
-        const checker: TraitChecker = TraitChecker::new(this.type_arena, this.generic_registry,
-            this.intern_table, this.diagnostics, this.type_resolver);
-        const block: mut ImplBlock* = checker.select_impl(this.defs.parent_of(method), t, 0);
-        const own: MethodDecl* = DeclarationNode::method_of(
-            this.generic_registry.trait_item_method(block, this.generic_registry.trait_item_position(method)));
-        if (own == null) { return Option::None; }
-        return Option::Some(ThirFunctionUse::of(DeclarationNode::fn_of(own.func).overload_entry));
+        return FunctionInstances::new(&this, &this.thir_program.program, &this.thir_program.heads).given_to(method, t);
     }
-
-    /// List the bodies of every module.  Run once every instance is in its
-    /// module.
-    list_bodies(mut &this) -> void {
-        const programs: [ProgramNode*] = this.module_graph.module_asts();
-        this.bodies = ProgramBodies::of(&programs);
-    }
-
-    /// Record that an injected AST node came from a specific template module.
-    register_injected_origin(mut &this, node: DeclarationNode*, template_module: ModulePath) -> void {
-        this.injected_origins.push(InjectedOrigin { node: node, module: template_module });
-    }
-
-    /// Look up the template module for an injected AST node.
-    /// Returns no module if the node wasn't injected.
-    lookup_injected_origin(&this, node: DeclarationNode*) -> ModulePath {
-        for (mut i: i64 = 0; i < this.injected_origins.length(); i++) {
-            if (this.injected_origins[i].node == node) {
-                return this.injected_origins[i].module;
-            }
-        }
-        return ModulePath::none();
-    }
-
 
     // Namespace helpers
 
@@ -1134,14 +904,6 @@ public:
             };
         }
         return this.module_graph.modules_written_as(spelling, use_module, root, this.intern_table);
-    }
-
-    /// Stand in module `m` (sema, walking a specialization placed from
-    /// another module).  Returns the module replaced, to restore.
-    swap_unit_module(mut &this, m: ModulePath) -> ModulePath {
-        const old: ModulePath = this.unit_module;
-        this.unit_module = m;
-        return old;
     }
 
     /// Prepend the AMBIENT namespace to a bare leaf, interned.  Use this when
@@ -1194,22 +956,6 @@ public:
         const home: ModulePath = this.module_of_file(span_file);
         if (!home.is_valid()) { return this.qualify_symbol_sym(sym); }
         return home.qualified(sym, this.intern_table);
-    }
-
-    /// The key a TYPE DECLARATION is registered under, from what the node
-    /// carries: a C-imported one lives in its alias's module
-    /// (`<mod>::cit::Vec2`, the canonical name); any other is its registered
-    /// name when it was minted qualified (a closure struct, a placed
-    /// specialization), else the module of the file that WROTE it prefixed
-    /// to its leaf.  A reader standing in some other module - a pass
-    /// walking a root that holds injected clones - gets the same key the
-    /// registration used, which the ambient cursor cannot give it.
-    decl_type_key(mut &this, name: SymbolStr, binding_namespace: ModulePath,
-                  span_file: string) -> SymbolStr {
-        if (binding_namespace.is_valid()) {
-            return this.qualify_binding_sym(name, binding_namespace);
-        }
-        return this.qualify_symbol_sym_home(name, span_file);
     }
 
     /// The key a FUNCTION DECLARATION is registered under: its name under
@@ -1272,7 +1018,7 @@ public:
             types.push(parameters[i]);
         }
         this.generic_registry.register_template(TemplateEntry::new(this.defs.leaf_of(definition).spelling(), path, definition,
-            declared_in, names, symbols, types, null, kind, made));
+            declared_in, names, symbols, types, kind, made));
         return made;
     }
 
@@ -1289,11 +1035,7 @@ public:
     /// `arguments`, which may be parameters themselves.
     made_type_at(mut &this, made: TypeRef, arguments: &[TypeRef]) -> TypeRef {
         if (arguments.is_empty()) { return made; }
-        const was_open: boolean = this.type_arena.symbolic_no_demand_active;
-        this.type_arena.set_symbolic_no_demand(true);
-        const given: TypeRef = this.generic_registry.instantiate(made, arguments);
-        this.type_arena.set_symbolic_no_demand(was_open);
-        return given;
+        return this.type_arena.create_instantiation(made, arguments);
     }
 
     /// Register the method `decl` as a definition whose parent is `owner` -
@@ -1393,12 +1135,6 @@ public:
         };
     }
 
-    /// The module the definition `d` IS; none when `d` is not a module.
-    module_of_def(&this, d: DefId) -> ModulePath {
-        if (this.module_graph == null) { return ModulePath::none(); }
-        return this.module_graph.module_of_def(d);
-    }
-
     /// The global the definition `d` is, from its registration slot, or an
     /// entry that is not `valid` when `d` names none or is not a global.
     global_entry_of_def(&this, d: DefId) -> GlobalEntry {
@@ -1425,78 +1161,10 @@ public:
         return this.module_family(this.declaring_module(copy_of));
     }
 
-    /// The template the member `leaf` of `container` is - a generic static
-    /// method on a type, a generic function in a module - read off the
-    /// member-function door's family for that owner: the one entry whose
-    /// definition is a template.  Null when none is, or when several are,
-    /// which only a call's arguments tell apart.  A primitive or a type
-    /// parameter holds no template.
-    member_template(&this, container: ResBase, leaf: SymbolStr) -> const TemplateEntry* {
-        const owner: DefId = match (container) {
-            ResBase::Def(d) => { d }
-            _               => { DefId::invalid() }
-        };
-        if (!owner.is_valid() || !leaf.is_valid()) { return null; }
-        const entries: [OverloadId] = this.decl_index.lookup_family_entries(FamilyOwner::Def(owner), leaf);
-        mut found: const TemplateEntry* = null;
-        for (mut i: i64 = 0; i < entries.length(); i++) {
-            const decl: DeclarationNode* = this.decl_index.entry_decl(entries[i]);
-            if (decl == null) { continue; }
-            mut def: DefId = DefId::invalid();
-            if (DeclarationNode::method_of(decl) != null && DeclarationNode::method_of(decl).func != null) {
-                def = DeclarationNode::fn_of(DeclarationNode::method_of(decl).func).def;
-            } else if (DeclarationNode::fn_of(decl) != null) {
-                def = DeclarationNode::fn_of(decl).def;
-            }
-            const t: const TemplateEntry* = this.generic_registry.template_of(def);
-            if (t == null || t == found) { continue; }
-            if (found != null) { return null; }
-            found = t;
-        }
-        return found;
-    }
-
     /// The family owner module `m` is: the module's definition, and the
     /// root for no module.
     module_family(&this, m: ModulePath) -> FamilyOwner {
         return FamilyOwner::Def(this.module_def_of(m));
-    }
-
-    /// The `(key, namespace)` a GLOBAL is registered under in the declaration
-    /// index, from what the node carries: its bare leaf under its module's
-    /// namespace - the alias module's for a C-imported one (`FLAG_A` under
-    /// `<mod>::cit`, the namespace the alias's stamp names), the writing
-    /// module's for any other.  Every attribute the index records per
-    /// registration - the type, the thread-local flag, the linker symbol - is
-    /// asked by this pair, so a directive applied after registration and a
-    /// reader standing in another module reach the slot the registration
-    /// wrote, and a same-leaf global of some other module cannot answer for
-    /// it.
-    ///
-    /// Falls back to the cursor when the file names no module in the graph
-    /// (single-file mode), as the type declaration key does and for the same
-    /// reason: an invalid namespace compares unequal to every real one.
-    decl_global_key(mut &this, name: SymbolStr, binding_namespace: ModulePath,
-                    span_file: string, out_module: mut ModulePath*) -> SymbolStr {
-        if (binding_namespace.is_valid()) {
-            *out_module = binding_namespace;
-            return name;
-        }
-        const home: ModulePath = this.module_of_file(span_file);
-        *out_module = if (home.is_valid()) { home } else { this.unit_module };
-        return name;
-    }
-
-    /// Qualify `sym` under an extern-module alias's canonical namespace.
-    /// Used for the struct/enum/typedef declarations the C-header import
-    /// engine synthesizes into an extern module's alias: a synthesized
-    /// `LLVMModuleRef` whose `binding_namespace` is `<mod>::llvm` qualifies
-    /// as `<mod>::llvm::LLVMModuleRef`, exactly as the block's functions
-    /// register (`type_resolution.cryo` ExternBlock branch).  Every caller
-    /// tests the namespace first; a declaration without one is keyed by
-    /// `decl_type_key` / `decl_global_key`.
-    qualify_binding_sym(mut &this, sym: SymbolStr, binding_namespace: ModulePath) -> SymbolStr {
-        return binding_namespace.qualified(sym, this.intern_table);
     }
 
     /// Install the scope walk's outermost tier, the prelude modules.  Called
@@ -1582,10 +1250,6 @@ public:
     }
 
 
-    /// The function a `Location` made in `function_` names: the one its code
-    /// is written in.
-    located_in(&this, function_: FunctionDecl*) -> string { return this.shown_path(FunctionDecl::written_in_of(function_)); }
-
     /// The path of `definition` as text.
     shown_path(&this, definition: DefId) -> string { return this.intern_table.shown(this.defs.path_of(definition)); }
 
@@ -1668,9 +1332,6 @@ public:
 /// one: its contexts live in a session arena, released whole.
 implement trait Drop for struct CompilationContext {
     drop(mut &this) -> void {
-        if (this.monomorphizer != null) {
-            mem::drop(Box::<Monomorphizer>::from_raw(this.monomorphizer));
-        }
         delete this.type_resolver;
         delete this.generic_registry;
         delete this.type_arena;

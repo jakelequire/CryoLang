@@ -64,7 +64,7 @@ whose result may flow only into message text.
 No mechanical check enforces rules three and four.  They are held by
 structure: each store keeps its names in private fields reachable only
 through its door; tables are keyed by typed identities (`DefKey`,
-`TypeKey`, `SymbolKey`, `OverloadKey` and the rest), which a spelling's
+`TypeKey`, `SymbolKey` and the rest), which a spelling's
 number cannot fill; a definition's name is a `DeclName` and a link symbol a
 `MangledName`, whose text comes back only through `InternTable::shown`;
 and the named types' paths are sealed the same way.  A new accessor that
@@ -81,9 +81,9 @@ or reads the store by identity.  Locked so far:
 |---|---|---|---|
 | the scope ribs (`Scope`, `ScopeEntry`) | `compiler/src/compiler/resolver/resolver.cryo` | `scope-value`, `scope-type` | by identity: `Scope::binding_count`, `binding_at`, `Resolver::visible_bindings` (a scope's rib chain), `Resolver::scope_at` (the scope around a position in a module); a module's own binding by leaf: `Resolver::module_binding` |
 | an enum type's variants (`EnumVariantInfo.name`) | `compiler/src/compiler/types/user_defined.cryo` | `member-variant` (`EnumType::variant_index`) | text for a message: `EnumVariantInfo::display_name` |
-| the declaration index's families and module globals (`overload_index`, `func_type_refs`, `refused_methods`, `overload_func_family`, `overload_func_mangled`, `module_global_leaves`, `module_global_extern_syms`, `extern_symbol_first`, `family_slot`) | `compiler/src/compiler/resolver/decl_index.cryo` | `member-function`, `member-global` | none |
+| the declaration index's families and module globals (`overload_index`, `func_type_refs`, `refused_methods`, `overload_func_family`, `overload_func_mangled`, `module_global_leaves`, `module_global_extern_syms`, `family_slot`) | `compiler/src/compiler/resolver/decl_index.cryo` | `member-function`; a global is asked for by its definition | none |
 | the interner (`strings`, `lookup`) | `compiler/src/compiler/resolver/intern_table.cryo` | `intern` | `resolve`, `shown` |
-| a struct's fields (`FieldInfo.name`) | `compiler/src/compiler/types/user_defined.cryo` | `member-field` (`StructType::field_position`; `MemberResolver::field_of` asks it) | by position; the name sealed for a message or a synthesized node: `FieldInfo::decl_name` |
+| a struct's fields (`FieldInfo.name`) | `compiler/src/compiler/types/user_defined.cryo` | `member-field` (`StructType::field_position`, `FieldInfo::position_among`) | by position; the name sealed for a message or a synthesized node: `FieldInfo::decl_name` |
 | the loader's namespace maps (`ModuleLoader.scanned_ns`, `ns_map`) | `compiler/src/compiler/modules/module_loader.cryo` | `loader-path` | none |
 | the module graph's names (`ModuleInfo.name`, `namespace_name`; `ModuleGraph.name_index`, `module_defs`, `def_list`, `def_paths`) and each module's import list (`ModuleInfo.visible`) | `compiler/src/compiler/modules/module_graph.cryo` | `module-by-path` | by identity: `ModuleInfo::path`, `namespace_path`, `declares_namespace`, `ModuleGraph::imports`; a body path's modules through `ModuleGraph::modules_written_as`; text for a message, a mangled symbol or a manifest entry through `ModulePath::decl_name`; a declaration's canonical name, `module::leaf`, composed by `ModulePath::qualified` and nowhere else |
 | the template registry's names (`TemplateEntry.name`) | `compiler/src/compiler/types/generic_registry.cryo` | none: the registry is asked by definition | text for a message: `TemplateEntry::display_name`; a mangled name is spelled from `leaf_name`, a `DeclName` |
@@ -96,14 +96,11 @@ or reads the store by identity.  Locked so far:
 | `scope-type` | `Resolver::type_res_in_scope` | `compiler/src/compiler/resolver/resolver.cryo` | written type name's leaf, type namespace, walking outward from an explicit scope: a module's own scope |
 | `member-function` | `DeclarationIndex::lookup_family_entries` | `compiler/src/compiler/resolver/decl_index.cryo` | member: a function or method family, by owner and leaf; a generic type's own methods under the template itself (`FamilyOwner::Template`) |
 | `member-export` | `Resolver::exports_named` | `compiler/src/compiler/resolver/resolver.cryo` | member: a module's public declarations, by the module and leaf, read off its export list |
-| `member-global` | `DeclarationIndex::global_in_module` | `compiler/src/compiler/resolver/decl_index.cryo` | member: a module's global, by the module and leaf |
-| `member-field` | `MemberResolver::field_of` | `compiler/src/compiler/sema/member_resolver.cryo` | member: a field, by owner type and leaf |
 | `member-field` | `StructType::field_position` | `compiler/src/compiler/types/user_defined.cryo` | member: a field of a struct in hand, by leaf, to its position among the struct's fields |
 | `member-field` | `FieldInfo::position_among` | `compiler/src/compiler/types/user_defined.cryo` | member: a field among the fields in hand of a struct or of a template, by leaf, to its position there |
 | `member-variant` | `EnumType::variant_index` | `compiler/src/compiler/types/user_defined.cryo` | member: an enum variant, by owner type and leaf |
-| `member-variant` | `EnumDecl::variant_position` | `compiler/src/compiler/AST/declaration.cryo` | member: an enum variant, by the enum's declaration and leaf, to its position among the declared variants - for a constant folded off the declaration |
 | `trait-method` | `GenericRegistry::trait_item_slot` | `compiler/src/compiler/types/generic_registry.cryo` | member: a trait's declared method, by trait identity and leaf, to its position in the trait |
-| `member-constant` | `ConstantTable::type_constant` | `compiler/src/compiler/resolver/const_table.cryo` | member: a type's constant, by the owning type's definition (a primitive's included) and leaf - for a path `T::NAME` sema types and for a compile-time integer the folder reads |
+| `member-constant` | `ConstantTable::type_constant` | `compiler/src/compiler/resolver/const_table.cryo` | member: a type's constant, by the owning type's definition (a primitive's included) and leaf - for a path `T::NAME` |
 | `assoc-type` | `TraitDeclNode::assoc_type_index` | `compiler/src/compiler/AST/declaration.cryo` | member: a trait's associated type, by the trait's declaration and leaf, to its position among the trait's associated types |
 | `module-by-path` | `ModuleGraph::module_named` | `compiler/src/compiler/modules/module_graph.cryo` | written module path to its module; a `vendor::<name>` path is first read as the package writing it means it (`PackageRoots::native_library`) |
 | `module-by-path` | `ModuleGraph::module_path_over` | `compiler/src/compiler/modules/module_graph.cryo` | an import's written path to itself as a path to list modules within, when the graph holds a module at it or under it, whether or not it names a module (`import std::`) |
@@ -121,7 +118,7 @@ or reads the store by identity.  Locked so far:
 | `lang-item` | `IntrinsicKind::from_name` | `compiler/src/compiler/resolver/intrinsic_kind.cryo` | the fixed intrinsic table: an `intrinsic function` declaration's name to the operation it lowers as |
 | `intern` | `InternTable::intern` | `compiler/src/compiler/resolver/intern_table.cryo` | text to `SymbolStr` |
 | `suggestion` | `find_best_candidate` | `compiler/src/compiler/diag/edit_distance.cryo` | "did you mean": result flows only into message text |
-| `suggestion` | `Diagnostics::find_shadowed_type_candidates` | `compiler/src/compiler/sema/diagnostics.cryo` | "import the type you meant": the paths, as text, of the types whose last segment is a refused access's type spelling and which own its member; result flows only into message text |
+| `suggestion` | `ShadowedTypes::having` | `compiler/src/compiler/typeck/shadowed_types.cryo` | "import the type you meant": the paths, as text, of the types whose last segment is a refused access's type spelling and which own its member; result flows only into message text |
 | `suggestion` | `Resolver::types_reachable_by_leaf` | `compiler/src/compiler/resolver/resolver.cryo` | a type's short name in a message: every type a file can reach under a leaf - its own declarations, its imports and the prelude, by the same outward walk as `scope-type`, and each imported module's public type under the leaf - so a message writes the leaf alone only when it names one type there; result flows only into message text |
 <!-- /doors -->
 

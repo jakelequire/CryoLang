@@ -86,16 +86,6 @@ type struct TypeArena {
     // The instantiations a concrete type has taken the place of.  A type read
     // before then may still be held, so each stays until the arena goes.
     replaced: [Type*];
-    // True while instantiations are built without being demanded: during a
-    // walk of a template's own body (sema's `symbolic_check_body`, MoveCheck's
-    // walk of a template's methods) and while a type is substituted without
-    // demand.  While set, `create_instantiation` tags every new
-    // InstantiatedType `is_symbolic`, so concrete instantiations that exist only
-    // inside a never-instantiated template (resolved by the walk but never
-    // monomorphized) are excluded from GenericValidation's E0900 check. The
-    // GenericRegistry also consults it to keep walk instantiations demand-free.
-    symbolic_no_demand_active: boolean;
-
     // -- Interned string table (borrowed from CompilationContext) --
     intern_table: mut InternTable*;
 
@@ -187,7 +177,6 @@ public:
             replaced: [],
             refs:    TypeRefs::new(),
             lowered: 0,
-            symbolic_no_demand_active: false,
             intern_table: intern_table,
 
             void_type:   TypeRef::invalid(),
@@ -899,22 +888,7 @@ public:
         }
     }
 
-    /// Enter/leave walk-scoped symbolic mode (see `symbolic_no_demand_active`).
-    set_symbolic_no_demand(mut &this, on: boolean) -> void {
-        this.symbolic_no_demand_active = on;
-    }
-
-    /// Create a generic type instantiation.  Deduplicates by
-    /// (generic_base, type_args) so that the same (base, args) tuple
-    /// always returns the same arena slot, regardless of whether the
-    /// caller is GenericRegistry.instantiate (which has its own cache)
-    /// or the substituter's apply_instantiation (which creates
-    /// InstantiatedTypes directly during template body rewrites).
-    /// Sharing the arena slot means `set_resolved_type` done by the
-    /// monomorphizer for one caller automatically satisfies the other.
-    // `args` is borrowed (read for the cache key); on the cache-miss path it
-    // is copied into the owning InstantiatedType (TypeRef is Copy).  Callers
-    // keep ownership and can reuse the array for demand tracking.
+    /// The instantiation of `base` at `args`, one type for each pair of them.
     create_instantiation(mut &this, base: TypeRef, args: &[TypeRef]) -> TypeRef {
         // ops[0] = generic base, ops[1..] = type arguments.
         mut ops: [TypeRef] = [base];
@@ -930,33 +904,9 @@ public:
             args_owned.push(args[i]);
         }
         mut inst_node: mut InstantiatedType* = InstantiatedType::new(base, args_owned);
-        // Tag instantiations minted during a symbolic walk so GenericValidation
-        // skips them (they may be concrete instantiations living only inside a
-        // never-instantiated template and are never monomorphized/codegen'd).
-        if (this.symbolic_no_demand_active) { inst_node.is_symbolic = true; }
         const ref: TypeRef = this.alloc_type(TypeData::Instantiated(inst_node));
         this.intern_record(TypeKind::InstantiatedType, 0, 0, &ops, ref);
         return ref;
-    }
-
-    /// The SIGNATURE of a function-template instantiation: the interned
-    /// `FunctionType` for `inst_ref`'s specialization, or invalid if `inst_ref`
-    /// is not an instantiation or has no signature filled in yet.
-    ///
-    /// This is the checked read half of `InstantiatedType::set_signature` (see
-    /// the long note there on why a function wrapper and its FunctionType are
-    /// two DIFFERENT semantic types rather than an unfinished single-id case).
-    /// It verifies the slot really holds a `Function`, so a caller that means
-    /// "give me the signature" cannot silently receive a collapsed aggregate
-    /// concrete - the exact confusion the shared `resolved_type` field invites.
-    instantiation_signature(&this, inst_ref: TypeRef) -> TypeRef {
-        const t: Type* = this.lookup(inst_ref);
-        if (t == null || t.kind != TypeKind::InstantiatedType) { return TypeRef::invalid(); }
-        const inst: InstantiatedType* = t.as_instantiated();
-        if (!inst.has_signature()) { return TypeRef::invalid(); }
-        const sig: Type* = this.lookup(inst.signature_of());
-        if (sig == null || sig.kind != TypeKind::Function) { return TypeRef::invalid(); }
-        return inst.signature_of();
     }
 
 
@@ -1140,19 +1090,6 @@ public:
             }
         }
         return t;
-    }
-
-    /// The payload types of variant `variant` of the enum `ty` is, an
-    /// instance read as the enum it resolved to.  Empty when `ty` is no enum
-    /// or has no such variant.
-    /// The element types of the tuple type `ty`; empty for any other type.
-    tuple_element_types(&this, ty: TypeRef) -> [TypeRef] {
-        mut elements: [TypeRef] = [];
-        const t: Type* = this.lookup(ty);
-        if (t == null || t.kind != TypeKind::Tuple) { return elements; }
-        const tuple_type: TupleType* = t.as_tuple();
-        for (mut i: i64 = 0; i < tuple_type.elements.length(); i++) { elements.push(tuple_type.elements[i]); }
-        return elements;
     }
 
     variant_payload_types(&this, ty: TypeRef, variant: i64) -> [TypeRef] {
@@ -1631,28 +1568,6 @@ public:
         return found.length() > 0;
     }
 
-    /// The trait object a method call's receiver of type `t` calls
-    /// through: `t` itself when it is one, else the object it reaches
-    /// through references and pointers (`&virtual &Shape`, `virtual &Shape*`,
-    /// `virtual Shape**`, any number of levels), which code generation
-    /// loads through as many levels; invalid when `t` reaches no object.
-    object_behind_receiver(&this, t: TypeRef) -> TypeRef {
-        mut at: TypeRef = t;
-        mut ty: Type* = this.lookup(at);
-        while (ty != null) {
-            if (ty.kind == TypeKind::Object) { return at; }
-            if (ty.kind == TypeKind::Reference) {
-                at = ty.as_reference().referent;
-            } else if (ty.kind == TypeKind::Pointer) {
-                at = ty.as_pointer().pointee;
-            } else {
-                return TypeRef::invalid();
-            }
-            ty = this.lookup(at);
-        }
-        return TypeRef::invalid();
-    }
-
     /// True if `ty` (or a type nested inside it) is an instantiation of the
     /// generic type `owner` defines whose
     /// type-arguments are a STRICT structural superterm of the owner's own
@@ -1844,12 +1759,6 @@ public:
     /// A generic parameter as a message names it: its written name.
     format_generic_param(&this, param: GenericParamType*) -> string {
         return this.intern_table.resolve(param.param_name);
-    }
-
-    /// The name an annotation synthesized for `ty` prints as: its display,
-    /// interned.
-    display_label(&this, ty: TypeRef) -> SymbolStr {
-        return this.intern_table.intern(this.resolve_display_name(ty));
     }
 
     /// The name a struct, enum, trait, alias or function template is
@@ -2186,29 +2095,6 @@ public:
             return fmt::format("base: %s => ?", base).into_raw();
         }
         return "";
-    }
-
-    /// Establish a concrete aggregate's intrinsic generic identity from the
-    /// `InstantiatedType` it was monomorphized from.  This is the NON-swap
-    /// monomorphization path (a concrete allocated at a fresh id rather than
-    /// installed in the wrapper's slot); it must set the same identity as
-    /// `swap_wrapper_to_concrete`, or every `inst_generic_base` /
-    /// `inst_type_arg_*` query on such a type answers "not an instantiation" and
-    /// its associated types, trait impls and drop glue all resolve against the
-    /// wrong key.  A no-op for non-aggregate concretes (e.g. a specialized
-    /// function type), which carry no generic identity.
-    set_type_generic_origin(mut &this, concrete: TypeRef, wrapper: TypeRef) -> void {
-        const t: Type* = this.lookup(concrete);
-        if (t == null) { return; }
-        const w: Type* = this.lookup(wrapper);
-        if (w == null || w.kind != TypeKind::InstantiatedType) { return; }
-        const wi: InstantiatedType* = w.as_instantiated();
-        if (!wi.generic_base.is_valid()) { return; }
-        if (t.kind == TypeKind::Struct) {
-            t.as_struct().set_generic_origin(wi.generic_base, &wi.type_args);
-        } else if (t.kind == TypeKind::Enum) {
-            t.as_enum().set_generic_origin(wi.generic_base, &wi.type_args);
-        }
     }
 
     // -- Intrinsic generic identity (the carrier-free accessors) ---------------

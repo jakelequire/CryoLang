@@ -1,28 +1,21 @@
 /// The types of a module's bodies as text: each body by its definition's
 /// path, then a line for each expression it writes, by where the expression
-/// is, with its type.  Both front ends' checks are written by this one walk
-/// of the HIR, so the two texts hold the same lines and a line that differs
-/// is an expression the two type differently.
-///
-/// The old checker keeps its types on the syntax tree, whose expressions
-/// are found here by their places.  Where it typed several at one place, all
-/// their types are written, `|` between them.  An expression with no type
+/// is, with its type.  Where a body is checked for each of several forms of
+/// it, all the types are written, `|` between them.  An expression with no type
 /// is written `-`, and one whose construct the check on HIR does not type
 /// yet `?construct`.  One in an arm of a `static match` is written with the
 /// type it has for each type the arm lists, in the arm's own: a type
-/// parameter is what the arm makes it.  What the check on HIR records beside a type follows
+/// parameter is what the arm makes it.  What the check records beside a type follows
 /// it after `=>`: the steps that make the value what its place takes, each
 /// with the type it gives, the type a `sizeof` measures, the position of the
 /// field read, of the one a value is given to or of the variant a `new`
 /// places, those of the fields a struct literal leaves to their defaults,
 /// what each pattern of a `match` names, what a closure borrows or takes, and the function a path names, or the method a call, an operator, `[]` or
 /// `*` is of, with the type a path names it by and the type arguments it is
-/// used at.  The old checker writes
-/// those into the tree itself.
+/// used at.
 
 namespace compiler::typeck::printer;
 
-import compiler::ast::expression::{ ExpressionNode, UnaryExpr };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::expression::{ HirExpression, HirExpressionKind, HirPatternKind, HirStatement, HirStatementKind };
@@ -32,61 +25,22 @@ import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::thir::names::{ ProgramNames };
 import compiler::typeck::results::{ AdjustmentStep, CalledFunction, MemberAnswer, TypeckResults };
-import compiler::types::type_ref::{ TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
-import std::core::hash::{ FnvHasher, Hash };
-
-/// A span, its file by where the compiler keeps the name.
-type struct PlaceKey with [Eq, Hash] {
-    file:         u64;
-    start_line:   u32;
-    start_column: u32;
-    end_line:     u32;
-    end_column:   u32;
-
-    static of(span: &SourceSpan) -> PlaceKey {
-        return PlaceKey {
-            file: span.file as u8* as u64, start_line: span.start_line, start_column: span.start_col,
-            end_line: span.end_line, end_column: span.end_col,
-        };
-    }
-}
+import std::core::hash::{ FnvHasher };
 
 type struct TypesPrinter {
     names:   ProgramNames;
     program: &HirProgram;
-    /// The types the old checker gave the expressions at each place, or
-    /// none where the bodies were checked on HIR.
-    placed:  HashMap<PlaceKey, [TypeRef], GlobalAllocator, FnvHasher>;
-    /// What the check on HIR decided, by owner; empty for the old checker.
+    /// What the check decided, by owner.
     results: HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
 
     private static new(ctx: CompilationContext*, program: &HirProgram) -> TypesPrinter {
         return TypesPrinter {
             names: ProgramNames { ctx: ctx, places_closures: true }, program: program,
-            placed: HashMap::<PlaceKey, [TypeRef], GlobalAllocator, FnvHasher>::new(),
             results: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(),
         };
-    }
-
-    /// Write the types the old checker left on the expressions it typed.
-    static write_tree(ctx: mut CompilationContext*, program: &HirProgram) -> void {
-        mut printer: TypesPrinter = TypesPrinter::new(ctx, program);
-        for (mut i: i64 = 0; i < ctx.typed_expressions.length(); i++) {
-            const expression: ExpressionNode* = ctx.typed_expressions[i].expression;
-            if (expression.generated || !expression.span.has_location() || !expression.resolved_type.is_valid()) { continue; }
-            // A borrow or a read the checker put around a value is at the
-            // value's place.
-            const inserted: UnaryExpr* = ExpressionNode::unary_of(expression);
-            if (inserted != null && inserted.is_synthetic) { continue; }
-            const none: [TypeRef] = [];
-            const held: mut &[TypeRef] = printer.placed.get_or_insert(PlaceKey::of(&expression.span), none);
-            const typed: TypeRef = ctx.typed_expressions[i].narrowed.apply_without_demand(expression.resolved_type, ctx.type_arena);
-            if (!held.contains(&typed)) { held.push(typed); }
-        }
-        printer.write(ctx);
     }
 
     /// Write the types `results` hold.
@@ -119,7 +73,7 @@ type struct TypesPrinter {
             if (written.origin != HirOrigin::Written || !written.span.has_location()) { continue; }
             const at: &SourceSpan = &written.span;
             if (TypesPrinter::is_only_around(owner, written)) { continue; }
-            text.append(f"  {at.start_line}:{at.start_col}-{at.end_line}:{at.end_col} {this.shown(id, HirExpressionId { index: i as u32 }, at)}\n");
+            text.append(f"  {at.start_line}:{at.start_col}-{at.end_line}:{at.end_col} {this.shown(id, HirExpressionId { index: i as u32 })}\n");
         }
     }
 
@@ -146,7 +100,7 @@ type struct TypesPrinter {
                 if (block.statements.length() != 1) { return false; }
                 const only: &HirStatement = owner.statement(block.statements[0]);
                 return match (&only.kind) {
-                    HirStatementKind::Expression(held) => { PlaceKey::of(&owner.expression(held).span) == PlaceKey::of(&written.span) }
+                    HirStatementKind::Expression(held) => { owner.expression(held).span.same_as(&written.span) }
                     _                                  => { false }
                 };
             }
@@ -291,7 +245,7 @@ type struct TypesPrinter {
         for (mut i: i64 = 0; i < results.narrowed.length(); i++) { this.typed(&results.narrowed[i].results, id, types, recorded); }
     }
 
-    private shown(&this, owner: OwnerId, id: HirExpressionId, at: &SourceSpan) -> String {
+    private shown(&this, owner: OwnerId, id: HirExpressionId) -> String {
         match (this.results.get(&owner.index)) {
             Option::Some(results) => {
                 match (results.waits_for(id)) {
@@ -306,13 +260,6 @@ type struct TypesPrinter {
             }
             Option::None => { }
         }
-        match (this.placed.get_reference(&PlaceKey::of(at))) {
-            Option::Some(types) => {
-                mut shown: [string] = [];
-                for (mut i: i64 = 0; i < types.length(); i++) { shown.push(this.names.type_name(types[i])); }
-                return shown.join(" | ");
-            }
-            Option::None => { return String::from_str("-"); }
-        }
+        return String::from_str("-");
     }
 }

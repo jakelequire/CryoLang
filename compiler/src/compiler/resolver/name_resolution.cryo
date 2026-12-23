@@ -18,7 +18,6 @@ import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
-import compiler::resolver::const_table::{ ConstantTable };
 import compiler::diag::{ ErrorCode, snapshot, source_span, edit_distance };
 import compiler::diag::edit_distance::{ find_best_candidate };
 import compiler::diag::diagnostic::{ Diagnostic };
@@ -315,7 +314,6 @@ type struct NameResolver {
         };
         this.resolver.export_symbol(sym_id);
         this.ctx.resolutions.define(decl.id, this.resolver.get_symbol(sym_id).def);
-        if (!node.is_mutable) { this.record_const_value(Res::Def(this.resolver.get_symbol(sym_id).def), node); }
         this.resolver.restore_scope(saved_module, saved_scope);
     }
 
@@ -412,7 +410,6 @@ type struct NameResolver {
                     fmt::format("the constant `%s` is declared twice on this type", leaf),
                     decl.name_span);
             }
-            this.record_const_value(Res::Def(def), constant);
             this.walk_decl(decl);
         }
     }
@@ -562,9 +559,6 @@ type struct NameResolver {
             // out, as a private function is: a path or an import naming it
             // is refused where it is written.
             this.export_unless_private(sym_id, var_node.visibility);
-            if (!var_node.is_mutable) {
-                this.record_const_value(Res::Def(this.resolver.get_symbol(sym_id).def), var_node);
-            }
         } else if (var_node.is_global) {
             this.declare_c_imported_global(var_node.binding_namespace, decl, var_node);
         }
@@ -676,7 +670,6 @@ type struct NameResolver {
                         enum_node.binding_namespace, enum_node.name, decl.span));
                 }
                 this.ctx.resolutions.define(decl.id, def);
-                this.record_enum_decl(def, enum_node);
                 this.ctx.claim_language_item(def, decl);
                 this.define_variants(def, enum_node);
             }
@@ -3154,48 +3147,6 @@ type struct NameResolver {
         this.ctx.resolutions.read_as(p.id, Reading::ConstantPath(Res::Def(member_def)));
     }
 
-    /// Record a `const NAME = expr;` - module-level, a type's, or local - so
-    /// its value can be folded.
-    ///
-    /// Fixed array sizes (`[u8; NAME]`) are resolved long before codegen turns a
-    /// const into a runtime global, so the initializer has to be captured here
-    /// or the array's size is never known.
-    ///
-    /// The value is NOT computed here.  An initializer may name a constant or
-    /// an enum that another module declares, and this pass runs over every
-    /// module before any of them is walked; folding at the declaration could
-    /// only ever see what preceded it.  A non-integer initializer is recorded
-    /// too and simply never folds - only a use that needs the value reports
-    /// anything.
-    ///
-    /// Kept under `answer`, what the constant was just declared as: the
-    /// definition of a module's or a type's constant, a C-imported
-    /// constant's in its alias module as any other's in its own, or the
-    /// binding of a local `const` - the answer every use's stamp carries.
-    record_const_value(&this, answer: Res, node: VarDecl*) -> void {
-        if (this.ctx == null || this.ctx.const_table == null) { return; }
-        const intern: InternTable* = this.ctx.intern_table;
-        if (intern == null) { return; }
-        if (node.initializer == null) { return; }
-        // The declared type travels with the initializer: it is what decides
-        // whether `1 / 2` is this constant's 0 or its 0.5, and what the folded
-        // value is computed in, and the folder cannot recover it from the
-        // expression.
-        this.ctx.const_table.register(
-            answer, node.initializer,
-            ConstantTable::declared_primitive(node.type_annotation, intern),
-            node.type_annotation != null);
-    }
-
-    /// Record a module-level enum so `Enum::Variant` folds to its discriminant
-    /// wherever a compile-time integer is wanted.  Kept under the enum's
-    /// definition, which a use's stamp carries; called once the declaration
-    /// has one.
-    record_enum_decl(&this, def: DefId, node: EnumDecl*) -> void {
-        if (this.ctx == null || this.ctx.const_table == null) { return; }
-        this.ctx.const_table.register_enum(def, node);
-    }
-
     /// Register each variant of the enum `def`, declared by `node`, as a
     /// definition under it, and claim the language item a variant's
     /// `![language]` names.
@@ -4183,10 +4134,6 @@ implement trait Walk for struct NameResolver {
             // Record the declaration span so downstream passes (TypeResolution,
             // Sema) can map the declaration's span -> SymbolID for type write-back.
             this.ctx.resolutions.bind(d.id, sym_id);
-            // A local `const` is a constant under its binding, which every
-            // use the scope rules give it is stamped with; a `mut` local is
-            // not one.
-            if (!node.is_mutable) { this.record_const_value(Res::Local(sym_id), node); }
         }
 
         // Visit initializer expression

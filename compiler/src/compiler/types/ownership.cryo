@@ -28,9 +28,7 @@
 
 namespace compiler::types::ownership;
 
-import compiler::ast::declaration::{
-    DeclarationNode, ImplBlock, MethodDecl, VarDecl
-};
+import compiler::ast::declaration::{ ImplBlock };
 import compiler::types::{
     arena, compound, generic, generic_registry, substitution, type_base, type_ref,
     TypeKind, user_defined
@@ -39,10 +37,7 @@ import compiler::resolver::{ symbol_str, intern_table };
 import compiler::ast;
 import compiler::ast::node;
 import compiler::ast::node_locator::{ NodeLocator };
-import compiler::ast::expression::{ CallExpr, ExpressionNode };
-import compiler::resolver::decl_index::{ DeclarationIndex };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::res::{ DefId };
 import compiler::types::arena::{ TypeArena };
@@ -302,13 +297,6 @@ type struct OwnershipQuery {
 
     /// True when a value of `ty` may safely transfer between threads.
     static is_send(arena: mut TypeArena*, registry: GenericRegistry*,
-                   intern: InternTable*, ty: TypeRef) -> boolean {
-        return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern, ty, 0);
-    }
-
-    /// True when a value of `ty` may safely be shared by reference
-    /// between threads.
-    static is_sync(arena: mut TypeArena*, registry: GenericRegistry*,
                    intern: InternTable*, ty: TypeRef) -> boolean {
         return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern, ty, 0);
     }
@@ -593,21 +581,6 @@ type struct OwnershipQuery {
         return OwnershipQuery::needs_drop_at_depth(arena, registry, intern, ty, 0);
     }
 
-    /// Whether a value of `ty`, in a body whose bounds make the type
-    /// parameters `copy_params` `Copy`, owns something to release at some
-    /// instance: `needs_drop` for a concrete type, and for a type that names
-    /// a type parameter, whatever is not `Copy` - a parameter no bound makes
-    /// `Copy` owns a resource at some instance, and so does a value holding
-    /// one.  This is the move checker's question, asked of a generic body as
-    /// of any other; `needs_drop` stays codegen's, which only ever sees
-    /// instances.
-    static owns_given(arena: mut TypeArena*, registry: GenericRegistry*,
-                      intern: mut InternTable*, ty: TypeRef, copy_params: &[SymbolID]) -> boolean {
-        if (OwnershipQuery::is_copy_given(arena, registry, intern, ty, copy_params)) { return false; }
-        if (arena.contains_generic_param(ty)) { return true; }
-        return OwnershipQuery::needs_drop(arena, registry, intern, ty);
-    }
-
     /// True when a value of `ty` has no room to store an address, so it
     /// cannot point into anything.
     ///
@@ -802,13 +775,6 @@ type struct OwnershipQuery {
         return false;
     }
 
-    /// Top-level Drop-impl predicate. Reports whether `implement trait Drop for
-    /// <ty> { ... }` was registered for `ty` (see `type_has_drop_impl`).
-    static type_implements_drop(arena: TypeArena*, registry: GenericRegistry*,
-                                 intern: mut InternTable*, ty: TypeRef) -> boolean {
-        return OwnershipQuery::type_has_drop_impl(arena, registry, intern, ty);
-    }
-
     /// Whether the release of a value of type `ty` is the type's own, whatever
     /// its parts are: it implements `Drop`, or it is the future of an `async`
     /// function, which holds something at each `await` even where its
@@ -842,142 +808,5 @@ type struct OwnershipQuery {
         if (arena == null || registry == null || intern == null) { return false; }
         const drop_id: DefId = registry.wellknown(LangItem::Drop);
         return registry.has_head_for(drop_id, ty, intern);
-    }
-
-    /// Does a call to `method` move the receiver out of the caller?
-    ///
-    /// True when the receiver parameter is by-value (`this` or `mut this`,
-    /// lowered to a non-reference type on the first parameter slot).
-    /// References (`&this` / `mut &this`) lower to a `ReferenceType` and
-    /// never consume.
-    ///
-    /// Static methods (no receiver) always return false.  Methods with
-    /// an unresolved first-param type return false conservatively;
-    /// the worst that happens is a missed consume diagnostic; the
-    /// alternative would be a false-positive use-after-move warning.
-    static method_consumes_receiver(arena: TypeArena*, intern: InternTable*,
-                                     method_decl: DeclarationNode*) -> boolean {
-        const method: MethodDecl* = DeclarationNode::method_of(method_decl);
-        if (method == null) { return false; }
-        if (method.is_static)         { return false; }
-        if (method.func == null)      { return false; }
-        if (DeclarationNode::fn_of(method.func).parameters.length() == 0) { return false; }
-        const recv_decl: DeclarationNode* = DeclarationNode::fn_of(method.func).parameters[0];
-        const recv: VarDecl* = DeclarationNode::var_of(recv_decl);
-        if (recv == null || !recv.has_resolved_type()) { return false; }
-        // Only an explicit by-value `this` receiver consumes. The receiver
-        // token is named "this" (by-value) or "&this" (reference); a method
-        // that omits the receiver and starts with an ordinary parameter -
-        // e.g. the visitor pattern's `visit(node: X*)`, which uses an
-        // implicit borrow receiver and whose first parameter is `node`, not
-        // `this` - must NOT be read as consuming its receiver. Keying on the
-        // parameter NAME (rather than its type) is what makes this precise:
-        // a non-receiver first parameter can be any type, including a bare
-        // value, so a type-only check would misclassify it.
-        if (!recv.is_value_receiver()) { return false; }
-        if (arena == null) { return false; }
-        const t: Type* = arena.lookup(recv.resolved_type);
-        if (t == null) { return false; }
-        // Reference / pointer receivers (`&this` / `mut &this`) borrow.
-        if (t.kind == TypeKind::Reference || t.kind == TypeKind::Pointer) {
-            return false;
-        }
-        // A by-value `this` receiver: taken and dropped by the callee.
-        return true;
-    }
-
-    /// Does the call `call` hand its receiver (`x` in `x.method(...)`) to the
-    /// callee?  The method the call names answers (`CallExpr::method_named`),
-    /// and nothing else: a lookup of the member's name on the receiver type
-    /// finds every overload of that name, so a borrowing overload beside a
-    /// consuming one would read as consuming.  The code generator, drop
-    /// insertion, the move checker and async lowering all ask this one
-    /// question, so they agree on which receivers are moved into a call by
-    /// construction; a call that is not a member call, or names no method,
-    /// borrows.
-    static call_consumes_receiver(arena: TypeArena*, intern: InternTable*,
-                                  index: DeclarationIndex*, call: CallExpr*) -> boolean {
-        if (call == null) { return false; }
-        if (call.callee == null || ExpressionNode::member_access_of(call.callee) == null) {
-            return false;
-        }
-        return OwnershipQuery::method_consumes_receiver(arena, intern, call.method_named(index));
-    }
-
-    /// Is `e` a value no binding owns - a call's result or a struct literal -
-    /// with something to release?  Such a value is released by whoever it is
-    /// handed to, or, when it is only borrowed, at the end of its statement.
-    /// A name, a field or an element read names storage something else
-    /// already owns, so releasing it here would be a second release.
-    ///
-    /// A field moved out of such a value (`make().name`) is one too, when
-    /// the value can be released without it: the field is then the moved
-    /// value's own, and the rest of the value is released field by field
-    /// (`moves_out_of_temporary`).
-    static is_owning_temporary(arena: mut TypeArena*, registry: GenericRegistry*,
-                               intern: mut InternTable*, e: ExpressionNode*) -> boolean {
-        if (e == null) { return false; }
-        if (ExpressionNode::member_access_of(e) != null) {
-            return OwnershipQuery::moves_out_of_temporary(arena, registry, intern, e)
-                && OwnershipQuery::needs_drop(arena, registry, intern, e.resolved_type);
-        }
-        if (ExpressionNode::call_of(e) == null && ExpressionNode::struct_of(e) == null) {
-            return false;
-        }
-        return OwnershipQuery::needs_drop(arena, registry, intern, e.resolved_type);
-    }
-
-    /// The value no binding owns that the field read `e` reads out of
-    /// through value fields alone - `make()` in `make().inner.name` - or
-    /// null: for a read that is no field's, or that passes through a pointer
-    /// or a reference, whose storage something else owns.
-    static temporary_field_root(arena: mut TypeArena*, registry: GenericRegistry*,
-                                intern: mut InternTable*, e: ExpressionNode*) -> ExpressionNode* {
-        if (e == null || ExpressionNode::member_access_of(e) == null) { return null; }
-        mut object: ExpressionNode* = ExpressionNode::member_access_of(e).object;
-        while (ExpressionNode::member_access_of(object) != null) {
-            const link: Type* = arena.lookup(object.resolved_type);
-            if (link == null || link.kind == TypeKind::Pointer || link.kind == TypeKind::Reference) {
-                return null;
-            }
-            object = ExpressionNode::member_access_of(object).object;
-        }
-        if (!OwnershipQuery::is_owning_temporary(arena, registry, intern, object)) { return null; }
-        return object;
-    }
-
-    /// Whether the field `e` reads, when it is not `Copy`, moves out of a
-    /// value no binding owns that can be released without it: every value
-    /// it is read out of, from that value down to the field's owner, is a
-    /// struct, a union or a tuple with no destructor of its own.  A
-    /// destructor sees its whole value, so a value with one cannot give up
-    /// a field (E0453 in the move check), and a read of it only borrows.
-    static moves_out_of_temporary(arena: mut TypeArena*, registry: GenericRegistry*,
-                                  intern: mut InternTable*, e: ExpressionNode*) -> boolean {
-        const root: ExpressionNode* = OwnershipQuery::temporary_field_root(arena, registry, intern, e);
-        if (root == null) { return false; }
-        if (OwnershipQuery::is_copy(arena, registry, intern, e.resolved_type)) { return false; }
-        mut object: ExpressionNode* = ExpressionNode::member_access_of(e).object;
-        while (true) {
-            if (OwnershipQuery::type_implements_drop(arena, registry, intern, object.resolved_type)) {
-                return false;
-            }
-            if (ExpressionNode::member_access_of(object) == null) { return true; }
-            object = ExpressionNode::member_access_of(object).object;
-        }
-        return true;
-    }
-
-    /// Strip a qualified name down to its bare leaf: the segment after
-    /// the last `::`. Returns the input unchanged when no `::` is
-    /// present.
-    static leaf_segment(intern: mut InternTable*, qname: SymbolStr) -> SymbolStr {
-        if (intern == null || !qname.is_valid()) { return qname; }
-        const qstr: string = intern.resolve(qname);
-        const separator: i64 = Str::new(qstr).find_last("::").unwrap_or(-1);
-        if (separator < 0) { return qname; }
-        // The tail is the NUL-terminated suffix of `qstr`; `intern` copies
-        // the bytes it keeps.
-        return intern.intern(qstr + separator + 2);
     }
 }

@@ -15,13 +15,9 @@ import compiler::{ diag, codegen, lex };
 import compiler::driver::{ compile_mode, compilation_context, artifacts };
 import compiler::project::{ project_config, build_manifest };
 import compiler::modules::{ module_graph, module_loader };
-import compiler::passes::{
-    pass_id, pass_registry, specialization
-};
+import compiler::passes::{ pass_id, pass_registry };
 import compiler::codegen::{ llvm, llvm_types, passes, test_main_codegen, type_map };
 import compiler::codegen::program_contents::{ ProgramContents };
-import compiler::codegen::tree_contents::{ TreeContents };
-import compiler::codegen::reachable_instances::{ ReachableInstances };
 import compiler::resolver::{
     intern_table, symbol_str, mangled_name
 };
@@ -39,10 +35,8 @@ import compiler::vendor::registry::{ VendorRegistry };
 import compiler::resolver::decl_index::{ ExternDeclaration };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::fix_applier::{ FixApplier };
-import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import compiler::lex::lexer;
-import compiler::passes::legacy_tree::{ LegacyTree };
 import compiler::declarations::{ LayoutDeclarations, TypeBounds };
 import compiler::declarations::checks::{ DeclarationChecks };
 import compiler::declarations::coherence::{ CoherenceChecks };
@@ -95,7 +89,7 @@ import compiler::driver::compilation_context::{
     BuildOptions, CompilationContext, HeapBackend, OutputKind, OutputOverride, PanicMode,
     Runtime, SourceOverride, YieldHook
 };
-import compiler::driver::compile_mode::{ CompileMode, EmittedForm, FrontEnd };
+import compiler::driver::compile_mode::{ CompileMode, EmittedForm };
 import compiler::mir::{ GlobalValues, MirBuilding };
 import compiler::mir::instances::{ MirInstances };
 import compiler::mir::body::{ MirPhase };
@@ -105,14 +99,12 @@ import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackag
 import compiler::modules::module_loader::{ ModuleLoader, PathLine };
 import compiler::passes::pass_id::{ PassID, PassResult, Provision, ProvisionSet };
 import compiler::passes::pass_registry::{ PassRegistry };
-import compiler::passes::specialization::{ SpecializationPasses };
 import compiler::project::project_config::{
     BinTarget, LibTarget, PanicStrategy, ProjectConfig, TargetType
 };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::modules::module_graph::{ ModulePath };
-import compiler::types::generic_registry;
 import compiler::resolver::lang_item::{ LangModule };
 import compiler::utils::worker_pool::{ WorkerPool };
 
@@ -201,8 +193,6 @@ type struct CompilerConfig {
     skipped_mir_passes:  [MirPass];
     /// `--emit=<thir|mir>`: the form of each body written as text.
     emitted_form:        EmittedForm;
-    /// `--front-end=legacy|hir`.
-    front_end:           FrontEnd;
     /// `--trace-releases`.
     trace_releases:      boolean;
     /// `cryo build --no-link`: compile every module to its object and stop
@@ -274,7 +264,6 @@ type struct CompilerConfig {
             mir_phase:           Option::None,
             skipped_mir_passes:  [],
             emitted_form:        EmittedForm::None,
-            front_end:           FrontEnd::Hir,
             trace_releases:      false,
             no_link:             false,
             no_std:              false,
@@ -956,7 +945,6 @@ type struct CompilerInstance {
         options.mir_phase = this.config.mir_phase;
         options.skipped_mir_passes = this.config.skipped_mir_passes.clone();
         options.emitted_form = this.config.emitted_form;
-        options.front_end = this.config.front_end;
         options.trace_releases = this.config.trace_releases;
         options.warnings_as_errors = this.config.warnings_as_errors;
         options.promoted_warnings = this.config.promoted_warnings.clone();
@@ -980,10 +968,9 @@ type struct CompilerInstance {
         // compile, so without this every fresh TypeRef would alias a
         // stale cache entry from the previous run.
         compiler::codegen::type_map::TypeMapperCache::reset_shared_type_cache();
-        // Reclaim the previous target's AST nodes (parse trees + monomorphized
-        // clones) in bulk.  Each target uses its own heap-leaked
+        // Reclaim the previous target's AST nodes (parse trees) in bulk.  Each target uses its own heap-leaked
         // CompilationContext, so the prior target's node-pointer arrays
-        // (`spec_entries` among them) are never read again - only the arena memory needs
+        // are never read again - only the arena memory needs
         // releasing, and only here.  No-op on the first target.  NB: if the
         // context ever becomes shared across targets, those node-pointer arrays
         // would dangle after this reset and must be cleared here too.
@@ -1019,8 +1006,7 @@ type struct CompilerInstance {
         const tm_entry:        i64 = Instant::now().as_nanoseconds();
         mut tm_discovery_end:  i64 = 0;
         mut tm_frontend_end:   i64 = 0;
-        mut tm_mono_end:       i64 = 0;
-        mut tm_sema_end:       i64 = 0;
+        mut tm_mir_end:        i64 = 0;
         mut tm_codegen_end:    i64 = 0;
         mut tm_link_end:       i64 = 0;
         // Main-thread time generating IR, inside "codegen and objects".
@@ -1032,7 +1018,7 @@ type struct CompilerInstance {
         // NB (LSP): the language server owns each analysis's arena: it makes a
         // fresh one and turns routing on BEFORE constructing this `ctx`, so the
         // whole context - its DeclarationIndex, ModuleGraph, InternTable,
-        // DiagnosticSink and everything discovery/frontend/sema/mono allocate
+        // DiagnosticSink and everything discovery and the stages after it allocate
         // below - lives in that arena, which the server keeps as the analysis's
         // snapshot and releases whole when a newer analysis replaces it.
         // Routing is therefore already ACTIVE here in LSP mode; the
@@ -1695,7 +1681,7 @@ type struct CompilerInstance {
 
         // -- Per-target arena: ACTIVATE ----------------------------------
         // From here through linking, every `[T]`/`HashMap`/`Box`/`String`
-        // allocation (the frontend/mono/sema/codegen container heap, ~1 GB)
+        // allocation (every stage's container heap, ~1 GB)
         // bumps the per-target arena instead of libc, to be bulk-reclaimed at
         // the next target's reset rather than leaking with this target's
         // heap-leaked CompilationContext.  Placed AFTER the up-to-date
@@ -1712,13 +1698,10 @@ type struct CompilerInstance {
         // current()), so disposing it at the target boundary reclaims the
         // ~385 MiB of type tables + named structs that otherwise stack in the
         // never-disposed global context across the lib+bin builds.  Created
-        // here (before any LLVM type is built - frontend/mono/sema/codegen all
-        // follow) and disposed on every exit path alongside the arena flip.
+        // here (before any LLVM type is built) and disposed on every exit path alongside the arena flip.
         //
-        // LSP mode skips this: codegen is gated off and the only
-        // passes that run - frontend/sema/mono + the Cryo-side TypeLowering
-        // (layouts, recursive-type + static_assert checks; no LLVM types) - never
-        // touch the codegen context.  Creating an LLVMContext per analysis and
+        // LSP mode skips this: codegen is gated off and the
+        // stages that run never touch the codegen context.  Creating an LLVMContext per analysis and
         // disposing it frees back to LLVM's libc allocator, which retains the
         // pages (RSS never drops), so an editing session climbs even though the
         // context is logically freed each compile.  Skipping the create avoids
@@ -1751,56 +1734,46 @@ type struct CompilerInstance {
             return this.project_failure_release(ctx, ast_buf);
         }
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
-        mut checked: [TypeckResults] = [];
-        match (ctx.options.front_end) {
-            FrontEnd::Hir => {
-                mut heads: [RecordedHead] = [];
-                if (!CompilerInstance::declare_from_hir(ctx, &program, &heads)) { return this.project_failure_release(ctx, ast_buf); }
-                mut bodies: [ItemBody] = [];
-                checked = CompilerInstance::check_from_hir(ctx, &program, &bodies);
-                if (ctx.diagnostics.has_errors()) {
-                    match (ctx.options.mode) {
-                        CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx, program, checked); }
-                        _                => { }
-                    }
-                    return this.project_failure_release(ctx, ast_buf);
-                }
-                const started: [DefId] = GlobalValues::started(ctx, &program, &checked);
-                ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
-                match (ctx.options.mode) {
-                    // The language server asks about the checked program, and
-                    // needs of its MIR what is refused as that is built.  No
-                    // other program calls into what it analyses.
-                    CompileMode::Lsp => {
-                        CompilerInstance::build_from_hir(ctx, &checked, true);
-                        mut asked_about: HirProgram = HirProgram::new();
-                        mem::swap(&asked_about, &ctx.thir_program.program);
-                        delete ctx.thir_program;
-                        ctx.thir_program = null;
-                        ctx.checked_program = new CheckedProgram::new(ctx, asked_about, checked);
-                        if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
-                        CompilerInstance::end_target(ast_buf);
-                        return CompilationResult::ok(PathBuf::new());
-                    }
-                    // The interpreter runs the program from its THIR, once its
-                    // MIR refuses nothing, or from its MIR where it is asked to.
-                    CompileMode::Interpret if (!ctx.options.interprets_mir()) => {
-                        CompilerInstance::build_from_hir(ctx, &checked, true);
-                        if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
-                        CompilerInstance::print_diagnostics(ctx);
-                        CompilerInstance::end_target(ast_buf);
-                        return CompilationResult::ok(PathBuf::new());
-                    }
-                    _ => { }
-                }
-                tm_frontend_end = Instant::now().as_nanoseconds();
+        mut heads: [RecordedHead] = [];
+        if (!CompilerInstance::declare_from_hir(ctx, &program, &heads)) { return this.project_failure_release(ctx, ast_buf); }
+        mut bodies: [ItemBody] = [];
+        const checked: [TypeckResults] = CompilerInstance::check_from_hir(ctx, &program, &bodies);
+        if (ctx.diagnostics.has_errors()) {
+            match (ctx.options.mode) {
+                CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx, program, checked); }
+                _                => { }
             }
-            FrontEnd::Legacy => {
-                if (!this.declare_tree(ctx, &pipeline, ast_buf, &config, &program, &tm_frontend_end)) { return this.project_failure_release(ctx, ast_buf); }
-            }
+            return this.project_failure_release(ctx, ast_buf);
         }
-        tm_mono_end = Instant::now().as_nanoseconds();
-        TimeTrace::span("stage", Str::new("monomorphize"), Str::new(config.project_name), stage_start);
+        const started: [DefId] = GlobalValues::started(ctx, &program, &checked);
+        ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
+        match (ctx.options.mode) {
+            // The language server asks about the checked program, and
+            // needs of its MIR what is refused as that is built.  No
+            // other program calls into what it analyses.
+            CompileMode::Lsp => {
+                CompilerInstance::build_from_hir(ctx, &checked, true);
+                mut asked_about: HirProgram = HirProgram::new();
+                mem::swap(&asked_about, &ctx.thir_program.program);
+                delete ctx.thir_program;
+                ctx.thir_program = null;
+                ctx.checked_program = new CheckedProgram::new(ctx, asked_about, checked);
+                if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
+                CompilerInstance::end_target(ast_buf);
+                return CompilationResult::ok(PathBuf::new());
+            }
+            // The interpreter runs the program from its THIR, once its
+            // MIR refuses nothing, or from its MIR where it is asked to.
+            CompileMode::Interpret if (!ctx.options.interprets_mir()) => {
+                CompilerInstance::build_from_hir(ctx, &checked, true);
+                if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
+                CompilerInstance::print_diagnostics(ctx);
+                CompilerInstance::end_target(ast_buf);
+                return CompilationResult::ok(PathBuf::new());
+            }
+            _ => { }
+        }
+        tm_frontend_end = Instant::now().as_nanoseconds();
 
         // Per-module incremental cache.  Every module is analysed and has its
         // IR generated in every build; what a module served from the cache
@@ -1819,26 +1792,15 @@ type struct CompilerInstance {
                 ctx.options.opt_level, ctx.options.target_triple, keys_path.as_path());
         }
 
-        mut phase6_failed: boolean = false;
         stage_start = TimeTrace::now();
-        match (ctx.options.front_end) {
-            FrontEnd::Hir    => {
-                mut instances: MirInstances = CompilerInstance::build_from_hir(ctx, &checked, CompilerInstance::has_every_caller(ctx, &config));
-                TimeTrace::span("stage", Str::new("build MIR from HIR"), Str::new(config.project_name), stage_start);
-                phase6_failed = ctx.diagnostics.has_errors();
-                if (!phase6_failed && ctx.options.keeps_mir()) {
-                    ctx.mir_bodies.link();
-                    ProgramContents::fill(ctx, &checked, &instances);
-                }
-            }
-            FrontEnd::Legacy => {
-                phase6_failed = !CompilerInstance::lower_tree(ctx, &pipeline, ast_buf, order);
-                if (!phase6_failed && ctx.options.keeps_mir()) { CompilerInstance::fill_tree_contents(ctx, &config); }
-            }
+        mut instances: MirInstances = CompilerInstance::build_from_hir(ctx, &checked, CompilerInstance::has_every_caller(ctx, &config));
+        TimeTrace::span("stage", Str::new("build MIR from HIR"), Str::new(config.project_name), stage_start);
+        mut phase6_failed: boolean = ctx.diagnostics.has_errors();
+        if (!phase6_failed && ctx.options.keeps_mir()) {
+            ctx.mir_bodies.link();
+            ProgramContents::fill(ctx, &checked, &instances);
         }
-
-        tm_sema_end = Instant::now().as_nanoseconds();
-        TimeTrace::span("stage", Str::new("validate, move-check and lower"), Str::new(config.project_name), stage_start);
+        tm_mir_end = Instant::now().as_nanoseconds();
 
         // Dump ASTs if requested (even on errors, for debugging)
         if (this.config.show_ast) {
@@ -1863,8 +1825,7 @@ type struct CompilerInstance {
         //
         // Checks the property the whole interner exists to provide - for any two
         // TypeRefs denoting the same semantic type, `a.id == b.id`.  Run HERE,
-        // after every stage that mints or mutates types in place
-        // (monomorphization's `swap_wrapper_to_concrete`, sema's resolution) and
+        // after every stage that mints or mutates types in place and
         // before codegen consumes those ids, so a fork is caught at its widest
         // point rather than after it has already skewed a layout or a mangle.
         //
@@ -1959,15 +1920,7 @@ type struct CompilerInstance {
             ]);
             {
                 mut initial7: ProvisionSet = ProvisionSet::empty();
-                initial7.mark(Provision::ASTValidated);
                 initial7.mark(Provision::NamesResolved);
-                initial7.mark(Provision::TypesResolved);
-                initial7.mark(Provision::StructFieldsSynced);
-                initial7.mark(Provision::MonomorphizationComplete);
-                initial7.mark(Provision::GenericExpressionsResolved);
-                initial7.mark(Provision::GenericsValidated);
-                initial7.mark(Provision::BodiesTypeChecked);
-                initial7.mark(Provision::TypesLowered);
                 pipeline.validate_with_initial(initial7);
             }
 
@@ -2002,7 +1955,7 @@ type struct CompilerInstance {
             const cg_threaded: boolean = !CompilerInstance::codegen_forced_serial() && cg_threads > 1;
             const cg_live_cap: u32 = cg_threads + 2;
 
-            // The per-TARGET codegen context (published before sema/mono) is
+            // The per-TARGET codegen context (published before the frontend) is
             // superseded by per-MODULE contexts below; dispose it up front so
             // the first `set_codegen_context_new_keep_prior` doesn't orphan it.
             compiler::codegen::llvm_types::dispose_codegen_context();
@@ -2072,22 +2025,6 @@ type struct CompilerInstance {
 
                 CompilerInstance::load_module(
                     ctx, ctx.intern_table, ast_buf, order[i], n);
-                ctx.provisions.clear();
-                ctx.provisions.mark(Provision::Tokens);
-                ctx.provisions.mark(Provision::AST);
-                ctx.provisions.mark(Provision::ASTValidated);
-                ctx.provisions.mark(Provision::NamesResolved);
-                ctx.provisions.mark(Provision::TypeDeclarations);
-                ctx.provisions.mark(Provision::FunctionSignatures);
-                ctx.provisions.mark(Provision::TemplatesRegistered);
-                ctx.provisions.mark(Provision::TypesResolved);
-                ctx.provisions.mark(Provision::StructFieldsSynced);
-                ctx.provisions.mark(Provision::MonomorphizationComplete);
-                ctx.provisions.mark(Provision::GenericExpressionsResolved);
-                ctx.provisions.mark(Provision::GenericsValidated);
-                ctx.provisions.mark(Provision::BodiesTypeChecked);
-                ctx.provisions.mark(Provision::TypesLowered);
-
                 const tm_ir_start: i64 = Instant::now().as_nanoseconds();
                 const _gen_ok: boolean = pipeline.run_all(ctx);
                 tm_ir_generation = tm_ir_generation + (Instant::now().as_nanoseconds() - tm_ir_start);
@@ -2307,7 +2244,7 @@ type struct CompilerInstance {
             }
 
             tm_codegen_end = Instant::now().as_nanoseconds();
-            TimeTrace::span("stage", Str::new("generate and emit code"), Str::new(config.project_name), tm_sema_end);
+            TimeTrace::span("stage", Str::new("generate and emit code"), Str::new(config.project_name), tm_mir_end);
 
             // test-main synthesis: synthesize the test-runner main when in test mode.
             // Walks the directive registry for `![test]` records, builds
@@ -2455,24 +2392,23 @@ type struct CompilerInstance {
 
         // Timing report: per-phase wall time + the frontend/backend
         // split that gates the per-module-incremental design (only the
-        // backend - SemanticAnalysis + Codegen + link - is cacheable per module; the
-        // frontend and whole-program monomorphization must always run).
+        // backend - codegen and link - is cacheable per module; the frontend
+        // must always run).
         if (tm_on) {
             // Use the last mark that actually fired as the build end, so the
             // report is sane for library/codegen-disabled builds too.
-            mut tm_end: i64 = tm_sema_end;
+            mut tm_end: i64 = tm_mir_end;
             if (tm_codegen_end > tm_end) { tm_end = tm_codegen_end; }
             if (tm_link_end > tm_end)    { tm_end = tm_link_end; }
             const total: i64 = tm_end - tm_entry;
-            const fe: i64 = tm_mono_end - tm_entry;
-            const be: i64 = tm_end - tm_mono_end;
+            const fe: i64 = tm_frontend_end - tm_entry;
+            const be: i64 = tm_end - tm_frontend_end;
             Log::info(LogArea::Time, f"build timings for {config.project_name}");
             Log::info(LogArea::Time, CompilerInstance::timing_line("discovery", tm_discovery_end - tm_entry, total));
             Log::info(LogArea::Time, CompilerInstance::timing_line("frontend", tm_frontend_end - tm_discovery_end, total));
-            Log::info(LogArea::Time, CompilerInstance::timing_line("monomorphization", tm_mono_end - tm_frontend_end, total));
-            Log::info(LogArea::Time, CompilerInstance::timing_line("sema and lowering", tm_sema_end - tm_mono_end, total));
+            Log::info(LogArea::Time, CompilerInstance::timing_line("MIR and lints", tm_mir_end - tm_frontend_end, total));
             if (tm_codegen_end > 0) {
-                Log::info(LogArea::Time, CompilerInstance::timing_line("codegen and objects", tm_codegen_end - tm_sema_end, total));
+                Log::info(LogArea::Time, CompilerInstance::timing_line("codegen and objects", tm_codegen_end - tm_mir_end, total));
                 Log::info(LogArea::Time, CompilerInstance::timing_line("  of which IR generation", tm_ir_generation, total));
             }
             if (tm_link_end > 0) {
@@ -2494,12 +2430,10 @@ type struct CompilerInstance {
     //
     // `run_project` runs the pipeline one STAGE at a time across
     // ALL modules before advancing, rather than one module through all stages.
-    // Cross-module invariants force this: e.g. every template must be
-    // registered (register_templates) before any module's default-expansion
-    // runs, and every module must be monomorphized before generic validation
-    // walks the shared arena.  Each driver below owns one such stage; the
-    // provision marks are the exact per-module preconditions that stage's
-    // passes consume.  All return false on the first module that fails, and
+    // Cross-module invariants force this: e.g. every module must have
+    // declared its names before any module's imports are answered.  Each
+    // driver below owns one such stage; the provision marks are the exact
+    // per-module preconditions that stage's passes consume.  All return false on the first module that fails, and
     // the caller performs the buffer-releasing failure return.
     // ========================================================================
 
@@ -2544,7 +2478,6 @@ type struct CompilerInstance {
             // the local `ast_buf` goes out of scope at end of function.
             ctx.module_graph.set_module_ast(mod_idx, ctx.artifacts.ast.root);
             pipeline.reset();
-            ctx.provisions.clear();
         }
         return true;
     }
@@ -2561,12 +2494,10 @@ type struct CompilerInstance {
     /// declarer first: the module walked first processes its import against a
     /// partner that has exported nothing, declares no symbol for it, and the
     /// name stays absent from its scope for the whole compilation.  Declaring
-    /// every module first makes the invariant true by construction - the same
-    /// reason `register_templates` runs across all modules before any
-    /// DefaultExpansion consults the registry.
+    /// every module first makes the invariant true by construction.
     ///
     /// The program is lowered to HIR into `program` once its names are
-    /// answered: for the old front end only while the build has no error.
+    /// answered.
     run_module_resolution(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
                           ast_buf: void*, program: mut HirProgram*) -> boolean {
         const order: &[u32] = &ctx.module_graph.topo_order;
@@ -2583,16 +2514,10 @@ type struct CompilerInstance {
         mut declared: boolean = true;
         for (mut i: u32 = 0; i < n && declared; i++) {
             CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::ImportsDiscovered);
             declared = pipeline.run_all(ctx);
             pipeline.reset();
         }
         if (!declared) {
-            CompilerInstance::stamp_legacy_tree(ctx);
             return false;
         }
 
@@ -2615,7 +2540,6 @@ type struct CompilerInstance {
         for (mut i: i64 = 0; i < exporters.length(); i++) {
             CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, exporters[i], n);
             if (!NameResolutionPass::bind_exports(ctx).success) {
-                CompilerInstance::stamp_legacy_tree(ctx);
                 return false;
             }
         }
@@ -2631,16 +2555,7 @@ type struct CompilerInstance {
         for (mut i: u32 = 0; i < n; i++) {
             CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf,
                                                      order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::ImportsDiscovered);
-            ctx.provisions.mark(Provision::ModulesLoaded);
-            ctx.provisions.mark(Provision::ModuleOrder);
-            ctx.provisions.mark(Provision::NamesDeclared);
             if (!pipeline.run_all(ctx)) {
-                CompilerInstance::stamp_legacy_tree(ctx);
                 return false;
             }
             pipeline.reset();
@@ -2651,30 +2566,19 @@ type struct CompilerInstance {
             const programs: [ProgramNode*] = ctx.module_graph.module_asts();
             for (mut i: i64 = 0; i < programs.length(); i++) { stamps.check_program(programs[i]); }
         }
-        // The old front end reads no HIR of a program whose names were
-        // refused.
-        const is_lowered: boolean = match (ctx.options.front_end) {
-            FrontEnd::Hir    => { true }
-            FrontEnd::Legacy => { !ctx.diagnostics.has_errors() }
-        };
-        if (is_lowered) {
-            // The HIR is lowered from the tree as written, before
-            // `stamp_legacy_tree` rewrites it for the legacy front end.
-            const hir_start: i64 = TimeTrace::now();
-            *program = HirLowering::lower(ctx);
-            TimeTrace::span("stage", Str::new("lower to HIR"), Str::new(""), hir_start);
-            match (ctx.options.emitted_form) {
-                EmittedForm::Hir => {
-                    const modules: &[HirModule] = program.modules();
-                    for (mut i: i64 = 0; i < modules.length(); i++) {
-                        const text: String = HirPrinter::print_module(ctx, program, &modules[i]);
-                        ctx.write_module_text(modules[i].index as i64, "hir", &text);
-                    }
+        const hir_start: i64 = TimeTrace::now();
+        *program = HirLowering::lower(ctx);
+        TimeTrace::span("stage", Str::new("lower to HIR"), Str::new(""), hir_start);
+        match (ctx.options.emitted_form) {
+            EmittedForm::Hir => {
+                const modules: &[HirModule] = program.modules();
+                for (mut i: i64 = 0; i < modules.length(); i++) {
+                    const text: String = HirPrinter::print_module(ctx, program, &modules[i]);
+                    ctx.write_module_text(modules[i].index as i64, "hir", &text);
                 }
-                _ => { }
             }
+            _ => { }
         }
-        CompilerInstance::stamp_legacy_tree(ctx);
         // Every written name leaves the name layer answered (stamped, or
         // refused where it is written).  One left unanswered is the name
         // layer's defect, and a later stage that met it would either stop
@@ -2758,10 +2662,9 @@ type struct CompilerInstance {
         return true;
     }
 
-    /// The check of bodies on HIR, as far as it is built, then the types it
-    /// decided written if asked, and the THIR of each body that can be built;
-    /// what was decided.  `bodies` takes the THIR where a stage comes after.
-    /// The interpreter needs that of every body.
+    /// The check of bodies on HIR, then the types it decided written if
+    /// asked, and the THIR of each body, which `bodies` takes; what was
+    /// decided.
     static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram, bodies: mut &[ItemBody]) -> [TypeckResults] {
         mut stage_start: i64 = TimeTrace::now();
         TypeBounds::of(ctx, program).bodies();
@@ -2777,18 +2680,15 @@ type struct CompilerInstance {
         if (ctx.diagnostics.has_errors()) { return checked; }
         stage_start = TimeTrace::now();
         const unbuilt: i64 = ThirBuilding::run(ctx, program, &checked, bodies);
+        if (unbuilt > 0 && !ctx.diagnostics.has_errors()) {
+            ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+                f"{unbuilt} function bodies have no THIR, though nothing in them was refused");
+        }
         TimeTrace::span("stage", Str::new("build THIR from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
         LayoutDeclarations::run(ctx, program);
         GlobalValues::check(ctx, program, &checked);
         TimeTrace::span("stage", Str::new("lay out types from HIR"), Str::new(""), stage_start);
-        match (ctx.options.mode) {
-            CompileMode::Interpret if (unbuilt > 0) => {
-                ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, fmt::format(
-                    "the HIR front end builds the THIR of some bodies so far: %d hold a construct left for a later stage", unbuilt));
-            }
-            _ => { }
-        }
         return checked;
     }
 
@@ -2804,154 +2704,6 @@ type struct CompilerInstance {
         return instances;
     }
 
-    /// The stages that read the syntax tree, from the types it declares to
-    /// every instance in its module; whether nothing was refused.
-    /// `declared_at` takes when every type was resolved.
-    declare_tree(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*, ast_buf: mut void*, config: &ProjectConfig,
-                 program: &HirProgram, declared_at: mut i64*) -> boolean {
-        mut stage_start: i64 = TimeTrace::now();
-        if (!this.collect_type_declarations(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-        if (!this.register_templates(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-        if (!this.expand_defaults_and_signatures(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-        if (!this.resolve_types(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-        TimeTrace::span("stage", Str::new("declare and resolve types"), Str::new(config.project_name), stage_start);
-
-        *declared_at = Instant::now().as_nanoseconds();
-
-        // Specialization runs as three ordered stages across all modules:
-        // directives (layout flags) -> body typecheck (mono-after-sema) ->
-        // monomorphization.  Each must complete for EVERY module before the
-        // next begins (see the stage-driver block for the invariants).
-        stage_start = TimeTrace::now();
-        if (!this.process_directives(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-        CompilerInstance::write_declarations(ctx);
-        if (!this.typecheck_bodies(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-        match (ctx.options.emitted_form) {
-            EmittedForm::Types => { TypesPrinter::write_tree(ctx, program); }
-            _ => { }
-        }
-        TimeTrace::span("stage", Str::new("check bodies"), Str::new(config.project_name), stage_start);
-        stage_start = TimeTrace::now();
-        if (!this.monomorphize(ctx, pipeline, ast_buf)) {
-            return false;
-        }
-
-        // Spec routing: deferred injection of the specs mono created, before
-        // semantic analysis so the DI is fully populated for sema.
-        if (!this.route_specializations(ctx, ast_buf)) {
-            return false;
-        }
-
-        // Soundness assertion: every specialization must have been routed to an
-        // owner module.  A leftover means its owner key matched no module, so
-        // its definition would never be emitted -> link failure.  Fail loudly
-        // here rather than producing a silently broken binary.
-        if (ctx.monomorphizer != null) {
-            const orphaned: i64 = ctx.monomorphizer.uninjected_spec_count();
-            if (orphaned > 0) {
-                ctx.diagnostics.emit(Diagnostic::error(
-                    ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                    fmt::format("spec routing left %d specialization(s) or implementation block(s) unowned (no module matched their owner key)",
-                        orphaned)));
-                return false;
-            }
-        }
-
-        // Invariant: every queued specialization must be drained before
-        // semantic analysis starts.  Its sema walks the shared TypeArena
-        // expecting every InstantiatedType wrapper to point at a
-        // specialized AST that's already been emitted.  A non-empty
-        // worklist here means a specialization pass exited early without
-        // draining; the system would still produce output but sema
-        // would silently see unresolved generic params, and the bug
-        // would surface as a downstream codegen mangle/link failure.
-        // Cheap insurance for an invariant the pass order silently relies on.
-        if (ctx.monomorphizer != null && !ctx.monomorphizer.worklist_empty()) {
-            const remaining: i64 = ctx.monomorphizer.pending_count();
-            ctx.diagnostics.emit(Diagnostic::error(
-                ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                fmt::format("monomorphizer worklist not drained between monomorphization and semantic analysis (%d pending)",
-                    remaining)));
-            return false;
-        }
-
-        ctx.settle_object_instances();
-        ctx.list_bodies();
-        LinkNames::settle(ctx);
-        if (ctx.diagnostics.has_errors()) {
-            return false;
-        }
-        return true;
-    }
-
-    /// Check every module's tree once more, whole now, and lower its bodies;
-    /// whether nothing was refused.
-    static lower_tree(ctx: mut CompilationContext*, pipeline: mut PassRegistry*, ast_buf: mut void*, order: &[u32]) -> boolean {
-        // Semantic analysis: GenericValidation + MoveCheck + BodyLowering +
-        // Codegen preparation.  Now that every module has been monomorphized and
-        // specialized ASTs injected, GenericValidation can safely walk the
-        // entire arena without false positives from not-yet-monomorphized
-        // modules.  Bodies are type-checked once, before monomorphization
-        // (`typecheck_bodies`), and a copy carries what that check and
-        // monomorphization decided; nothing types it again here.
-        // BodiesTypeChecked is an INCOMING
-        // provision here (sema provided it earlier) so MoveCheck's requirement
-        // is satisfied.
-        pipeline.set_passes([
-            PassID::GenericValidation,
-            PassID::MoveCheck,
-            PassID::BodyLowering,
-            PassID::DeadCodeAnalysis,
-            PassID::TypeLowering,
-        ]);
-        {
-            mut initial6b: ProvisionSet = ProvisionSet::empty();
-            initial6b.mark(Provision::ASTValidated);
-            initial6b.mark(Provision::NamesResolved);
-            initial6b.mark(Provision::TypesResolved);
-            initial6b.mark(Provision::StructFieldsSynced);
-            initial6b.mark(Provision::MonomorphizationComplete);
-            initial6b.mark(Provision::GenericExpressionsResolved);
-            initial6b.mark(Provision::BodiesTypeChecked);
-            pipeline.validate_with_initial(initial6b);
-        }
-
-        mut valid: boolean = true;
-        for (mut i: u32 = 0; i < order.length() as u32; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], order.length() as u32);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            ctx.provisions.mark(Provision::FunctionSignatures);
-            ctx.provisions.mark(Provision::TemplatesRegistered);
-            ctx.provisions.mark(Provision::TypesResolved);
-            ctx.provisions.mark(Provision::StructFieldsSynced);
-            ctx.provisions.mark(Provision::MonomorphizationComplete);
-            ctx.provisions.mark(Provision::GenericExpressionsResolved);
-            ctx.provisions.mark(Provision::BodiesTypeChecked);
-            if (!pipeline.run_all(ctx)) {
-                valid = false;
-            }
-            pipeline.reset();
-        }
-        return valid;
-    }
-
     /// Whether an instance no function of the build reaches is left out of
     /// it.  An executable's every caller is in its build.  A program linking
     /// the stdlib's archive defines every instance the archive's manifest does
@@ -2964,189 +2716,6 @@ type struct CompilerInstance {
                 OutputOverride::Exe(_)  => { true }
                 _                       => { false }
             };
-    }
-
-    /// Say what each module holds, read from its lowered tree.
-    static fill_tree_contents(ctx: mut CompilationContext*, config: &ProjectConfig) -> void {
-        ctx.mir_bodies.link();
-        const programs: [ProgramNode*] = ctx.module_graph.module_asts();
-        if (CompilerInstance::has_every_caller(ctx, config)) {
-            const reach_start: i64 = TimeTrace::now();
-            ReachableInstances::omit_unreached(ctx, &programs);
-            TimeTrace::span("stage", Str::new("reachable instances"), Str::new(config.project_name), reach_start);
-        }
-        for (mut m: i64 = 0; m < programs.length(); m++) { ctx.contents.push(TreeContents::of(ctx, m, programs[m])); }
-    }
-
-    /// Give the old front end the tree it reads: every answer the name layer
-    /// recorded, written onto its node (`LegacyTree`).  Also after a
-    /// refusal: a tool reads the stamped tree of a program that failed.
-    static stamp_legacy_tree(ctx: mut CompilationContext*) -> void {
-        match (ctx.options.front_end) {
-            FrontEnd::Legacy => {
-                const programs: [ProgramNode*] = ctx.module_graph.module_asts();
-                LegacyTree::stamp(ctx.resolutions, ctx.defs, ctx.generic_registry, ctx.intern_table, &programs);
-            }
-            FrontEnd::Hir => { }
-        }
-    }
-
-    /// TypeDeclaration: register all type NAMES in the arena across all modules
-    /// before resolving any signatures.  Handles forward references (e.g.
-    /// two modules whose types point at each other).
-    collect_type_declarations(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                              ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([PassID::TypeDeclaration]);
-        {
-            mut initial4a: ProvisionSet = ProvisionSet::empty();
-            initial4a.mark(Provision::ASTValidated);
-            initial4a.mark(Provision::NamesResolved);
-            pipeline.validate_with_initial(initial4a);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::ImportsDiscovered);
-            ctx.provisions.mark(Provision::ModulesLoaded);
-            ctx.provisions.mark(Provision::ModuleOrder);
-            ctx.provisions.mark(Provision::NamesResolved);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        return ctx.diagnostics.errors_since(phase_snap) == 0;
-    }
-
-    /// TemplateRegistration across ALL modules first, so every generic template
-    /// is in the shared registry before any module's DefaultExpansion consults
-    /// it.  Making the cross-module visibility invariant true by construction
-    /// (rather than relying on topo order) fixes bare-template rewrites when the
-    /// import graph places a consumer before its declarer in `order[]`.
-    register_templates(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                       ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([PassID::TemplateRegistration]);
-        {
-            mut initial4b0: ProvisionSet = ProvisionSet::empty();
-            initial4b0.mark(Provision::ASTValidated);
-            initial4b0.mark(Provision::NamesResolved);
-            initial4b0.mark(Provision::TypeDeclarations);
-            pipeline.validate_with_initial(initial4b0);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::ImportsDiscovered);
-            ctx.provisions.mark(Provision::ModulesLoaded);
-            ctx.provisions.mark(Provision::ModuleOrder);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        return ctx.diagnostics.errors_since(phase_snap) == 0;
-    }
-
-    /// DefaultExpansion + FunctionSignature.  With templates globally
-    /// registered, DefaultExpansion sees every cross-module template and
-    /// FunctionSignature resolves the rewritten annotations.  The two run in
-    /// one module iteration because signature resolution is guarded by
-    /// `!resolved_type.is_valid()`, so a later re-walk would skip them.
-    expand_defaults_and_signatures(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                                   ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([PassID::DefaultExpansion,
-                             PassID::FunctionSignature]);
-        {
-            mut initial4b: ProvisionSet = ProvisionSet::empty();
-            initial4b.mark(Provision::ASTValidated);
-            initial4b.mark(Provision::NamesResolved);
-            initial4b.mark(Provision::TypeDeclarations);
-            initial4b.mark(Provision::TemplatesRegistered);
-            pipeline.validate_with_initial(initial4b);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::ImportsDiscovered);
-            ctx.provisions.mark(Provision::ModulesLoaded);
-            ctx.provisions.mark(Provision::ModuleOrder);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            ctx.provisions.mark(Provision::TemplatesRegistered);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        return ctx.diagnostics.errors_since(phase_snap) == 0;
-    }
-
-    /// TypeResolution + StructFieldTypeSync over every module.
-    resolve_types(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                  ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([PassID::TypeResolution, PassID::StructFieldTypeSync]);
-        {
-            mut initial5: ProvisionSet = ProvisionSet::empty();
-            initial5.mark(Provision::ASTValidated);
-            initial5.mark(Provision::NamesResolved);
-            initial5.mark(Provision::TypeDeclarations);
-            initial5.mark(Provision::FunctionSignatures);
-            initial5.mark(Provision::TemplatesRegistered);
-            pipeline.validate_with_initial(initial5);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            ctx.provisions.mark(Provision::FunctionSignatures);
-            ctx.provisions.mark(Provision::TemplatesRegistered);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        const grants_ok: boolean = CompilerInstance::check_export_grants(ctx);
-        CompilerInstance::check_extern_signature_clashes(ctx);
-        return grants_ok && ctx.diagnostics.errors_since(phase_snap) == 0;
     }
 
     /// Warn (W0011) at each extern block declaration of the package being
@@ -3216,158 +2785,6 @@ type struct CompilerInstance {
             }
         }
         return ok;
-    }
-
-    /// DirectiveProcessing for ALL modules, before any Monomorphization.  Mono
-    /// clones generic templates, and a template's `![repr]`/`![align]` layout
-    /// flags are only set once *its* module's directives have run; since the
-    /// mono worklist is global, a spec requested by an early module would
-    /// otherwise be cloned before its (later) template module's directives were
-    /// processed, silently dropping the layout onto every instantiation.
-    process_directives(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                       ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([PassID::DirectiveProcessing]);
-        {
-            mut init6ai: ProvisionSet = ProvisionSet::empty();
-            init6ai.mark(Provision::ASTValidated);
-            init6ai.mark(Provision::NamesResolved);
-            init6ai.mark(Provision::TypesResolved);
-            init6ai.mark(Provision::StructFieldsSynced);
-            pipeline.validate_with_initial(init6ai);
-        }
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            ctx.provisions.mark(Provision::FunctionSignatures);
-            ctx.provisions.mark(Provision::TemplatesRegistered);
-            ctx.provisions.mark(Provision::TypesResolved);
-            ctx.provisions.mark(Provision::StructFieldsSynced);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        return ctx.diagnostics.errors_since(phase_snap) == 0;
-    }
-
-    /// FunctionBodyTypeCheck (semantic analysis) for ALL modules, BEFORE
-    /// Monomorphization - the mono-after-sema flip.  Sema is the single source
-    /// of truth for resolved types; it needs every module's directives
-    /// processed (so layout flags are visible) but must precede mono so it, not
-    /// mono, resolves generic call return types.
-    typecheck_bodies(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                     ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([PassID::FunctionBodyTypeCheck]);
-        {
-            mut init6sema: ProvisionSet = ProvisionSet::empty();
-            init6sema.mark(Provision::ASTValidated);
-            init6sema.mark(Provision::NamesResolved);
-            init6sema.mark(Provision::TypesResolved);
-            init6sema.mark(Provision::StructFieldsSynced);
-            init6sema.mark(Provision::DirectivesProcessed);
-            pipeline.validate_with_initial(init6sema);
-        }
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            ctx.provisions.mark(Provision::FunctionSignatures);
-            ctx.provisions.mark(Provision::TemplatesRegistered);
-            ctx.provisions.mark(Provision::TypesResolved);
-            ctx.provisions.mark(Provision::StructFieldsSynced);
-            ctx.provisions.mark(Provision::DirectivesProcessed);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        return ctx.diagnostics.errors_since(phase_snap) == 0;
-    }
-
-    /// Monomorphization + GenericExpressionResolution for ALL modules, now that
-    /// every template carries its final layout and sema has resolved the types
-    /// mono specializes.
-    monomorphize(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                 ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        // The phase's own errors, so the walk stops after it has reported
-        // every module's rather than at the first module that had one.
-        const phase_snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        pipeline.set_passes([
-            PassID::Monomorphization,
-            PassID::GenericExpressionResolution,
-        ]);
-        {
-            mut initial6a: ProvisionSet = ProvisionSet::empty();
-            initial6a.mark(Provision::ASTValidated);
-            initial6a.mark(Provision::NamesResolved);
-            initial6a.mark(Provision::TypesResolved);
-            initial6a.mark(Provision::StructFieldsSynced);
-            initial6a.mark(Provision::DirectivesProcessed);
-            pipeline.validate_with_initial(initial6a);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            ctx.provisions.clear();
-            ctx.provisions.mark(Provision::Tokens);
-            ctx.provisions.mark(Provision::AST);
-            ctx.provisions.mark(Provision::ASTValidated);
-            ctx.provisions.mark(Provision::NamesResolved);
-            ctx.provisions.mark(Provision::TypeDeclarations);
-            ctx.provisions.mark(Provision::FunctionSignatures);
-            ctx.provisions.mark(Provision::TemplatesRegistered);
-            ctx.provisions.mark(Provision::TypesResolved);
-            ctx.provisions.mark(Provision::StructFieldsSynced);
-            ctx.provisions.mark(Provision::DirectivesProcessed);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-            pipeline.reset();
-        }
-        // Every module's calls are walked and its queued binds drained.
-        if (ctx.monomorphizer != null) { ctx.monomorphizer.report_unbound_calls(); }
-        return ctx.diagnostics.errors_since(phase_snap) == 0;
-    }
-
-    /// Spec routing: send every specialization mono created to its
-    /// DETERMINISTIC owner module (the template's defining module) and
-    /// register + inject it there, so a spec's object-file home is a function
-    /// of its template, not of which module first demanded it.  Each owner
-    /// module is loaded as `ctx` so AST placement and DeclarationIndex
-    /// ownership stay consistent.  Runs while still in bootstrap mode so spec
-    /// registration can fall back to the arena.
-    route_specializations(&this, ctx: mut CompilationContext*,
-                          ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            if (!SpecializationPasses::route_specializations_to_owners(ctx).success) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /// Release the per-module AST / scope buffers allocated by

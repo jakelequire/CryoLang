@@ -15,15 +15,14 @@
 
 namespace compiler::resolver::decl_index;
 
-import compiler::ast::{ TypeAnnotation, Visibility };
+import compiler::ast::{ Visibility };
 import compiler::ast::node_arena::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active };
-import compiler::ast::declaration::{ FunctionDecl, ImplBlock, MethodDecl, DeclarationNode, VarDecl };
+import compiler::ast::declaration::{ FunctionDecl, MethodDecl, DeclarationNode };
 import compiler::types::{ arena, compound, type_base, type_ref, TypeKind };
 import compiler::resolver::{ symbol_str, intern_table, mangled_name, qualified_name };
-import compiler::resolver::res::{ DeclVisibility, DefId, DefKey, DefKind, FamilyOwner, Res, ResSlot, DefTable };
+import compiler::resolver::res::{ DeclVisibility, DefId, DefKey, DefKind, FamilyOwner, DefTable };
 import compiler::declarations::effects::{ FunctionEffects, GlobalEffects, LayoutEffects };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::directive::{ HirDirective };
 import std::core::option::{ Option };
 import std::collections::{ hashmap };
 import std::core::{ pair };
@@ -36,7 +35,6 @@ import compiler::resolver::decl_name::{ DeclName };
 import compiler::modules::module_graph::{ ModuleKey, ModulePath };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ FunctionType };
-import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::hashmap::{ HashMap };
@@ -47,7 +45,7 @@ import std::core::hash::{ Hash };
 import std::core::cmp::{ Ordering };
 import std::collections::str::{ Str };
 import compiler::types::type_ref::{ TypeKey };
-import compiler::types::user_defined::{ EnumType, MethodInfo, StructType };
+import compiler::types::user_defined::{ EnumType, StructType };
 import std::core::intrinsics;
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -124,18 +122,6 @@ public:
     is_valid(&this) -> boolean {
         return this.pos != 4294967295;
     }
-
-    /// The key a table keyed by entries stores this one under.
-    table_key(&this) -> OverloadKey {
-        return OverloadKey { packed: ((this.table as u64) << 32) | (this.pos as u64) };
-    }
-}
-
-/// The key of a table keyed by overload entries.  Made only by
-/// `OverloadId::table_key`.
-type struct OverloadKey with [Eq, Hash] {
-private:
-    packed: u64;
 }
 
 /// The key a family is stored under: the owner's definition and the member
@@ -316,11 +302,6 @@ type struct DeclarationIndex {
     // template's method, a type's copy of a trait's default.
     copy_entries:   HashMap<CopyKey, OverloadId, GlobalAllocator, FnvHasher>;
 
-    // A generic function's instance - the arena instantiation of its
-    // template's placeholder with the type arguments - -> the entry its copy
-    // registered.
-    instance_entries: HashMap<TypeKey, OverloadId, GlobalAllocator, FnvHasher>;
-
     // A global definition's slot in `defs` -> its registration slot in the
     // `module_global_*` arrays; -1 for a slot no global registration reached.
     def_globals:              [i64];
@@ -472,11 +453,6 @@ private:
     symbol_intern:         mut InternTable*;
     symbol_arena:          TypeArena*;
 
-    // The linker symbols of the instances an executable leaves out: no
-    // function its roots reach names them, so no module defines or
-    // declares them (`compiler::codegen::reachable_instances`).
-    omitted_symbols:       HashSet<u32, GlobalAllocator, FnvHasher>;
-
     // The entries, by slot, of the `![weak]` definitions another module's
     // definition of the link name replaces (`compiler::passes::link_names`).  Not by
     // symbol: the two entries have one.
@@ -536,7 +512,6 @@ public:
             def_entries:         [],
             declarations:        [],
             copy_entries:        HashMap::<CopyKey, OverloadId, GlobalAllocator, FnvHasher>::new(),
-            instance_entries:    HashMap::<TypeKey, OverloadId, GlobalAllocator, FnvHasher>::new(),
             function_effects:    HashMap::<DefKey, FunctionEffects, GlobalAllocator, FnvHasher>::new(),
             layout_effects:      HashMap::<DefKey, LayoutEffects, GlobalAllocator, FnvHasher>::new(),
             global_effects:      HashMap::<DefKey, GlobalEffects, GlobalAllocator, FnvHasher>::new(),
@@ -572,7 +547,6 @@ public:
             pending_symbol_inputs: [],
             symbol_intern:         null,
             symbol_arena:          null,
-            omitted_symbols:       HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
             yielded_entries:       HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
             prelude_modules:    [],
             refused_methods:    HashMap::<FamilySlot, boolean, GlobalAllocator, FnvHasher>::new(),
@@ -726,29 +700,6 @@ public:
             FamilyOwner::Def(d) | FamilyOwner::Template(d) => { this.defs.path_of(d) }
             FamilyOwner::Type(t) => { this.defs.path_of(this.registered_def(t)) }
         };
-    }
-
-    /// Take entry `e` out of the family it was registered in, so a call can
-    /// no longer bind to it; the family's other overloads stay.  A
-    /// declaration whose signature is rewritten mid-compile (an `async`
-    /// function becomes a constructor returning its future) retires its
-    /// stale entry before registering the new one, or both stay resolvable.
-    retire_entry(mut &this, e: OverloadId) -> void {
-        if (!e.is_valid()) { return; }
-        const pos: u32 = this.slot_of(e) as u32;
-        const slot: FamilySlot = this.overload_func_family[pos as i64];
-        if (slot.is_none()) { return; }
-        match (this.overload_index.get_mutable(&slot)) {
-            Option::Some(positions) => {
-                for (mut k: i64 = 0; k < (*positions).length(); k++) {
-                    if ((*positions)[k] == pos) {
-                        (*positions).remove(k);
-                        return;
-                    }
-                }
-            }
-            Option::None => { }
-        }
     }
 
     /// Register one signature of a declaration: the entry in the family
@@ -1043,18 +994,6 @@ public:
         return this.inline_bodies.get(&(this.slot_of(id) as u32));
     }
 
-    /// Leave the definition linked as `symbol` out of every module: nothing
-    /// the build's roots reach calls it.
-    omit_symbol(mut &this, symbol: SymbolStr) -> void {
-        this.omitted_symbols.insert(symbol.id);
-    }
-
-    /// Whether entry `id`'s definition is left out of every module.
-    omits(mut &this, id: OverloadId) -> boolean {
-        if (this.omitted_symbols.length() == 0 || !id.is_valid()) { return false; }
-        return this.omitted_symbols.contains(&this.entry_symbol(id).spelling().id);
-    }
-
     /// Leave entry `id`'s `![weak]` definition out: another module's
     /// definition of its link name is the one every call runs.
     yield_definition(mut &this, id: OverloadId) -> void {
@@ -1069,15 +1008,7 @@ public:
     }
 
     /// Whether the module entry `id` is written in emits its definition.
-    emits_definition(mut &this, id: OverloadId) -> boolean { return !this.omits(id) && !this.yields(id); }
-
-    /// The method entry `id` was registered for; null when it names a
-    /// function or no node.
-    entry_method(&this, id: OverloadId) -> DeclarationNode* {
-        const d: DeclarationNode* = this.entry_decl(id);
-        if (d == null || DeclarationNode::method_of(d) == null) { return null; }
-        return d;
-    }
+    emits_definition(&this, id: OverloadId) -> boolean { return !this.yields(id); }
 
     /// The linker symbol of entry `id`: the name the declaration is known
     /// by to the backend and the linker, read off the entry.  Empty for an
@@ -1251,71 +1182,9 @@ public:
         };
     }
 
-    /// Record `e` as the entry of the generic function instance `inst`.
-    record_instance(mut &this, inst: TypeRef, e: OverloadId) -> void {
-        if (!inst.is_valid() || !e.is_valid()) { return; }
-        this.instance_entries.insert(inst.table_key(), e);
-    }
-
-    /// The entry the copy of the generic function instance `inst` registered;
-    /// invalid before that copy is registered.
-    entry_of_instance(&this, inst: TypeRef) -> OverloadId {
-        if (!inst.is_valid()) { return OverloadId::invalid(); }
-        return match (this.instance_entries.get(&inst.table_key())) {
-            Option::Some(e) => { e }
-            Option::None    => { OverloadId::invalid() }
-        };
-    }
-
     /// The key of `owner`'s copy of the method definition `d`.
     copy_key(&this, owner: TypeRef, d: DefId) -> CopyKey {
         return CopyKey { packed: (owner.key() << 32) | (this.defs.slot(d) as u64) };
-    }
-
-    /// The function of the method definition `d`: a type's or an
-    /// implementation's method, or a trait's declared method, which is
-    /// registered as the function itself.  Null when `d` names no method.
-    method_func_of(&this, d: DefId) -> DeclarationNode* {
-        const decl: DeclarationNode* = this.method_decl_of(d);
-        if (decl == null) { return null; }
-        if (DeclarationNode::method_of(decl) != null) { return DeclarationNode::method_of(decl).func; }
-        if (DeclarationNode::fn_of(decl) != null) { return decl; }
-        return null;
-    }
-
-    /// The declaration the method definition `d` was registered for, or
-    /// null when `d` is invalid or names no method.
-    method_decl_of(&this, d: DefId) -> DeclarationNode* {
-        if (!d.is_valid() || this.defs.kind_of(d) != DefKind::Method) { return null; }
-        return this.declaration_of(d);
-    }
-
-    /// Refuse a method registered under the family `(owner, leaf)` whose
-    /// definition says otherwise: the name layer registered the definition
-    /// from the declaration where it is written, and this index files the
-    /// method under the type the implementation head or the type body
-    /// resolved to, so the two answer where a method lives independently.
-    /// The definition must be a method of a type that is `owner` - its
-    /// own, or an alias naming it, since a head naming an alias implements
-    /// for the alias's target - under the method's own leaf, registered for
-    /// this very node.  A method with no definition is a copy (a trait
-    /// default placed here, a monomorphized clone) and is not checked.
-    check_method_def(&this, owner: TypeRef, method_decl: DeclarationNode*, intern: InternTable*,
-                     arena: TypeArena*) -> void {
-        const method: MethodDecl* = DeclarationNode::method_of(method_decl);
-        const d: DefId = DeclarationNode::fn_of(method.func).def;
-        if (!d.is_valid()) { return; }
-        if (this.defs.kind_of(d) == DefKind::Method
-                && arena.follow_alias(this.type_of_def(this.defs.parent_of(d))) == owner
-                && this.defs.leaf_of(d).spelling() == DeclarationNode::fn_of(method.func).name
-                && this.method_decl_of(d) == method_decl) {
-            return;
-        }
-        panic(fmt::format(
-            "internal compiler error: method `%s` is registered on `%s`, and its definition says it is `%s` of `%s`",
-            intern.resolve(DeclarationNode::fn_of(method.func).name), intern.shown(this.family_owner_path(FamilyOwner::Type(owner))),
-            intern.shown(this.defs.leaf_of(d)),
-            intern.shown(this.family_owner_path(FamilyOwner::Def(this.defs.parent_of(d))))).into_raw(), intrinsics::location());
     }
 
     /// Record the kind an `intrinsic function` declaration's entry `id`
@@ -1333,25 +1202,6 @@ public:
     entry_intrinsic_kind(&this, id: OverloadId) -> IntrinsicKind {
         if (!id.is_valid()) { return IntrinsicKind::Call; }
         return this.overload_func_intrinsic[this.slot_of(id)];
-    }
-
-    /// The signature of every entry of the family `(owner, leaf)`, in
-    /// registration order (`lookup_family_entries` gives the entries
-    /// themselves).
-    lookup_func_type_overloads(&this, owner: FamilyOwner, leaf: SymbolStr) -> [TypeRef] {
-        mut result: [TypeRef] = [];
-        const slot: FamilySlot = this.family_slot(owner, leaf);
-        match (this.overload_index.get_reference(&slot)) {
-            Option::Some(positions) => {
-                mut k: i64 = 0;
-                while (k < (*positions).length()) {
-                    result.push(this.overload_func_types[(*positions)[k] as i64]);
-                    k = k + 1;
-                }
-            }
-            Option::None => { }
-        }
-        return result;
     }
 
     /// Record an `extern "C"` block's declaration `key` of the C symbol
@@ -1538,25 +1388,6 @@ public:
         };
     }
 
-    /// A qualified path's member is written as a leaf
-    /// after a module the name layer already bound (`libc::FIONBIO`), so the
-    /// question takes the module's identity and the leaf's text; the leaf
-    /// alone cannot answer, since two modules may each declare it.
-    ///
-    /// The global the module `m` declares as `leaf`, or an entry that is not
-    /// `valid`.  No module is the root, which a unit with no `namespace`
-    /// declaration registers its globals under.  A type's constant is not
-    /// the module's: `m::ORIGIN` does not name `Point::ORIGIN`.
-    global_in_module(&this, leaf: SymbolStr, m: ModulePath) -> GlobalEntry {
-        for (mut i: i64 = 0; i < this.module_global_leaves.length(); i++) {
-            if (this.module_global_leaves[i] != leaf.id) { continue; }
-            if (this.module_global_owners[i].is_valid()) { continue; }
-            if (this.module_global_declared_in[i] != m) { continue; }
-            return this.global_entry_at(i);
-        }
-        return GlobalEntry::none();
-    }
-
     /// Record that the global definition `def` binds linker symbol `sym`.
     /// A global whose type never resolved has no slot; it was diagnosed at
     /// the declaration and nothing references it.
@@ -1574,134 +1405,6 @@ public:
     }
 
 
-
-    /// Register a type's inline or impl-block methods under the key the
-    /// type itself is registered under.  The owner is the TYPE: the key is
-    /// read off this index's reverse map, so the caller derives none, and
-    /// a type this index holds no key for is a registration it never saw
-    /// - recorded, nothing registered, because a key guessed here would be
-    /// a second registration under a name no reader asks.
-    register_methods(mut &this, owner: TypeRef, methods: &[DeclarationNode*],
-                     intern: mut InternTable*, arena: mut TypeArena*, site: string) -> void {
-        const no_trait_args: [TypeRef] = [];
-        this.register_methods_through(owner, methods, null, &no_trait_args, intern, arena, site);
-    }
-
-    /// `register_methods` for an implement block's methods.  A return is
-    /// written in the block's own parameters, and every reader of the
-    /// returns this index holds substitutes the OWNER's into it (a
-    /// receiver's arguments, a turbofish on the owner), so each is stored
-    /// with `head` applied - the block's parameters bound to the owner's
-    /// through its head (`TraitChecker::add_head_param_bindings`).  Null or
-    /// empty `head` stores the return as written.  `trait_args` are the
-    /// block's trait arguments, which a trait method's link symbol carries.
-    register_methods_through(mut &this, owner: TypeRef, methods: &[DeclarationNode*],
-                             head: TypeSubstitution*, trait_args: &[TypeRef],
-                             intern: mut InternTable*, arena: mut TypeArena*, site: string) -> void {
-        const type_sym: SymbolStr = this.lookup_type_name(owner);
-        if (!type_sym.is_valid()) {
-            compiler::resolver::res::record_unregistered_def(site);
-            return;
-        }
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const method_decl: DeclarationNode* = methods[i];
-            const method: MethodDecl* = DeclarationNode::method_of(method_decl);
-            if (method == null || method.func == null) { continue; }
-            this.check_method_def(owner, method_decl, intern, arena);
-            // Self-returning trait defaults (combinators) are deferred
-            // templates with unresolved signatures - they are instantiated
-            // lazily at call sites and the concrete spec is registered there
-            // (`register_spec_method_in_di`).  Mangling the unresolved
-            // template here would hit an invalid TypeRef and ICE.
-            if (DeclarationNode::fn_of(method.func).is_self_returning_default) { continue; }
-            const func_decl: DeclarationNode* = method.func;
-            const func: mut FunctionDecl* = DeclarationNode::fn_of(func_decl);
-
-            // A signature the name layer refused registers nothing under
-            // the key - a call finds the refusal there and stays silent.
-            if (DeclarationIndex::signature_is_refused(func_decl)) {
-                this.mark_method_signature_refused(owner, func.name);
-                continue;
-            }
-
-            mut ret: TypeRef = func.resolved_return_type;
-            if (head != null && head.params.length() > 0 && ret.is_valid()) {
-                const owned: TypeRef = head.apply(ret, arena);
-                if (owned.is_valid()) { ret = owned; }
-            }
-
-            // Build full FunctionType.  A non-static method's receiver is one
-            // of its parameters, written or synthesized: `&this` /
-            // `mut &this` semantically a `T*`, `this` a by-value `T`.
-            mut param_types: [TypeRef] = [];
-            // Collect all parameter types.  `&this` / `mut &this`
-            // carry a resolved pointer type from type resolution, but a
-            // by-value `this` receiver is left WITHOUT a resolved_type;
-            // recover it as the target struct by value (`T`) so the
-            // cross-module FunctionType keeps the receiver slot.  Skipping
-            // it (the `is_valid()` gate alone) drops the receiver, leaving
-            // the extern declaration one argument short of the definition
-            // emitted by `declare_method` (which classifies the receiver
-            // from the target type directly) - every cross-module call to
-            // a by-value method then fails LLVM verification with
-            // "incorrect number of arguments".
-            for (mut p: i64 = 0; p < func.parameters.length(); p++) {
-                const param_decl: DeclarationNode* = func.parameters[p];
-                const param: VarDecl* = DeclarationNode::var_of(param_decl);
-                if (param == null) { continue; }
-                if (param.resolved_type.is_valid()) {
-                    param_types.push(param.resolved_type);
-                } else if (param.is_value_receiver()) {
-                    const recv_ref: TypeRef = this.type_of_def(this.registered_def(owner));
-                    if (recv_ref.is_valid()) {
-                        param_types.push(recv_ref);
-                    }
-                }
-            }
-            // An unresolved return type cannot be mangled (encode_type_ref
-            // ICEs on an invalid TypeRef).  This happens in `check` mode, where
-            // monomorphization - which resolves impl-method signatures in a full
-            // build - does not run, so a trait-impl method whose trait declares
-            // an associated-type projection (`-> Option<This::Item>`) can reach
-            // here before its concrete return type is filled.  The mangled
-            // symbol only feeds codegen/linking, which `check` skips, so skip
-            // the FunctionType registration + mangle rather than aborting the
-            // whole compiler.  A full build always has a valid type here (the
-            // guard never fires), so this is a no-op for codegen paths.
-            if (!func.resolved_return_type.is_valid()) { continue; }
-            mut spec_args: [TypeRef] = [];
-            spec_args.append(&func.spec_type_args);
-            // A copy is the owner's method for the definition it stands for.
-            // A specialization of a generic method is that definition AND
-            // its own type arguments, an instance the index does not hold,
-            // whether or not its symbol carries those arguments.
-            const instance: boolean = func.spec_type_args.length() > 0
-                || (method.spec_of != null && DeclarationNode::method_of(method.spec_of).func != null
-                    && DeclarationNode::fn_of(DeclarationNode::method_of(method.spec_of).func).generic_params.length() > 0);
-            const entry: OverloadId = this.register_method(owner, type_sym, MethodRegistration {
-                definition:   func.def,
-                copy_of:      if (instance) { DefId::invalid() } else { func.copy_of },
-                name:         func.name,
-                signature:    arena.get_function(func.resolved_return_type, param_types, func.is_variadic),
-                returned:     func.resolved_return_type,
-                owner_return: ret,
-                receiver:     DeclarationIndex::method_receiver_kind(func_decl, method.is_static, intern),
-                parameters:   DeclarationIndex::method_non_receiver_params(func_decl, intern),
-                is_variadic:  func.is_variadic,
-                origin_trait: func.origin_trait,
-                link_symbol:  HirDirective::link_symbol(&HirDirective::all_of(&method_decl.attached_directives),
-                    intern.resolve(func.name)),
-                spec_args:    spec_args,
-                span:         if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span },
-                declaration:  method_decl,
-            }, trait_args, intern, arena);
-            // The entry is the declaration's identity: stamped on the node
-            // so every consumer holding the node - the definition emitter,
-            // a call sema or mono binds to it - reads the symbol and
-            // signature registration wrote, and mangles nothing.
-            func.set_overload_entry(entry);
-        }
-    }
 
     /// Register one method of `owner`, registered under the name
     /// `type_sym`, in the family of its name; its entry, kept as its
@@ -1752,64 +1455,6 @@ public:
         return entry;
     }
 
-    /// Register a generic type's own methods - written in its declaration or
-    /// in an implement block for it - in families owned by the template's
-    /// definition `template`, so the member-function door answers a member
-    /// asked of the template: inside the generic body, where the receiver is
-    /// the body's own unminted instantiation.  An instance's methods are
-    /// registered on the instance when it is minted; these entries are the
-    /// declarations, with their signatures in the template's parameters, no
-    /// linker symbol, and no definition kept for them, so nothing emits or
-    /// calls them.  Two methods of one signature (an inherent method and a
-    /// trait's, or two traits') are two entries: an entry is its method, and
-    /// registering a method again answers the entry it already has.
-    register_template_methods(mut &this, template: DefId, methods: &[DeclarationNode*],
-                              arena: mut TypeArena*) -> void {
-        if (!template.is_valid()) { return; }
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const method_decl: DeclarationNode* = methods[i];
-            const method: MethodDecl* = DeclarationNode::method_of(method_decl);
-            if (method == null || method.func == null) { continue; }
-            const func_decl: DeclarationNode* = method.func;
-            const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-            if (DeclarationIndex::signature_is_refused(func_decl)) { continue; }
-            const slot: FamilySlot = this.family_slot(FamilyOwner::Template(template), func.name);
-            if (slot.is_none()) { continue; }
-            mut param_types: [TypeRef] = [];
-            for (mut p: i64 = 0; p < func.parameters.length(); p++) {
-                const param_decl: DeclarationNode* = func.parameters[p];
-                const param: VarDecl* = DeclarationNode::var_of(param_decl);
-                if (param != null && param.resolved_type.is_valid()) { param_types.push(param.resolved_type); }
-            }
-            const func_type_ref: TypeRef = if (func.resolved_return_type.is_valid()) {
-                arena.get_function(func.resolved_return_type, param_types, func.is_variadic)
-            } else {
-                TypeRef::invalid()
-            };
-            // A method whose opaque return its body decides is registered
-            // before the decision with no type, and again once its body is
-            // checked: the second registration gives the entry its type.
-            mut registered: boolean = false;
-            match (this.overload_index.get_reference(&slot)) {
-                Option::Some(positions) => {
-                    for (mut k: i64 = 0; k < (*positions).length(); k++) {
-                        const pos: i64 = (*positions)[k] as i64;
-                        if (this.overload_func_decl[pos] != method_decl) { continue; }
-                        registered = true;
-                        if (!this.overload_func_types[pos].is_valid() && func_type_ref.is_valid()) {
-                            this.overload_func_types[pos] = func_type_ref;
-                            this.overload_func_owner_return[pos] = func.resolved_return_type;
-                        }
-                    }
-                }
-                Option::None => { }
-            }
-            if (registered) { continue; }
-            this.register_template_method(template, func.name, func_type_ref, func.resolved_return_type, func.origin_trait,
-                if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span }, method_decl);
-        }
-    }
-
     /// File one method of the template `template` in its family under the
     /// template: the declaration, with its signature in the template's
     /// parameters and no linker symbol.  `declaration` is the node it was
@@ -1824,100 +1469,14 @@ public:
         (*positions).push(this.slot_of(id) as u32);
     }
 
-    /// Whether `m` is one of `set`, by identity.
-    static holds_method(set: &[DeclarationNode*], m: DeclarationNode*) -> boolean {
-        if (m == null) { return false; }
-        for (mut i: i64 = 0; i < set.length(); i++) {
-            if (set[i] == m) { return true; }
-        }
-        return false;
-    }
-
-    /// The methods of the family `(owner, leaf)`, in registration order: the
-    /// member-function door's entries, each read back as the method it was
-    /// registered for.  An entry registered for a free function is not one.
-    methods_named(&this, owner: FamilyOwner, leaf: SymbolStr) -> [DeclarationNode*] {
-        const entries: [OverloadId] = this.lookup_family_entries(owner, leaf);
-        mut out: [DeclarationNode*] = [];
-        for (mut i: i64 = 0; i < entries.length(); i++) {
-            const m_decl: DeclarationNode* = this.entry_method(entries[i]);
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m != null) { out.push(m_decl); }
-        }
-        return out;
-    }
-
     /// Whether the type `owner` has a method `leaf`, its own or a trait's,
     /// one whose signature waits included.
     has_method_named(&this, owner: TypeRef, leaf: SymbolStr) -> boolean {
         return !this.lookup_family_entries(FamilyOwner::Type(owner), leaf).is_empty() || this.method_signature_waits(owner, leaf);
     }
 
-    /// Whether every method of the family `(owner, leaf)` is static; false
-    /// for a family with none.
-    family_is_static(&this, owner: FamilyOwner, leaf: SymbolStr) -> boolean {
-        const named: [DeclarationNode*] = this.methods_named(owner, leaf);
-        for (mut i: i64 = 0; i < named.length(); i++) {
-            if (!DeclarationNode::method_of(named[i]).is_static) { return false; }
-        }
-        return named.length() > 0;
-    }
-
-    /// The method type `ty` holds for its family under `leaf`: the first of
-    /// the type's own method records whose declaration the member-function
-    /// door answers for `(ty, leaf)`, or null.  A struct's or an enum's.
-    type_method(&this, ty: TypeRef, leaf: SymbolStr, arena: TypeArena*) -> const MethodInfo* {
-        const named: [DeclarationNode*] = this.methods_named(FamilyOwner::Type(ty), leaf);
-        return this.type_method_among(ty, &named, arena);
-    }
-
-    /// The first of `ty`'s own method records whose declaration is one of
-    /// `named`, or null.
-    type_method_among(&this, ty: TypeRef, named: &[DeclarationNode*], arena: TypeArena*) -> const MethodInfo* {
-        const t: Type* = arena.lookup(ty);
-        if (t == null) { return null; }
-        const no_methods: [MethodInfo] = [];
-        mut methods: &[MethodInfo] = &no_methods;
-        if (t.kind == TypeKind::Struct) {
-            methods = &t.as_struct().methods;
-        } else if (t.kind == TypeKind::Enum) {
-            methods = &t.as_enum().methods;
-        } else {
-            return null;
-        }
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            if (DeclarationIndex::holds_method(named, methods[i].ast_node)) { return &methods[i]; }
-        }
-        return null;
-    }
-
 
     // Lookups (called by Sema and future passes)
-
-    /// The signature last registered in the family `(owner, leaf)`.  A
-    /// function's return type is this signature's; there is no second map
-    /// keyed by the same family that could answer differently.
-    lookup_func_type(&this, owner: FamilyOwner, leaf: SymbolStr) -> TypeRef {
-        const slot: FamilySlot = this.family_slot(owner, leaf);
-        return match (this.func_type_refs.get(&slot)) {
-            Option::Some(val) => { val }
-            Option::None      => { TypeRef::invalid() }
-        };
-    }
-
-    /// The function type the stamp `r` names, or invalid when it names no
-    /// definition.
-    ///
-    /// Keyed by the `Res` and not by a spelling, because the two do not select
-    /// the same declaration: a canonical name identifies ONE, while the bare
-    /// `func_type_refs` slot is single-slot last-write-wins across every module
-    /// declaring that leaf.  Three modules declare `sleep` with three different
-    /// signatures, so a call to an imported one asked by leaf can be handed
-    /// `libc::sleep`'s - and this type is what expected-type propagation gives
-    /// the arguments.
-    func_type_of_res(&this, r: res::Res) -> TypeRef {
-        return this.func_type_of_def(r.def_id());
-    }
 
     /// The function type of the definition `d`: the signature its own
     /// declaration was registered with (`entry_of_def`).  Invalid when `d`
@@ -1927,72 +1486,6 @@ public:
     /// registered last.
     func_type_of_def(&this, d: DefId) -> TypeRef {
         return this.entry_signature(this.entry_of_def(d));
-    }
-
-    /// The TYPE the stamp `r` names, or invalid when it names no definition
-    /// or the definition is not a type.  Sibling of `func_type_of_res`, for
-    /// the same reason.
-    type_of_res(&this, r: res::Res) -> TypeRef {
-        return this.type_of_def(r.def_id());
-    }
-
-    /// The type an impl head is for, off the head's stamp - the one reader
-    /// of that stamp for every pass that walks an impl block.
-    ///
-    /// One answering path per kind of answer the slot can carry, each an
-    /// exact lookup under the key that kind supplies, never a retry of one
-    /// key under another.  A `Def` is canonical, so the index holds it or the
-    /// declaration never registered - recorded against `site`.  A written
-    /// primitive is `PrimTy` and names no declaration, because a primitive
-    /// owns members without being declared anywhere; the primitive table's
-    /// answer is its identity, and its definition (`DefTable::primitive`) is
-    /// what its type is registered under.  An unanswered slot belongs to the cloner, which
-    /// leaves a specialization alone because a `Res` names a definition and
-    /// a specialization is not one - there the monomorphizer's `spec_owner`,
-    /// the instantiation's own arena id, is the carrier.  Every head a
-    /// synthesizer builds is stamped by that synthesizer.
-    ///
-    /// Nothing else can name a type here: a type parameter, a local and an
-    /// already-failed resolution each name something that is not a
-    /// declaration, so there is no key to look one up under.
-    ///
-    /// A head naming a non-generic alias is for the type the alias names
-    /// (`TypeArena::follow_alias`), as every other place the alias is
-    /// written is: its methods and its trait belong to that type, and are
-    /// reached through it and through the alias alike.
-    impl_owner(&this, node: ImplBlock*, arena: TypeArena*, site: string) -> TypeRef {
-        return match (node.res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Def(q) => {
-                        const found: TypeRef = this.type_of_def(q);
-                        if (!found.is_valid()) { compiler::resolver::res::record_unregistered_def(site); }
-                        arena.follow_alias(found)
-                    }
-                    Res::PrimTy(n) => { this.type_of_def(this.defs.primitive(n)) }
-                    _              => { TypeRef::invalid() }
-                }
-            }
-            _ => { node.spec_owner }
-        };
-    }
-
-    /// The owner implement block `node` is for: the definition its head
-    /// names, a type's or a primitive's (a template's, whose methods are kept
-    /// under `FamilyOwner::Template` of it, is the caller's to tell apart),
-    /// or, for a specialization's clone, which names none, the instantiation
-    /// it was placed on.
-    impl_family_owner(&this, node: ImplBlock*) -> FamilyOwner {
-        return match (node.res) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Def(q)    => { FamilyOwner::Def(q) }
-                    Res::PrimTy(n) => { FamilyOwner::Def(this.defs.primitive(n)) }
-                    _              => { FamilyOwner::Def(DefId::invalid()) }
-                }
-            }
-            _ => { FamilyOwner::Type(node.spec_owner) }
-        };
     }
 
     /// The type of the declaration whose registration stamped `d` on its
@@ -2221,26 +1714,6 @@ public:
         return this.refused_methods.contains_key(&slot);
     }
 
-    /// Whether `func`'s written signature carries a name the name layer
-    /// refused: its return type, or any parameter's.  Asked only of a slot
-    /// that resolved to no type - a resolved slot was not refused, and
-    /// `refused` reads the annotation's stamp through `require`, which a
-    /// synthesized declaration's annotation may not carry.  A `this`
-    /// receiver has no annotation and is never refused.
-    static signature_is_refused(func_decl: DeclarationNode*) -> boolean {
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null) { return false; }
-        if (!func.resolved_return_type.is_valid()
-                && TypeAnnotation::refused(func.return_type_annotation)) { return true; }
-        for (mut p: i64 = 0; p < func.parameters.length(); p++) {
-            const param_decl: DeclarationNode* = func.parameters[p];
-            const param: VarDecl* = DeclarationNode::var_of(param_decl);
-            if (param == null || param.resolved_type.is_valid()) { continue; }
-            if (TypeAnnotation::refused(param.type_annotation)) { return true; }
-        }
-        return false;
-    }
-
     /// The namespaces reachable without an import, as recorded.
     ///
     /// The visibility relation and the scope walk's outermost tier are the same
@@ -2270,53 +1743,4 @@ public:
         return ConversionKey { packed: (arg_ty.key() << 32) | (ret_ty.key() & 0xFFFFFFFF) };
     }
 
-
-    /// Decode the receiver kind for a method given its AST.  This is the
-    /// single source of truth used by every mangler call site so the
-    /// produced symbol names converge.
-    ///
-    ///   `&this`          -> ImmutRef        (encoded as $s)
-    ///   `mut &this`      -> MutRef          (encoded as $m)
-    ///   `this` (by value)-> None            (regular first param)
-    ///   static method    -> None
-    static method_receiver_kind(func_decl: DeclarationNode*, is_static: boolean,
-                                  intern: InternTable*) -> ReceiverKind {
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (is_static || func == null) { return ReceiverKind::None; }
-
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            const param_decl: DeclarationNode* = func.parameters[i];
-            const param: VarDecl* = DeclarationNode::var_of(param_decl);
-            if (param == null) { continue; }
-            if (param.is_ref_receiver()) {
-                if (param.is_mutable) { return ReceiverKind::MutRef; }
-                return ReceiverKind::ImmutRef;
-            }
-            if (param.is_value_receiver()) {
-                return ReceiverKind::None;
-            }
-        }
-        // No receiver parameter, so there is no receiver to encode.  Every
-        // non-static method carries one, written or synthesized.
-        return ReceiverKind::None;
-    }
-
-    /// Collect the non-receiver parameter TypeRefs for use with the
-    /// `for_method` mangler.  Strips out `&this` (always a marker) but
-    /// keeps `this` (since its by-value form is encoded as a regular param).
-    static method_non_receiver_params(func_decl: DeclarationNode*,
-                                        intern: InternTable*) -> [TypeRef] {
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        mut out: [TypeRef] = [];
-        if (func == null) { return out; }
-
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            const param_decl: DeclarationNode* = func.parameters[i];
-            const param: VarDecl* = DeclarationNode::var_of(param_decl);
-            if (param == null || !param.resolved_type.is_valid()) { continue; }
-            if (param.is_ref_receiver()) { continue; }
-            out.push(param.resolved_type);
-        }
-        return out;
-    }
 }

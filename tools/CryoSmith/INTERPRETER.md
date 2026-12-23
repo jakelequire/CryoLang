@@ -92,19 +92,10 @@ nothing more. A program built without the standard library allocates with
 its own `__cryo_alloc` and `__cryo_dealloc` where it defines them. `Rc`'s
 handles are not counted again (section 6).
 
-### 1.2 The interpreter of the typed tree
-
-`cryo interpret --front-end=legacy <file>` checks the program on its syntax
-tree and runs that tree (`interpret/interpreter.cryo`), monomorphised, on the
-same machine and by the same rules of section 5. It leaves drop insertion
-out, which writes drop calls and drop flags into the tree for code
-generation. It runs no `await`. Section 2 names the records of the tree it
-reads.
-
-The command line:
+### 1.2 The command
 
 ```
-cryo interpret <file> [--front-end=legacy] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret <file> [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
 ```
 
 What the program writes to standard output is written there. The exit code
@@ -114,25 +105,25 @@ interpreter itself reports exits with a code of its own (section 7).
 
 ## 2. What it reads from the compiler
 
-Everything the interpreter knows about a name comes from the resolver and
-the type checker, through the doors they already expose
-(compiler/docs/resolution-rules.md). It never looks a spelling up, never adds a
-finder, and never branches on a name.
+Everything the interpreter knows about a name comes from the THIR it walks,
+where the resolver's and the type checker's answers stand in place of what
+the source wrote. It never looks a spelling up, never adds a finder, and
+never branches on a name.
 
 | question | answered by |
 |---|---|
-| which binding a name reads | the identifier's `ResSlot` (a `Res::Local` symbol, a definition) |
-| which function a call runs | the call's `CalleePin`, read through the declaration index (`CalleePin::entry`, `DeclarationIndex::entry_decl`) |
-| which field a member access reads | the access's `MemberPin` |
-| which implementation a trait object calls | the conversion's `ObjectConversionExpr.implementation` and the call's `resolved_trait_slot` |
-| which language item a lowering calls | the slot's `ResSlot::Lang` item, through the declaration that claims it |
-| whether a call runs a language item's method | the receiver's entry for the claimed definition (`DeclarationIndex::method_entry_on`), compared with the call's pinned function |
-| what type a value has | the expression's `resolved_type` in the type arena |
-| how a generic body runs at a type | the monomorphiser's copy, which the pin names: generics are interpreted as the compiler instantiated them |
-| whether a callee is an intrinsic | `CalleePin::intrinsic_kind`, the kind registration put on the entry |
+| which binding a name reads | the `Local` or `Global` the place names: a local by its number in the body, a global by its definition |
+| which function a call runs | the call's callee, read at the instance's types through `thir/instances.cryo` |
+| which field a member access reads | the `Field` place's position |
+| which implementation a trait object calls | the type the object was made from, asked for its own function for the method the call names |
+| which language item a lowering calls | the declaration that claims it |
+| what type a value has | the expression's `value_type`, settled at the instance's types |
+| how a generic body runs at a type | the one body, at the types a use of it gives |
+| whether a callee is an intrinsic | the kind its registration put on the entry |
+| where a value is released | the scope each local and each temporary belongs to |
 
-If something the interpreter needs is not recorded by the front end, it is
-not reconstructed from text: the construct is reported as not covered
+If something the interpreter needs is not recorded in THIR, it is not
+reconstructed from text: the construct is reported as not covered
 (section 7), and the missing record is raised as a question for the front
 end's owners.
 
@@ -512,7 +503,7 @@ seeds generated with only the features covered so far.
 | unit | stage | forms |
 |---|---|---|
 | I1 | 1 | integers and booleans, exact wrapping, guarded operators, shifts, division, casts, widening, `if` expressions and statements, the three loop shapes, `break`/`continue`, calls, early returns, module-level `observed`, `mix`, and everything `fmt::println` and the f-string's lowering run: structs, `match` on the library's enums, arrays, raw pointers, the allocator, trait objects (`Formatter`'s sink) |
-| I2 | 2, 3 | structs, defaults, literals, field reads and writes, methods (static, `&this`, `mut &this`), constants; generic functions, structs and methods as the monomorphiser copied them; overloads by their pins |
+| I2 | 2, 3 | structs, defaults, literals, field reads and writes, methods (static, `&this`, `mut &this`), constants; generic functions, structs and methods at the types each use gives; overloads by the function each call names |
 | I3 | 4 | enums, payloads, generic enums, `match` statements and expressions, nested patterns, the copy rule for bindings |
 | I4 | 5 | closures, captures by copy, function values, generic closures, callable bounds |
 | I5 | 6 | traits, bounded calls, trait objects, default methods, supertraits, enum implementations |
@@ -520,14 +511,13 @@ seeds generated with only the features covered so far.
 | I7 | 8 | strings, arrays, collections |
 | - | 9 | checksums and identity checks: an enum's own methods matching `this`, `&` of a local given to a static method, a closure capturing a struct or an enum, a generic function at an owned struct; they ran with no change to the interpreter |
 
-Generics are interpreted as the monomorphiser instantiated them: each call
-runs the copy its pin names. The interpreter checks the language's rules on
-the instance it runs, which is what the compiled program runs too.
+A generic body is interpreted at the types a call gives it. The interpreter
+checks the language's rules on the instance it runs, which is what the
+compiled program runs too.
 
 **Status.** I1 to I5 are done, and I6 to I8 run: closures as section 5.1
 says; a call through a trait object, a supertrait's method included, by
-the implementations the type checker recorded with the object's table
-(the conversion's implementation, or its copy for the value's type); moves,
+the implementation the type of the value behind the object has; moves,
 drops and the release rules of section 5.3; `Box`, `Rc`, `Option`, `Result`
 and `?`, strings and slices through the standard library's own bodies.
 Every construct the default features generate runs: a 200-seed default
