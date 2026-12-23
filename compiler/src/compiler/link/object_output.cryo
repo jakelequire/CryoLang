@@ -1,0 +1,556 @@
+/// Writing the LLVM modules code generation made: where each goes, its
+/// optimization, and the object, assembly or IR file written of it.
+
+namespace compiler::link::object_output;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+import compiler::codegen::artifacts::{ PhaseArtifacts };
+import compiler::codegen::{ llvm };
+import compiler::typeck::compilation_context::{ CompilationContext };
+import compiler::options::build_options::{ OutputOverride };
+import compiler::project::project_config::{ ProjectConfig };
+import compiler::modules::module_graph::{ ModuleInfo };
+import compiler::codegen::artifacts::{ LinkedOutput };
+import compiler::project::build_manifest::{ ContentHasher };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::pass_result::{ PassResult };
+import std::fmt;
+import compiler::utils::log::{ Log, LogArea, LogLevel };
+import compiler::utils::time_trace::{ TimeTrace };
+import compiler::codegen::llvm_types::{ LContext, LFileType, LModule, LTargetMachine };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::codegen::test_main_codegen::{ TestMainCodegen };
+
+type struct ObjectOutput {
+    /// Write the object of a test build's `main` and the table of its tests,
+    /// and give it to the link.
+    static write_test_main(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
+        const triple: string = ctx.options.target_triple;
+        mut machine: LTargetMachine = match (LTargetMachine::create_target_machine_for_triple(triple)) {
+            Result::Ok(machine) => { machine }
+            Result::Err(reason) => {
+                ObjectOutput::report_missing_target(ctx, triple, reason);
+                return PassResult::failure(1);
+            }
+        };
+        mut written: LModule = match (TestMainCodegen::module(ctx, machine)) {
+            Option::Some(made) => { made }
+            Option::None       => {
+                machine.dispose();
+                return PassResult::failure(1);
+            }
+        };
+        // The made `main` is part of the local package, so its object stands
+        // with that package's.
+        const directory: PathBuf = ctx.project_config.deps_dir_for(Str::new("local"));
+        ProjectConfig::mkdir_p(directory.as_path());
+        const path: string = directory.join("__cryo_test_main.o").into_raw();
+        const emitted: Result<(), String> = machine.emit_to_file(written, path, LFileType::Object);
+        machine.dispose();
+        written.dispose();
+        match (emitted) {
+            Result::Ok(_)       => { artifacts.register_object_file(path); }
+            Result::Err(reason) => {
+                ObjectOutput::report_emit_failure(ctx, path, reason);
+                return PassResult::failure(1);
+            }
+        }
+        Log::debug(LogArea::Codegen, f"emitted test main {path}");
+        return PassResult::ok();
+    }
+
+    /// Resolve WHERE and HOW this module's IR is emitted, WITHOUT touching
+    /// LLVM.  Split out of `run_object_emission` so the codegen producer
+    /// (instance.cryo) can compute the target on the producer side - it needs
+    /// `ctx`, `project_config`, and the module graph - and hand only the
+    /// resolved `{path, file_type, register}` triple to the emitter (a child
+    /// process for large builds, or the in-process serial path).  `is_ir_text`
+    /// flags the pure text-dump kind that bypasses the target machine entirely.
+    ///
+    /// In project mode the `-o PATH` override applies to the ENTRY module only
+    /// (a single-file build is a synthesized one-entry project whose stdlib
+    /// imports compile as real modules); non-entry modules fall back to the
+    /// per-origin `target/<profile>/<origin>/deps/<mod>.o` layout so the
+    /// Linking pass has a stable per-module input set.  Registration is skipped
+    /// for an explicit Asm/Object/IRText artifact (a user-facing file `cc` must
+    /// not re-link); Exe and the no-override case register their `.o`.
+    static resolve_emit_target(ctx: CompilationContext*, module_name: string) -> EmitTarget {
+        mut output: OutputOverride = ctx.options.output;
+        if (ctx.project_config != null && !ObjectOutput::is_entry_module_active(ctx)) {
+            output = OutputOverride::Default;
+        }
+        match (output) {
+            OutputOverride::IRText(path) => {
+                return EmitTarget { is_ir_text: true,
+                    emit_path: path,
+                    emit_type: LFileType::Object, should_register: false };
+            }
+            OutputOverride::Asm(path) => {
+                return EmitTarget { is_ir_text: false,
+                    emit_path: path,
+                    emit_type: LFileType::Assembly, should_register: false };
+            }
+            OutputOverride::Object(path) => {
+                return EmitTarget { is_ir_text: false,
+                    emit_path: path,
+                    emit_type: LFileType::Object, should_register: false };
+            }
+            _ => {
+                return EmitTarget { is_ir_text: false,
+                    emit_path: ObjectOutput::legacy_obj_path(ctx, module_name),
+                    emit_type: LFileType::Object, should_register: true };
+            }
+        }
+    }
+
+    /// The effective target triple for this build (host triple unless a
+    /// cryoconfig `target` / CLI `--target` override is set).  Exposed so the
+    /// parallel-codegen producer can stamp each emit job with it on the main
+    /// thread - a worker must not recompute it (the resolver reads process
+    /// state that is only stable to read serially).
+    static effective_triple(ctx: CompilationContext*) -> string {
+        return ctx.options.target_triple;
+    }
+
+    /// Remove the file at `path` if there is one.  A file that cannot be
+    /// removed cannot be overwritten either, so the write that follows
+    /// fails and says so.
+    static remove_previous_output(path: string) -> void {
+        match (File::remove(Path::from(path))) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => { }
+        }
+    }
+
+    /// E0647: LLVM has no target for `triple`, for LLVM's `reason`.
+    static report_missing_target(ctx: mut CompilationContext*, triple: string, reason: String) -> void {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0647_LLVM_BACKEND_FAILED,
+            fmt::format("LLVM has no target for the triple `%s`: %s", triple, reason.as_c_string() as string));
+        d = d.help("name a triple this compiler's LLVM supports, with `--target` or cryoconfig's `target_triple`; `cryo version --triple` prints the host's");
+        ctx.emit_diagnostic(d);
+    }
+
+    /// E0605: LLVM refused to run its optimization pipeline over the module
+    /// that was to be emitted at `path`.
+    static report_optimization_failure(ctx: mut CompilationContext*, path: string) -> void {
+        ctx.emit_error(ErrorCode::E0605_OPTIMIZATION_FAILED,
+            fmt::format("LLVM's optimization pipeline failed for the module emitted at `%s`", path));
+    }
+
+    /// E0647: LLVM could not write the object or assembly file at `path`,
+    /// for LLVM's `reason`, which may be empty.
+    static report_emit_failure(ctx: mut CompilationContext*, path: string, reason: String) -> void {
+        if (reason.is_empty()) {
+            ctx.emit_error(ErrorCode::E0647_LLVM_BACKEND_FAILED,
+                fmt::format("LLVM could not emit `%s`", path));
+            return;
+        }
+        ctx.emit_error(ErrorCode::E0647_LLVM_BACKEND_FAILED,
+            fmt::format("LLVM could not emit `%s`: %s", path, reason.as_c_string() as string));
+    }
+
+    /// E0900: LLVM's verifier refused module `module_name`, with its
+    /// `report` (LLVM's message, disposed here; null for none).  The report
+    /// rides as a note cut to 2 KiB: the whole of it can run to megabytes.
+    static report_verification_failure(ctx: mut CompilationContext*, module_name: string, report: string) -> void {
+        mut diag: Diagnostic = Diagnostic::error(
+            ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+            fmt::format("LLVM module verification failed for %s", module_name));
+        if (report != null) {
+            const max_len: i64 = 2048;
+            const report_length: i64 = report.length();
+            mut note_body: string = report;
+            if (report_length > max_len) {
+                mut truncated: String = String::from_str(Str::from_raw(report as u8*, max_len));
+                note_body = truncated.into_raw();
+            }
+            diag = diag.with_note("LLVM reports: " + note_body);
+            if (report_length > max_len) {
+                diag = diag.with_note("(LLVM error truncated)");
+            }
+        }
+        ctx.diagnostics.emit(diag);
+        if (report != null) {
+            llvm::LLVMDisposeMessage(report as mut void*);
+        }
+    }
+
+    /// Optimize the module in `artifacts.ir` and write the file made of it.
+    /// Which one follows `-o`:
+    ///   - No `-o` override        -> per-origin `target/<profile>/<origin>/deps/<mod>.o`
+    ///   - `-o foo.o`  / Object    -> emit object to the override path
+    ///   - `-o foo.s`  / Asm       -> emit assembly to the override path
+    ///   - `-o foo.ll` / IRText    -> dump module text to the override path
+    ///   - `-o foo`    / Exe       -> emit object to the legacy path; the
+    ///                                Linking pass picks it up and shells
+    ///                                out to `cc` to produce the final
+    ///                                executable at the override path.
+    static run_object_emission(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
+        if (!artifacts.ir.is_valid()) {
+            return PassResult::ok();
+        }
+
+        if (artifacts.ir.verifiable) {
+            const refused: LModule = LModule { raw: artifacts.ir.llvm_module };
+            const report: string = refused.verification_failure();
+            if (report != null) {
+                ObjectOutput::report_verification_failure(ctx, artifacts.ir.module_name, report);
+                return PassResult::failure(1);
+            }
+        }
+
+        const target: EmitTarget = ObjectOutput::resolve_emit_target(ctx, artifacts.ir.module_name);
+
+        // Resolve the effective triple here too; the object format
+        // (ELF / COFF / Mach-O) is selected by the target machine, so
+        // a stale host machine here would silently undo the cross-
+        // compile we set up in IR generation.
+        const obj_triple: string = ctx.options.target_triple;
+        mut tm: LTargetMachine = match (LTargetMachine::create_target_machine_with_opt(
+                obj_triple, ctx.options.opt_level as i32)) {
+            Result::Ok(machine) => { machine }
+            Result::Err(reason) => {
+                ObjectOutput::report_missing_target(ctx, obj_triple, reason);
+                return PassResult::failure(1);
+            }
+        };
+
+        const mod: LModule = LModule { raw: artifacts.ir.llvm_module };
+        if (!tm.run_optimization_pipeline(mod, ctx.options.opt_level)) {
+            tm.dispose();
+            ObjectOutput::report_optimization_failure(ctx, target.emit_path);
+            return PassResult::failure(1);
+        }
+        // IR text is the module as the object would be emitted from it: after
+        // the optimization pipeline for the build's level, so `-o x.ll` shows
+        // what `--opt-level` and `--release` do to the code.
+        if (target.is_ir_text) {
+            tm.dispose();
+            return ObjectOutput::emit_ir_text(ctx, artifacts, target.emit_path);
+        }
+        const emitted: Result<(), String> = tm.emit_to_file(mod, target.emit_path, target.emit_type);
+        tm.dispose();
+        match (emitted) {
+            Result::Ok(_) => { }
+            Result::Err(reason) => {
+                ObjectOutput::report_emit_failure(ctx, target.emit_path, reason);
+                return PassResult::failure(1);
+            }
+        }
+
+        // Store the object file path.
+        // NOTE: Deep nested struct field assignment
+        // (`artifacts.linked.object_file_path = ...`) has historically
+        // been a source of codegen bugs through multi-deref chains. Assign
+        // a full `LinkedOutput` replacement instead.
+        artifacts.linked = LinkedOutput { object_file_path: target.emit_path };
+
+        // Accumulate every module's object path so the linker pass can
+        // invoke `cc` once over all of them at the end of Phase 7.
+        // Route through `register_object_file`; directly calling
+        // `.push()` on a multi-deref field chain has historically landed
+        // on a temp copy (push-through-pointer codegen limitation).
+        if (target.should_register) {
+            artifacts.register_object_file(target.emit_path);
+        }
+
+        if (Log::enabled(LogArea::Link, LogLevel::Debug)) {
+            Log::debug(LogArea::Link, f"emitted object {target.emit_path}");
+        }
+
+        return PassResult::ok();
+    }
+
+    /// Origin output subdir (`"std"`, `"local"`, or `<depname>`) for the
+    /// module currently being codegen'd, looked up by its source path.
+    /// Falls back to `"local"` for single-file builds / when the module
+    /// isn't in the graph.
+    static current_origin_subdir(ctx: CompilationContext*) -> String {
+        if (ctx.module_graph == null) { return String::from_str(Str::new("local")); }
+        const idx: i64 = ctx.module_graph.find_module_by_path(ctx.source.source_file);
+        if (idx < 0) { return String::from_str(Str::new("local")); }
+        const mi: ModuleInfo* = &ctx.module_graph.modules[idx];
+        return ModuleInfo::origin_subdir(mi.origin, mi.origin_name.as_str());
+    }
+
+    /// Build the per-module object path:
+    /// `<output_dir>/target/<profile>/<origin>/deps/<safe_module>.o`.
+    /// Used when no `-o PATH` override is in effect, and for the per-module
+    /// object that feeds the Exe link step in single-file mode.
+    static legacy_obj_path(ctx: CompilationContext*, module_name: string) -> string {
+        const output_dir: PathBuf = if (ctx.project_config != null) {
+            ctx.project_config.deps_dir_for(ObjectOutput::current_origin_subdir(ctx).as_str())
+        } else {
+            ProjectConfig::default().deps_dir_for(Str::new("local"))
+        };
+        // Object files mirror the module namespace as SUBDIRECTORIES under the
+        // origin's `deps/` dir (`std::core::intrinsics` ->
+        // `<deps>/std/core/intrinsics.o`), so the build tree mirrors the source
+        // tree instead of collapsing every module into one flat folder of
+        // `__`-joined stems.  `Manifest::path_module` is the single source of
+        // truth for this mapping, shared with the incremental cache probe/reuse
+        // and the manifest's artifact prediction; they MUST agree or the
+        // predicted path diverges from the emitted one and caching breaks.
+        const rel: string = compiler::project::build_manifest::Manifest::path_module(
+            module_name);
+        const obj_path: string = output_dir.join(f"{rel}.o".as_str()).into_raw();
+        // mkdir_p the object's PARENT (the namespace subdirs), which subsumes
+        // `deps/` and any `--build-dir=...` prefix; a bare `mkdir` of the deep
+        // path would fail and object emission would error "No such file or
+        // directory".
+        ProjectConfig::mkdir_p(Path::from(obj_path).parent().unwrap_or(Path::from(".")));
+        return obj_path;
+    }
+
+    /// Dump the LLVM module, already run through the optimization
+    /// pipeline, to a `.ll` text file at `path`; the only failure mode is
+    /// the filesystem (permissions, missing parent).
+    static emit_ir_text(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*, path_text: string) -> PassResult {
+        const path: string = path_text;
+        const mod_ref: mut void* = artifacts.ir.llvm_module;
+        mut err: i8* = null;
+        const rc: i32 = llvm::LLVMPrintModuleToFile(mod_ref, path, &err as mut void*);
+        if (rc != 0) {
+            const note: string = if (err != null) { err as string } else { "(no detail)" };
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
+                fmt::format("failed to write IR text to %s: %s", path, note));
+            if (err != null) { llvm::LLVMDisposeMessage(err as mut void*); }
+            return PassResult::failure(1);
+        }
+        if (err != null) { llvm::LLVMDisposeMessage(err as mut void*); }
+        artifacts.linked = LinkedOutput { object_file_path: path };
+        Log::debug(LogArea::Codegen, f"emitted ir text {path}");
+        return PassResult::ok();
+    }
+
+    /// True when the module currently being emitted is the project's
+    /// discovery root (the executable entry point / library root).  Used to
+    /// scope `-o PATH` overrides: a single-file build is a synthesized
+    /// one-entry project whose stdlib imports compile as real modules, so
+    /// only the ENTRY module's artifact may honor the override.
+    static is_entry_module_active(ctx: CompilationContext*) -> boolean {
+        if (ctx.project_config == null) { return false; }
+        return ObjectOutput::paths_equal_loose(ctx.source.source_file,
+            ctx.project_config.discovery_root_path());
+    }
+
+    /// Byte-wise path equality that treats `/` and `\` as the same
+    /// separator.  `ctx.source.source_file` and `discovery_root_path()` are built
+    /// by different code paths and can disagree on separator style on a
+    /// native Windows host even when they name the same file.
+    static paths_equal_loose(a_text: string, b_text: string) -> boolean {
+        const a: string = a_text;
+        const b: string = b_text;
+        const la: i64 = a.length() as i64;
+        const lb: i64 = b.length() as i64;
+        if (la != lb) { return false; }
+        const ab: i8* = a as i8*;
+        const bb: i8* = b as i8*;
+        for (mut i: i64 = 0; i < la; i++) {
+            const ca: i8 = ab[i];
+            const cb: i8 = bb[i];
+            if (ca != cb) {
+                const ca_sep: boolean = (ca == '/' || ca == '\\');
+                const cb_sep: boolean = (cb == '/' || cb == '\\');
+                if (!ca_sep || !cb_sep) { return false; }
+            }
+        }
+        return true;
+    }
+}
+
+/// Where + how a module's IR is emitted, resolved on the MAIN thread by
+/// `ObjectOutput::resolve_emit_target` (it needs `ctx` + the module graph)
+/// and consumed by both the serial `run_object_emission` and the parallel
+/// producer in instance.cryo.
+type struct EmitTarget {
+    is_ir_text:      boolean;   // pure IR text dump - no target machine
+    emit_path:       string;
+    emit_type:       LFileType; // Object / Assembly
+    should_register: boolean;   // feed this .o to the linker
+}
+
+type struct EmitJob {
+    // ZERO-COPY emit: the producer hands the worker the LIVE module directly,
+    // in its OWN `LLVMContext`, plus a target machine built on the MAIN thread.
+    // Every module is fully self-contained in its own context (verified by the
+    // context auditor - no type leaks into the shared global context), so
+    // concurrent `LLVMTargetMachineEmitToFile` over disjoint modules touches no
+    // shared LLVM state.  The worker also allocates NO Cryo memory (it makes the
+    // raw LLVM emit call and defers error reporting to the main thread), so the
+    // compiler's single-threaded bump arena is never accessed off the main
+    // thread - no round-trip, no arena pause.
+    llvm_module:     mut void*;     // LLVMModuleRef (live), owned by this job
+    llvm_context:    mut void*;     // its LLVMContextRef, owned by this job
+    tm:              mut void*;     // LLVMTargetMachineRef, built on the main thread
+    module_name:     string;
+    /// The module's place in the topological codegen order.
+    position:        u32;
+    emit_path:       string;
+    emit_type:       LFileType;
+    triple:          string;
+    opt_level:       u32;
+    should_register: boolean;
+    /// False for a module holding a function of no type, which the verifier
+    /// would crash on.
+    verifiable:      boolean;
+    /// The per-module object cache is in effect: the job takes the module's
+    /// key, starting from `key_hasher` (the toolchain already folded in).
+    keyed:           boolean;
+    key_hasher:      ContentHasher;
+    /// The key an earlier build emitted the object at `emit_path` under,
+    /// when that object is still there.
+    reusable:        boolean;
+    prior_key:       u128;
+    /// The module is past its verification and key, so the job optimizes
+    /// and emits it.
+    emitting:        boolean;
+    verify_failed:   boolean;   // result: the verifier refused the module
+    verify_message:  string;    // result: the verifier's report (LLVM-owned)
+    key:             u128;      // result: the module's key, when `keyed`
+    reused:          boolean;   // result: the earlier object is this build's
+    /// Result: the key differs from a reusable object's, so that object must
+    /// be removed before this module's is emitted; the main thread removes
+    /// it and hands the job back with `emitting` set.
+    awaits_emission: boolean;
+    optimization_failed: boolean;   // result: LLVM refused the IR pipeline
+    ok:              boolean;   // result: emission succeeded
+    err_msg:         string;    // LLVM error message on failure (worker-set;
+                                // the main thread reports it and disposes it)
+    // When the job verified and keyed the module, optimized it and emitted
+    // its object, and on which worker (0 = the main thread, worker `w` =
+    // `w + 1`), for the time trace.
+    verify_start_ns:   i64;
+    optimize_start_ns: i64;
+    emit_start_ns:     i64;
+    end_ns:            i64;
+    thread:            u32;
+    /// The main thread has seen this slot's job finish.
+    handled:           boolean;
+
+    /// A job with nothing in it, for a slot of the emission table.
+    static unfilled() -> EmitJob {
+        return EmitJob {
+            llvm_module: null, llvm_context: null, tm: null,
+            module_name: "", position: 0,
+            emit_path: "", emit_type: LFileType::Object, triple: "",
+            opt_level: 0, should_register: false, verifiable: false,
+            keyed: false, key_hasher: ContentHasher::new(), reusable: false, prior_key: 0,
+            emitting: false, verify_failed: false, verify_message: null as string,
+            key: 0, reused: false, awaits_emission: false,
+            optimization_failed: false, ok: false, err_msg: null as string,
+            verify_start_ns: 0, optimize_start_ns: 0, emit_start_ns: 0, end_ns: 0, thread: 0,
+            handled: false
+        };
+    }
+
+    /// Verify the module as it will be emitted, take its key, and decide
+    /// whether an earlier object stands for it: `reused` when its key is
+    /// the reusable object's, `awaits_emission` when there is a reusable
+    /// object under another key, else `emitting`.  Allocation-free on the
+    /// Cryo side, so a worker may run it.
+    verify_and_key(mut &this) -> void {
+        const emitted: LModule = LModule { raw: this.llvm_module };
+        if (this.verifiable) {
+            this.verify_message = emitted.verification_failure();
+            if (this.verify_message != null) {
+                this.verify_failed = true;
+                return;
+            }
+        }
+        if (this.keyed) {
+            emitted.fold_bitcode(&this.key_hasher);
+            this.key = this.key_hasher.finish128();
+            if (this.reusable) {
+                if (this.key == this.prior_key) {
+                    this.reused = true;
+                    this.ok = true;
+                    return;
+                }
+                this.awaits_emission = true;
+                return;
+            }
+        }
+        this.emitting = true;
+    }
+
+    /// Dispose the job's target machine, module and context, and clear
+    /// them so the job reads as released.  Allocation-free on the Cryo
+    /// side, so a worker may run it; its results stay for the main thread.
+    release(mut &this) -> void {
+        if (this.tm != null) {
+            mut machine: LTargetMachine = LTargetMachine { raw: this.tm };
+            machine.dispose();
+            this.tm = null;
+        }
+        if (this.llvm_module != null) {
+            mut released: LModule = LModule { raw: this.llvm_module };
+            released.dispose();
+            this.llvm_module = null;
+        }
+        if (this.llvm_context != null) {
+            mut context: LContext = LContext { raw: this.llvm_context };
+            context.dispose();
+            this.llvm_context = null;
+        }
+    }
+}
+
+/// Verify, key, optimize and emit ONE module's object file from its own
+/// standalone LLVM context, on the main thread or on a `WorkerPool` worker.
+/// Touches only LLVM state private to this job - never `ctx`, the arena, or
+/// the intern table - and allocates no Cryo memory, so the main thread keeps
+/// the bump arena to itself while it generates the next module's IR: errors
+/// are left in the job as LLVM's own message pointers, for the main thread
+/// to report and dispose.  The job releases its module, context and target
+/// machine when it is done with them - when the module failed verification,
+/// was reused, or was emitted - and keeps them when it stops for the main
+/// thread to remove an earlier object (`awaits_emission`).  The context is
+/// this job's own, so disposing it touches nothing another worker is
+/// emitting.  A top-level function, so it can be handed to the pool as a
+/// function pointer: a lambda could not call the generic LLVM wrappers it
+/// uses.
+function codegen_emit_job(job: mut EmitJob*, thread: u32) -> void {
+    (*job).thread = thread;
+    if ((*job).tm == null || (*job).llvm_module == null) {
+        (*job).emitting = true;
+        (*job).ok = false;
+        (*job).release();
+        return;
+    }
+    if (!(*job).emitting) {
+        (*job).verify_start_ns = TimeTrace::now();
+        (*job).verify_and_key();
+        (*job).optimize_start_ns = TimeTrace::now();
+        (*job).emit_start_ns = (*job).optimize_start_ns;
+        (*job).end_ns = (*job).optimize_start_ns;
+        if ((*job).awaits_emission) { return; }
+        if (!(*job).emitting) {
+            (*job).release();
+            return;
+        }
+    } else {
+        (*job).optimize_start_ns = TimeTrace::now();
+    }
+    const machine: LTargetMachine = LTargetMachine { raw: (*job).tm };
+    if (!machine.run_optimization_pipeline(LModule { raw: (*job).llvm_module }, (*job).opt_level)) {
+        (*job).optimization_failed = true;
+        (*job).ok = false;
+        (*job).end_ns = TimeTrace::now();
+        (*job).release();
+        return;
+    }
+    (*job).emit_start_ns = TimeTrace::now();
+    mut err: i8* = null;
+    const rc: i32 = llvm::LLVMTargetMachineEmitToFile(
+        (*job).tm, (*job).llvm_module, (*job).emit_path,
+        (*job).emit_type as i32, &err as mut void*);
+    (*job).err_msg = err as string;
+    (*job).ok = rc == 0;
+    (*job).end_ns = TimeTrace::now();
+    (*job).release();
+}

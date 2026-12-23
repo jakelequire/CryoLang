@@ -7,6 +7,7 @@
 
 namespace compiler::codegen::type_map;
 
+import compiler::diag::source_span::{ SourceSpan };
 import compiler::codegen;
 import compiler::codegen::llvm_types::{ LContext, LModule, LType, LTypeKind };
 import compiler::types::{
@@ -14,13 +15,10 @@ import compiler::types::{
 };
 import compiler::names::{ symbol_str, intern_table, qualified_name };
 import compiler::types::{ mangled_name };
-import compiler::diag::{ diagnostic, ErrorCode, sink };
 import std::core::option::{ Option };
 import std::collections::{ hashmap };
 import std::core::{ pair };
 import std::ffi::libc;
-import std::fmt;
-import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::sink::{ DiagnosticSink };
 import compiler::names::intern_table::{ InternTable };
 import compiler::types::mangled_name::{ MangledName };
@@ -112,12 +110,8 @@ mut g_shared_type_cache: mut TypeMapperCache* = null;
 type struct TypeMapper {
     arena:  TypeArena*;
     intern: InternTable*;
-    // Diagnostic sink for reporting unsound lowerings (e.g. a struct field
-    // whose type cannot be lowered to LLVM).  Nullable: a TypeMapper built
-    // without one degrades to silent placeholder substitution, but every
-    // codegen-path TypeMapper is wired with the CompilationContext's sink so
-    // an unmappable field fails the compile instead of shipping a corrupt
-    // layout.
+    // Where a field whose type LLVM has none for is reported, which fails the
+    // build instead of shipping a corrupt layout.
     diag:   mut DiagnosticSink*;
     // The module whose data layout answers "how big is this body?" when a
     // type's declared size has to be reproduced (see `tail_padding_for`).
@@ -289,21 +283,6 @@ type struct TypeMapper {
         dst[n] = LType::array_of(LType::i8(), pad as u32).raw;
         llvm_ty.set_struct_body(buf, total, packed);
         libc::free(buf);
-    }
-
-    /// Report that a user-defined type could not be lowered soundly because
-    /// one or more fields had types that don't map to an LLVM type.  The
-    /// emitted error fails the current codegen pass, so no binary ships with
-    /// the wrong layout.  A reachable hit means an un-substituted generic
-    /// parameter or an unresolved/error type slipped past the type check
-    /// into codegen -- i.e. a compiler bug, not user error.
-    report_unmappable_fields(&this, struct_name: string, bad_count: u32, first_bad: u32) -> void {
-        if (this.diag == null) { return; }
-        const msg: string = fmt::format(
-            "codegen: type `%s` has %u field(s) whose type could not be lowered to LLVM (first at field index %u); the type was left without a layout. This is a compiler bug -- an un-substituted generic parameter or unresolved type reached codegen. Please report it.",
-            struct_name, bad_count, first_bad).into_raw();
-        const sink: mut DiagnosticSink* = this.diag;
-        sink.emit(Diagnostic::error(ErrorCode::E0600_CODEGEN_FAILED, msg));
     }
 
     /// Primary entry point.  Returns the LLVMType for a Cryo TypeRef.
@@ -569,11 +548,8 @@ type struct TypeMapper {
             // un-substituted generic or unresolved type reached codegen -- a
             // compiler bug.  We must NOT invent a placeholder layout: that
             // would silently produce a struct with wrong field offsets.
-            // Report it to the Diag system (fails the pass) and abort the
-            // body without calling set_struct_body, leaving the type opaque.
-            mut bad_fields: u32 = 0;
-            mut first_bad:  u32 = 0;
-            mut count:      u32 = 0;
+            // Report it, which fails the pass, and leave the type opaque.
+            mut count: u32 = 0;
             for (mut i: u32 = 0; i < n; i++) {
                 mut gap: u64 = 0;
                 this.struct_field_slot(t, i as i64, &gap);
@@ -582,18 +558,13 @@ type struct TypeMapper {
                     count += 1;
                 }
                 const ft: LType = this.map_type(t.fields[i].field_type);
-                if (ft.is_valid()) {
-                    slots[count as i64] = ft.raw;
-                } else {
-                    if (bad_fields == 0) { first_bad = i; }
-                    bad_fields += 1;
+                if (!ft.is_valid()) {
+                    libc::free(buf);
+                    this.diag.ice_at(f"field {i} of `{mangled.as_string()}` has a type LLVM has none for", SourceSpan::none());
+                    return LType::null();
                 }
+                slots[count as i64] = ft.raw;
                 count += 1;
-            }
-            if (bad_fields > 0) {
-                libc::free(buf);
-                this.report_unmappable_fields(mangled.as_string(), bad_fields, first_bad);
-                return LType::null();
             }
             const pad: u64 = this.tail_padding_for(t.computed_size, buf, count, packed);
             this.set_body_with_padding(llvm_ty, buf, count, packed, pad);

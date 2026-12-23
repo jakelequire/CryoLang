@@ -10,6 +10,7 @@
 
 namespace compiler::driver::instance;
 
+import compiler::link::tool::{ ToolCommand };
 import compiler::codegen::program_code::{ ProgramCode };
 import compiler::mir::program::{ MirProgram };
 import compiler::typeck::checked_program::{ CheckedProgram };
@@ -85,10 +86,9 @@ import compiler::ast::dumper::{ ASTDumper };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_id::{ NodeNumbering };
 import compiler::codegen::llvm_types::{ LModule, LTargetMachine };
-import compiler::codegen::passes::{
-    codegen_emit_job, CodegenPasses, EmitJob, EmitTarget
-};
-import compiler::codegen::test_main_codegen::{ TestMainCodegen };
+import compiler::codegen::passes::{ CodegenPasses };
+import compiler::link::linker::{ Linker };
+import compiler::link::object_output::{ codegen_emit_job, EmitJob, EmitTarget, ObjectOutput };
 import compiler::options::build_options::{
     BuildOptions, HeapBackend, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook
 };
@@ -187,7 +187,7 @@ type struct CompilerConfig {
     /// runtime, producing a self-contained binary with no `libLLVM-20.so`
     /// runtime dependency.  Distribution-only; default off so every dev build
     /// keeps the fast dynamic link.  Linux host only for v1.  Consumed at link
-    /// time in `CodegenPasses::run_linking`; does not affect emitted IR.
+    /// time in `Linker::run_linking`; does not affect emitted IR.
     release_static:      boolean;
     /// `--mir-phase=built|elaborated|optimized`, when it is written: the phase of MIR a
     /// build writes as text, or `cryo interpret` runs.  The program a build
@@ -906,6 +906,11 @@ type struct CompilerInstance {
             if (stdlib_root.length() == 0) {
                 return ProjectBuild::refused();
             }
+        } else if (mode.skip_user_main()) {
+            fmt::eprintf("error: `cryo test` needs the standard library, and this build has none\n");
+            fmt::eprintf("  a test build's `main` is the test runner in `std::test`\n");
+            fmt::eprintf("  test without `--no-std`, and without `no_std` or `no_runtime` in the cryoconfig\n");
+            return ProjectBuild::refused();
         }
 
         mut options: BuildOptions = BuildOptions::defaults(mode, HostLlvm::effective_triple(config.target_triple));
@@ -1529,7 +1534,7 @@ type struct CompilerInstance {
         // stdlib modules it reaches itself.
         const links_prebuilt_stdlib: boolean = ctx.options.mode.codegen_enabled()
             && !config.no_std && stdlib_root.length() > 0
-            && config.requires_entry_point() && CodegenPasses::links(ctx)
+            && config.requires_entry_point() && Linker::links(ctx)
             && !ctx.options.freestanding() && !ctx.options.native_heap();
         stage_start = TimeTrace::now();
         if (links_prebuilt_stdlib) {
@@ -1552,7 +1557,7 @@ type struct CompilerInstance {
         // fingerprint below folds it.  The runtime's own build is a
         // library's, so it never asks for itself.
         const links_runtime: boolean = ctx.options.mode.codegen_enabled()
-            && config.requires_entry_point() && CodegenPasses::links(ctx);
+            && config.requires_entry_point() && Linker::links(ctx);
         stage_start = TimeTrace::now();
         if (links_runtime) {
             const failure: String = CompilerInstance::open_runtime(ctx, stdlib_root);
@@ -1623,9 +1628,9 @@ type struct CompilerInstance {
                 // incremental short-circuit always sees the artifact as
                 // missing on Windows and re-links every build.
                 manifest_artifacts.push(
-                    CodegenPasses::bin_artifact_path_for_target(ctx.project_config, ctx));
+                    Linker::bin_artifact_path_for_target(ctx.project_config, ctx));
                 manifest_artifacts.push(
-                    CodegenPasses::profile_bin_path_for_target(ctx.project_config, ctx));
+                    Linker::profile_bin_path_for_target(ctx.project_config, ctx));
             } else {
                 manifest_artifacts.push(ctx.project_config.lib_archive_path(config.archive_name().as_str()));
             }
@@ -1650,7 +1655,7 @@ type struct CompilerInstance {
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
             const recorded_headers: [String] = manifest.recorded_headers();
-            const runtime_archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
+            const runtime_archives: [PathBuf] = Linker::runtime_archives(ctx);
             const build_fp: u128 = manifest.compute_fingerprint(&mod_entries, &recorded_headers,
                                                                 &runtime_archives);
             build_fp_hex = compiler::project::build_manifest::Manifest::hex128(build_fp);
@@ -1666,7 +1671,7 @@ type struct CompilerInstance {
                     PathBuf::new()
                 };
                 if (config.requires_entry_point()
-                        && CodegenPasses::hoist_binary(manifest_artifacts[1].as_path(), up_to_date_out.as_path()) != 0) {
+                        && ToolCommand::hoist_binary(manifest_artifacts[1].as_path(), up_to_date_out.as_path()) != 0) {
                     ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
                         f"failed to hoist executable to {up_to_date_out.as_str()}");
                     ctx.diagnostics.flush();
@@ -1856,7 +1861,7 @@ type struct CompilerInstance {
         // someone else, who names the entry, and a test build supplies its
         // own `main`.
         if (!phase6_failed && ctx.options.mode.codegen_enabled() && config.requires_entry_point()
-            && CodegenPasses::links(ctx) && !ctx.options.mode.skip_user_main()
+            && Linker::links(ctx) && !ctx.options.mode.skip_user_main()
             && !ctx.names.entry_fn.is_valid()) {
             ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0366_MISSING_MAIN,
                     fmt::format("`%s` declares no `main`, where a program starts", ctx.source.entry_file))
@@ -2071,7 +2076,7 @@ type struct CompilerInstance {
                 if (!keeps_object) {
                     // An object an earlier build left would be linked as this
                     // build's; the module cache records that there is none.
-                    CodegenPasses::remove_previous_output(CodegenPasses::resolve_emit_target(ctx, code.artifacts.ir.module_name).emit_path);
+                    ObjectOutput::remove_previous_output(ObjectOutput::resolve_emit_target(ctx, code.artifacts.ir.module_name).emit_path);
                     mut emptied: LModule = LModule { raw: code.artifacts.ir.llvm_module };
                     emptied.dispose();
                     code.artifacts.ir = IROutput::empty();
@@ -2081,12 +2086,12 @@ type struct CompilerInstance {
 
                 // Resolve WHERE/HOW to emit on the MAIN thread (needs ctx + the
                 // module graph).
-                const tgt: EmitTarget = CodegenPasses::resolve_emit_target(ctx, code.artifacts.ir.module_name);
+                const tgt: EmitTarget = ObjectOutput::resolve_emit_target(ctx, code.artifacts.ir.module_name);
                 if (tgt.is_ir_text || !tgt.should_register) {
                     // An IR text dump, or an explicit `-o` Asm/Object artifact
                     // for the entry module - rare, entry-only, never fanned out.
                     // Emit in-process now and reclaim this module + context.
-                    CodegenPasses::run_object_emission(ctx, &code.artifacts);
+                    ObjectOutput::run_object_emission(ctx, &code.artifacts);
                     mut lmod0: LModule = LModule { raw: code.artifacts.ir.llvm_module };
                     lmod0.dispose();
                     code.artifacts.ir = IROutput::empty();
@@ -2131,7 +2136,7 @@ type struct CompilerInstance {
                 // One the job may reuse is removed only once the job's key
                 // differs from it (`clear_for_emission`).
                 if (!cg_job.reusable) {
-                    CodegenPasses::remove_previous_output(tgt.emit_path);
+                    ObjectOutput::remove_previous_output(tgt.emit_path);
                 }
 
                 // The stdlib's own build records what each module's object
@@ -2152,13 +2157,13 @@ type struct CompilerInstance {
                 // a worker's emit shares no LLVM state with the IR this thread
                 // generates meanwhile, and each object is the same whichever
                 // worker emits it, or when.
-                const cg_tri: string = CodegenPasses::effective_triple(ctx);
+                const cg_tri: string = ObjectOutput::effective_triple(ctx);
                 mut cg_tm: LTargetMachine = match (LTargetMachine::create_target_machine_with_opt(
                         cg_tri, ctx.options.opt_level as i32)) {
                     Result::Ok(machine) => { machine }
                     Result::Err(reason) => {
                         // Reported once: the next module stops on the error.
-                        CodegenPasses::report_missing_target(ctx, cg_tri, reason);
+                        ObjectOutput::report_missing_target(ctx, cg_tri, reason);
                         mut unemitted: LModule = LModule { raw: code.artifacts.ir.llvm_module };
                         unemitted.dispose();
                         code.artifacts.ir = IROutput::empty();
@@ -2235,12 +2240,9 @@ type struct CompilerInstance {
             TimeTrace::span("stage", Str::new("generate and emit code"), Str::new(config.project_name), tm_mir_end);
 
             // test-main synthesis: synthesize the test-runner main when in test mode.
-            // Walks the directive registry for `![test]` records, builds
-            // a fresh LLVM module containing the descriptor table + main,
-            // emits it to disk, and registers it with the linker artifacts.
             if (!ctx.diagnostics.has_errors() && ctx.options.mode.skip_user_main()) {
                 Log::debug(LogArea::Driver, "synthesizing the test main");
-                const test_result: PassResult = TestMainCodegen::run_test_main_codegen(ctx, &code.artifacts);
+                const test_result: PassResult = ObjectOutput::write_test_main(ctx, &code.artifacts);
                 if (!test_result.success) {
                     fmt::eprintf("error: test-main synthesis failed\n");
                     // The synthesis pass emits a diagnostic on every failure path
@@ -2260,7 +2262,7 @@ type struct CompilerInstance {
             // targets); library/stdlib builds short-circuit inside run_linking.
             if (!ctx.diagnostics.has_errors() && code.artifacts.object_files.length() > 0) {
                 Log::debug(LogArea::Link, f"linking {code.artifacts.object_files.length()} objects");
-                const link_result: PassResult = CodegenPasses::run_linking(ctx, &code.artifacts);
+                const link_result: PassResult = Linker::run_linking(ctx, &code.artifacts);
                 if (!link_result.success) {
                     fmt::eprintf("error: linking failed\n");
                 }
@@ -2340,7 +2342,7 @@ type struct CompilerInstance {
         }
         // Construct the executable path the linker just produced
         // (`<output_dir>/<project_name>[.exe]`, at the build root - same
-        // shape as `bin_artifact_path_for_target` / CodegenPasses::run_linking)
+        // shape as `bin_artifact_path_for_target` / Linker::run_linking)
         // so `cryo run` knows where to exec.  Library / stdlib targets have
         // no entry point, and a build that stops at its objects links
         // nothing, so output_path is left empty for those.  Test-mode
@@ -2349,8 +2351,8 @@ type struct CompilerInstance {
         // targets the helper appends `.exe` so the reported path matches
         // what the linker actually wrote.
         const exe_path: PathBuf = if (ctx.project_config != null
-                && ctx.project_config.requires_entry_point() && CodegenPasses::links(ctx)) {
-            CodegenPasses::bin_artifact_path_for_target(ctx.project_config, ctx)
+                && ctx.project_config.requires_entry_point() && Linker::links(ctx)) {
+            Linker::bin_artifact_path_for_target(ctx.project_config, ctx)
         } else {
             PathBuf::new()
         };
@@ -2364,7 +2366,7 @@ type struct CompilerInstance {
             const manifest: build_manifest::Manifest = compiler::project::build_manifest::Manifest::new(
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
-            const runtime_archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
+            const runtime_archives: [PathBuf] = Linker::runtime_archives(ctx);
             const built_fp_hex: string = compiler::project::build_manifest::Manifest::hex128(
                 manifest.compute_fingerprint(&mod_entries, &ctx.source.imported_headers, &runtime_archives));
             manifest.write_fingerprint(built_fp_hex, &ctx.source.imported_headers, ctx.diagnostics.has_warnings());
@@ -3189,7 +3191,7 @@ type struct CompilerInstance {
     /// an emit that writes nothing leaves nothing, and set the job to emit.
     /// On the main thread: removing a file allocates.
     static clear_for_emission(job: mut EmitJob*) -> void {
-        CodegenPasses::remove_previous_output((*job).emit_path);
+        ObjectOutput::remove_previous_output((*job).emit_path);
         (*job).awaits_emission = false;
         (*job).emitting = true;
     }
@@ -3270,7 +3272,7 @@ type struct CompilerInstance {
     static record_settled_module(ctx: mut CompilationContext*, job: EmitJob*,
                                  objects: mut [string]*, cache: mut ModuleObjectCache*) -> void {
         if (job.verify_failed) {
-            CodegenPasses::report_verification_failure(ctx, job.module_name, job.verify_message);
+            ObjectOutput::report_verification_failure(ctx, job.module_name, job.verify_message);
             return;
         }
         if (job.keyed) {
@@ -3304,13 +3306,13 @@ type struct CompilerInstance {
         if (!job.emitting) { return; }
         const reason: String = LTargetMachine::take_message(job.err_msg as i8*);
         if (job.optimization_failed) {
-            CodegenPasses::report_optimization_failure(ctx, job.emit_path);
+            ObjectOutput::report_optimization_failure(ctx, job.emit_path);
         } else if (!job.ok) {
-            CodegenPasses::report_emit_failure(ctx, job.emit_path, reason);
+            ObjectOutput::report_emit_failure(ctx, job.emit_path, reason);
         } else if (!Path::from(job.emit_path).exists()) {
             // The object was removed before the emit, so an emit that
             // reported success and wrote nothing is seen here.
-            CodegenPasses::report_emit_failure(ctx, job.emit_path,
+            ObjectOutput::report_emit_failure(ctx, job.emit_path,
                 String::from("LLVM reported success and wrote no file"));
         } else {
             (*objects)[job.position as i64] = job.emit_path;

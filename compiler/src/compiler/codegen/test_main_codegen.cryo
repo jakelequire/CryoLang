@@ -17,10 +17,8 @@
 ///     `--panic=unwind` it is `__cryo_user_main`, called by the root-catch
 ///     `main` that `DeclarationEmitter::emit_main_unwind_wrapper` emits.
 ///
-/// The synthesized module is emitted to
-/// `<output_dir>/target/<profile>/local/deps/__cryo_test_main.o` and pushed
-/// onto `artifacts.object_files` so the existing linking pass picks it
-/// up automatically.
+/// Its object is written and linked with the program's
+/// (`ObjectOutput::write_test_main`).
 ///
 /// Every symbol comes from the declaration index: a test function's from
 /// the entry of its definition, a runtime entry point's from the
@@ -29,26 +27,18 @@
 
 namespace compiler::codegen::test_main_codegen;
 
-import compiler::codegen::artifacts::{ PhaseArtifacts };
-import compiler::diag::{ ErrorCode };
-import compiler::diag::diagnostic;
+import compiler::diag::source_span::{ SourceSpan };
 import compiler::ast::{ declaration, node, pattern };
 import compiler::typeck::compilation_context::{ CompilationContext };
-import compiler::project::project_config::{ ProjectConfig };
 import compiler::types::decl_index::{ DeclarationIndex };
 import compiler::names::{ symbol_str, intern_table };
 import compiler::codegen::{ llvm };
-import compiler::codegen::passes::{ CodegenPasses };
 import compiler::codegen::ops::declaration_emitter::{ DeclarationEmitter };
-import compiler::codegen::llvm_types::{
-    LBasicBlock, LBuilder, LFileType, LLinkage, LModule, LTargetMachine, LType, LValue
-};
+import compiler::codegen::llvm_types::{ LBasicBlock, LBuilder, LLinkage, LModule, LTargetMachine, LType, LValue };
 import compiler::utils::log::{ Log, LogArea };
 import std::ffi::libc;
 import std::fmt;
-import std::fs::path::{ Path, PathBuf };
-import std::collections::str::{ Str };
-import compiler::diag::pass_result::{ PassResult };
+import std::fs::path::{ Path };
 import compiler::names::intern_table::{ InternTable };
 import compiler::names::res::{ DefId };
 import compiler::names::symbol_str::{ SymbolStr };
@@ -78,19 +68,10 @@ type struct TestEntry {
 type struct TestMainCodegen {
 
 
-    /// Walk the directive registry for `![test]` records and emit a fresh
-    /// LLVM module containing the test main + descriptor table. Pushes the
-    /// resulting `.o` onto `artifacts.object_files`. No-op if not in
-    /// test mode.
-    static run_test_main_codegen(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
-        if (!ctx.options.mode.skip_user_main()) {
-            // Not test mode; nothing to synthesize.
-            return PassResult::ok();
-        }
-        if (ctx.project_config == null) {
-            return PassResult::ok();
-        }
-
+    /// The module holding a test build's `main` and the table of its tests,
+    /// laid out as `machine` lays values out; none where one of the functions
+    /// it calls is not in the build.
+    static module(ctx: mut CompilationContext*, machine: LTargetMachine) -> Option<LModule> {
         // Tests first, test children after them: the runner reads the
         // children from `&descriptors[test_count]`.
         mut tests: [TestEntry] = TestMainCodegen::collect_tests(ctx, false);
@@ -108,22 +89,8 @@ type struct TestMainCodegen {
         // Create the synthesized module.  Match target/data-layout to the
         // rest of the build so the linker can splice the .o in cleanly.
         mut test_mod: LModule = LModule::create("__cryo_test_main");
-        if (!test_mod.is_valid()) {
-            ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                "test-main synthesis: could not create LLVM module");
-            return PassResult::failure(1);
-        }
-        const triple: string = ctx.options.target_triple;
-        test_mod.set_target_triple(triple);
-        mut tm: LTargetMachine = match (LTargetMachine::create_target_machine_for_triple(triple)) {
-            Result::Ok(machine) => { machine }
-            Result::Err(reason) => {
-                CodegenPasses::report_missing_target(ctx, triple, reason);
-                test_mod.dispose();
-                return PassResult::failure(1);
-            }
-        };
-        test_mod.set_data_layout(tm.get_data_layout_string());
+        test_mod.set_target_triple(ctx.options.target_triple);
+        test_mod.set_data_layout(machine.get_data_layout_string());
 
         // Build the descriptor's LLVM type. Layout matches stdlib's
         // `TestDescriptor` struct: { ptr, i64, ptr, i1, i1 }.
@@ -173,24 +140,10 @@ type struct TestMainCodegen {
         const built_ok: boolean = TestMainCodegen::build_test_main(
             ctx, test_mod, arr_global, arr_ty, test_count, child_count);
         if (!built_ok) {
-            tm.dispose();
             test_mod.dispose();
-            return PassResult::failure(1);
+            return Option::None;
         }
-
-        // Emit to disk and register with the linker artifacts.
-        const obj_path: string = TestMainCodegen::emit_object(ctx, test_mod, tm);
-        if (obj_path.length() == 0) {
-            tm.dispose();
-            test_mod.dispose();
-            return PassResult::failure(1);
-        }
-        artifacts.register_object_file(obj_path);
-        Log::debug(LogArea::Codegen, f"emitted test main {obj_path} ({test_count} tests)");
-
-        tm.dispose();
-        test_mod.dispose();
-        return PassResult::ok();
+        return Option::Some(test_mod);
     }
 
 
@@ -328,11 +281,9 @@ type struct TestMainCodegen {
         const run_all_mangled:    SymbolStr = di.entry_symbol(di.entry_of_def(ctx.declared.wellknown(LangItem::RunAll))).spelling();
         if (!set_args_mangled.is_valid() || !set_env_mangled.is_valid()
                 || !run_all_mangled.is_valid()) {
-            // The stdlib's test/env modules weren't compiled into this build
-            // (probably a `--no-std` or stdlib-misconfiguration scenario).
-            // Surface a clear diagnostic instead of a confusing link failure.
-            ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                "test-main synthesis: stdlib test runtime symbols not found in DI; ensure std::env and std::test are in the build");
+            // A test build with no standard library is refused before its
+            // modules are found, so the one it has lacks what this calls.
+            ctx.ice_at("a test build holds no `std::env` or no `std::test`, which its `main` calls", SourceSpan::none());
             return false;
         }
         const set_args_name: string = intern.resolve(set_args_mangled);
@@ -453,30 +404,5 @@ type struct TestMainCodegen {
         const address: LValue = builder.build_gep(array_type, array, index_buffer, 2, name);
         libc::free(index_buffer);
         return address;
-    }
-
-
-    // Object emission
-
-    /// Emit `test_mod` to `<output_dir>/target/<profile>/local/deps/__cryo_test_main.o`
-    /// and return the path.  Returns `""` on emission failure (caller should
-    /// have already emitted a diagnostic).
-    static emit_object(ctx: mut CompilationContext*, test_mod: LModule,
-                         tm: LTargetMachine) -> string {
-        // The synthesized test-main is part of the local project, so its object
-        // lands in the local package's deps subtree
-        // (`<output_dir>/target/<profile>/local/deps`), alongside the per-module
-        // objects the linker already collects.
-        const obj_dir: PathBuf = ctx.project_config.deps_dir_for(Str::new("local"));
-        ProjectConfig::mkdir_p(obj_dir.as_path());
-        const obj_path: string = obj_dir.join(Str::new("__cryo_test_main.o")).into_raw();
-
-        match (tm.emit_to_file(test_mod, obj_path, LFileType::Object)) {
-            Result::Ok(_) => { return obj_path; }
-            Result::Err(reason) => {
-                CodegenPasses::report_emit_failure(ctx, obj_path, reason);
-                return "";
-            }
-        }
     }
 }

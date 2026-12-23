@@ -1,0 +1,214 @@
+/// How each target is linked: its C driver, its system libraries and what an
+/// executable's name ends in.
+
+namespace compiler::link::linker_config;
+
+import std::collections::str::{ Str };
+import std::fs::path::{ Path };
+
+import compiler::project::host_llvm::{ HostLlvm };
+import compiler::project::toolchain::{ CompilerDriver, DriverFacts };
+import compiler::utils::log::{ Log, LogArea };
+import compiler::link::tool::{ ToolCommand };
+
+/// The answers `LinkerConfig` gets about the C toolchain, kept for the life
+/// of the process: which driver a target's default resolves to (a `PATH`
+/// search), and whether that driver unwinds through libgcc (the driver's
+/// own answer, kept on disk across builds by `DriverFacts`).  Neither can
+/// change while the process runs.  One target's answers are held; a link
+/// for a target with another default driver finds them again.
+///
+/// Every string held here is a literal: the per-target arena is reset
+/// between targets, so nothing allocated during a build may outlive it here.
+/// That is why a `CRYO_CC` driver is read from the environment on every use
+/// rather than held.
+type struct ToolchainProbe {
+    /// The target default the answers are for; "" before the first probe.
+    default_driver:       string;
+    /// The launchable driver found for it; "" until something asks.
+    launchable_driver:    string;
+    libgcc_probed:        boolean;
+    unwinds_with_libgcc:  boolean;
+}
+
+mut g_toolchain_probe: ToolchainProbe = ToolchainProbe {
+    default_driver: "", launchable_driver: "", libgcc_probed: false, unwinds_with_libgcc: false,
+};
+
+/// What the link pass needs to know about the active target's
+/// toolchain: which driver binary to invoke, what to put on the system
+/// library line, and whether the executable filename grows an `.exe`
+/// suffix.  Built by `linker_config_for_triple` from the resolved
+/// target triple.  Building one launches nothing: the suffix, the library
+/// line and `supported` follow from the triple alone, and the driver is
+/// resolved by `link_driver` only when a link needs it.
+///
+/// `supported`:
+///   - true  for triples we know how to drive end-to-end.
+///   - false for triples where we still want the historic bailout
+///           (object files only; user finishes the link manually).
+type struct LinkerConfig {
+    /// The driver this target links with when `CRYO_CC` names none and it
+    /// can be launched (`link_driver`).  Always a literal.
+    default_driver:      string;
+    exe_suffix:          string;
+    extra_system_libs:   string;
+    supported:           boolean;
+    /// Whether the target is the host's own, linked by the host's C
+    /// compiler: the one an install's dependency step puts in place.
+    host:                boolean;
+
+    /// Pick the right toolchain for `triple`.  `triple` is the post-
+    /// `HostLlvm::effective_triple` value (empty falls back to host).  Today:
+    ///
+    ///   - SysV-amd64 host (linux/macos): `cc -lm`, no suffix.
+    ///   - x86_64 windows-gnu: the driver `windows_gnu_default` names
+    ///     (clang + lld on a POSIX host), `-lm`, `.exe` suffix.
+    ///     mingw-w64 ships its own libc/libm equivalents; no C++ runtime to
+    ///     pull in for cross-compiled cryo programs.
+    ///   - anything else (aarch64, riscv, windows-msvc, ...): unsupported;
+    ///     `run_linking` falls back to the object-files-only bailout that
+    ///     prints a manual-link hint.
+    static linker_config_for_triple(triple_text: string) -> LinkerConfig {
+        const triple: string = triple_text;
+        // Host build: a null/empty triple, or one that matches the (coerced)
+        // host triple, takes the per-host config below.  The split is
+        // platform-gated because the host config diverges by OS - exe suffix
+        // and which extra libs ship by default.
+        if (triple == null
+                || triple.length() == 0
+                || triple == HostLlvm::default_triple()) {
+            return LinkerConfig::host_linker_config();
+        }
+        // x86_64 windows-gnu (mingw-w64).  Substring-match the OS field so
+        // every reasonable spelling (`x86_64-pc-windows-gnu`,
+        // `x86_64-w64-windows-gnu`, `x86_64-windows-gnu`) routes here.
+        if (Str::new(triple).contains("windows")
+                && Str::new(triple).contains("gnu")
+                && Str::new(triple).contains("x86_64")) {
+            return LinkerConfig {
+                default_driver:     CompilerDriver::windows_gnu_default(),
+                // `-lws2_32` for std::net (Winsock), `-lntdll` for the
+                // async reactor (its readiness backend polls `\Device\Afd`
+                // through the NT layer) and `-lcrypt32` for std::net::tls
+                // (a server's chain is verified by Windows); mingw
+                // auto-links none of them, the way it does kernel32/advapi32.
+                // All are always present on Windows, so linking them
+                // unconditionally (like `-lm`) costs nothing for programs
+                // that use none.
+                exe_suffix:         ".exe",
+                extra_system_libs:  "-lm -lws2_32 -lntdll -lcrypt32",
+                supported:          true,
+                host:               false,
+            };
+        }
+        // Unknown triple - keep the existing object-files-only behaviour.
+        return LinkerConfig {
+            default_driver:     "",
+            exe_suffix:         "",
+            extra_system_libs:  "",
+            supported:          false,
+            host:               false,
+        };
+    }
+
+    /// The C driver this target links with, by `CompilerDriver::or_default`'s
+    /// rule; `PATH` is searched once per process (`ToolchainProbe`).
+    link_driver(&this) -> string {
+        const named: string = CompilerDriver::named_by_environment("CRYO_CC");
+        if (named.length() > 0) { return named; }
+        this.hold_probe();
+        if (g_toolchain_probe.launchable_driver.length() == 0) {
+            g_toolchain_probe.launchable_driver = CompilerDriver::first_launchable(this.default_driver);
+        }
+        return g_toolchain_probe.launchable_driver;
+    }
+
+    /// Whether the link driver's toolchain takes its unwinder from libgcc:
+    /// the driver resolves `libgcc_eh.a` to a path (`-print-file-name` echoes
+    /// the bare name back when the file is not in its search dirs).  A
+    /// toolchain without it unwinds through LLVM's libunwind instead.  Asked
+    /// once per process (`ToolchainProbe`), and of the driver only when
+    /// `facts_directory` holds no answer it gave for the program it starts
+    /// now (`DriverFacts`); the answer it gives is kept there.  The probe's
+    /// output goes to `log_path`, which is removed afterwards.
+    unwinds_with_libgcc(&this, facts_directory: string, log_path: Path) -> boolean {
+        const driver: string = this.link_driver();
+        this.hold_probe();
+        if (g_toolchain_probe.libgcc_probed) { return g_toolchain_probe.unwinds_with_libgcc; }
+        match (DriverFacts::read(facts_directory, driver)) {
+            Option::Some(facts) => {
+                Log::debug(LogArea::Link, f"`{driver}` unwinds through libgcc: {facts.unwinds_with_libgcc}, as it answered before");
+                g_toolchain_probe.unwinds_with_libgcc = facts.unwinds_with_libgcc;
+            }
+            Option::None => {
+                Log::debug(LogArea::Link, f"launching `{driver} -print-file-name=libgcc_eh.a` to find the unwinder");
+                mut out: string = "";
+                const rc: i32 = ToolCommand::capture_tool(
+                    f"{driver} -print-file-name=libgcc_eh.a".as_str(), log_path, &out);
+                ToolCommand::remove_tool_file(log_path);
+                const answer: string = out;
+                const facts: DriverFacts = DriverFacts {
+                    unwinds_with_libgcc: rc == 0 && (Str::new(answer).contains("/") || Str::new(answer).contains("\\")),
+                };
+                if (rc == 0) { facts.write(facts_directory, driver); }
+                g_toolchain_probe.unwinds_with_libgcc = facts.unwinds_with_libgcc;
+            }
+        }
+        g_toolchain_probe.libgcc_probed = true;
+        return g_toolchain_probe.unwinds_with_libgcc;
+    }
+
+    /// Make the process's `ToolchainProbe` the one for this target's default
+    /// driver, dropping another target's answers.
+    hold_probe(&this) -> void {
+        if (g_toolchain_probe.default_driver == this.default_driver) { return; }
+        g_toolchain_probe = ToolchainProbe {
+            default_driver:      this.default_driver,
+            launchable_driver:   "",
+            libgcc_probed:       false,
+            unwinds_with_libgcc: false,
+        };
+    }
+
+
+    /// The host-build `LinkerConfig`: what to run when the user did NOT pass
+    /// `--target=...` (or passed one that matches the host).  Gated on the
+    /// compiler's OWN target because the differences between Linux and
+    /// Windows host builds are not derivable from the runtime triple alone:
+    ///
+    ///   - exe suffix: empty on POSIX, `.exe` on Windows so the hoisted
+    ///     binary opens correctly under cmd / Explorer.
+    ///   - extra system libs: only `-lm` on POSIX.  No C++ runtime: a host
+    ///     with a C compiler and no C++ one has no `libstdc++.so` to link,
+    ///     a shared libLLVM names its own, and the one link that needs it,
+    ///     static LLVM, names it beside LLVM (`run_linking`).  On Windows we
+    ///     need `-lws2_32` + `-lntdll` as well: mingw auto-links neither the
+    ///     way it auto-links kernel32/advapi32, so any program using
+    ///     `std::net` (Winsock) or the async reactor (whose Windows readiness
+    ///     backend reaches `\Device\Afd` through the NT layer) would
+    ///     otherwise fail to link.
+    ///   - the rest (`cc` driver, supported) is identical.
+    ![target(unix)]
+    static host_linker_config() -> LinkerConfig {
+        return LinkerConfig {
+            default_driver:     "cc",
+            exe_suffix:         "",
+            extra_system_libs:  "-lm",
+            supported:          true,
+            host:               true,
+        };
+    }
+
+
+    ![target(windows)]
+    static host_linker_config() -> LinkerConfig {
+        return LinkerConfig {
+            default_driver:     "cc",
+            exe_suffix:         ".exe",
+            extra_system_libs:  "-lm -lws2_32 -lntdll -lcrypt32",
+            supported:          true,
+            host:               true,
+        };
+    }
+}

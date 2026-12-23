@@ -1,0 +1,220 @@
+/// Running the C toolchain a link uses: its commands in the form the host's
+/// shell takes, their output, and what is reported when one is missing or
+/// fails.
+
+namespace compiler::link::tool;
+
+import std::env;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::process::command::{ Command };
+
+import compiler::project::toolchain::{ ExecutablePath };
+import compiler::diag::{ ErrorCode };
+import std::fmt;
+import compiler::diag::diagnostic::{ Diagnostic };
+import std::core::mem;
+
+type struct ToolCommand {
+    // Host-shell-aware command construction
+    //
+    // The compiler shells out through libc `system(3)`, which runs `sh -c` on
+    // a POSIX-hosted compiler and `cmd /c` on a Windows-hosted one.  These
+    // helpers are gated on the COMPILER's OWN target (ConfigGating strips one
+    // side at build time): a Linux `cryo` keeps the POSIX forms, a native
+    // `cryo.exe` gets the `cmd`-compatible forms.  Without this, an executable
+    // link/hoist run on native Windows fails - `cmd` treats `shell_quote`'s
+    // single quotes as literal filename characters, has no `cp`, and does no
+    // glob/`2>/dev/null`.  (Cross-building a Windows target FROM Linux is
+    // unaffected: that link runs in `sh` on the Linux host, so the POSIX forms
+    // are correct there.)
+
+    /// Run a toolchain command - the linker, the archiver - with its combined
+    /// output captured to `log_path`, and answer its exit code, the output in
+    /// `*out`.  The output is read back rather than left on the terminal:
+    /// the compiler's diagnostics render after every pass has run, so a
+    /// tool's own reason for failing, printed as the tool ran, would sit
+    /// above all of them, apart from the one error it explains.  A caller
+    /// puts it in that error; a command that succeeds has its output printed
+    /// here, as it would have been (a linker's warnings).  The log is
+    /// removed on success and kept on failure, beside the response file.
+    static run_tool(cmd: Str, log_path: Path, out: mut string*) -> i32 {
+        const rc: i32 = ToolCommand::capture_tool(cmd, log_path, out);
+        const text: string = *out;
+        if (rc == 0) {
+            if (text.length() > 0) { fmt::eprintf("%s", text); }
+            ToolCommand::remove_tool_file(log_path);
+        }
+        return rc;
+    }
+
+    /// Remove a tool's response file or output log once it has served.
+    static remove_tool_file(file_path: Path) -> void {
+        match (File::remove(file_path)) {
+            Result::Ok(_)  => { }
+            // One left in the build directory is harmless: the next command
+            // that uses the path writes the file whole before it is read.
+            Result::Err(_) => { }
+        }
+    }
+
+    /// Run a toolchain command with its combined output captured to
+    /// `log_path`, and answer its exit code, the output in `*out`.  The log
+    /// is left in place and nothing is printed: the caller decides both.
+    static capture_tool(cmd: Str, log_path: Path, out: mut string*) -> i32 {
+        mut line: String = String::from_str(cmd);
+        line.append(Str::new(" > "));
+        line.append(ToolCommand::link_quote(log_path.as_str()));
+        line.append(Str::new(" 2>&1"));
+        const rc: i32 = Command::shell(line.as_str());
+        mut text: string = "";
+        match (File::read_text(log_path)) {
+            Result::Ok(t)  => { text = t.into_raw(); }
+            Result::Err(_) => { }
+        }
+        *out = text;
+        return rc;
+    }
+
+    /// The error for a toolchain command that failed: what ran, where its
+    /// inputs are kept, and - as a note - what the tool itself reported,
+    /// which is the reason.
+    static tool_failure(what: Str, cmd: Str, rsp_path: Path,
+                        output_text: string) -> Diagnostic {
+        const output: string = output_text;
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0706_TOOLCHAIN_COMMAND_FAILED,
+            f"{what}: {cmd}\n  object list retained at: {rsp_path.as_str()}");
+        if (output.length() > 0) {
+            d = d.with_note(fmt::format("the tool reported:\n%s", output));
+        }
+        return d;
+    }
+
+    /// The refusal of a build whose C toolchain lacks a program: `command`
+    /// is the one the build would run, `variable` the environment variable
+    /// that names another (`CRYO_CC`, `CRYO_AR`), and `searched` what was
+    /// looked for when it names none.  An install's dependency step installs
+    /// the host's whole C toolchain, so for a `host` tool with no variable
+    /// naming another it is the fix shown, run from the install the compiler
+    /// was started from; a compiler outside an install names the programs
+    /// to install instead.
+    static missing_toolchain(message: string, command: string, variable: string,
+                             searched: Str, host: boolean) -> Diagnostic {
+        mut missing: Diagnostic = Diagnostic::error(ErrorCode::E0705_NO_C_TOOLCHAIN, message);
+        const named: boolean = match (env::var(Str::new(variable))) {
+            Option::Some(value) => { value.length() > 0 }
+            Option::None        => { false }
+        };
+        if (named) {
+            return missing.with_note(f"{variable} names `{command}`, which is not on PATH")
+                .help(f"set {variable} to a program on PATH, or unset it to use the one found there");
+        }
+        missing = missing.with_note(searched);
+        if (!host) {
+            return missing.help(f"install the toolchain that provides `{ExecutablePath::program_word(command)}`, or set {variable} to the program to use");
+        }
+        const install_root: Option<Path> = match (Path::from(env::current_executable().unwrap_or(String::new()).as_str()).parent()) {
+            Option::Some(bin_directory) => { bin_directory.parent() }
+            Option::None                => { Option::None }
+        };
+        match (install_root) {
+            Option::Some(root) => {
+                const powershell_step: PathBuf = root.join("install-dependencies.ps1");
+                if (powershell_step.as_path().is_file()) {
+                    return missing.help_with_example("this install's dependency step installs a C toolchain; run:",
+                        f"powershell -ExecutionPolicy Bypass -File \"{powershell_step.as_str()}\"");
+                }
+                const shell_step: PathBuf = root.join("install-dependencies.sh");
+                if (shell_step.as_path().is_file()) {
+                    return missing.help_with_example("this install's dependency step installs a C toolchain; run:",
+                        f"\"{shell_step.as_str()}\"");
+                }
+            }
+            Option::None => { }
+        }
+        return missing.help(f"install a C toolchain (gcc or clang, and an archiver), or set {variable} to the program to use");
+    }
+
+    /// POSIX-shell-safe quote a path or argument for use in `system()` /
+    /// `sh -c` commands.  Wraps the input in single quotes and rewrites any
+    /// embedded single quote as the four-byte sequence `'\''`; single-quoted
+    /// strings are not interpreted by `/bin/sh` at all, so this neutralises
+    /// every shell metacharacter (spaces, $, `, *, ;, !, &, etc).
+    ///
+    /// libc's `system(3)` runs the command through `sh -c`, so any
+    /// interpolated user-controlled path needs this treatment.  Without it,
+    /// a working directory with a space breaks linking, and a path containing
+    /// shell metacharacters is an arbitrary-command-execution hazard.
+    static shell_quote(text: Str) -> String {
+        const len: i64 = text.length();
+        // Worst case: every byte is a single quote, expanding to 4 bytes,
+        // plus two outer quotes and a NUL terminator.
+        const cap: i64 = len * 4 + 3;
+        mut sbuf: String = String::with_capacity(cap);
+        sbuf.push_byte('\'' as u8);
+        for (mut i: i64 = 0; i < len; i++) {
+            const ch: u8 = text.as_bytes()[i];
+            if (ch == '\'' as u8) {
+                sbuf.push_byte('\'' as u8);
+                sbuf.push_byte('\\' as u8);
+                sbuf.push_byte('\'' as u8);
+                sbuf.push_byte('\'' as u8);
+            } else {
+                sbuf.push_byte(ch);
+            }
+        }
+        sbuf.push_byte('\'' as u8);
+        return sbuf;
+    }
+
+    /// Quote one path/argument for the active build host's shell.  POSIX:
+    /// `shell_quote`'s secure single-quote form.  Windows: a plain double-quote
+    /// wrap - `cmd` honours only double quotes, and build paths never contain
+    /// an embedded `"` (same assumption the archiver's response-file paths make).
+    ![target(unix)]
+    static link_quote(text: Str) -> String {
+        return ToolCommand::shell_quote(text);
+    }
+
+    ![target(windows)]
+    static link_quote(text: Str) -> String {
+        mut quoted: String = String::new();
+        quoted.push_byte(34 as u8);
+        quoted.append(text);
+        quoted.push_byte(34 as u8);
+        return quoted;
+    }
+
+    /// Copy the freshly-linked binary from the per-profile cache to the build
+    /// root.  Cross-platform via `fs::file::copy`, which creates/truncates the
+    /// destination and mirrors the source's Unix mode bits (so the hoisted
+    /// binary stays executable).  Returns 0 on success, 1 on failure.
+    static hoist_binary(src: Path, dst: Path) -> i32 {
+        match (File::copy(src, dst)) {
+            Result::Ok(_)  => { return 0; }
+            Result::Err(_) => { return 1; }
+        }
+    }
+
+    /// Write a linker/archiver `@response` file listing every object file, one
+    /// double-quoted path per line (parses identically under a POSIX `sh -c`
+    /// driver or a Windows `cmd /c` one, so selfhost byte-identity is
+    /// unaffected).  Returns false if the file could not be written.
+    static write_rsp_file(path: Path, objects: &[string]) -> boolean {
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < objects.length(); i++) {
+            text.push_byte(34 as u8);           // "
+            text.append(Str::new(objects[i]));
+            text.push_byte(34 as u8);           // "
+            text.push_byte(10 as u8);           // \n
+        }
+        const ok: boolean = match (File::write_bytes(path, text.as_bytes())) {
+            Result::Ok(_)  => { true }
+            Result::Err(_) => { false }
+        };
+        mem::drop(text);
+        return ok;
+    }
+}

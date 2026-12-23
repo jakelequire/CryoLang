@@ -1,0 +1,691 @@
+/// The link of a program from its modules' objects, and the archive of a
+/// library's.
+
+namespace compiler::link::linker;
+
+import std::env;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::slice::{ Slice };
+import std::fs::path::{ Path, PathBuf };
+import std::process::command::{ Command, Output };
+
+import compiler::codegen::artifacts::{ PhaseArtifacts };
+import compiler::typeck::compilation_context::{ CompilationContext };
+import compiler::project::project_config::{ ProjectConfig };
+import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin };
+import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
+import compiler::project::toolchain::{ Archiver, DriverFacts, ExecutablePath };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::pass_result::{ PassResult };
+import compiler::names::{ intern_table };
+import std::fmt;
+import compiler::utils::log::{ Log, LogArea };
+import compiler::link::tool::{ ToolCommand };
+import compiler::link::linker_config::{ LinkerConfig };
+
+type struct Linker {
+    /// Whether a program's build ends in a link: its output is not an
+    /// object, assembly or IR file `-o` writes straight, `cryo build
+    /// --no-link` did not stop it at its objects, and this host can drive
+    /// the target's link.
+    static links(ctx: CompilationContext*) -> boolean {
+        return !ctx.options.output.is_unlinked_artifact() && ctx.options.link
+            && LinkerConfig::linker_config_for_triple(ctx.options.target_triple).supported;
+    }
+
+    /// Linking pass.  Invokes the system linker (`cc`) to combine all
+    /// per-module object files emitted during Phase 7 into the final
+    /// executable at `{output_dir}/{project_name}` (build root).  Pulls link
+    /// libs/paths from the parsed cryoconfig, and tacks on the stdlib
+    /// archive whenever `no_std` is not set.
+    static run_linking(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
+        if (artifacts.object_files.length() == 0) {
+            // Nothing to link: library/stdlib batch build, or codegen
+            // was disabled (LSP mode).  Not an error.
+            return PassResult::ok();
+        }
+        // `-o foo.o` / `foo.s` / `foo.ll` on a single-file build: the
+        // entry module's artifact was already written by ObjectEmission
+        // directly to the override path; there is no executable to link.
+        if (ctx.options.output.is_unlinked_artifact()) {
+            return PassResult::ok();
+        }
+        if (!ctx.project_config.requires_entry_point()) {
+            // Library / stdlib target: no executable to produce, but
+            // bundle the per-module .o files into a single archive that
+            // executable projects can pick up via `<root>/<output>/lib<name>.a`.
+            // The stdlib's own build writes `libcryo.a` and its manifest.
+            return Linker::bundle_archive(ctx, artifacts);
+        }
+
+        const cfg: ProjectConfig* = ctx.project_config;
+        const output_dir: string = cfg.output_dir;
+
+        // Resolve the toolchain for the effective triple.  For host
+        // builds (empty triple, or triple == host) this picks `cc` plus
+        // the `-lm` line.  For x86_64 windows-gnu it picks the
+        // mingw-w64 driver.  For triples we don't
+        // know how to drive end-to-end (aarch64, riscv, windows-msvc,
+        // ...) `supported` is false and the build stops at its objects, as
+        // it does under `--no-link`.
+        const effective_triple: string = ctx.options.target_triple;
+        const link_cfg: LinkerConfig = LinkerConfig::linker_config_for_triple(effective_triple);
+
+        if (!Linker::links(ctx)) {
+            const obj_only_dir: PathBuf = cfg.profile_dir();
+            fmt::println(f"Produced {artifacts.object_files.length()} object file(s) for target '{ctx.options.target_triple}' in {obj_only_dir.as_str()}, not linked");
+            if (!link_cfg.supported) {
+                fmt::println(f"  (this host cannot link for {ctx.options.target_triple}; link with a {ctx.options.target_triple}-aware toolchain, e.g.:");
+                fmt::println(f"     clang --target={ctx.options.target_triple} {obj_only_dir.as_str()}/*/deps/*.o -o <output>)");
+            }
+            return PassResult::ok();
+        }
+
+        // Every link is driven by a C compiler; one that is not on PATH is
+        // refused before the link is attempted.
+        const link_driver: string = link_cfg.link_driver();
+        if (ExecutablePath::of_command(link_driver).length() == 0) {
+            const searched: String = if (link_cfg.host) { String::from("none of `cc`, `gcc` and `clang` is on PATH") }
+                                     else { f"`{ExecutablePath::program_word(link_driver)}` is not on PATH" };
+            ctx.emit_diagnostic(ToolCommand::missing_toolchain("no C compiler to link the program with",
+                link_driver, "CRYO_CC", searched.as_str(), link_cfg.host));
+            return PassResult::failure(1);
+        }
+
+        // The executable is linked under the per-profile cache
+        // (`<output_dir>/target/<profile>/<name>[.exe]`) and HOISTED to
+        // the build root afterwards; ensure the per-profile dir exists
+        // for custom `--build-dir=...` paths that haven't been
+        // pre-created.
+        const profile_dir: PathBuf = cfg.profile_dir();
+        ProjectConfig::mkdir_p(profile_dir.as_path());
+        // Test-mode builds use a `-test` suffix so the test executable
+        // coexists with a normal `cryo run` build of the same project.
+        // The `.exe` suffix (Windows targets) goes on top of `-test` so
+        // a windows test binary is `<name>-test.exe`.  Routed through
+        // `profile_bin_path_for_target` so the same suffix logic the
+        // incremental-build manifest uses applies here.
+        const exe_path: PathBuf = Linker::profile_bin_path_for_target(cfg, ctx);
+
+        // Build the link command.  libc's system(3) runs `sh -c`, so
+        // every interpolated path must be shell-quoted; without it, a
+        // working directory with a space breaks the link, and a path
+        // containing shell metacharacters is a command-injection hazard.
+        //
+        // The object list goes in an @response-file rather than inline on
+        // the command line, for the SAME reason `bundle_archive` does it:
+        // a real project (the self-hosted compiler itself is ~520 objects)
+        // blows straight past `cmd /c`'s ~8191-char command-line cap on a
+        // native Windows host, where `system(3)` routes through cmd - the
+        // historic "The command line is too long." native self-host link
+        // failure.  gcc / clang / cc all accept `@file` with one
+        // whitespace- or newline-separated, optionally double-quoted entry
+        // per object; the `@"%s"` spelling (literal double quotes, not
+        // `shell_quote`'s single quotes) matches the archiver precedent so
+        // it parses identically under `sh -c` and `cmd /c`.  Same objects,
+        // same order, same libs => a byte-identical executable on every
+        // host, so selfhost byte-identity is unaffected.
+        const link_rsp_path: PathBuf = PathBuf::from(f"{exe_path.as_str()}.rsp".as_str());
+        if (!ToolCommand::write_rsp_file(link_rsp_path.as_path(), &artifacts.object_files)) {
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
+                f"could not open linker response file for writing: {link_rsp_path.as_str()}");
+            return PassResult::failure(1);
+        }
+
+        mut cmd: String = String::from_string(link_driver);
+        cmd.append(Str::new(" -o "));
+        cmd.append(ToolCommand::link_quote(exe_path.as_str()));
+        cmd.append(Str::new(" @\""));
+        cmd.append(link_rsp_path.as_str());
+        cmd.append(Str::new("\""));
+        // The prebuilt stdlib archive (`prebuilt_stdlib`) supplies what the
+        // program's stdlib modules' objects no longer define.  It comes right
+        // after the objects, ahead of the libraries the project names: its
+        // members call into those (`std::net::tls` into the OpenSSL a
+        // project using it lists), and a library is searched only for what
+        // is undefined when the linker reaches it.  The members holding the
+        // startup code of a stdlib module the program reaches are named
+        // whole before it: nothing refers to startup code, so the linker
+        // would leave those members out.
+        if (ctx.prebuilt_stdlib != null) {
+            for (mut p: i64 = 0; p < ctx.module_graph.topo_order.length(); p++) {
+                const info: ModuleInfo* = &ctx.module_graph.modules[ctx.module_graph.topo_order[p]];
+                const is_stdlib_module: boolean = match (info.origin) {
+                    ModuleOrigin::Stdlib => { true }
+                    _ => { false }
+                };
+                if (!is_stdlib_module) { continue; }
+                const namespace_name: string = ctx.intern_table.shown(info.path().decl_name());
+                const at: i64 = ctx.prebuilt_stdlib.module_index(namespace_name);
+                if (at < 0 || !ctx.prebuilt_stdlib.modules[at].startup) { continue; }
+                artifacts.record_startup(namespace_name,
+                    PrebuiltStdlib::startup_priority(true, ctx.prebuilt_stdlib.modules[at].rank as i64));
+                cmd.append(Str::new(" "));
+                cmd.append(ToolCommand::link_quote(Str::new(ctx.prebuilt_stdlib.modules[at].object)));
+            }
+            cmd.append(Str::new(" "));
+            cmd.append(ToolCommand::link_quote(Str::new(ctx.prebuilt_stdlib.archive())));
+        }
+        // `no_runtime`: freestanding link.  `-nostartfiles` drops crt0 (the
+        // runtime provides its own `_start`), `-nostdlib` drops the default
+        // libc/libm and the compiler runtime.  The stdlib archive and
+        // `extra_system_libs` are also suppressed below.  The tail differs by
+        // OS ABI:
+        //   - Linux (and other ELF): `-static` removes the dynamic-loader
+        //     dependency; the result imports nothing.
+        //   - Windows: there is no stable raw-syscall ABI, so the entry reaches
+        //     the kernel through ntdll and kernel32.  Set the PE entry to the
+        //     runtime's `_start` (the mingw default, `mainCRTStartup`, was
+        //     dropped with crt0).  Not `-static`: ntdll is always a DLL,
+        //     reached through its import library.  The import libraries
+        //     themselves are named by `append_freestanding_runtime_libs`,
+        //     AFTER the runtime archive that references them — naming them
+        //     here would put them ahead of those references, which ld would
+        //     not resolve.
+        if (cfg.no_runtime) {
+            if (Str::new(effective_triple).contains("windows")) {
+                cmd.append(Str::new(" -nostartfiles -nostdlib -Wl,-e,_start"));
+            } else {
+                cmd.append(Str::new(" -nostartfiles -nostdlib -static"));
+            }
+        }
+        // A PE file says how much stack its main thread gets, and every
+        // thread that names no size of its own.  The linker's default differs
+        // from one to the next (ld 2 MiB, lld 1 MiB), so a program would run
+        // or overflow by which of them linked it.  It is reserved address
+        // space, and only what a thread touches takes memory.
+        if (Str::new(effective_triple).contains("windows")) {
+            cmd.append(Str::new(" -Wl,--stack,8388608"));
+        }
+        // Project-configured linking ([link] in cryoconfig), with its per-OS
+        // overlay ([link.unix] / [link.windows]) after the common set, so a
+        // project can carry platform-divergent libs (e.g. the windows-gnu
+        // LLVM import lib + its lib dir vs the host's `-lLLVM-20` under
+        // /usr/lib/llvm-20/lib) without the wrong set leaking into a
+        // cross-compile.  The OS is read off the effective triple; anything
+        // that isn't windows is treated as unix (the host line and every
+        // other supported triple today).  `[link.unix]` names the host's
+        // shared libraries, which a fully static link refuses;
+        // `[link.release-static]` names their static equivalents, and
+        // llvm-config's component set (spliced in below) stands for the
+        // shared libLLVM.
+        //
+        // `search` -> -L (extra dirs for resolving `system` libs), `static`
+        // -> the archive path passed to the linker verbatim, `system` -> -l.
+        // A linker reads each archive and library once, in order, keeping
+        // only what an earlier input needs, so every section's `static`
+        // archives come before every section's `system` libraries: an
+        // archive calls into a system library far more often than the
+        // reverse, and a library searched before the archive that needs it
+        // resolves nothing.  -L and -l are single-token args with the value
+        // glued to the flag, so the quoting goes around the value only.
+        const windows_link: boolean = Str::new(effective_triple).contains("windows");
+        const os_search: &[string] = if (windows_link) { &cfg.link_search_windows }
+            else { if (ctx.options.static_link) { &cfg.link_search_release_static } else { &cfg.link_search_unix } };
+        const os_static: &[string] = if (windows_link) { &cfg.link_static_windows }
+            else { if (ctx.options.static_link) { &cfg.link_static_release_static } else { &cfg.link_static_unix } };
+        const os_system: &[string] = if (windows_link) { &cfg.link_system_windows }
+            else { if (ctx.options.static_link) { &cfg.link_system_release_static } else { &cfg.link_system_unix } };
+        Linker::append_link_values(&cmd, " -L", &cfg.link_search);
+        Linker::append_link_values(&cmd, " -L", os_search);
+        Linker::append_link_values(&cmd, " ", &cfg.link_static);
+        Linker::append_link_values(&cmd, " ", os_static);
+        Linker::append_link_values(&cmd, " -l", &cfg.link_system);
+        Linker::append_link_values(&cmd, " -l", os_system);
+        // `--release-static`: splice the static libLLVM component set
+        // (`-L<libdir> -lLLVMCore ... -lrt -ldl -lm -lz -lzstd -lxml2`) from
+        // llvm-config in place of the dynamic `-lLLVM-20` skipped above.
+        // Placed after the objects and the stdlib archive and before the
+        // system libs, so the single-pass static link order is objects ->
+        // libcryo.a -> LLVM -> libstdc++ -> libm.  Static LLVM is C++, so its
+        // C++ runtime is named here and on no other link line: a shared
+        // libLLVM names its own, and a program that links no LLVM needs none.
+        if (ctx.options.static_link) {
+            const llvm_static: string = Linker::static_llvm_link_flags(Linker::pick_llvm_config());
+            if (llvm_static.length() == 0) {
+                ctx.emit_error(ErrorCode::E0706_TOOLCHAIN_COMMAND_FAILED,
+                    "could not obtain static LLVM link flags from llvm-config (is it installed? set CRYO_LLVM_CONFIG)");
+                return PassResult::failure(1);
+            }
+            cmd.append(Str::new(" "));
+            cmd.append(Str::new(llvm_static));
+            cmd.append(Str::new(" -lstdc++"));
+        }
+        // A freestanding link has no libc to satisfy the panic/alloc/backtrace
+        // lang items, so the runtime archive supplies them all.  A hosted
+        // link takes its allocator from libc, but still needs the panic funnel
+        // (every panic calls the external `__cryo_panic`) and, on Windows, the
+        // entry.  Each comes from the archive of the build's configuration.
+        if (cfg.no_runtime) {
+            Linker::append_freestanding_runtime_libs(ctx, &cmd, effective_triple);
+        } else {
+            const probe_log: PathBuf = PathBuf::from(f"{link_rsp_path.as_str()}.probe".as_str());
+            Linker::append_hosted_runtime_libs(ctx, &cmd, effective_triple,
+                &link_cfg, probe_log.as_path());
+        }
+        // Cryo runtime support is fully inline-lowered: every intrinsic
+        // with a kind (ptr_diff, fpclass, atomic_*, dirent_*, ...) is
+        // emitted directly into LLVM IR by IntrinsicEmitter.  No C runtime to link beyond what the
+        // active target's system library line provides.  Under `no_runtime`
+        // there is no libc/libm to pull in (they were dropped by
+        // `-nostdlib` above), so the system-lib line is suppressed.
+        if (!cfg.no_runtime) {
+            cmd.append(Str::new(" "));
+            cmd.append(Str::new(link_cfg.extra_system_libs));
+        }
+
+        // `--release-static`: statically link libc (`-static`) and the C++
+        // runtime (`-static-libstdc++ -static-libgcc`) so the produced binary
+        // has no `libLLVM-20.so`/`libstdc++.so` runtime dependency.  These are
+        // position-independent driver flags, so trailing placement is safe;
+        // `-static-libstdc++` makes the `-lstdc++` after LLVM resolve to the
+        // archive.  Linux host only (this branch is the unix link path).
+        if (ctx.options.static_link) {
+            cmd.append(Str::new(" -static -static-libstdc++ -static-libgcc"));
+        }
+
+        Log::debug(LogArea::Link, f"linking {artifacts.object_files.length()} objects into {exe_path.as_str()}");
+        Log::debug(LogArea::Link, f"startup order: {artifacts.startup_order()}");
+        Log::debug(LogArea::Link, f"link command: {cmd}");
+
+        mut link_out: string = "";
+        const link_log: PathBuf = PathBuf::from(f"{link_rsp_path.as_str()}.log".as_str());
+        const rc: i32 = ToolCommand::run_tool(cmd.as_str(), link_log.as_path(), &link_out);
+        if (rc != 0) {
+            // Keep the response file on the failure path: the command in the
+            // diagnostic names it with `@`, so deleting it makes that command
+            // unreplayable - the linker just reports the missing file instead
+            // of the original error.
+            ctx.emit_diagnostic(ToolCommand::tool_failure(
+                f"linker invocation failed ({link_driver} exited with {rc})".as_str(),
+                cmd.as_str(), link_rsp_path.as_path(), link_out));
+            return PassResult::failure(1);
+        }
+        // The response file has served its purpose; remove it so it doesn't
+        // linger in the per-profile dir.
+        ToolCommand::remove_tool_file(link_rsp_path.as_path());
+
+        Log::debug(LogArea::Link, f"linked executable {exe_path.as_str()}");
+
+        // Hoist the freshly-linked binary from the per-profile cache up to
+        // the build root (`<output_dir>/<name>[.exe]`) so it can be run
+        // as `build/<name>[.exe]` regardless of which profile produced
+        // it.
+        const hoisted_exe: PathBuf = Linker::bin_artifact_path_for_target(cfg, ctx);
+        ProjectConfig::mkdir_p(Path::from(output_dir));
+        const hrc: i32 = ToolCommand::hoist_binary(exe_path.as_path(), hoisted_exe.as_path());
+        if (hrc != 0) {
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
+                f"failed to hoist executable to {hoisted_exe.as_str()} (copy exited with {hrc})");
+            return PassResult::failure(1);
+        }
+        Log::debug(LogArea::Link, f"hoisted executable {hoisted_exe.as_str()}");
+
+        // Single-file `-o PATH` (Exe): mirror the hoisted binary to the
+        // user's explicit output path.  The path is taken verbatim - no
+        // `.exe` auto-append - since `-o` is explicit user intent.
+        const exe_out: string = ctx.options.output.path();
+        if (ctx.options.output.is_exe() && exe_out.length() > 0) {
+            const orc: i32 = ToolCommand::hoist_binary(hoisted_exe.as_path(), Path::from(exe_out));
+            if (orc != 0) {
+                ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
+                    fmt::format("failed to copy executable to %s (copy exited with %d)",
+                        exe_out, orc));
+                return PassResult::failure(1);
+            }
+            Log::debug(LogArea::Link, f"copied executable to the -o path {exe_out}");
+        }
+
+        // Under `--emit-llvm`, link the per-module `.ll` files written during
+        // code generation into one dump next to the HOISTED executable
+        // (`<output_dir>/<name>.ll`), selfhost-check's input for its
+        // stage-3/stage-4 byte-identity check.  Without it no `.ll` exists to
+        // link.  POSIX-only (a shell glob); a no-op on a Windows-hosted
+        // compiler.
+        if (ctx.options.emit_llvm) {
+            Linker::emit_linked_ir_dump(profile_dir.as_path(), f"{hoisted_exe.as_str()}.ll".as_str());
+        }
+
+        return PassResult::ok();
+    }
+
+    /// Append each of a `[link]` list's values to a link command, quoted and
+    /// glued to `flag` (` -L`, ` -l`, or ` ` for an archive path): `-L` and
+    /// `-l` take their value in the same argument, so only the value is
+    /// quoted.
+    private static append_link_values(cmd: mut &String, flag: string, values: &[string]) -> void {
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            cmd.append(Str::new(flag));
+            cmd.append(ToolCommand::link_quote(Str::new(values[i])));
+        }
+    }
+
+    /// Append the runtime archive a HOSTED link needs, plus, on Windows, the
+    /// entry override that makes the program start in Cryo.  Placed after
+    /// the user objects and the stdlib archive so the runtime resolves their
+    /// undefined `__cryo_panic` (and, under unwind, `__cryo_personality_v0`).
+    ///
+    /// It is a hosted build of the runtime rather than the freestanding one:
+    /// the two differ in how they terminate, and only the hosted build exits
+    /// through libc `exit`, which flushes the program's buffered stdio.  That
+    /// applies to unwind too, since an uncaught panic still terminates
+    /// (through `__cryo_panic_finish`).
+    ///
+    /// A Linux program starts where glibc's does: crt1's `_start` calls
+    /// `__libc_start_main`, which runs the initializer arrays once, registers
+    /// the dynamic linker's finalizer and the executable's `.fini_array`, and
+    /// calls the widened `main(argc, argv, envp)`, exiting through libc `exit`
+    /// with its result.  Linux arguments are already NUL-terminated byte
+    /// strings, so there is nothing for Cryo to do before `main`, and owning
+    /// the entry would only mean redoing glibc's startup and differing from it.
+    ///
+    /// A Windows program starts in Cryo, because its arguments must be split
+    /// out of the PEB's UTF-16 command line by the runtime's one parser.
+    /// `-Wl,-e,__cryo_entry` retargets the entry, and it also pulls the entry
+    /// out of the archive: ld enters the entry symbol as an undefined
+    /// reference, so naming it here extracts the member.  The crt objects are
+    /// deliberately NOT dropped (no `-nostartfiles`) — see
+    /// `runtime/core/entry.cryo` for why removing them costs far more than
+    /// the entry point.  A `--release-static` link keeps the toolchain's entry
+    /// on every target.
+    ///
+    /// On Windows the entry reaches ntdll — argv is parsed out of the PEB by
+    /// the same code the freestanding entry uses, which sizes its vector with
+    /// `RtlAllocateHeap`, and mingw's default library line stops at kernel32.
+    /// No `-lntdll` is added here because the windows `extra_system_libs` already
+    /// carries it and both link paths append that AFTER these archives, which is
+    /// the order ld needs.
+    ///
+    /// No explicit `-lunwind`: the personality + `resume` reference the shared
+    /// Itanium `_Unwind_*` Level-1 ABI, which the gcc driver's always-linked
+    /// `libgcc_s` already provides for a hosted build (verified end-to-end).
+    /// Forcing `-lunwind` instead breaks the link on a standard gcc/glibc host
+    /// that ships `libunwind.so.8` but no `libunwind.so` dev symlink, for no
+    /// benefit (identical ABI).  An LLVM-libunwind / freestanding combination
+    /// that needs an explicit unwinder is a follow-up (a `[link]`-config knob).
+    static append_hosted_runtime_libs(ctx: CompilationContext*, cmd: mut &String,
+                                      triple_text: string, link_cfg: LinkerConfig*,
+                                      probe_log: Path) -> void {
+        const triple: string = triple_text;
+        const archives: [PathBuf] = Linker::runtime_archives(ctx);
+        for (mut i: i64 = 0; i < archives.length(); i++) {
+            cmd.append(Str::new(" "));
+            cmd.append(ToolCommand::link_quote(archives[i].as_path().as_str()));
+        }
+        // A windows toolchain built on LLVM's runtimes (llvm-mingw) resolves the
+        // `_Unwind_*` ABI through libunwind, and its clang driver links that
+        // SHARED whenever the toolchain ships `libunwind.dll.a` - which makes
+        // every binary we emit carry a runtime `libunwind.dll` import.  That is
+        // wrong twice over: a shipped `cryo.exe` would need a loose DLL beside
+        // it, and any stage of the self-host chain that runs a freshly linked
+        // compiler dies before main with STATUS_DLL_NOT_FOUND (c0000135) and an
+        // empty log.  Take the static `libunwind.a` instead: `--unwindlib=none`
+        // stops the driver adding its own shared one, and the
+        // `-Bstatic`/`-Bdynamic` bracket pins OUR `-lunwind` to the archive
+        // while leaving every other library (kernel32, ntdll, the CRT) dynamic.
+        // `-lunwind` stays un-pathed so it resolves from the active toolchain's
+        // own lib dir.
+        //
+        // Scoped to windows on purpose: a hosted glibc link must NOT gain an
+        // explicit `-lunwind` (see this function's contract above) - such hosts
+        // ship `libunwind.so.8` with no `.so` dev symlink and the link fails.
+        //
+        // Scoped to a toolchain WITHOUT libgcc's unwinder too, and asked of the
+        // toolchain rather than read off the driver's name: a mingw-w64 gcc, or
+        // a clang driving the same gcc sysroot, resolves `_Unwind_*` from
+        // `libgcc_eh`, ships no libunwind to link, and a gcc driver rejects
+        // `--unwindlib` outright ("unrecognized command line option").
+        if (Str::new(triple).contains("windows")
+                && !link_cfg.unwinds_with_libgcc(
+                    DriverFacts::directory_for(ctx.options.stdlib_root, triple), probe_log)) {
+            cmd.append(Str::new(" --unwindlib=none -Wl,-Bstatic -lunwind -Wl,-Bdynamic"));
+        }
+        if (Str::new(triple).contains("windows") && !ctx.options.static_link) {
+            cmd.append(Str::new(" -Wl,-e,__cryo_entry"));
+        }
+    }
+
+    /// Append the runtime archive, plus the system libraries it imports, to a
+    /// freestanding link command.  The system libraries follow the archive
+    /// because ld resolves left to right: the runtime imports
+    /// `NtTerminateProcess`/`RtlVirtualUnwind` (ntdll) and
+    /// `WriteFile`/`VirtualAlloc` (kernel32), so naming those first would
+    /// leave its references unresolved.
+    static append_freestanding_runtime_libs(ctx: CompilationContext*, cmd: mut &String,
+                                            triple_text: string) -> void {
+        const triple: string = triple_text;
+        const archives: [PathBuf] = Linker::runtime_archives(ctx);
+        for (mut i: i64 = 0; i < archives.length(); i++) {
+            cmd.append(Str::new(" "));
+            cmd.append(ToolCommand::link_quote(archives[i].as_path().as_str()));
+        }
+        if (Str::new(triple).contains("windows")) {
+            cmd.append(Str::new(" -lkernel32 -lntdll"));
+        }
+    }
+
+    /// The runtime archives a link names: the one archive of the build's
+    /// configuration (`PrebuiltRuntime`), or none for a build that links
+    /// nothing.  The link names exactly these, and the whole-build
+    /// fingerprint folds their bytes, so a rebuilt runtime relinks a program
+    /// built against the one before.
+    static runtime_archives(ctx: CompilationContext*) -> [PathBuf] {
+        mut archives: [PathBuf] = [];
+        if (ctx.runtime_archive.length() > 0) {
+            archives.push(PathBuf::from(ctx.runtime_archive.as_str()));
+        }
+        return archives;
+    }
+
+    /// Emit the combined `.ll` IR dump next to the hoisted exe (selfhost-check's
+    /// byte-identity input).  POSIX-only: it relies on shell glob expansion
+    /// (`/*/ir/*.ll`), which `cmd` does not provide.  On a Windows-hosted
+    /// compiler this is a no-op - the dump is a Linux CI aid, not part of a
+    /// normal build's output.  The shell sorts the glob's expansion, so the
+    /// modules are linked in the same order on every build.
+    ![target(unix)]
+    static emit_linked_ir_dump(profile_dir: Path, ll_path: Str) -> void {
+        mut ll_cmd: String = String::from_str(Str::new("llvm-link-20 -S "));
+        ll_cmd.append(ToolCommand::shell_quote(profile_dir.as_str()));
+        ll_cmd.append(Str::new("/*/ir/*.ll -o "));
+        ll_cmd.append(ToolCommand::shell_quote(ll_path));
+        const ll_rc: i32 = Command::shell(ll_cmd.as_str());
+        if (ll_rc == 0) {
+            Log::debug(LogArea::Codegen, f"linked ir dump {ll_path}");
+        } else {
+            Log::warn(LogArea::Codegen, f"llvm-link-20 failed for the ir dump (exit code {ll_rc})");
+        }
+    }
+
+    ![target(windows)]
+    static emit_linked_ir_dump(profile_dir: Path, ll_path: Str) -> void {
+        // cmd has no glob; the IR dump is a POSIX selfhost-check aid and is
+        // not produced on a native Windows build.
+    }
+
+    /// Resolve the `llvm-config` binary used to derive the static-link lib set
+    /// for `--release-static`.  `CRYO_LLVM_CONFIG` overrides; default
+    /// `llvm-config-20` (matches the LLVM 20 the compiler is built against).
+    /// Only consulted on the `--release-static` path, so a normal dev build
+    /// never needs it present.  The env override is what lets a musl release
+    /// build under Alpine point at its own `llvm-config` (which reports the
+    /// musl-built static `.a` set) with no source change.
+    static pick_llvm_config() -> string {
+        match (env::var(Str::new("CRYO_LLVM_CONFIG"))) {
+            Option::Some(v) => {
+                const env_val: string = v.into_raw();
+                if (env_val.length() > 0) { return env_val; }
+            }
+            Option::None => {}
+        }
+        return "llvm-config-20";
+    }
+
+    /// Slurp `<llvm-config> --ldflags --libs --system-libs --link-static` and
+    /// return it as one space-separated flag string (`-L<libdir> -lLLVMCore ...
+    /// -lrt -ldl -lm -lz -lzstd -lxml2`) for splicing into the `--release-static`
+    /// link line.  This is how the 200+ component `.a` set AND its search dir are
+    /// obtained without hardcoding a list/path that would drift across LLVM
+    /// packagings - the `-L` from `--ldflags` is what makes this portable to a
+    /// musl/Alpine release where the static libs live elsewhere.  llvm-config
+    /// emits the sections in flag order: `-L` first, then the component libs,
+    /// then the system libs - the correct single-pass static link order.
+    /// Returns "" on spawn failure, empty output, or a non-zero exit so the
+    /// caller can fail the link with a clear diagnostic.  Captures the tool's
+    /// stdout via `Command::output()`.  Runs at link time (after IR is emitted),
+    /// so it never touches the `.ll` the selfhost gate compares.
+    static static_llvm_link_flags(llvm_config_text: string) -> string {
+        const llvm_config: string = llvm_config_text;
+        mut probe: Command = Command::new(Str::new(llvm_config));
+        probe.argument(Str::new("--ldflags"));
+        probe.argument(Str::new("--libs"));
+        probe.argument(Str::new("--system-libs"));
+        probe.argument(Str::new("--link-static"));
+        match (probe.output()) {
+            Result::Ok(out) => {
+                mut o: Output = out;
+                if (!o.status().success()) { return ""; }
+                const bytes: &Slice<u8> = o.stdout();
+                if (bytes.length() == 0) { return ""; }
+                // llvm-config prints `--libs` and `--system-libs` on separate
+                // lines; flatten every newline to a space so the result is one
+                // flat argument string (libs first, then system libs - the
+                // correct single-pass static link order).
+                mut flags: String = String::new();
+                mut i: i64 = 0;
+                while (i < bytes.length()) {
+                    const b: u8 = bytes.get(i).unwrap_or(0 as u8);
+                    if (b == 10 as u8 || b == 13 as u8) { flags.push_byte(32 as u8); }
+                    else { flags.push_byte(b); }
+                    i++;
+                }
+                return flags.into_raw();
+            }
+            Result::Err(_) => { return ""; }
+        }
+    }
+
+    /// Per-profile link-target path for the active target, with `.exe`
+    /// applied on Windows.  Wraps `ProjectConfig::profile_bin_path` so the
+    /// suffix logic lives in one place; `run_linking` writes to this path
+    /// and the incremental-build manifest in instance.cryo stats it.
+    static profile_bin_path_for_target(cfg: ProjectConfig*,
+                                         ctx: CompilationContext*) -> PathBuf {
+        return Linker::with_exe_suffix(cfg.profile_bin_path(ctx.options.mode.skip_user_main()), ctx);
+    }
+
+    /// `path` with the active target's executable suffix (`.exe` on
+    /// Windows) appended, unless it already ends with it.
+    private static with_exe_suffix(path: PathBuf, ctx: CompilationContext*) -> PathBuf {
+        const lc: LinkerConfig = LinkerConfig::linker_config_for_triple(ctx.options.target_triple);
+        if (path.as_str().ends_with(Str::new(lc.exe_suffix))) { return path; }
+        return PathBuf::from(f"{path.as_str()}{lc.exe_suffix}".as_str());
+    }
+
+    /// Hoisted (build-root) executable path for the active target, with
+    /// `.exe` applied on Windows.  Same shape as
+    /// `profile_bin_path_for_target` but lands the file at the user-facing
+    /// `<output_dir>/<name>[.exe]` instead of the per-profile cache.
+    static bin_artifact_path_for_target(cfg: ProjectConfig*,
+                                          ctx: CompilationContext*) -> PathBuf {
+        return Linker::with_exe_suffix(cfg.bin_artifact_path(ctx.options.mode.skip_user_main()), ctx);
+    }
+
+    /// Bundle a library/stdlib target's per-module .o files into a single
+    /// archive next to them.  The Stdlib target's is `libcryo.a`, which with
+    /// its manifest is the archive programs link (`PrebuiltStdlib`); Library
+    /// targets use `lib<project_name>.a` per the usual convention.
+    /// `ar rcs` is idempotent; re-runs overwrite the archive cleanly.
+    static bundle_archive(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
+        if (ctx.project_config == null) {
+            return PassResult::ok();
+        }
+        const cfg: ProjectConfig* = ctx.project_config;
+        // Archive lands at the build root (`<output_dir>/lib<name>.a`).
+        ProjectConfig::mkdir_p(Path::from(cfg.output_dir));
+        const archive_path: PathBuf = cfg.lib_archive_path(cfg.archive_name().as_str());
+        const bundled: PassResult = Linker::bundle_object_list(ctx, archive_path.as_path(), &artifacts.object_files);
+        if (!bundled.success || !ctx.module_graph.builds_standard_library) {
+            return bundled;
+        }
+        // The stdlib's archive carries its manifest, keyed as a program's
+        // build with the same options asks for it.
+        const key: string = PrebuiltStdlib::key_of(cfg.project_root, &*ctx.options);
+        const failure: String = PrebuiltStdlib::write_manifest(cfg.output_dir, key, &*ctx.options, &artifacts.archived);
+        if (failure.length() > 0) {
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, failure);
+            return PassResult::failure(1);
+        }
+        return bundled;
+    }
+
+    /// Archive an explicit object list into `archive_path`: the archiver
+    /// behind `bundle_archive` (the `[lib]` / stdlib deliverable).
+    static bundle_object_list(
+        ctx: mut CompilationContext*, archive_path: Path, objs: &[string]
+    ) -> PassResult {
+        // Invoke `<ar> rcs <archive> @<response-file>`.  `r` replaces stale
+        // members on re-bundle, `c` suppresses the empty-archive warning,
+        // `s` writes the symbol index that `ld` consults to satisfy
+        // references.
+        //
+        // Archiver selection mirrors `LinkerConfig::link_driver`'s `CRYO_CC` knob:
+        // `CRYO_AR` overrides the default `ar`.  This is what lets a
+        // Windows-hosted `cryo.exe` (e.g. run under wine) point at an
+        // `llvm-ar.exe` it can actually launch, since the host's ELF `ar`
+        // can't run there.
+        //
+        // The object list goes in an @response-file rather than on the
+        // command line for TWO reasons: (1) a real compiler easily exceeds
+        // the shell's argv limit on a large project - and under wine
+        // `system(3)` routes through `cmd /c`, whose command line caps at
+        // ~8191 chars (155 object paths blow straight past it, and cmd
+        // truncates rather than erroring, crashing the archiver); (2) it
+        // keeps the spawned command short and identical on every host.  Both
+        // GNU `ar` and `llvm-ar` accept `@file` with one whitespace- or
+        // newline-separated, optionally-quoted entry per object.
+        //
+        // Paths are wrapped in DOUBLE quotes (not `shell_quote`'s single
+        // quotes), matching the cross-platform `c_header_import` precedent:
+        // `system(3)` runs `sh -c` on POSIX but `cmd /c` on Windows, and
+        // `cmd` treats single quotes as literal characters while honouring
+        // double quotes; the archiver's own response-file parser likewise
+        // honours double quotes.  The tool token is left unquoted (as
+        // `c_header_import` leaves `cc`) so a quoted-path first token can't
+        // trip cmd's outer-quote-stripping rule.
+        const ar: string = Archiver::pick();
+        if (ExecutablePath::of_command(ar).length() == 0) {
+            ctx.emit_diagnostic(ToolCommand::missing_toolchain("no archiver to bundle the library with",
+                ar, "CRYO_AR", Str::new("none of `ar`, `llvm-ar` and `llvm-ar-20` is on PATH"), true));
+            return PassResult::failure(1);
+        }
+        const rsp_path: PathBuf = PathBuf::from(f"{archive_path.as_str()}.rsp".as_str());
+        if (!ToolCommand::write_rsp_file(rsp_path.as_path(), objs)) {
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
+                f"could not open archiver response file for writing: {rsp_path.as_str()}");
+            return PassResult::failure(1);
+        }
+
+        const cmd: String = f"{ar} rcs \"{archive_path.as_str()}\" @\"{rsp_path.as_str()}\"";
+
+        Log::debug(LogArea::Link, f"archiving {objs.length()} objects into {archive_path.as_str()} (response file {rsp_path.as_str()})");
+        Log::debug(LogArea::Link, f"archive command: {cmd}");
+
+        mut ar_out: string = "";
+        const ar_log: PathBuf = PathBuf::from(f"{rsp_path.as_str()}.log".as_str());
+        const rc: i32 = ToolCommand::run_tool(cmd.as_str(), ar_log.as_path(), &ar_out);
+        if (rc != 0) {
+            // Retained on failure so the reported command can be re-run; see
+            // the project link path for the reasoning.
+            ctx.emit_diagnostic(ToolCommand::tool_failure(
+                f"ar invocation failed (exited with {rc})".as_str(), cmd.as_str(), rsp_path.as_path(), ar_out));
+            return PassResult::failure(1);
+        }
+        // Drop the response file now the archiver has read it.
+        ToolCommand::remove_tool_file(rsp_path.as_path());
+
+        Log::debug(LogArea::Link, f"archived {archive_path.as_str()} ({objs.length()} objects)");
+        return PassResult::ok();
+    }
+}
