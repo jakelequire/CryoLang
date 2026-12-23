@@ -5,7 +5,9 @@
 ///! program: a node it gave none names nothing, and no name is looked up
 ///! again by its spelling.
 ///!
-///! A written name is answered by the name layer.  A type, a member, and what
+///! A written name is answered by the name layer, whose answers are recorded
+///! by node (`Resolutions`); the legacy front end's tree carries them on the
+///! nodes, among them ones that front end made.  A type, a member, and what
 ///! is called are answered by the type check, whichever of the two ran:
 ///! `StampedAnswers` reads the one of the syntax tree, `CheckedAnswers` the one
 ///! of HIR.
@@ -15,20 +17,22 @@ namespace compiler::analysis::analysis;
 import compiler::analysis::checked_answers::{ CheckedAnswers };
 import compiler::analysis::stamped_answers::{ StampedAnswers };
 import compiler::analysis::target::{ Target };
-import compiler::ast::{ NamedAnnotation, PatternBinding, TypeAnnotation };
+import compiler::ast::{ NamedAnnotation, OptionalAnnotation, PatternBinding, TypeAnnotation };
 import compiler::ast::declaration::{
     DeclarationNode, DeclKind, DestructureBinding, FunctionDecl, ImplBlock, ImportDecl
 };
-import compiler::ast::expression::{ ExprKind, ExpressionNode, ScopeResolutionExpr, StructExpr };
+import compiler::ast::expression::{ BinaryExpr, ExprKind, ExpressionNode, ScopeResolutionExpr, StructExpr };
+import compiler::ast::node_id::{ NodeId };
 import compiler::ast::pattern::{ Pattern, PatternKind };
+import compiler::ast::statement::{ ForInStmt };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::driver::compile_mode::{ FrontEnd };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::res::{ DefId, FamilyOwner, Res, ResBase, ResSlot };
+import compiler::resolver::resolutions::{ Reading };
+import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::sema::member_resolver::{ FieldAnswer, MemberResolver };
-import compiler::sema::type_utils::{ TypeUtils };
 import compiler::types;
 import compiler::types::type_base;
 import compiler::types::type_ref::{ TypeRef };
@@ -62,11 +66,27 @@ type struct Analysis {
     /// type of a `new` or of a struct literal, or a path's scope.
     name_target(&this, e: ExpressionNode*) -> Target {
         return match (e.kind) {
-            ExprKind::Identifier(n)      => { this.resolved(&n.res) }
-            ExprKind::New(n)             => { this.resolved(&n.res) }
-            ExprKind::Struct(n)          => { this.resolved(&n.res) }
-            ExprKind::ScopeResolution(n) => { this.resolved(&n.scope_res) }
+            ExprKind::Identifier(n)      => { this.named(e.id, &n.res) }
+            ExprKind::New(n)             => { this.named(e.id, &n.res) }
+            ExprKind::Struct(n)          => { this.named(e.id, &n.res) }
+            ExprKind::ScopeResolution(n) => {
+                match (this.reading(e.id)) {
+                    Option::Some(Reading::ThisType(owner, _)) => { Analysis::base_target(owner) }
+                    _                                         => { this.named(e.id, &n.scope_res) }
+                }
+            }
             _                            => { Target::Nothing }
+        };
+    }
+
+    /// `e` as the names in it have it read: `f < T > (x)` where `T` names a
+    /// type is the call `f::<T>(x)`, and any other expression is itself.
+    as_read(&this, e: ExpressionNode*) -> ExpressionNode* {
+        const comparison: BinaryExpr* = ExpressionNode::binary_of(e);
+        if (comparison == null) { return e; }
+        return match (this.reading(e.id)) {
+            Option::Some(Reading::CallWithTypeArguments) => { comparison.call_reading }
+            _                                            => { e }
         };
     }
 
@@ -86,10 +106,11 @@ type struct Analysis {
     }
 
     private path_member(&this, e: ExpressionNode*, path: ScopeResolutionExpr*, call: ExpressionNode*) -> Target {
-        if (path.member_def.is_valid()) { return Target::Def(path.member_def); }
+        const declared: DefId = this.defined(this.ctx.resolutions.member(e.id), path.member_def);
+        if (declared.is_valid()) { return Target::Def(declared); }
         return match (this.ctx.options.front_end) {
             FrontEnd::Legacy => { this.stamped().path_member(path, call) }
-            FrontEnd::Hir    => { this.checked().path_member(e, path) }
+            FrontEnd::Hir    => { this.checked().path_member(e) }
         };
     }
 
@@ -115,7 +136,10 @@ type struct Analysis {
     // -- Written types --
 
     /// What a type written by name names.
-    written_type(&this, name: NamedAnnotation*) -> Target { return this.resolved(&name.res); }
+    written_type(&this, name: NamedAnnotation*) -> Target { return this.named(name.id, &name.res); }
+
+    /// What the `?` of a `T?` names: the type the language claims for it.
+    optional_type(&this, written: OptionalAnnotation*) -> Target { return this.named(written.id, &ResSlot::Pending); }
 
     // -- Patterns --
 
@@ -123,62 +147,91 @@ type struct Analysis {
     /// constant it compares with, or the enum whose variant it matches.
     pattern_target(&this, p: Pattern*) -> Target {
         return match (p.kind) {
-            PatternKind::Binding(n)  => { Target::Local(n.binding_sym) }
+            PatternKind::Binding(n) => {
+                match (this.reading(p.id)) {
+                    Option::Some(Reading::ConstantPattern(constant)) => { Analysis::answer_target(constant) }
+                    _ => { this.bound(p.id, n.binding_sym) }
+                }
+            }
             PatternKind::Constant(n) => { this.resolved(&n.res) }
-            PatternKind::Enum(n)     => { this.resolved(&n.res) }
-            _                        => { Target::Nothing }
+            PatternKind::Enum(n) => {
+                match (this.reading(p.id)) {
+                    Option::Some(Reading::ConstantPath(_)) => { this.name_target(n.written_path) }
+                    _ => { this.named(p.id, &n.res) }
+                }
+            }
+            _ => { Target::Nothing }
         };
     }
 
-    /// The variant an enum pattern matches.
+    /// What the last name of an enum pattern names: the variant it matches,
+    /// or the constant it compares with.
     pattern_variant(&this, p: Pattern*) -> Target {
-        match (p.kind) {
+        return match (p.kind) {
             PatternKind::Enum(n) => {
-                const matched: Option<i64> = match (this.ctx.options.front_end) {
-                    FrontEnd::Legacy => { this.stamped().matched_variant(n) }
-                    FrontEnd::Hir    => { this.checked().matched_variant(p) }
-                };
-                match (matched) {
-                    Option::Some(ordinal) => { return Analysis::variant_target(this.resolved(&n.res).def_id(), ordinal); }
-                    Option::None          => { }
+                match (this.reading(p.id)) {
+                    Option::Some(Reading::ConstantPath(constant)) => { return Analysis::answer_target(constant); }
+                    _ => { }
+                }
+                const owner: DefId = this.pattern_target(p).def_id();
+                match (this.ctx.options.front_end) {
+                    FrontEnd::Legacy => { this.stamped().matched_variant(n, owner) }
+                    FrontEnd::Hir    => { this.checked().matched_variant(p, owner) }
                 }
             }
-            _ => { }
-        }
-        return Target::Nothing;
+            _ => { Target::Nothing }
+        };
     }
 
     /// The type of the binding a pattern declares, invalid for a pattern
     /// that is not one name.
     pattern_type(&this, p: Pattern*) -> TypeRef {
         match (p.kind) {
-            PatternKind::Binding(n) => {
+            PatternKind::Binding(_) => {
                 return match (this.ctx.options.front_end) {
                     FrontEnd::Legacy => { this.stamped().pattern_type(p) }
-                    FrontEnd::Hir    => { this.checked().binding_type(n.binding_sym) }
+                    FrontEnd::Hir    => { this.checked().binding_type(this.ctx.resolutions.binding(p.id)) }
                 };
             }
             _ => { return TypeRef::invalid(); }
         }
     }
 
-    /// The binding an enum or a tuple pattern's element declares.
-    element_target(&this, element: PatternBinding*) -> Target { return Target::Local(element.sym_id); }
+    /// The binding an enum or a tuple pattern's element declares, or the
+    /// constant it compares with.
+    element_target(&this, element: PatternBinding*) -> Target {
+        return match (this.reading(element.id)) {
+            Option::Some(Reading::ConstantElement(constant)) => { Analysis::answer_target(constant) }
+            _                                                => { this.bound(element.id, element.sym_id) }
+        };
+    }
 
     element_type(&this, element: PatternBinding*) -> TypeRef {
         return match (this.ctx.options.front_end) {
             FrontEnd::Legacy => { this.stamped().element_type(element) }
-            FrontEnd::Hir    => { this.checked().binding_type(element.sym_id) }
+            FrontEnd::Hir    => { this.checked().binding_type(this.ctx.resolutions.binding(element.id)) }
         };
     }
 
     /// The binding a destructuring declares for one part.
-    destructured_target(&this, part: &DestructureBinding) -> Target { return Target::Local(part.sym_id); }
+    destructured_target(&this, part: &DestructureBinding) -> Target { return this.bound(part.id, part.sym_id); }
+
+    /// The binding a `for` loop declares for each item by a name; nothing
+    /// for a loop that takes the item apart.
+    loop_target(&this, loop_: ForInStmt*) -> Target {
+        if (loop_.pattern != null) { return Target::Nothing; }
+        return this.bound(loop_.binding, SymbolID::invalid());
+    }
+
+    loop_type(&this, loop_: ForInStmt*) -> TypeRef {
+        return this.checked().binding_type(this.ctx.resolutions.binding(loop_.binding));
+    }
+
 
     destructured_type(&this, part: &DestructureBinding) -> TypeRef {
         return match (this.ctx.options.front_end) {
             FrontEnd::Legacy => { this.stamped().destructured_type(part) }
-            FrontEnd::Hir    => { this.checked().binding_type(part.sym_id) }
+            FrontEnd::Hir    => { this.checked().binding_type(this.ctx.resolutions.binding(part.id)) }
         };
     }
 
@@ -189,7 +242,7 @@ type struct Analysis {
         if (d == null) { return Target::Nothing; }
         match (d.kind) {
             DeclKind::Variable(n) => {
-                if (!n.is_global) { return Target::Local(n.sym_id); }
+                if (!n.is_global) { return this.bound(d.id, n.sym_id); }
             }
             _ => { }
         }
@@ -201,15 +254,15 @@ type struct Analysis {
     declared_def(&this, d: DeclarationNode*) -> DefId {
         if (d == null) { return DefId::invalid(); }
         return match (d.kind) {
-            DeclKind::Function(n)  => { n.def }
+            DeclKind::Function(n)  => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
             DeclKind::Method(n)    => { this.declared_def(n.func) }
-            DeclKind::Intrinsic(n) => { n.def }
-            DeclKind::TypeAlias(n) => { n.def }
-            DeclKind::Enum(n)      => { n.def }
-            DeclKind::Trait(n)     => { n.def }
-            DeclKind::Union(n)     => { n.def }
-            DeclKind::Struct(n)    => { n.def }
-            DeclKind::Variable(n)  => { n.def }
+            DeclKind::Intrinsic(n) => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
+            DeclKind::TypeAlias(n) => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
+            DeclKind::Enum(n)      => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
+            DeclKind::Trait(n)     => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
+            DeclKind::Union(n)     => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
+            DeclKind::Struct(n)    => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
+            DeclKind::Variable(n)  => { this.defined(this.ctx.resolutions.definition(d.id), n.def) }
             DeclKind::Import(_) | DeclKind::Module(_) | DeclKind::Variant(_)
             | DeclKind::Extern(_) | DeclKind::Destructure(_) | DeclKind::Field(_)
             | DeclKind::GenericParam(_) | DeclKind::Impl(_) => { DefId::invalid() }
@@ -221,7 +274,8 @@ type struct Analysis {
     written_function(&this, d: DeclarationNode*) -> Target {
         const function_: FunctionDecl* = DeclarationNode::fn_of(d);
         if (function_ == null) { return Target::Nothing; }
-        return Target::of_def(if (function_.def.is_valid()) { function_.def } else { function_.copy_of });
+        const own: DefId = this.declared_def(d);
+        return Target::of_def(if (own.is_valid()) { own } else { function_.copy_of });
     }
 
     /// The type of the variable, the parameter or the field `d` declares.
@@ -256,16 +310,19 @@ type struct Analysis {
         if (function_ == null) { return DefId::invalid(); }
         return match (this.ctx.options.front_end) {
             FrontEnd::Legacy => { this.stamped().trait_implemented_by(function_) }
-            FrontEnd::Hir    => { this.checked().trait_implemented_by(function_.def) }
+            FrontEnd::Hir    => { this.checked().trait_implemented_by(this.declared_def(d)) }
         };
     }
 
-    /// What the target an implementation block writes names.
-    implementation_head(&this, block: ImplBlock*) -> Target { return this.resolved(&block.res); }
+    /// What the target the implementation block `d` writes names.
+    implementation_head(&this, d: DeclarationNode*) -> Target {
+        const block: ImplBlock* = DeclarationNode::impl_of(d);
+        return if (block == null) { Target::Nothing } else { this.named(d.id, &block.res) };
+    }
 
-    /// The type an implementation block is for, invalid for a primitive and
-    /// for a copy of a block.
-    implemented_type(&this, block: ImplBlock*) -> DefId { return block.target_def(); }
+    /// The type the implementation block `d` is for, invalid for a primitive
+    /// and for a copy of a block.
+    implemented_type(&this, d: DeclarationNode*) -> DefId { return this.implementation_head(d).def_id(); }
 
     /// The trait an implementation block implements, invalid when it
     /// implements none.
@@ -274,7 +331,7 @@ type struct Analysis {
         while (written != null) {
             match (*written) {
                 TypeAnnotation::Generic(n) => { written = n.base; }
-                TypeAnnotation::Named(n)   => { return this.resolved(&n.res).def_id(); }
+                TypeAnnotation::Named(n)   => { return this.written_type(n).def_id(); }
                 _                          => { return DefId::invalid(); }
             }
         }
@@ -290,14 +347,16 @@ type struct Analysis {
         return Target::of_def(this.ctx.module_graph.module_def(m));
     }
 
-    /// Each definition the brace entries of an import bound.
-    imported_names(&this, import_: ImportDecl*) -> [ImportedName] {
+    /// Each definition the brace entries of the import `d` bound.
+    imported_names(&this, d: DeclarationNode*) -> [ImportedName] {
         mut out: [ImportedName] = [];
-        for (mut i: i64 = 0; i < import_.specific_defs.length(); i++) {
-            out.push(ImportedName {
-                entry:  import_.specific_def_entries[i],
-                target: Target::of_def(import_.specific_defs[i]),
-            });
+        match (this.ctx.resolutions.imported(d.id)) {
+            Option::Some(names) => {
+                for (mut i: i64 = 0; i < names.definitions.length(); i++) {
+                    out.push(ImportedName { entry: names.entries[i], target: Target::of_def(names.definitions[i]) });
+                }
+            }
+            Option::None => { }
         }
         return out;
     }
@@ -333,44 +392,73 @@ type struct Analysis {
     member_owner(&this, ty: TypeRef) -> DefId {
         const own: DefId = this.carried_def(ty);
         if (own.is_valid()) { return own; }
-        mut utils: TypeUtils = this.type_utils();
-        return this.ctx.decl_index.def_of(utils.method_owner_ref(this.carrier(ty)), this.ctx.type_arena);
+        return this.ctx.decl_index.def_of(this.method_owner(ty), this.ctx.type_arena);
     }
 
     /// The type of field `name` of type `ty`, or invalid when it has none.
-    /// The checker's own lookup answers, which is given a program it may
-    /// write to.
+    /// Making it may add a type, so it is given a program it may write to.
     static field_type(ctx: mut CompilationContext*, ty: TypeRef, name: SymbolStr) -> TypeRef {
-        mut utils: TypeUtils = Analysis::of(ctx).type_utils();
-        mut resolver: MemberResolver = MemberResolver::null();
-        resolver.arena = ctx.type_arena;
-        resolver.intern = ctx.intern_table;
-        resolver.ctx = ctx;
-        resolver.types = &utils;
-        const answer: FieldAnswer = resolver.field_of(ty, name);
-        return answer.ty;
+        const analysis: Analysis = Analysis::of(ctx);
+        return match (ctx.options.front_end) {
+            FrontEnd::Legacy => { StampedAnswers::field_named(ctx, ty, name) }
+            FrontEnd::Hir    => { analysis.checked().field_named(analysis.carrier(ty), name) }
+        };
     }
 
     /// The methods named `name` of type `ty`.
     methods_named(&this, ty: TypeRef, name: SymbolStr) -> [OverloadId] {
-        mut utils: TypeUtils = this.type_utils();
-        const owner: TypeRef = utils.method_owner_ref(this.carrier(ty));
+        const owner: TypeRef = this.method_owner(ty);
         if (!owner.is_valid()) { return []; }
         return this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
     }
 
     /// The type `ty` spelled in full, an array in it as `written` spells it.
     spelled_as_written(&this, ty: TypeRef, written: TypeAnnotation*) -> string {
-        mut utils: TypeUtils = this.type_utils();
-        return utils.written_display_name(ty, written);
+        return this.ctx.type_resolver.written_display_name(ty, written);
     }
 
-    private type_utils(&this) -> TypeUtils {
-        return TypeUtils { arena: this.ctx.type_arena, intern: this.ctx.intern_table,
-                           ctx: this.ctx, checker: null };
+    /// The registered type a value of type `ty` has its methods from.
+    private method_owner(&this, ty: TypeRef) -> TypeRef {
+        return match (this.ctx.options.front_end) {
+            FrontEnd::Legacy => { this.stamped().method_owner(this.carrier(ty)) }
+            FrontEnd::Hir    => { this.ctx.decl_index.method_owner(this.carrier(ty), this.ctx.type_arena) }
+        };
     }
 
     // -- What the compiler recorded --
+
+    /// How the name layer had `node` read, when it left that to a name.
+    private reading(&this, node: NodeId) -> Option<Reading> {
+        return match (this.ctx.resolutions.reading(node)) {
+            Option::Some(reading) => { Option::Some(*reading) }
+            Option::None          => { Option::None }
+        };
+    }
+
+    // The name layer's answer about the node `node`, and in the legacy front
+    // end's tree the one stamped on it, which a node that front end made has
+    // alone.
+
+    private named(&this, node: NodeId, stamped: &ResSlot) -> Target {
+        return match (this.ctx.options.front_end) {
+            FrontEnd::Legacy => { this.resolved(stamped) }
+            FrontEnd::Hir    => { this.resolved(&this.ctx.resolutions.name(node)) }
+        };
+    }
+
+    private bound(&this, node: NodeId, stamped: SymbolID) -> Target {
+        return match (this.ctx.options.front_end) {
+            FrontEnd::Legacy => { Target::Local(stamped) }
+            FrontEnd::Hir    => { Target::Local(this.ctx.resolutions.binding(node)) }
+        };
+    }
+
+    private defined(&this, recorded: DefId, stamped: DefId) -> DefId {
+        return match (this.ctx.options.front_end) {
+            FrontEnd::Legacy => { stamped }
+            FrontEnd::Hir    => { recorded }
+        };
+    }
 
     private stamped(&this) -> StampedAnswers { return StampedAnswers { analysis: Analysis::of(this.ctx) }; }
 
@@ -392,28 +480,32 @@ type struct Analysis {
     /// What a resolved name names.  A type-relative path's target is the
     /// type name resolution reached.
     resolved(&this, slot: &ResSlot) -> Target {
-        match (slot) {
-            ResSlot::Answered(answer) => {
-                return match (answer) {
-                    Res::Def(d)                => { Target::of_def(d) }
-                    Res::Local(s)              => { Target::Local(s) }
-                    Res::GenericParam(s)       => { Target::TypeParam(s) }
-                    Res::PrimTy(p)             => { Target::Prim(p) }
-                    Res::TypeRelative(base, _) => {
-                        match (base) {
-                            ResBase::Def(d)          => { Target::of_def(d) }
-                            ResBase::GenericParam(s) => { Target::TypeParam(s) }
-                            ResBase::PrimTy(p)       => { Target::Prim(p) }
-                            // A trait's implementor is no type yet; the
-                            // trait is what names it.
-                            ResBase::TraitThis(t)    => { Target::of_def(t) }
-                        }
-                    }
-                    _                          => { Target::Nothing }
-                };
-            }
-            ResSlot::Alias(d) => { return Target::of_def(d); }
-            _ => { return Target::Nothing; }
-        }
+        return match (slot) {
+            ResSlot::Answered(answer) => { Analysis::answer_target(answer) }
+            ResSlot::Alias(d)         => { Target::of_def(d) }
+            _                         => { Target::Nothing }
+        };
+    }
+
+    static answer_target(answer: Res) -> Target {
+        return match (answer) {
+            Res::Def(d)                => { Target::of_def(d) }
+            Res::Local(s)              => { Target::Local(s) }
+            Res::GenericParam(s)       => { Target::TypeParam(s) }
+            Res::PrimTy(p)             => { Target::Prim(p) }
+            Res::TypeRelative(base, _) => { Analysis::base_target(base) }
+            _                          => { Target::Nothing }
+        };
+    }
+
+    static base_target(base: ResBase) -> Target {
+        return match (base) {
+            ResBase::Def(d)          => { Target::of_def(d) }
+            ResBase::GenericParam(s) => { Target::TypeParam(s) }
+            ResBase::PrimTy(p)       => { Target::Prim(p) }
+            // A trait's implementor is no type yet; the trait is what names
+            // it.
+            ResBase::TraitThis(t)    => { Target::of_def(t) }
+        };
     }
 }

@@ -953,8 +953,10 @@ gates of `make verify`.
 under test and then drives the binary it linked through its behavioural
 checks, over stdio, the way an editor does. The checks run twice, with the
 server started under each front end (`--front-end=legacy`, which answers from
-what the type check stamped on the syntax tree, and `--front-end=hir`, which
-answers from the checked HIR), and the answers expected are the same. The
+what name resolution and the type check stamped on the syntax tree, and
+`--front-end=hir`, which answers from what name resolution recorded about the
+tree as written and from the checked HIR), and the answers expected are the
+same. The
 gate passes only when, under each, no check fails and at least
 `--min-checks` pass; a run that lost its fixtures is a refusal. `cryogate
 lsp-smoke [<server>] [--front-end NAME] [--fixture NAME]` runs the checks

@@ -19,7 +19,7 @@ import lsp::protocol::conv;
 import compiler::analysis::analysis::{ Analysis, ImportedName };
 import compiler::analysis::target::{ Target };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::ast::{ NamedAnnotation, PatternBinding, TypeAnnotation };
+import compiler::ast::{ NamedAnnotation, OptionalAnnotation, PatternBinding, TypeAnnotation };
 import compiler::ast::node::{ Node, ProgramNode };
 import compiler::ast::node_locator::{ NodeLocator };
 import compiler::ast::declaration::{
@@ -29,10 +29,11 @@ import compiler::ast::declaration::{
 };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::ast::expression::{
-    CallExpr, ExprKind, ExpressionNode, IdentifierExpr,
+    ExprKind, ExpressionNode, IdentifierExpr,
     MemberAccessExpr, ScopeResolutionExpr, StructExpr
 };
 import compiler::ast::pattern::{ EnumPattern, Pattern, PatternKind };
+import compiler::ast::statement::{ StmtKind };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::res::{ DefId };
 import compiler::types::type_ref::{ TypeRef };
@@ -193,7 +194,10 @@ type struct Locator {
             cur = Option::Some(item);
         }
         while (cur.is_some()) {
-            const n: Node = cur.unwrap();
+            const n: Node = match (cur.unwrap()) {
+                Node::Expr(e) => { Node::Expr(this.analysis.as_read(e) as mut ExpressionNode*) }
+                _             => { cur.unwrap() }
+            };
             this.chain.push(n);
             cur = NodeLocator::first_covering_child(n, this.line, this.col);
         }
@@ -211,15 +215,18 @@ type struct Locator {
         return this.chain[this.chain.length() - 2].as_decl();
     }
 
-    /// The call `callee` is the callee of, or null.
+    /// The call `callee` is the callee of, or null: a call written with its
+    /// arguments, or a pipe into a function given none.
     call_of(&this, callee: ExpressionNode*) -> ExpressionNode* {
         if (this.chain.length() < 2) { return null; }
         const around: ExpressionNode* = this.chain[this.chain.length() - 2].as_expr();
-        const call: CallExpr* = ExpressionNode::call_of(around);
-        if (call == null) { return null; }
-        const called: ExpressionNode* = call.callee;
-        if (called != callee) { return null; }
-        return around;
+        if (around == null) { return null; }
+        const called: ExpressionNode* = match (around.kind) {
+            ExprKind::Call(call) => { call.callee }
+            ExprKind::Pipe(pipe) => { pipe.callable }
+            _                    => { null }
+        };
+        return if (called == callee) { around } else { null };
     }
 
     answer(&this) -> Answer {
@@ -252,6 +259,14 @@ type struct Locator {
                 }
             }
             Node::Pattern(p) => { return this.pattern(p); }
+            Node::Stmt(s) => {
+                match (s.kind) {
+                    StmtKind::ForIn(loop_) if (this.holds(loop_.binding_span)) => {
+                        return Answer::of(this.analysis.loop_target(loop_), loop_.binding_span, this.analysis.loop_type(loop_));
+                    }
+                    _ => { return Answer::nothing(); }
+                }
+            }
             Node::Decl(d) => {
                 match (d.kind) {
                     DeclKind::Method(m) => {
@@ -263,7 +278,7 @@ type struct Locator {
                         if (this.holds(d.name_span)) { return this.function_decl(d, d.name_span); }
                         return this.annotation(f.return_type_annotation);
                     }
-                    DeclKind::Impl(ib) => { return this.impl_head(ib); }
+                    DeclKind::Impl(ib) => { return this.impl_head(d, ib); }
                     DeclKind::TypeAlias(ta) => {
                         if (this.holds(d.name_span)) { return this.type_decl(d); }
                         return this.annotation(ta.target_annotation);
@@ -272,7 +287,7 @@ type struct Locator {
                     DeclKind::Trait(_) => { return this.type_decl(d); }
                     DeclKind::Union(_) => { return this.type_decl(d); }
                     DeclKind::Struct(_) => { return this.type_decl(d); }
-                    DeclKind::Import(imp) => { return this.import(imp); }
+                    DeclKind::Import(imp) => { return this.import(d, imp); }
                     DeclKind::Module(md) => { return this.submodule(md); }
                     DeclKind::Variant(_) => { return this.variant_decl(d); }
                     DeclKind::Field(f) => { return this.field_decl(d, f); }
@@ -304,9 +319,12 @@ type struct Locator {
     }
 
     path(&this, e: ExpressionNode*, s: ScopeResolutionExpr*) -> Answer {
-        if (this.holds(s.scope_span)) {
-            return Answer::of(this.analysis.name_target(e), s.scope_span, TypeRef::invalid());
+        for (mut i: i64 = 0; i < s.scope.length(); i++) {
+            const argument: Answer = this.annotation_in(&s.scope.segments[i].type_args);
+            if (!argument.target.is_nothing()) { return argument; }
         }
+        const scope: SourceSpan = s.written_scope();
+        if (this.holds(scope)) { return Answer::of(this.analysis.name_target(e), scope, TypeRef::invalid()); }
         if (!this.holds(s.member_span)) {
             // A type written in the path's type arguments: `String` in
             // `Array::<String>::new`, or in `f::<String>`.
@@ -443,9 +461,9 @@ type struct Locator {
         return Answer::of(this.analysis.declared_target(n), at, TypeRef::invalid());
     }
 
-    impl_head(&this, ib: ImplBlock*) -> Answer {
+    impl_head(&this, d: DeclarationNode*, ib: ImplBlock*) -> Answer {
         if (this.holds(ib.target_type_span)) {
-            return Answer::of(this.analysis.implementation_head(ib), ib.target_type_span, TypeRef::invalid());
+            return Answer::of(this.analysis.implementation_head(d), ib.target_type_span, TypeRef::invalid());
         }
         const a: Answer = this.annotation(ib.trait_annotation);
         if (!a.target.is_nothing()) { return a; }
@@ -459,8 +477,8 @@ type struct Locator {
     /// The module an import's path names, from its last segment, or the
     /// definition a brace entry (or its alias) names.  An entry naming
     /// several answers with the first it bound.
-    import(&this, imp: ImportDecl*) -> Answer {
-        const names: [ImportedName] = this.analysis.imported_names(imp);
+    import(&this, d: DeclarationNode*, imp: ImportDecl*) -> Answer {
+        const names: [ImportedName] = this.analysis.imported_names(d);
         for (mut k: i64 = 0; k < names.length(); k++) {
             const e: i64 = names[k].entry;
             if (this.holds(imp.specific_spans[e])) {
@@ -500,7 +518,11 @@ type struct Locator {
     /// The written type name at the position inside `ann`.
     annotation(&this, ann: TypeAnnotation*) -> Answer {
         const named: NamedAnnotation* = node_locator::find_named_annotation_at(ann, this.line, this.col);
-        if (named == null) { return Answer::nothing(); }
+        if (named == null) {
+            const marked: OptionalAnnotation* = node_locator::find_optional_annotation_at(ann, this.line, this.col);
+            if (marked == null) { return Answer::nothing(); }
+            return Answer::of(this.analysis.optional_type(marked), marked.question, TypeRef::invalid());
+        }
         return Answer::of(this.analysis.written_type(named), named.span, TypeRef::invalid());
     }
 }

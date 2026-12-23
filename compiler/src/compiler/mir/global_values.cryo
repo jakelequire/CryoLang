@@ -6,10 +6,12 @@ namespace compiler::mir::global_values;
 
 import compiler::ast::expression::{ CalleePin };
 import compiler::declarations::{ InstanceTypes };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirArray, HirExpressionId, HirExpressionKind, HirFieldValue, HirItemKind, HirOwner, HirProgram, OwnerId };
 import compiler::mir::instances::{ MirInstances };
-import compiler::passes::type_lowering::{ TypeLoweringPasses };
 import compiler::resolver::{ DefId };
 import compiler::resolver::const_table::{ ConstEval, StaticData, StaticForm };
 import compiler::thir::{ ThirBuilder };
@@ -21,6 +23,7 @@ import compiler::types::user_defined::{ StructType };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
+import std::fmt;
 
 type struct GlobalValues {
     ctx:       mut CompilationContext*;
@@ -121,6 +124,27 @@ type struct GlobalValues {
         return initial.of(initializer, held);
     }
 
+    /// Refuse the global `name`, a thread-local or a freestanding program's,
+    /// whose initializer, at `span`, is no static data.
+    static refuse_computed(ctx: mut CompilationContext*, name: string, is_thread_local: boolean, span: SourceSpan) -> void {
+        mut diagnostic: Diagnostic = if (is_thread_local) {
+            Diagnostic::error(ErrorCode::E0646_THREAD_LOCAL_NOT_CONSTANT,
+                fmt::format("thread-local `%s` is initialized by a value computed at program start", name))
+        } else {
+            Diagnostic::error(ErrorCode::E0648_FREESTANDING_GLOBAL_NOT_CONSTANT,
+                fmt::format("global `%s` of a freestanding program is initialized by a value computed at program start", name))
+        };
+        diagnostic = diagnostic.at_with_label(span, "not a constant");
+        if (is_thread_local) {
+            diagnostic = diagnostic.with_note("every thread's copy of a thread-local starts from its initializer as static data; a computed value would reach the main thread's copy only");
+            diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value on each thread that reads it");
+        } else {
+            diagnostic = diagnostic.with_note("a freestanding program's entry calls `main` directly, and nothing computes a global's value before it");
+            diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value at the start of `main`");
+        }
+        ctx.emit_diagnostic(diagnostic);
+    }
+
     /// Judge the global or the constant `results` is the check of, if it must
     /// start from static data.
     private global(&this, results: &TypeckResults) -> void {
@@ -137,7 +161,7 @@ type struct GlobalValues {
                     Option::None          => { false }
                 };
                 if ((!is_thread_local && !this.ctx.options.freestanding()) || this.starts_static(results)) { return; }
-                TypeLoweringPasses::refuse_computed_global(this.ctx, this.ctx.resolve_str(owner.item.name), is_thread_local,
+                GlobalValues::refuse_computed(this.ctx, this.ctx.resolve_str(owner.item.name), is_thread_local,
                     owner.expression(initializer).span);
             }
             _ => { }

@@ -10,12 +10,12 @@ import compiler::analysis::analysis::{ Analysis };
 import compiler::analysis::checked_program::{ CheckedProgram, PlacedExpression, PlacedLocal };
 import compiler::analysis::target::{ Target };
 import compiler::ast::declaration::{ DeclarationNode, DeclKind };
-import compiler::ast::expression::{ ExpressionNode, ScopeResolutionExpr };
+import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{ Pattern };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirLocalId, HirMethodCall, HirOwner };
-import compiler::resolver::{ DeclarationIndex, DefId, OverloadId, SymbolID };
+import compiler::resolver::{ DeclarationIndex, DefId, OverloadId, SymbolID, SymbolStr };
 import compiler::typeck::{ Adjustment, CalledFunction, MemberAnswer, StructShape, TypeckResults };
-import compiler::types::{ Type, TypeKind, TypeRef };
+import compiler::types::{ Type, TypeArena, TypeKind, TypeRef };
 
 /// An expression of a checked body with what was decided where it is.
 type struct DecidedExpression {
@@ -48,7 +48,7 @@ type struct CheckedAnswers {
         };
     }
 
-    path_member(&this, e: ExpressionNode*, path: ScopeResolutionExpr*) -> Target {
+    path_member(&this, e: ExpressionNode*) -> Target {
         const at: DecidedExpression = match (this.decided(e)) {
             Option::Some(found) => { found }
             Option::None        => { return Target::Nothing; }
@@ -58,7 +58,7 @@ type struct CheckedAnswers {
             Option::None            => { }
         }
         return match (at.member(at.expression)) {
-            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.resolved(&path.scope_res).def_id(), position) }
+            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.name_target(e).def_id(), position) }
             Option::Some(MemberAnswer::Constant(constant)) => { Target::of_def(constant) }
             _                                              => { Target::Nothing }
         };
@@ -112,9 +112,10 @@ type struct CheckedAnswers {
         };
     }
 
-    /// The position of the variant the enum pattern `p` matches.
-    matched_variant(&this, p: Pattern*) -> Option<i64> {
-        if (this.checked == null) { return Option::None; }
+    /// The variant of `owner` the enum pattern `p` matches, or the constant
+    /// `owner` declares that it compares with.
+    matched_variant(&this, p: Pattern*, owner: DefId) -> Target {
+        if (this.checked == null) { return Target::Nothing; }
         match (this.checked.pattern_of(p.id)) {
             Option::Some(at) => {
                 match (this.checked.results_of(at.owner)) {
@@ -122,8 +123,9 @@ type struct CheckedAnswers {
                         match (CheckedAnswers::deciding_pattern(results, at.pattern.index).patterns.get_reference(&at.pattern.index)) {
                             Option::Some(answer) => {
                                 match (answer.named) {
-                                    Option::Some(MemberAnswer::Variant(position)) => { return Option::Some(position); }
-                                    _                                             => { }
+                                    Option::Some(MemberAnswer::Variant(position))  => { return Analysis::variant_target(owner, position); }
+                                    Option::Some(MemberAnswer::Constant(constant)) => { return Target::of_def(constant); }
+                                    _                                              => { }
                                 }
                             }
                             Option::None => { }
@@ -134,7 +136,7 @@ type struct CheckedAnswers {
             }
             Option::None => { }
         }
-        return Option::None;
+        return Target::Nothing;
     }
 
     /// The type of the local, the parameter or the pattern's name `binding`
@@ -154,8 +156,8 @@ type struct CheckedAnswers {
 
     declared_type(&this, d: DeclarationNode*) -> TypeRef {
         return match (d.kind) {
-            DeclKind::Variable(n) if (n.is_global) => { this.analysis.ctx.decl_index.global_entry_of_def(n.def).type_ref }
-            DeclKind::Variable(n)                  => { this.binding_type(n.sym_id) }
+            DeclKind::Variable(n) if (n.is_global) => { this.analysis.ctx.decl_index.global_entry_of_def(this.analysis.declared_def(d)).type_ref }
+            DeclKind::Variable(_)                  => { this.binding_type(this.analysis.ctx.resolutions.binding(d.id)) }
             DeclKind::Field(_)                     => { this.field_type(d) }
             _                                      => { TypeRef::invalid() }
         };
@@ -176,6 +178,23 @@ type struct CheckedAnswers {
 
     trait_implemented_by(&this, definition: DefId) -> DefId {
         return this.analysis.ctx.decl_index.entry_trait(this.analysis.ctx.decl_index.entry_of_def(definition));
+    }
+
+    /// The type of the field `name` of a value of type `ty`, invalid where it
+    /// has none.
+    field_named(&this, ty: TypeRef, name: SymbolStr) -> TypeRef {
+        const arena: TypeArena* = this.analysis.ctx.type_arena;
+        if (arena.kind_of(ty) == TypeKind::Array) {
+            return if (this.analysis.ctx.resolve_str(name) == "length") { arena.get_i64() } else { TypeRef::invalid() };
+        }
+        return match (StructShape::of(this.analysis.ctx, ty)) {
+            Option::Some(shape) => {
+                const position: i64 = shape.position(name);
+                if (position < 0) { return TypeRef::invalid(); }
+                shape.field_type(this.analysis.ctx, position)
+            }
+            Option::None => { TypeRef::invalid() }
+        };
     }
 
 private:
