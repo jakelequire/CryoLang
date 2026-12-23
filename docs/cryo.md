@@ -2579,7 +2579,15 @@ each construction that omits the field.
 A generic struct's literal follows the same rule whichever way its arguments
 are given - written (`Settings::<i64> { .. }`), a generic body's own parameter
 (`Settings::<T> { .. }`), or taken from the expected type or the field values
-(`Settings { .. }`) - and a default is typed through those arguments.
+(`Settings { .. }`).
+
+A default of a generic struct is checked once, where the struct declares it,
+and must be a value of the field's type **whatever the arguments are**. One
+that fits only some instances is refused there (`E0200`, or `E0214` for an
+argument in it), whether or not a literal uses it: `start: T = 1` is no value
+of `T` when `T` is `string`. What the parameter's bounds promise may be used,
+as in `start: T = T::zero()` with `where T: Zero`; otherwise the field has no
+default and each literal gives it.
 
 ```cryo
 type struct Config {
@@ -2599,6 +2607,10 @@ type struct Settings<T> {
 }
 
 const s: Settings<i64> = Settings::<i64> { inner: 1 };  // -> { 10, 1, None }
+
+type struct Counter<T> {
+    start: T = 1;       // E0200: `1` is a value of `T` only for some `T`
+}
 ```
 
 ### 8.3 Methods
