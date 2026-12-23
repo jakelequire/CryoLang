@@ -872,7 +872,8 @@ the refusal and the census log, and showing the two runs that can judge such
 a change: the default one, or `--baseline-stdlib` against a commit whose
 stdlib has that API.
 
-verify builds the baseline compiler from REV's `compiler/src` with the pin
+verify builds the baseline compiler from REV's `compiler/src`, the C header it
+imports (`compiler/llvm_bindings.h`) and REV's `runtime/`, with the pin
 in `bin/`.  A pin stricter than REV's source - one that refuses a line REV
 wrote, as a pin that checks variant arguments refuses a read-only local
 passed where `mut` is wanted - builds no baseline, and the run fails at the
