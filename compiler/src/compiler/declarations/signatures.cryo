@@ -88,9 +88,6 @@ type struct MethodOwner {
     trait_arguments: [TypeRef];
     /// Whether an implementation has a where-clause.
     is_bounded:      boolean;
-    /// The implementation, which has a future of its own for each `async`
-    /// method it takes from its trait; none for any other owner.
-    implementation:  Option<OwnerId>;
 }
 
 type struct SignatureDeclarations {
@@ -295,7 +292,7 @@ type struct SignatureDeclarations {
         match (SignatureDeclarations::signature_types(ctx, program, owner, signature, &scope, TypeRef::invalid())) {
             Option::Some(mut types) => {
                 if (signature.is_async) {
-                    types.result = SignatureDeclarations::yields(ctx, program, ctx.generic_registry.futures.of(ctx.defs.table_key(item.definition), Option::None), types.result);
+                    types.result = SignatureDeclarations::yields(ctx, program, ctx.generic_registry.futures.of(ctx.defs.table_key(item.definition)), types.result);
                     if (!types.result.is_valid()) {
                         *waiting = *waiting + 1;
                         return OverloadId::invalid();
@@ -373,6 +370,11 @@ type struct SignatureDeclarations {
                     if (SignatureDeclarations::refused(ctx, owner, &signature)) { continue; }
                     match (SignatureDeclarations::signature_types(ctx, program, owner, &signature, &scope, TypeRef::invalid())) {
                         Option::Some(types) => {
+                            // The future of a default yields the same whichever
+                            // type takes it.
+                            if (signature.is_async && owner.body.is_some()) {
+                                SignatureDeclarations::yields(ctx, program, ctx.generic_registry.futures.of(ctx.defs.table_key(owner.item.definition)), types.result);
+                            }
                             const result: TypeRef = match (recorded.as_trait().future_of_method(owner.item.definition)) {
                                 Option::Some(slot) => {
                                     mut own: [TypeRef] = [];
@@ -422,7 +424,6 @@ type struct SignatureDeclarations {
             implemented:     DefId::invalid(),
             trait_arguments: [],
             is_bounded:      false,
-            implementation:  Option::None,
         };
     }
 
@@ -467,7 +468,6 @@ type struct SignatureDeclarations {
             implemented:     read.implemented,
             trait_arguments: trait_arguments,
             is_bounded:      !declared.bounds.is_empty(),
-            implementation:  Option::Some(owner.id),
         };
     }
 
@@ -498,7 +498,7 @@ type struct SignatureDeclarations {
     }
 
     /// The same methods, those whose signature waits among them.
-    static defaults_offered(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
+    private static defaults_offered(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
                             read: &ImplementationHead, offered: mut &[OwnerId]) -> void {
         if (!read.implemented.is_valid()) { return; }
         match (program.owner_of(ctx.defs.table_key(read.implemented))) {
@@ -592,8 +592,13 @@ type struct SignatureDeclarations {
                                                                   methods.owner_type)) {
                         Option::Some(mut types) => {
                             if (signature.is_async) {
-                                const taken_by: Option<OwnerId> = if (SignatureDeclarations::is_taken(ctx, item, methods)) { methods.implementation } else { Option::None };
-                                types.result = SignatureDeclarations::yields(ctx, program, ctx.generic_registry.futures.of(ctx.defs.table_key(item.definition), taken_by), types.result);
+                                const made: Option<&AsyncFuture> = ctx.generic_registry.futures.of(ctx.defs.table_key(item.definition));
+                                types.result = match (made) {
+                                    Option::Some(future) if (SignatureDeclarations::is_taken(ctx, item, methods)) => {
+                                        future.taken_by(ctx, methods.scope.this_type, &methods.trait_arguments, signature.generics.length())
+                                    }
+                                    _ => { SignatureDeclarations::yields(ctx, program, made, types.result) }
+                                };
                                 if (!types.result.is_valid()) {
                                     *waiting = *waiting + 1;
                                     ctx.decl_index.mark_method_signature_waiting(methods.owner_type, item.name);
@@ -625,7 +630,8 @@ type struct SignatureDeclarations {
             Option::Some(made) => { made }
             Option::None       => { return TypeRef::invalid(); }
         };
-        const output: TypeRef = if (ctx.type_arena.kind_of(result) == TypeKind::Void) { ctx.type_arena.get_unit() } else { result };
+        const output: TypeRef = given.in_own(ctx, if (ctx.type_arena.kind_of(result) == TypeKind::Void) { ctx.type_arena.get_unit() } else { result });
+        const subject: TypeRef = given.at(ctx, &given.parameters);
         const implemented: DefId = ctx.generic_registry.wellknown(LangItem::Future);
         const base: TypeRef = ctx.decl_index.type_of_def(given.definition);
         mut parameters: [TypeRef] = [];
@@ -633,16 +639,16 @@ type struct SignatureDeclarations {
         ctx.generic_registry.register_head(TraitImplHead {
             trait_id: implemented, target: base, block: null, span: SourceSpan::none(),
             terms: Option::Some(HeadTerms {
-                parameters: parameters, subject: given.future, trait_arguments: [], associated: [output], bounds: [],
+                parameters: parameters, subject: subject, trait_arguments: [], associated: [output], bounds: [],
             }),
         });
         mut scope: ResolutionContext = ResolutionContext::new("");
-        scope.set_this_type(given.future);
+        scope.set_this_type(subject);
         const is_generic: boolean = !given.parameters.is_empty();
         const methods: MethodOwner = MethodOwner {
             owner_type: base, template: if (is_generic) { given.definition } else { DefId::invalid() }, scope: scope,
             head: TypeSubstitution::empty(), recorded: !is_generic, implemented: implemented, trait_arguments: [],
-            is_bounded: false, implementation: Option::None,
+            is_bounded: false,
         };
         match (program.owner_of(ctx.defs.table_key(implemented))) {
             Option::Some(declaring) => {

@@ -1,0 +1,236 @@
+/// What a future holds while it waits: the locals of its function's body that
+/// something reads after the body is left, and which of them can share the
+/// same storage because no two of them hold something at once.
+///
+/// A local whose address was taken holds what it does until its storage
+/// ends, since something may read it through the address.
+
+namespace compiler::mir::suspension;
+
+import compiler::mir::body::{ MirBody, MirLocalId };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis };
+import compiler::mir::instruction::{ MirPlace, MirStatementKind, MirTerminatorKind };
+import compiler::mir::liveness::{ Liveness };
+import compiler::mir::place_visitor::{ PlaceVisitor };
+import compiler::mir::verifier::{ StorageFlow };
+import compiler::types::{ TypeArena, TypeKind, TypeRef };
+import compiler::utils::bit_set::{ BitSet, BitSets };
+
+/// One of the places a body is left at.
+type struct Suspension {
+    /// The block that ends there.
+    block:  i64;
+    /// The locals whose storage is there.
+    stored: BitSet;
+    /// Those that hold something needed later.
+    held:   BitSet;
+}
+
+/// Storage of a future that its body's locals take in turn.
+type struct SharedStorage {
+    locals: [MirLocalId];
+    /// The types of the locals, each once.
+    types:  [TypeRef];
+}
+
+/// Where a future holds a local: in one of its storages, as one of the types
+/// that has.
+type struct HeldAt {
+    storage: i64;
+    type_:   i64;
+}
+
+type struct HeldLocals {
+    /// In the order of the blocks.
+    suspensions: [Suspension];
+    storages:    [SharedStorage];
+    /// By local; none for one that holds nothing over any suspension.
+    private at:  [Option<HeldAt>];
+
+    static of(arena: TypeArena*, body: MirBody*) -> HeldLocals {
+        mut search: HeldSearch = HeldSearch::of(arena, body);
+        search.find_held();
+        search.find_conflicts();
+        return search.shared();
+    }
+
+    place_of(&this, local: MirLocalId) -> Option<HeldAt> { return this.at[local.index as i64]; }
+}
+
+/// Finds the locals whose address is taken and those given a value.
+type struct NamedLocals {
+    addressed: BitSet;
+    written:   BitSet;
+}
+
+implement trait PlaceVisitor for NamedLocals {
+    read(mut &this, place: &MirPlace) -> void { }
+
+    given(mut &this, place: &MirPlace) -> void { if (!place.is_behind_address()) { this.written.insert(place.local.index as i64); } }
+
+    addressed(mut &this, place: &MirPlace) -> void { if (!place.is_behind_address()) { this.addressed.insert(place.local.index as i64); } }
+}
+
+type struct HeldSearch {
+    arena:       TypeArena*;
+    body:        MirBody*;
+    liveness:    Liveness;
+    /// The storage there where each block starts.
+    stored:      Flow;
+    addressed:   BitSet;
+    /// The locals whose address is taken and whose storage is there
+    /// throughout.
+    throughout:  BitSet;
+    /// Every local that holds something over a suspension.
+    held:        BitSet;
+    /// By local, those held ones it cannot share storage with.
+    conflicts:   BitSets;
+    suspensions: [Suspension];
+
+    static of(arena: TypeArena*, body: MirBody*) -> HeldSearch {
+        const count: i64 = body.locals.length();
+        mut named: NamedLocals = NamedLocals { addressed: BitSet::empty(count), written: BitSet::empty(count) };
+        mut bounded: BitSet = BitSet::empty(count);
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                const statement: &MirStatementKind = &body.blocks[b].statements[s].kind;
+                named.visit_statement(statement);
+                match (statement) {
+                    MirStatementKind::StorageLive(local) => { bounded.insert(local.index as i64); }
+                    _                                    => { }
+                }
+            }
+            named.visit_terminator(&body.blocks[b].terminator.kind);
+        }
+        mut throughout: BitSet = BitSet::empty(count);
+        for (mut i: i64 = 0; i < count; i++) { if (named.addressed.contains(i) && !bounded.contains(i)) { throughout.insert(i); } }
+        const storage: StorageFlow = StorageFlow { body: body };
+        return HeldSearch {
+            arena: arena, body: body, liveness: Liveness::of(body), stored: Flow::solve(body, &storage), addressed: named.addressed.copy(),
+            throughout: throughout, held: BitSet::empty(count), conflicts: BitSets::empty(count, count), suspensions: [],
+        };
+    }
+
+    /// Fill `suspensions` and `held`.
+    find_held(mut &this) -> void {
+        const count: i64 = this.body.locals.length();
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            const context: MirLocalId = match (&this.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Suspend(left) => { left.context.local }
+                _                                => { continue; }
+            };
+            mut stored: BitSet = BitSet::empty(count);
+            if (!this.stored.start(b, &stored)) { continue; }
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.step_storage(&stored, b, s); }
+            mut held: BitSet = BitSet::empty(count);
+            this.liveness.end(b, &held);
+            // Each poll gives its own.
+            held.remove(context.index as i64);
+            this.add_addressed(&held, &stored);
+            for (mut i: i64 = 0; i < count; i++) {
+                if (!held.contains(i)) { continue; }
+                if (this.has_value(i)) { this.held.insert(i); } else { held.remove(i); }
+            }
+            this.suspensions.push(Suspension { block: b, stored: stored, held: held });
+        }
+    }
+
+    private has_value(&this, local: i64) -> boolean {
+        const kind: TypeKind = this.arena.kind_of(this.arena.concrete(this.body.locals[local].local_type));
+        return kind != TypeKind::Void && kind != TypeKind::Never;
+    }
+
+    private step_storage(&this, stored: mut &BitSet, block: i64, position: i64) -> void {
+        StorageFlow { body: this.body }.statement(stored, block, position);
+    }
+
+    /// Have `held` hold what something may read through an address where the
+    /// storage of `stored` is there.
+    private add_addressed(&this, held: mut &BitSet, stored: &BitSet) -> void {
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (this.addressed.contains(i) && (stored.contains(i) || this.throughout.contains(i))) { held.insert(i); }
+        }
+    }
+
+    /// Fill `conflicts`: a local given a value while another holds something
+    /// takes that from it where they share storage, and so do two that hold
+    /// something at once.
+    find_conflicts(mut &this) -> void {
+        const count: i64 = this.body.locals.length();
+        mut live: BitSet = BitSet::empty(count);
+        mut stored: BitSet = BitSet::empty(count);
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            if (!this.stored.start(b, &stored)) { continue; }
+            // The storage there before each statement, and at the end.
+            const statements: i64 = this.body.blocks[b].statements.length();
+            mut there: BitSets = BitSets::empty(statements + 1, count);
+            for (mut s: i64 = 0; s < statements; s++) {
+                there.assign(s, &stored);
+                this.step_storage(&stored, b, s);
+            }
+            this.liveness.end(b, &live);
+            mut named: NamedLocals = NamedLocals { addressed: BitSet::empty(count), written: BitSet::empty(count) };
+            named.visit_terminator(&this.body.blocks[b].terminator.kind);
+            this.conflict(&live, &named.written, &stored);
+            this.liveness.before_terminator(b, &live);
+            this.conflict(&live, &named.written, &stored);
+            for (mut s: i64 = statements - 1; s >= 0; s--) {
+                there.copy_to(s, &stored);
+                named.written.clear();
+                named.visit_statement(&this.body.blocks[b].statements[s].kind);
+                this.conflict(&live, &named.written, &stored);
+                this.liveness.before_statement(b, s, &live);
+                this.conflict(&live, &named.written, &stored);
+            }
+        }
+    }
+
+    private conflict(mut &this, live: &BitSet, written: &BitSet, stored: &BitSet) -> void {
+        mut all: BitSet = live.copy();
+        this.add_addressed(&all, stored);
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (written.contains(i)) { all.insert(i); }
+            if (!this.held.contains(i)) { all.remove(i); }
+        }
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) { if (all.contains(i)) { this.conflicts.unite(i, &all); } }
+    }
+
+    /// The storage of each held local: one that a local of its type leaves
+    /// free where there is one, else any that is free, else one of its own.
+    shared(mut &this) -> HeldLocals {
+        mut storages: [SharedStorage] = [];
+        mut at: [Option<HeldAt>] = [];
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (!this.held.contains(i)) { at.push(Option::None); continue; }
+            const held: TypeRef = this.arena.concrete(this.body.locals[i].local_type);
+            mut chosen: i64 = -1;
+            mut has_type: boolean = false;
+            for (mut s: i64 = 0; s < storages.length() && !has_type; s++) {
+                if (!this.is_free(&storages[s], i)) { continue; }
+                has_type = storages[s].types.contains(&held);
+                if (has_type || chosen < 0) { chosen = s; }
+            }
+            if (chosen < 0) {
+                chosen = storages.length();
+                storages.push(SharedStorage { locals: [], types: [] });
+            }
+            if (!storages[chosen].types.contains(&held)) { storages[chosen].types.push(held); }
+            storages[chosen].locals.push(MirLocalId { index: i as u32 });
+            mut type_: i64 = 0;
+            while (storages[chosen].types[type_] != held) { type_++; }
+            at.push(Option::Some(HeldAt { storage: chosen, type_: type_ }));
+        }
+        mut suspensions: [Suspension] = [];
+        for (mut i: i64 = 0; i < this.suspensions.length(); i++) {
+            suspensions.push(Suspension { block: this.suspensions[i].block, stored: this.suspensions[i].stored.copy(), held: this.suspensions[i].held.copy() });
+        }
+        return HeldLocals { suspensions: suspensions, storages: storages, at: at };
+    }
+
+    private is_free(&this, storage: &SharedStorage, local: i64) -> boolean {
+        for (mut i: i64 = 0; i < storage.locals.length(); i++) {
+            if (this.conflicts.contains(local, storage.locals[i].index as i64)) { return false; }
+        }
+        return true;
+    }
+}

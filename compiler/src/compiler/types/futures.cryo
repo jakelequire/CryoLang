@@ -3,14 +3,18 @@
 ///
 /// A call of an `async` function gives a future: a type of the function's
 /// own, which implements `Future` with the result the function is written
-/// with as its output.  It is a struct no program names and, until its body
-/// is transformed, one with no fields, so nothing may ask for its layout.
+/// with as its output.  It is a struct no program names, whose fields are what
+/// the function's body holds where it is left to be polled again.  They are
+/// known once that body is built, and until then the future waits: it has no
+/// layout, and no instance of it is made.
 
 namespace compiler::types::futures;
 
+import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::ids::{ OwnerId };
 import compiler::resolver::res::{ DefId, DefKey };
 import compiler::types::arena::{ TypeArena };
+import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_ref::{ TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
@@ -20,55 +24,115 @@ import std::core::option::{ Option };
 
 /// The future one `async` function gives.
 type struct AsyncFuture {
-    /// The implementation that takes the function from its trait as a
-    /// default, each of which has a future of its own; none for a function
-    /// of its own declaration.
-    taken_by:   Option<OwnerId>;
-    /// The future's own definition.
+    function:   OwnerId;
+    /// The future's own definition, and the struct it declares.
     definition: DefId;
-    /// The future over the type parameters its function is written under,
-    /// each standing for itself.
-    future:     TypeRef;
+    declared:   TypeRef;
+    /// Its own type parameters: those its function is written under, and for
+    /// a trait's default one that stands for the type taking it, before
+    /// them.
     parameters: [TypeRef];
+    /// The future as its function's body names it, each parameter given the
+    /// one the body does: `This` for the first of a trait's default.
+    future:     TypeRef;
+    /// The parameter given `This`; invalid where the function is no default.
+    taker:      TypeRef;
+
+    /// `t`, which the function's body names, in the future's parameters.
+    in_own(&this, ctx: mut CompilationContext*, t: TypeRef) -> TypeRef {
+        if (!this.taker.is_valid()) { return t; }
+        mut taken: TypeSubstitution = TypeSubstitution::empty();
+        taken.add(ctx.type_arena.this_placeholder(ctx.intern("This")), this.taker);
+        return ctx.type_resolver.apply_reduced(&taken, t);
+    }
+
+    /// The future where its parameters are given `arguments`.
+    at(&this, ctx: mut CompilationContext*, arguments: &[TypeRef]) -> TypeRef {
+        return ctx.made_type_at(this.declared, arguments);
+    }
+
+    /// What the parameters its function's body names stand for where it is
+    /// `at`.
+    bindings_at(&this, ctx: CompilationContext*, at: TypeRef) -> TypeSubstitution {
+        mut bindings: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < ctx.type_arena.inst_type_arg_count(at); i++) {
+            bindings.add(ctx.type_arena.inst_type_arg_at(this.future, i), ctx.type_arena.inst_type_arg_at(at, i));
+        }
+        return bindings;
+    }
+
+    /// The future of a trait's default as the type `taking` it from the
+    /// trait at `trait_arguments` has it, the method's own parameters
+    /// standing for themselves; invalid where a parameter of the trait has no
+    /// argument.
+    taken_by(&this, ctx: mut CompilationContext*, taking: TypeRef, trait_arguments: &[TypeRef], own: i64) -> TypeRef {
+        if (1 + trait_arguments.length() + own != this.parameters.length()) { return TypeRef::invalid(); }
+        mut arguments: [TypeRef] = [taking];
+        arguments.append(trait_arguments);
+        for (mut i: i64 = arguments.length(); i < this.parameters.length(); i++) { arguments.push(this.parameters[i]); }
+        return this.at(ctx, &arguments);
+    }
 }
 
 type struct AsyncFutures {
     /// By the function's definition.
-    private given: HashMap<DefKey, [AsyncFuture], GlobalAllocator, FnvHasher>;
-    /// The struct each future is, by its key.
-    private made:  HashSet<u64, GlobalAllocator, FnvHasher>;
+    private given:   HashMap<DefKey, i64, GlobalAllocator, FnvHasher>;
+    /// By the key of the struct each is.
+    private made:    HashMap<u64, i64, GlobalAllocator, FnvHasher>;
+    private futures: [AsyncFuture];
+    /// Those whose fields are not known.
+    private waiting: HashSet<u64, GlobalAllocator, FnvHasher>;
 
     static new() -> AsyncFutures {
-        return AsyncFutures { given: HashMap::<DefKey, [AsyncFuture], GlobalAllocator, FnvHasher>::new(), made: HashSet::<u64, GlobalAllocator, FnvHasher>::new() };
+        return AsyncFutures {
+            given: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(), made: HashMap::<u64, i64, GlobalAllocator, FnvHasher>::new(), futures: [],
+            waiting: HashSet::<u64, GlobalAllocator, FnvHasher>::new(),
+        };
     }
 
-    /// `made`, the struct `declared` over its parameters, is a future of
-    /// `function_`.
-    record(mut &this, function_: DefKey, declared: TypeRef, made: AsyncFuture) -> void {
-        this.made.insert(declared.key());
-        const held: mut [AsyncFuture]* = this.given.get_or_insert(function_, []);
-        (*held).push(made);
+    /// `made` is the future of `function_`, and its fields are not known.
+    record(mut &this, function_: DefKey, made: AsyncFuture) -> void {
+        this.given.insert(function_, this.futures.length());
+        this.made.insert(made.declared.key(), this.futures.length());
+        this.waiting.insert(made.declared.key());
+        this.futures.push(made);
     }
+
+    /// The futures in the order they were declared.
+    every(&this) -> &[AsyncFuture] { return &this.futures; }
 
     /// Whether `t` is the future of an `async` function, at any types.
-    is_future(&this, arena: TypeArena*, t: TypeRef) -> boolean {
-        if (this.made.is_empty()) { return false; }
-        const template: TypeRef = arena.inst_generic_base(t);
-        return this.made.contains(&(if (template.is_valid()) { template } else { t }).key());
+    is_future(&this, arena: TypeArena*, t: TypeRef) -> boolean { return this.declaring(arena, t).is_some(); }
+
+    /// Whether `t` is a future whose fields are not known.
+    is_waiting(&this, arena: TypeArena*, t: TypeRef) -> boolean {
+        return !this.waiting.is_empty() && this.waiting.contains(&AsyncFutures::declared_by(arena, t).key());
     }
 
-    /// The future of the `async` function `function_`, as the implementation
-    /// `taken_by` has it where that takes it from its trait; none where the
+    /// The fields of the future the struct `declared` is are known.
+    settle(mut &this, declared: TypeRef) -> void { this.waiting.remove(&declared.key()); }
+
+    /// The future `t` is, at any types; none for a type that is none.
+    declaring(&this, arena: TypeArena*, t: TypeRef) -> Option<&AsyncFuture> {
+        if (this.made.is_empty()) { return Option::None; }
+        return match (this.made.get(&AsyncFutures::declared_by(arena, t).key())) {
+            Option::Some(position) => { Option::Some(&this.futures[position]) }
+            Option::None           => { Option::None }
+        };
+    }
+
+    /// The struct `t` is an instance of, or `t` where it is of none.
+    private static declared_by(arena: TypeArena*, t: TypeRef) -> TypeRef {
+        const template: TypeRef = arena.inst_generic_base(t);
+        return if (template.is_valid()) { template } else { t };
+    }
+
+    /// The future of the `async` function `function_`; none where the
     /// function has none.
-    of(&this, function_: DefKey, taken_by: Option<OwnerId>) -> Option<&AsyncFuture> {
-        match (this.given.get_reference(&function_)) {
-            Option::Some(held) => {
-                for (mut i: i64 = 0; i < held.length(); i++) {
-                    if ((*held)[i].taken_by == taken_by) { return Option::Some(&(*held)[i]); }
-                }
-            }
-            Option::None => { }
-        }
-        return Option::None;
+    of(&this, function_: DefKey) -> Option<&AsyncFuture> {
+        return match (this.given.get(&function_)) {
+            Option::Some(position) => { Option::Some(&this.futures[position]) }
+            Option::None           => { Option::None }
+        };
     }
 }

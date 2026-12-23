@@ -1,0 +1,672 @@
+/// An `async` function as the code that runs it.  Its body, which leaves off
+/// where it suspends, becomes three: the function itself, which makes the
+/// future and does nothing else; the future's `poll`, which goes on from
+/// where the body was left; and the future's release, which gives up what
+/// the body holds there.
+///
+/// The future holds which suspension it was left at and the locals needed
+/// after one (`HeldLocals`).  It is finished while its body runs, so that a
+/// panic leaves it with nothing to release and nothing to go on with, and
+/// polling one that is finished says it is pending.
+
+namespace compiler::mir::coroutine;
+
+import compiler::ast::{ Visibility };
+import compiler::declarations::{ InstanceTypes };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::mir::body::{
+    MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirPhase, MirVariable
+};
+import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirAssert, MirCall, MirCallee, MirCheck, MirConstant,
+    MirConstantValue, MirDrop, MirFunction, MirFunctionUse, MirInteger, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatement,
+    MirStatementKind, MirStaticSwitch, MirStaticTarget, MirStaticTest, MirSwitch, MirSwitchTarget, MirTerminatorKind, MirUnwind
+};
+import compiler::mir::suspension::{ HeldAt, HeldLocals, Suspension };
+import compiler::resolver::{ DefId };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefKind };
+import compiler::thir::body::{ BodyOwner, ThirBody };
+import compiler::types::{ RefMutability, TypeArena, TypeKind, TypeRef };
+import compiler::types::futures::{ AsyncFuture };
+import compiler::types::generic_registry::{ TemplateKind };
+import compiler::types::user_defined::{ FieldInfo };
+import std::core::intrinsics;
+import std::core::mem;
+import std::core::panic::{ panic };
+
+/// The bodies an `async` function's becomes, but for its own.
+type struct FutureBodies {
+    poll:    MirBody;
+    release: MirBody;
+}
+
+/// The state of a future whose body is running or has ended.
+const FINISHED: u64 = 4294967295;
+
+type struct Coroutine {
+    ctx:    mut CompilationContext*;
+    arena:  mut TypeArena*;
+    source: ThirBody*;
+    body:   mut MirBody*;
+    held:   HeldLocals;
+
+    /// The body of an `async` function, built from `source`, and what its
+    /// future holds.
+    static of(ctx: mut CompilationContext*, source: ThirBody*, body: mut MirBody*) -> Coroutine {
+        return Coroutine { ctx: ctx, arena: ctx.type_arena, source: source, body: body, held: HeldLocals::of(ctx.type_arena, body) };
+    }
+
+    // ---- What the future is ----
+
+    /// Give the future `declared` its fields.
+    give_fields(&this, declared: &AsyncFuture) -> void {
+        mut held: [TypeRef] = [];
+        for (mut i: i64 = 0; i < this.held.storages.length(); i++) {
+            mut types: [TypeRef] = [];
+            for (mut t: i64 = 0; t < this.held.storages[i].types.length(); t++) { types.push(declared.in_own(this.ctx, this.held.storages[i].types[t])); }
+            held.push(if (types.length() == 1) { types[0] } else { this.shared_type(declared, i, &types) });
+        }
+        Coroutine::set_fields(this.ctx, declared, &held);
+    }
+
+    /// Refuse the body where the future would hold one of its own function's:
+    /// such a future has no size.  Of several that hold one another the last
+    /// built is refused, since only its body closes the circle.
+    refuse_holding_itself(&this, declared: &AsyncFuture, refused: mut &[Diagnostic]) -> void {
+        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        mut own: [i64] = [];
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (this.held.place_of(MirLocalId { index: i as u32 }).is_some() && types.holds_future_of(this.body.locals[i].local_type, declared)) { own.push(i); }
+        }
+        for (mut s: i64 = 0; s < this.held.suspensions.length(); s++) {
+            const left: &Suspension = &this.held.suspensions[s];
+            for (mut i: i64 = 0; i < own.length(); i++) {
+                if (!left.held.contains(own[i])) { continue; }
+                refused.push(Diagnostic::error(ErrorCode::E0600_CODEGEN_FAILED,
+                    "async: this `await` would make the state machine contain itself, which has no finite size (the awaited future leads back to this one); rewrite the recursion as a loop")
+                    .at(this.body.blocks[left.block].terminator.origin.span));
+                return;
+            }
+        }
+    }
+
+    /// Have the future `declared` hold nothing but its state: its body is
+    /// refused or is not there.
+    static give_no_fields(ctx: mut CompilationContext*, declared: &AsyncFuture) -> void { Coroutine::set_fields(ctx, declared, &[]); }
+
+    private static set_fields(ctx: mut CompilationContext*, declared: &AsyncFuture, held: &[TypeRef]) -> void {
+        mut fields: [FieldInfo] = [FieldInfo::new(ctx.intern("state"), ctx.type_arena.get_u32(), Visibility::Private, true)];
+        for (mut i: i64 = 0; i < held.length(); i++) { fields.push(FieldInfo::new(ctx.intern(f"held_{i}".as_str()), held[i], Visibility::Private, true)); }
+        ctx.give_made_fields(declared.definition, declared.declared, fields);
+        ctx.generic_registry.futures.settle(declared.declared);
+    }
+
+    /// The type of the storage at `position`, which is of one of `types` at a
+    /// time.
+    private shared_type(&this, declared: &AsyncFuture, position: i64, types: &[TypeRef]) -> TypeRef {
+        const leaf: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(declared.definition).spelling());
+        const definition: DefId = this.ctx.register_in_module(this.ctx.declaring_module(declared.definition), this.ctx.intern(f"{leaf}$Held_{position}".as_str()),
+            DefKind::Type, this.source.scopes[0].span);
+        const made: TypeRef = this.ctx.declare_made_type(definition, TemplateKind::Union, SourceSpan::none(), &declared.parameters);
+        mut fields: [FieldInfo] = [];
+        for (mut i: i64 = 0; i < types.length(); i++) { fields.push(FieldInfo::new(this.ctx.intern(f"as_{i}".as_str()), types[i], Visibility::Private, true)); }
+        this.ctx.give_made_fields(definition, made, fields);
+        return this.ctx.made_type_at(made, &declared.parameters);
+    }
+
+    // ---- Its bodies ----
+
+    /// Make the body the one that makes the future, and give the future's.
+    split(mut &this) -> FutureBodies {
+        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        types.settle(this.source.future);
+        const release: MirBody = this.release();
+        const own: MirBody = this.start();
+        mut poll: MirBody = this.poll();
+        mem::swap(&poll.nested, &this.body.nested);
+        *this.body = own;
+        return FutureBodies { poll: poll, release: release };
+    }
+
+    /// The function itself: it takes its arguments into the future, with what
+    /// the body does before it is first left.
+    private start(&this) -> MirBody {
+        mut writer: CoroutineWriter = CoroutineWriter::new(&this, this.body.owner);
+        writer.add_local(MirLocalKind::Result, this.source.future);
+        writer.future = MirPlace::of(MirLocalId::result());
+        for (mut i: i64 = 1; i <= this.body.argument_count as i64; i++) {
+            const local: MirLocalId = writer.body.add_local(this.body.locals[i]);
+            writer.own[i] = Option::Some(local);
+        }
+        writer.body.argument_count = this.body.argument_count;
+        for (mut i: i64 = 0; i < this.body.variables.length(); i++) {
+            const local: i64 = this.body.variables[i].place.local.index as i64;
+            if (local > 0 && local <= this.body.argument_count as i64) {
+                writer.body.variables.push(MirVariable { name: this.body.variables[i].name, place: this.body.variables[i].place.same(), scope: this.body.variables[i].scope });
+            }
+        }
+        const first: &Suspension = &this.held.suspensions[0];
+        if (first.block != 0) { panic("the body of a future does something before it is first left", intrinsics::location()); }
+        writer.origin = this.body.blocks[0].terminator.origin;
+        const only: MirBlockId = writer.begin();
+        for (mut i: i64 = 1; i <= this.body.argument_count as i64; i++) {
+            if (!first.held.contains(i)) { continue; }
+            const given: MirPlace = MirPlace::of(MirLocalId { index: i as u32 });
+            writer.assign(writer.held_place(MirLocalId { index: i as u32 }).unwrap(), MirRvalue::Use(this.read(given, this.body.locals[i].local_type)));
+        }
+        for (mut s: i64 = 0; s < this.body.blocks[0].statements.length(); s++) { writer.statement(&this.body.blocks[0].statements[s]); }
+        writer.set_state(0);
+        writer.end(only, MirTerminatorKind::Return);
+        return writer.finish();
+    }
+
+    /// The type of what a poll gives of the future of a function that returns
+    /// a `result`: one that returns nothing yields `()`.
+    static poll_result(ctx: mut CompilationContext*, result: TypeRef) -> TypeRef {
+        const output: TypeRef = if (ctx.type_arena.kind_of(result) == TypeKind::Void) { ctx.type_arena.get_unit() } else { result };
+        const declared: TypeRef = ctx.decl_index.type_of_def(ctx.generic_registry.wellknown(LangItem::Poll));
+        const poll: TypeRef = ctx.generic_registry.instantiate(declared, &[output]);
+        InstanceTypes { ctx: ctx }.settle(poll);
+        return ctx.type_arena.concrete(poll);
+    }
+
+    private poll(&this) -> MirBody {
+        const poll: TypeRef = Coroutine::poll_result(this.ctx, this.source.result);
+        const context: MirLocalId = match (&this.body.blocks[0].terminator.kind) {
+            MirTerminatorKind::Suspend(left) => { left.context.local }
+            _                                => { panic("the body of a future starts without being left", intrinsics::location()) }
+        };
+        mut writer: CoroutineWriter = CoroutineWriter::new(&this, BodyOwner::Poll(this.source.future));
+        writer.add_local(MirLocalKind::Result, poll);
+        writer.take_future();
+        const given_context: MirLocalId = writer.add_local(MirLocalKind::Argument, this.body.local(context).local_type);
+        writer.body.argument_count = 2;
+        writer.polled = Option::Some(PollVariants {
+            ready: this.arena.lookup(poll).as_enum().variant_index(this.ctx.intern("Ready")),
+            pending: this.arena.lookup(poll).as_enum().variant_index(this.ctx.intern("Pending")),
+        });
+        writer.origin = this.body.blocks[0].terminator.origin;
+        const entry: MirBlockId = writer.begin();
+        const finished: MirBlockId = writer.begin();
+        writer.leave_pending();
+        writer.end(finished, MirTerminatorKind::Return);
+        mut targets: [MirSwitchTarget] = [];
+        for (mut i: i64 = 0; i < this.held.suspensions.length(); i++) {
+            const left: &Suspension = &this.held.suspensions[i];
+            const block: MirBlockId = writer.begin();
+            targets.push(MirSwitchTarget { value: i as u128, block: block });
+            writer.origin = this.body.blocks[left.block].terminator.origin;
+            writer.set_state(FINISHED);
+            writer.start_storage(left);
+            match (&this.body.blocks[left.block].terminator.kind) {
+                MirTerminatorKind::Suspend(suspended) => {
+                    writer.assign(writer.place(&suspended.context), MirRvalue::Use(MirOperand::Copy(MirPlace::of(given_context))));
+                    writer.end(block, MirTerminatorKind::Goto(writer.block_for(suspended.resume)));
+                }
+                _ => { }
+            }
+        }
+        writer.end(entry, writer.by_state(targets, finished));
+        writer.write_blocks();
+        writer.name_variables();
+        return writer.finish();
+    }
+
+    private release(&this) -> MirBody {
+        mut writer: CoroutineWriter = CoroutineWriter::new(&this, BodyOwner::Release(this.source.future));
+        writer.add_local(MirLocalKind::Result, this.arena.get_void());
+        writer.take_future();
+        writer.body.argument_count = 1;
+        writer.origin = this.body.blocks[0].terminator.origin;
+        const entry: MirBlockId = writer.begin();
+        const finished: MirBlockId = writer.begin();
+        writer.end(finished, MirTerminatorKind::Return);
+        mut targets: [MirSwitchTarget] = [];
+        for (mut i: i64 = 0; i < this.held.suspensions.length(); i++) {
+            const left: &Suspension = &this.held.suspensions[i];
+            const block: MirBlockId = writer.begin();
+            targets.push(MirSwitchTarget { value: i as u128, block: block });
+            writer.origin = this.body.blocks[left.block].terminator.origin;
+            writer.start_storage(left);
+            match (&this.body.blocks[left.block].terminator.kind) {
+                MirTerminatorKind::Suspend(suspended) => { writer.end(block, MirTerminatorKind::Goto(writer.block_for(suspended.cancel))); }
+                _                                     => { }
+            }
+        }
+        writer.end(entry, writer.by_state(targets, finished));
+        writer.write_blocks();
+        return writer.finish();
+    }
+
+    /// What `place` holds, a `held`, read for the last time.
+    read(&this, place: MirPlace, held: TypeRef) -> MirOperand {
+        return if (this.ctx.is_copy_given(&this.body.copied, held)) { MirOperand::Copy(place) } else { MirOperand::Move(place) };
+    }
+}
+
+/// The variants of what a poll gives, by position.
+type struct PollVariants {
+    ready:   i64;
+    pending: i64;
+}
+
+/// Writes one of the bodies from the function's.  A block, a local or a use
+/// of a function is brought over the first time something names it.
+type struct CoroutineWriter {
+    from:     Coroutine*;
+    old:      MirBody*;
+    ctx:      mut CompilationContext*;
+    body:     MirBody;
+    /// Where the future is.
+    future:   MirPlace;
+    /// What a poll gives; none in a body that is no poll.
+    polled:   Option<PollVariants>;
+    origin:   MirOrigin;
+    /// What the block being written holds so far.
+    made:     [MirStatement];
+    /// By local, block and use of the function's body, what stands for it
+    /// here.
+    own:      [Option<MirLocalId>];
+    blocks:   [Option<MirBlockId>];
+    uses:     [Option<u32>];
+    /// The blocks brought over that are still to be written.
+    unwritten: [i64];
+
+    static new(from: Coroutine*, owner: BodyOwner) -> CoroutineWriter {
+        const old: MirBody* = from.body;
+        mut writer: CoroutineWriter = CoroutineWriter {
+            from: from, old: old, ctx: from.ctx, body: MirBody::new(owner), future: MirPlace::of(MirLocalId::result()), polled: Option::None,
+            origin: MirOrigin::nowhere(), made: [], own: [], blocks: [], uses: [], unwritten: [],
+        };
+        writer.body.phase = MirPhase::Elaborated;
+        writer.body.source_scopes.append(&old.source_scopes);
+        writer.body.is_open = old.is_open;
+        writer.body.copied.append(&old.copied);
+        for (mut i: i64 = 0; i < old.bounds.length(); i++) { writer.body.bounds.push(old.bounds[i].same()); }
+        for (mut i: i64 = 0; i < old.locals.length(); i++) { writer.own.push(Option::None); }
+        for (mut i: i64 = 0; i < old.blocks.length(); i++) { writer.blocks.push(Option::None); }
+        for (mut i: i64 = 0; i < old.uses.length(); i++) { writer.uses.push(Option::None); }
+        return writer;
+    }
+
+    finish(mut &this) -> MirBody {
+        mut written: MirBody = MirBody::new(this.body.owner);
+        mem::swap(&written, &this.body);
+        MirCleanup::run(&written);
+        return written;
+    }
+
+    // ---- Locals and blocks ----
+
+    add_local(mut &this, kind: MirLocalKind, held: TypeRef) -> MirLocalId {
+        return this.body.add_local(MirLocal { kind: kind, local_type: held, mutable: true, span: this.old.locals[0].span });
+    }
+
+    /// Have the body take the address of the future.
+    take_future(mut &this) -> void {
+        const taken: TypeRef = this.ctx.type_arena.get_reference_to(this.from.source.future, RefMutability::Mutable);
+        this.future = MirPlace::of(this.add_local(MirLocalKind::Argument, taken)).dereferenced();
+    }
+
+    /// A block to be written.
+    begin(mut &this) -> MirBlockId { return this.body.add_block(MirBlock::ending(MirTerminatorKind::Unreachable, this.origin, false)); }
+
+    /// Have `block` hold what was written since the last one ended, and end.
+    end(mut &this, block: MirBlockId, kind: MirTerminatorKind) -> void {
+        const written: mut &MirBlock = this.body.block_mutable(block);
+        mem::swap(&written.statements, &this.made);
+        written.terminator.kind = kind;
+        written.terminator.origin = this.origin;
+    }
+
+    /// The block that stands for `old`.
+    block_for(mut &this, old: MirBlockId) -> MirBlockId {
+        const position: i64 = old.index as i64;
+        match (this.blocks[position]) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        const block: MirBlockId = this.begin();
+        this.body.block_mutable(block).cleanup = this.old.blocks[position].cleanup;
+        this.blocks[position] = Option::Some(block);
+        this.unwritten.push(position);
+        return block;
+    }
+
+    /// Write every block brought over, and those they go to.
+    write_blocks(mut &this) -> void {
+        loop {
+            const position: i64 = match (this.unwritten.pop()) {
+                Option::Some(next) => { next }
+                Option::None       => { return; }
+            };
+            const old: &MirBlock = &this.old.blocks[position];
+            for (mut s: i64 = 0; s < old.statements.length(); s++) { this.statement(&old.statements[s]); }
+            this.origin = old.terminator.origin;
+            this.end(this.blocks[position].unwrap(), this.terminator(position, &old.terminator.kind));
+        }
+    }
+
+    /// The local that stands for `old`, which the future does not hold.
+    private local(mut &this, old: MirLocalId) -> MirLocalId {
+        const position: i64 = old.index as i64;
+        match (this.own[position]) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        mut brought: MirLocal = this.old.locals[position];
+        match (brought.kind) {
+            MirLocalKind::Argument | MirLocalKind::Result => { brought.kind = MirLocalKind::Variable; }
+            _                                             => { }
+        }
+        const made: MirLocalId = this.body.add_local(brought);
+        this.own[position] = Option::Some(made);
+        return made;
+    }
+
+    // ---- The future ----
+
+    /// Where the future holds the local `old`; none for one it does not.
+    held_place(&this, old: MirLocalId) -> Option<MirPlace> {
+        const at: HeldAt = this.from.held.place_of(old)?;
+        const storage: MirPlace = this.future.field(at.storage + 1);
+        return Option::Some(if (this.from.held.storages[at.storage].types.length() == 1) { storage } else { storage.field(at.type_) });
+    }
+
+    set_state(mut &this, state: u64) -> void {
+        const held: TypeRef = this.ctx.type_arena.get_u32();
+        this.assign(this.future.field(0), MirRvalue::Use(MirOperand::Constant(MirConstant { value: MirConstantValue::Integer(MirInteger::of(state as u128)), constant_type: held })));
+    }
+
+    /// Go where the future was left.
+    by_state(&this, targets: [MirSwitchTarget], finished: MirBlockId) -> MirTerminatorKind {
+        return MirTerminatorKind::Switch(MirSwitch { value: MirOperand::Copy(this.future.field(0)), targets: targets, otherwise: finished });
+    }
+
+    leave_pending(mut &this) -> void { this.assign(MirPlace::of(MirLocalId::result()), MirRvalue::Aggregate(MirAggregateKind::Variant(this.polled.unwrap().pending), [])); }
+
+    /// Start the storage there at `left` of the locals the future does not
+    /// hold.
+    start_storage(mut &this, left: &Suspension) -> void {
+        for (mut i: i64 = 0; i < this.old.locals.length(); i++) {
+            const old: MirLocalId = MirLocalId { index: i as u32 };
+            if (left.stored.contains(i) && this.from.held.place_of(old).is_none()) { this.push(MirStatementKind::StorageLive(this.local(old))); }
+        }
+    }
+
+    private end_storage(mut &this, left: &Suspension) -> void {
+        for (mut i: i64 = 0; i < this.old.locals.length(); i++) {
+            const old: MirLocalId = MirLocalId { index: i as u32 };
+            if (left.stored.contains(i) && this.from.held.place_of(old).is_none()) { this.push(MirStatementKind::StorageDead(this.local(old))); }
+        }
+    }
+
+    /// Name for a debugger what is brought over of the function's variables.
+    name_variables(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.old.variables.length(); i++) {
+            const variable: &MirVariable = &this.old.variables[i];
+            mut place: MirPlace = match (this.held_place(variable.place.local)) {
+                Option::Some(held) => { held }
+                Option::None       => {
+                    match (this.own[variable.place.local.index as i64]) {
+                        Option::Some(own) => { MirPlace::of(own) }
+                        Option::None      => { continue; }
+                    }
+                }
+            };
+            for (mut p: i64 = 0; p < variable.place.projections.length(); p++) { place.projections.push(variable.place.projections[p]); }
+            this.body.variables.push(MirVariable { name: variable.name, place: place, scope: variable.scope });
+        }
+    }
+
+    // ---- Instructions ----
+
+    push(mut &this, kind: MirStatementKind) -> void { this.made.push(MirStatement { kind: kind, origin: this.origin }); }
+
+    assign(mut &this, place: MirPlace, value: MirRvalue) -> void { this.push(MirStatementKind::Assign(place, value)); }
+
+    /// The place that is `old` here.  What it takes to reach it is written
+    /// before what names it.
+    place(mut &this, old: &MirPlace) -> MirPlace {
+        mut place: MirPlace = match (this.held_place(old.local)) {
+            // Only a local is seen as another type, so what the future holds
+            // is by its address.
+            Option::Some(held) if (old.seen_as.is_valid()) => {
+                const address: MirLocalId = this.add_local(MirLocalKind::Temporary, this.ctx.type_arena.get_pointer_to(old.seen_as));
+                this.assign(MirPlace::of(address), MirRvalue::AddressOf(held));
+                MirPlace::of(address).dereferenced()
+            }
+            Option::Some(held)                             => { held }
+            Option::None                                   => {
+                mut own: MirPlace = MirPlace::of(this.local(old.local));
+                own.seen_as = old.seen_as;
+                own
+            }
+        };
+        for (mut i: i64 = 0; i < old.projections.length(); i++) {
+            place.projections.push(match (old.projections[i]) {
+                MirProjection::Index(index) => { MirProjection::Index(this.index(index)) }
+                _                           => { old.projections[i] }
+            });
+        }
+        return place;
+    }
+
+    /// The local that holds the index `old` holds.
+    private index(mut &this, old: MirLocalId) -> MirLocalId {
+        return match (this.held_place(old)) {
+            Option::Some(held) => {
+                const read: MirLocalId = this.add_local(MirLocalKind::Temporary, this.old.local(old).local_type);
+                this.assign(MirPlace::of(read), MirRvalue::Use(MirOperand::Copy(held)));
+                read
+            }
+            Option::None       => { this.local(old) }
+        };
+    }
+
+    private operand(mut &this, old: &MirOperand) -> MirOperand {
+        return match (old) {
+            MirOperand::Copy(place)        => { MirOperand::Copy(this.place(&place)) }
+            MirOperand::Move(place)        => { MirOperand::Move(this.place(&place)) }
+            MirOperand::Take(place)        => { MirOperand::Take(this.place(&place)) }
+            MirOperand::Constant(constant) => {
+                MirOperand::Constant(match (constant.value) {
+                    MirConstantValue::Function(named) => { MirConstant { value: MirConstantValue::Function(this.function_(named)), constant_type: constant.constant_type } }
+                    _                                 => { constant }
+                })
+            }
+        };
+    }
+
+    private operands(mut &this, old: &[MirOperand]) -> [MirOperand] {
+        mut made: [MirOperand] = [];
+        for (mut i: i64 = 0; i < old.length(); i++) { made.push(this.operand(&old[i])); }
+        return made;
+    }
+
+    private function_(mut &this, old: MirFunction) -> MirFunction {
+        const position: i64 = match (old) {
+            MirFunction::At(position) => { position as i64 }
+            _                         => { return old; }
+        };
+        match (this.uses[position]) {
+            Option::Some(known) => { return MirFunction::At(known); }
+            Option::None        => { }
+        }
+        const made: u32 = this.body.uses.length() as u32;
+        this.body.uses.push(MirFunctionUse { used: this.old.uses[position].used.same(), span: this.old.uses[position].span });
+        this.uses[position] = Option::Some(made);
+        return MirFunction::At(made);
+    }
+
+    private value(mut &this, old: &MirRvalue) -> MirRvalue {
+        return match (old) {
+            MirRvalue::Use(operand)                          => { MirRvalue::Use(this.operand(&operand)) }
+            MirRvalue::AddressOf(place)                      => { MirRvalue::AddressOf(this.place(&place)) }
+            MirRvalue::Unary(operation, operand)             => { MirRvalue::Unary(operation, this.operand(&operand)) }
+            MirRvalue::Binary(operation, left, right)        => { MirRvalue::Binary(operation, this.operand(&left), this.operand(&right)) }
+            MirRvalue::CheckedBinary(operation, left, right) => { MirRvalue::CheckedBinary(operation, this.operand(&left), this.operand(&right)) }
+            MirRvalue::Convert(operand, conversion)          => { MirRvalue::Convert(this.operand(&operand), conversion) }
+            MirRvalue::Discriminant(place)                   => { MirRvalue::Discriminant(this.place(&place)) }
+            MirRvalue::Aggregate(kind, operands)             => { MirRvalue::Aggregate(kind, this.operands(&operands)) }
+            MirRvalue::Repeat(operand)                       => { MirRvalue::Repeat(this.operand(&operand)) }
+            MirRvalue::SizeOf(measured)                      => { MirRvalue::SizeOf(measured) }
+            MirRvalue::AlignOf(measured)                     => { MirRvalue::AlignOf(measured) }
+            MirRvalue::StorageSizeOf(measured)               => { MirRvalue::StorageSizeOf(measured) }
+            MirRvalue::Intrinsic(kind, named, operands)      => { MirRvalue::Intrinsic(kind, this.function_(named), this.operands(&operands)) }
+        };
+    }
+
+    statement(mut &this, old: &MirStatement) -> void {
+        this.origin = old.origin;
+        match (&old.kind) {
+            MirStatementKind::Assign(place, value)   => {
+                const to: MirPlace = this.place(&place);
+                this.assign(to, this.value(&value));
+            }
+            MirStatementKind::Displace(local, place) => {
+                const from: MirPlace = this.place(&place);
+                match (this.held_place(local)) {
+                    Option::Some(held) => {
+                        const through: MirLocalId = this.add_local(MirLocalKind::Temporary, this.old.local(local).local_type);
+                        this.push(MirStatementKind::Displace(through, from));
+                        this.assign(held, MirRvalue::Use(MirOperand::Move(MirPlace::of(through))));
+                    }
+                    Option::None       => { this.push(MirStatementKind::Displace(this.local(local), from)); }
+                }
+            }
+            MirStatementKind::StorageLive(local)     => { if (this.held_place(local).is_none()) { this.push(MirStatementKind::StorageLive(this.local(local))); } }
+            MirStatementKind::StorageDead(local)     => { if (this.held_place(local).is_none()) { this.push(MirStatementKind::StorageDead(this.local(local))); } }
+            MirStatementKind::BeginArguments(_) | MirStatementKind::EndArguments(_) => { panic("a future reads the arguments of a variadic function", intrinsics::location()); }
+            MirStatementKind::Assembly(assembly)     => { this.push(MirStatementKind::Assembly(this.assembly(&assembly))); }
+            MirStatementKind::Nop                    => { }
+        }
+    }
+
+    private assembly(mut &this, old: &MirAssembly) -> MirAssembly {
+        mut made: MirAssembly = MirAssembly { dialect: old.dialect, pieces: [], operands: [], clobbers: [] };
+        made.pieces.append(&old.pieces);
+        made.clobbers.append(&old.clobbers);
+        for (mut i: i64 = 0; i < old.operands.length(); i++) {
+            made.operands.push(MirAssemblyOperand {
+                value: match (&old.operands[i].value) {
+                    MirAssemblyValue::Read(operand)    => { MirAssemblyValue::Read(this.operand(&operand)) }
+                    MirAssemblyValue::Write(place)     => { MirAssemblyValue::Write(this.place(&place)) }
+                    MirAssemblyValue::ReadWrite(place) => { MirAssemblyValue::ReadWrite(this.place(&place)) }
+                },
+                constraint: old.operands[i].constraint, register: old.operands[i].register,
+            });
+        }
+        return made;
+    }
+
+    /// How the block that stands for the one at `block`, which ends by `old`,
+    /// ends.
+    private terminator(mut &this, block: i64, old: &MirTerminatorKind) -> MirTerminatorKind {
+        return match (old) {
+            MirTerminatorKind::Goto(next)           => { MirTerminatorKind::Goto(this.block_for(next)) }
+            MirTerminatorKind::Switch(choice)       => {
+                mut targets: [MirSwitchTarget] = [];
+                for (mut i: i64 = 0; i < choice.targets.length(); i++) { targets.push(MirSwitchTarget { value: choice.targets[i].value, block: this.block_for(choice.targets[i].block) }); }
+                MirTerminatorKind::Switch(MirSwitch { value: this.operand(&choice.value), targets: targets, otherwise: this.block_for(choice.otherwise) })
+            }
+            MirTerminatorKind::StaticSwitch(choice) => {
+                mut targets: [MirStaticTarget] = [];
+                for (mut i: i64 = 0; i < choice.targets.length(); i++) { targets.push(MirStaticTarget { test: choice.targets[i].test.same(), block: this.block_for(choice.targets[i].block) }); }
+                MirTerminatorKind::StaticSwitch(MirStaticSwitch { subject: choice.subject, targets: targets })
+            }
+            MirTerminatorKind::Return               => {
+                this.leave_ready();
+                MirTerminatorKind::Return
+            }
+            MirTerminatorKind::Unreachable          => { MirTerminatorKind::Unreachable }
+            MirTerminatorKind::Call(call)           => { this.call(&call) }
+            MirTerminatorKind::Drop(drop)           => {
+                MirTerminatorKind::Drop(MirDrop { place: this.place(&drop.place), target: this.block_for(drop.target), unwind: this.unwind(drop.unwind) })
+            }
+            MirTerminatorKind::Assert(made)         => {
+                MirTerminatorKind::Assert(MirAssert {
+                    condition: this.operand(&made.condition), expected: made.expected, check: this.check(&made.check), target: this.block_for(made.target), unwind: this.unwind(made.unwind),
+                })
+            }
+            MirTerminatorKind::Resume               => { MirTerminatorKind::Resume }
+            MirTerminatorKind::Suspend(_)           => {
+                this.leave_at(block);
+                MirTerminatorKind::Return
+            }
+            MirTerminatorKind::Cancelled            => { MirTerminatorKind::Return }
+        };
+    }
+
+    private call(mut &this, old: &MirCall) -> MirTerminatorKind {
+        const callee: MirCallee = match (&old.callee) {
+            MirCallee::Function(named)         => { MirCallee::Function(this.function_(named)) }
+            MirCallee::Intrinsic(kind, named)  => { MirCallee::Intrinsic(kind, this.function_(named)) }
+            MirCallee::Object(declaring, slot) => { MirCallee::Object(declaring, slot) }
+            MirCallee::Value(operand)          => { MirCallee::Value(this.operand(&operand)) }
+            MirCallee::Allocate                => { MirCallee::Allocate }
+            MirCallee::Deallocate              => { MirCallee::Deallocate }
+        };
+        return MirTerminatorKind::Call(MirCall {
+            callee: callee, arguments: this.operands(&old.arguments),
+            location: match (&old.location) {
+                Option::Some(location) => { Option::Some(this.operand(&location)) }
+                Option::None           => { Option::None }
+            },
+            destination: this.place(&old.destination),
+            target: match (old.target) {
+                Option::Some(next) => { Option::Some(this.block_for(next)) }
+                Option::None       => { Option::None }
+            },
+            unwind: this.unwind(old.unwind),
+        });
+    }
+
+    private check(mut &this, old: &MirCheck) -> MirCheck {
+        return match (old) {
+            MirCheck::Bounds(index, length)      => { MirCheck::Bounds(this.operand(&index), this.operand(&length)) }
+            MirCheck::DivisionByZero             => { MirCheck::DivisionByZero }
+            MirCheck::DivisionOverflow           => { MirCheck::DivisionOverflow }
+            MirCheck::ShiftAmount(amount, width) => { MirCheck::ShiftAmount(this.operand(&amount), width) }
+            MirCheck::Overflow(operation)        => { MirCheck::Overflow(operation) }
+            MirCheck::NegationOverflow           => { MirCheck::NegationOverflow }
+            MirCheck::NoArmMatched               => { MirCheck::NoArmMatched }
+        };
+    }
+
+    private unwind(mut &this, old: MirUnwind) -> MirUnwind {
+        return match (old) {
+            MirUnwind::Cleanup(block) => { MirUnwind::Cleanup(this.block_for(block)) }
+            _                         => { old }
+        };
+    }
+
+    /// Give what the function's body returns as what the poll is ready with.
+    private leave_ready(mut &this) -> void {
+        const result: MirLocalId = MirLocalId::result();
+        const held: TypeRef = this.old.local(result).local_type;
+        const arena: TypeArena* = this.ctx.type_arena;
+        const given: MirOperand = if (arena.kind_of(held) == TypeKind::Void) {
+            MirOperand::Constant(MirConstant { value: MirConstantValue::Unit, constant_type: arena.get_unit() })
+        } else {
+            this.from.read(this.place(&MirPlace::of(result)), held)
+        };
+        this.assign(MirPlace::of(result), MirRvalue::Aggregate(MirAggregateKind::Variant(this.polled.unwrap().ready), [given]));
+    }
+
+    /// Leave the future at the suspension that ends `block`.
+    private leave_at(mut &this, block: i64) -> void {
+        for (mut i: i64 = 0; i < this.from.held.suspensions.length(); i++) {
+            const left: &Suspension = &this.from.held.suspensions[i];
+            if (left.block != block) { continue; }
+            this.end_storage(left);
+            this.set_state(i as u64);
+            this.leave_pending();
+        }
+    }
+}

@@ -10,6 +10,7 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirItemKind, HirProgram, OwnerId };
 import compiler::resolver::{ DefId, OverloadId, SymbolStr };
 import compiler::resolver::decl_index::{ MethodSubject };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::thir::body_instance::{ BodyInstance };
 import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::typeck::{ CalledFunction, MethodHeads };
@@ -58,6 +59,8 @@ type enum UsedFunction {
     /// The method on the slice over the elements of a fixed array, which has
     /// no implementation of its own, for the array of the type given.
     OfElements(FunctionInstance, TypeRef);
+    /// The `poll` of the future of an `async` function.
+    OfFuture(TypeRef);
 }
 
 /// The implementation of a trait that is a type's, by its head's position
@@ -93,7 +96,12 @@ type struct FunctionInstances {
     chosen(&this, called: CalledFunction, owner: TypeRef, trait_arguments: &[TypeRef], arguments: &[TypeRef],
            lent: &[TypeRef]) -> Option<UsedFunction> {
         const found: Option<FunctionInstance> = match (called) {
-            CalledFunction::Declared(entry)                => { this.declared(entry, owner, arguments, lent) }
+            CalledFunction::Declared(entry)                => {
+                match (this.ctx.future_polled_by(entry)) {
+                    Option::Some(future) => { return Option::Some(UsedFunction::OfFuture(if (owner.is_valid()) { owner } else { future })); }
+                    Option::None         => { this.declared(entry, owner, arguments, lent) }
+                }
+            }
             CalledFunction::GivenClosures(entry, form)     => { this.given_closures(entry, form, arguments) }
             CalledFunction::Required(method, _)            => { return this.required(method, owner, trait_arguments, arguments); }
             CalledFunction::ForEveryType(method, position) => {
@@ -132,8 +140,15 @@ type struct FunctionInstances {
                 for (mut i: i64 = 0; i < trait_arguments.length(); i++) { asked.push(if (trait_arguments[i] == owner) { slice } else { trait_arguments[i] }); }
                 return Option::Some(UsedFunction::OfElements(this.implementing(method, slice, &asked, arguments)?, owner));
             }
+            _ if (this.is_future_of(declaring, owner)) => { return Option::Some(UsedFunction::OfFuture(owner)); }
             _ => { return Option::Some(UsedFunction::Function(this.implementing(method, owner, trait_arguments, arguments)?)); }
         }
+    }
+
+    /// Whether `owner` is the future of an `async` function and `declaring`
+    /// the trait it implements by being one, which nothing writes.
+    is_future_of(&this, declaring: DefId, owner: TypeRef) -> boolean {
+        return declaring == this.ctx.generic_registry.wellknown(LangItem::Future) && this.ctx.generic_registry.futures.is_future(this.ctx.type_arena, owner);
     }
 
     /// The trait's own body of `method` for the object of type `owner`, whose
@@ -262,6 +277,12 @@ type struct FunctionInstances {
     /// The implementation of the trait `declaring` at `trait_arguments` that
     /// is `owner`'s; none where it has none.
     implementation(&this, declaring: DefId, owner: TypeRef, trait_arguments: &[TypeRef]) -> Option<GivenImplementation> {
+        if (this.is_future_of(declaring, owner)) {
+            return Option::Some(GivenImplementation {
+                written_as: this.ctx.generic_registry.futures.declaring(this.ctx.type_arena, owner)?.function, for_every_type: false,
+                is_copied: this.ctx.type_arena.is_whole_instance(owner),
+            });
+        }
         const by: ChosenImplementation = this.implementation_of(declaring, owner, trait_arguments)?;
         const is_generic: boolean = by.for_every_type || this.ctx.type_arena.is_whole_instance(owner) || match (&this.ctx.generic_registry.trait_heads[by.position].terms) {
             Option::Some(terms) => { !terms.parameters.is_empty() }

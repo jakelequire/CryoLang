@@ -1,0 +1,183 @@
+/// What a future holds between two polls, what each poll does, and what it
+/// releases: as it runs to its end, given up at each place it waits, never
+/// polled, and where a poll of it panics.
+
+namespace FuturesFromHir::Main;
+
+import std::core::panic_unwind::{ catch_unwind };
+import std::fmt::{ println };
+import std::future;
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context, Waker };
+import std::net::address::socket_address::{ SocketAddress };
+import std::net::socket::udp::{ UdpSocket };
+import std::test::pending::{ PendingThenReady };
+
+type struct Loud {
+    name: string;
+}
+
+implement trait Drop for struct Loud {
+    drop(mut &this) -> void { println(f"  release {this.name}"); }
+}
+
+async function later(value: i64) -> i64 { return await PendingThenReady::<i64>::new(1, value); }
+
+async function named(name: string) -> Loud {
+    await PendingThenReady::<i64>::new(1, 0);
+    return Loud { name: name };
+}
+
+/// Waits three times, each with one more value that owns something.
+async function three_steps(given: Loud) -> i64 {
+    const first: Loud = await named("first");
+    const second: Loud = await named("second");
+    const n: i64 = await later(5);
+    println(f"  holds {given.name}, {first.name}, {second.name}");
+    return n;
+}
+
+/// The two ways hold values of different types, never at once.
+async function either(wanted: boolean) -> i64 {
+    if (wanted) {
+        const held: (Loud, i64) = (Loud { name: "pair" }, 3);
+        return await later(4) + held.1;
+    }
+    const held: [i64; 4] = [1, 2, 3, 4];
+    const more: i64 = await later(10);
+    return more + held[0] + held[3];
+}
+
+/// A value given away on one way is released only where it was not.
+async function given_on_one_way(value: Loud, away: boolean) -> i64 {
+    if (away) { future::block_on(taking(value)); }
+    return await later(1);
+}
+async function taking(value: Loud) -> i64 { return value.name.length() as i64; }
+
+async function in_loops(limit: i64) -> i64 {
+    mut total: i64 = 0;
+    for (mut i: i64 = 0; i < limit; i++) {
+        const held: Loud = Loud { name: "turn" };
+        if (i == 1) { continue; }
+        if (i == 3) { break; }
+        total += await later(i + 10);
+        unsafe { total += await later(held.name.length() as i64); }
+    }
+    return total;
+}
+
+/// What an address leads to stays where it is between polls.
+async function by_address() -> i64 {
+    mut values: [i64; 3] = [1, 2, 3];
+    const second: mut i64* = &values[1];
+    await later(0);
+    *second = 40;
+    await later(0);
+    return values[0] + values[1] + values[2];
+}
+
+/// Nothing names the array once its address is taken.
+async function only_by_address(first: i64) -> i64 {
+    mut values: [i64; 3] = [first, first + 1, first + 2];
+    const second: i64* = &values[1];
+    const more: i64 = await later(100);
+    return *second + more;
+}
+
+async function pair_of<T>(value: T, other: T) -> (T, T) {
+    await later(0);
+    return (value, other);
+}
+
+type trait Reader {
+    async one(&this) -> i64;
+    async twice(&this) -> i64 { return await this.one() + await this.one(); }
+}
+type struct Fixed { n: i64; }
+implement trait Reader for struct Fixed {
+    async one(&this) -> i64 { return await later(this.n); }
+}
+async function read<R>(reader: &R) -> i64 where R: Reader { return await reader.twice() + await reader.one(); }
+
+async function failing(given: Loud, divisor: i64) -> i64 {
+    const held: Loud = await named("held");
+    return 10 / divisor + held.name.length() as i64 + given.name.length() as i64;
+}
+
+function drive_behind(work: virtual mut &Future<i64>) -> i64 {
+    mut context: Context = Context::new(Waker::noop());
+    mut polls: i64 = 1;
+    loop {
+        match (work.poll(&context)) {
+            Poll::Ready(value) => { return value * 100 + polls; }
+            Poll::Pending      => { polls++; }
+        }
+    }
+}
+
+/// Poll the future `count` times, then give it up.
+function give_up_after(count: i64) -> void {
+    println(f"given up after {count}");
+    mut work = three_steps(Loud { name: "given" });
+    mut context: Context = Context::new(Waker::noop());
+    for (mut i: i64 = 0; i < count; i++) {
+        match (work.poll(&context)) {
+            Poll::Ready(value) => { println(f"  ready {value}"); }
+            Poll::Pending      => { println("  pending"); }
+        }
+    }
+}
+
+function panics() -> i64 { return future::block_on(failing(Loud { name: "given" }, 0)); }
+
+/// The library's own futures, made, polled and released here.
+async function round_trip(server: UdpSocket, client: UdpSocket, to: SocketAddress) -> i64 {
+    mut receiving: UdpSocket = server;
+    mut sending: UdpSocket = client;
+    const sent: i64 = match (await sending.send_to([7, 8, 9], to)) {
+        Result::Ok(_)  => { 1 }
+        Result::Err(_) => { return -1; }
+    };
+    return match (await receiving.receive_from(16)) {
+        Result::Ok(got) => { sent + got.first.length() as i64 }
+        Result::Err(_)  => { -2 }
+    };
+}
+
+function run() -> void {
+    for (mut count: i64 = 0; count < 5; count++) { give_up_after(count); }
+
+    println(f"either: {future::block_on(either(true))}, {future::block_on(either(false))}");
+    println(f"given away: {future::block_on(given_on_one_way(Loud { name: "away" }, true))}");
+    println(f"kept: {future::block_on(given_on_one_way(Loud { name: "kept" }, false))}");
+    println(f"loops: {future::block_on(in_loops(5))}");
+    println(f"address: {future::block_on(by_address())}, {future::block_on(only_by_address(6))}");
+
+    const numbers: (i32, i32) = future::block_on(pair_of(3, 4));
+    const (left, right) = future::block_on(pair_of(Loud { name: "left" }, Loud { name: "right" }));
+    println(f"generic: {numbers.0 + numbers.1}, {left.name} {right.name}");
+
+    const fixed: Fixed = Fixed { n: 5 };
+    println(f"trait: {future::block_on(read(&fixed))}");
+
+    mut work = later(7);
+    println(f"behind a trait object: {drive_behind(&work)}");
+
+    match (catch_unwind(panics)) {
+        Result::Ok(value) => { println(f"gave {value}"); }
+        Result::Err(_)    => { println("panicked"); }
+    }
+}
+
+async function main() -> i32 {
+    run();
+    const kept: Loud = Loud { name: "main's" };
+    mut server: UdpSocket = UdpSocket::bind(SocketAddress::localhost_v4(0)).expect("a port");
+    mut client: UdpSocket = UdpSocket::bind(SocketAddress::localhost_v4(0)).expect("a port");
+    const to: SocketAddress = server.local_address().expect("its address");
+    const given: i64 = await round_trip(server, client, to);
+    println(f"library: {given}, {kept.name}");
+    return 0;
+}

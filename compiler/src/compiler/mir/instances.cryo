@@ -13,6 +13,8 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirItem, HirItemKind, HirProgram, HirSignature, OwnerId };
 import compiler::hir::directive::{ HirDirective };
 import compiler::mir::array_methods::{ ArrayMethod };
+import compiler::mir::bodies::{ MirPart };
+import compiler::mir::coroutine::{ Coroutine };
 import compiler::mir::instance_refusals::{ InstanceRefusals };
 import compiler::mir::instance::{ MirInstance, UsedCallee };
 import compiler::mir::whole_instances::{ MetInstance };
@@ -23,6 +25,7 @@ import compiler::passes::specialization::{ InstanceOwner };
 import compiler::resolver::{ DeclarationIndex, DefId, MangledName, OverloadId, QualifiedName, SymbolStr };
 import compiler::resolver::decl_index::{ EntryCopy, MethodRegistration };
 import compiler::resolver::intern_table::{ InternTable };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::mangled_name::{ ReceiverKind };
 import compiler::resolver::res::{ DefKind };
 import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, GivenImplementation, ThirBuilder, ThirProgram, UsedFunction };
@@ -30,16 +33,19 @@ import compiler::thir::body::{ ThirBody };
 import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::typeck::{ CalledFunction };
 import compiler::types::{ RefMutability, TypeArena, TypeKind, TypeRef, TypeSubstitution };
+import compiler::types::futures::{ AsyncFuture };
 import compiler::types::type_ref::{ TypeKey };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
 
-/// The function `entry`: the body `source`, where its type parameters stand
+/// The function `entry`: a body built from `source`, where its type parameters stand
 /// for what `bindings` says.
 type struct InstanceOfWritten {
     entry:    OverloadId;
     source:   ThirBody*;
+    /// Which of the bodies built from it.
+    part:     MirPart;
     bindings: TypeSubstitution;
 }
 
@@ -76,6 +82,8 @@ type enum PlacedBody {
     Function(OwnerId, OwnerId);
     /// The lambda there, in the body of the item.
     Lambda(OwnerId, SourceSpan);
+    /// The `poll` of the future of the `async` function.
+    Poll(OwnerId);
 }
 
 /// A table of trait objects, and the module that defines it.
@@ -118,6 +126,8 @@ private:
     /// The definition of what a call of each closure runs, by the type
     /// declaring what the closure holds.
     calls:     HashMap<TypeKey, DefId>;
+    /// The `poll` of each future placed so far.
+    polls:     HashMap<TypeKey, OverloadId>;
     /// The types released and the trait objects made so far.
     asked:     HashSet<u64>;
     /// The copies linked under a name written for them.
@@ -128,7 +138,7 @@ public:
         const program: ThirProgram* = ctx.thir_program;
         return MirInstances {
             ctx: ctx, program: program, functions: FunctionInstances::new(ctx, &program.program, &program.heads), depth: 0,
-            entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, calls: HashMap::<TypeKey, DefId>::new(), asked: HashSet::<u64>::new(),
+            entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, calls: HashMap::<TypeKey, DefId>::new(), polls: HashMap::<TypeKey, OverloadId>::new(), asked: HashSet::<u64>::new(),
             judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [],
         };
     }
@@ -149,8 +159,9 @@ public:
             _                                                        => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
-            Option::Some(UsedFunction::Function(found)) => { this.entry_of(&found) }
-            _                                           => { panic("a function nothing gives at the types it is used at", intrinsics::location()) }
+            Option::Some(UsedFunction::Function(found))  => { this.entry_of(&found) }
+            Option::Some(UsedFunction::OfFuture(future)) => { this.entry_of_poll(future) }
+            _                                            => { panic("a function nothing gives at the types it is used at", intrinsics::location()) }
         };
     }
 
@@ -172,6 +183,7 @@ public:
                 this.entry_of(&found)
             }
             Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array) }
+            Option::Some(UsedFunction::OfFuture(future))         => { this.entry_of_poll(future) }
             Option::None                                         => {
                 this.ctx.ice_at("a function nothing gives at the types it is used at", span);
                 OverloadId::invalid()
@@ -182,11 +194,12 @@ public:
     /// Whether the function `entry` is defined by what uses it: a method of
     /// one instance of a generic type; one of an implementation with type
     /// parameters, which a method that names none of them is called without;
-    /// and one a type takes from its trait that is not made for every type.
+    /// one a type takes from its trait that is not made for every type; and
+    /// the `poll` of a future, which is made once something asks for it.
     private is_made_where_used(&this, entry: OverloadId) -> boolean {
         const arena: TypeArena* = this.ctx.type_arena;
         const index: DeclarationIndex* = this.ctx.decl_index;
-        if (index.is_of_instance(entry, arena) || index.is_of_generic(entry, arena)) { return true; }
+        if (index.is_of_instance(entry, arena) || index.is_of_generic(entry, arena) || this.ctx.future_polled_by(entry).is_some()) { return true; }
         return match (index.method_subject(entry)) {
             Option::Some(subject) if (index.entry_trait(entry).is_valid()) => {
                 match (this.program.program.owner_of(this.ctx.defs.table_key(index.entry_definition(entry)))) {
@@ -232,7 +245,7 @@ public:
         if (this.unmet.contains(&key) || (found.owner.is_valid() && !this.judge_type(found.owner))) { return entry; }
         this.place(found, entry, is_shared);
         const waiting: InstanceOfWritten = InstanceOfWritten {
-            entry: entry, source: body, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements),
+            entry: entry, source: body, part: MirPart::Own, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements),
         };
         this.wait(InstanceSource::Written(waiting), this.module_of(found), definition);
         return entry;
@@ -279,10 +292,83 @@ public:
         // It is built at the depth of the body that makes the closure, which
         // it is a part of.
         this.waiting.push(WaitingInstance {
-            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: types.body, bindings: types.bindings }),
+            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: types.body, part: MirPart::Own, bindings: types.bindings }),
             emitted_in: emitted_in, depth: this.depth,
         });
         return entry;
+    }
+
+    /// The entry of the `poll` of the future `future`: placed, with its body
+    /// left to build, the first time.
+    entry_of_poll(mut &this, future: TypeRef) -> OverloadId {
+        const ctx: mut CompilationContext* = this.ctx;
+        const owner: TypeRef = ctx.type_arena.concrete(future);
+        match (this.polls.get(&owner.table_key())) {
+            Option::Some(entry) => { return entry; }
+            Option::None        => { }
+        }
+        const made: &AsyncFuture = match (ctx.generic_registry.futures.declaring(ctx.type_arena, owner)) {
+            Option::Some(declaring) => { declaring }
+            Option::None            => { panic("a poll of what is no future of an `async` function", intrinsics::location()) }
+        };
+        const entry: OverloadId = this.place_poll(made, owner);
+        const source: ThirBody* = this.program.body_of(made.function);
+        // One whose body was refused before this has none.
+        if (source == null) { return entry; }
+        const waiting: InstanceOfWritten = InstanceOfWritten { entry: entry, source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner) };
+        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition);
+        return entry;
+    }
+
+    /// Place the `poll` of the future `made` where it is `owner`; its entry.
+    place_poll(mut &this, made: &AsyncFuture, owner: TypeRef) -> OverloadId {
+        const ctx: mut CompilationContext* = this.ctx;
+        const is_instance: boolean = ctx.type_arena.is_whole_instance(owner);
+        const method: DefId = ctx.generic_registry.wellknown(LangItem::FuturePoll);
+        const entry: OverloadId = if (is_instance) { this.register_poll(made, owner, method) } else { ctx.decl_index.method_entry_on(owner, method) };
+        this.polls.insert(owner.table_key(), entry);
+        this.placed.push(PlacedFunction {
+            entry: entry, written: PlacedBody::Poll(made.function),
+            module_index: ctx.module_graph.find_module_index(this.module_of_poll(made, owner)), is_shared: is_instance,
+        });
+        return entry;
+    }
+
+    /// Register the `poll`, which the trait declares as `method`, of the
+    /// instance `owner` of the future `made`.
+    private register_poll(mut &this, made: &AsyncFuture, owner: TypeRef, method: DefId) -> OverloadId {
+        const ctx: mut CompilationContext* = this.ctx;
+        const source: ThirBody* = this.program.body_of(made.function);
+        if (source == null) { return OverloadId::invalid(); }
+        const types: BodyInstance = BodyInstance::at(ctx, source, &made.bindings_at(ctx, owner));
+        const result: TypeRef = Coroutine::poll_result(ctx, types.result());
+        const context: TypeRef = types.settled(source.local(source.context.unwrap()).local_type);
+        return ctx.decl_index.register_method(owner, ctx.defs.path_of(InstanceTypes { ctx: ctx }.definition_of(owner, DefId::invalid())).spelling(), MethodRegistration {
+            definition:   DefId::invalid(),
+            copy_of:      method,
+            name:         ctx.defs.leaf_of(method).spelling(),
+            signature:    ctx.type_arena.get_function(result, &[ctx.type_arena.get_reference_to(owner, RefMutability::Mutable), context], false),
+            returned:     result,
+            owner_return: result,
+            receiver:     ReceiverKind::MutRef,
+            parameters:   [context],
+            is_variadic:  false,
+            origin_trait: ctx.generic_registry.wellknown(LangItem::Future),
+            link_symbol:  "",
+            spec_args:    [],
+            span:         source.scopes[0].span,
+            declaration:  null,
+        }, &[], ctx.intern_table, ctx.type_arena);
+    }
+
+    /// The module the `poll` of the future `made` is emitted in where it is
+    /// `owner`.
+    private module_of_poll(&this, made: &AsyncFuture, owner: TypeRef) -> ModulePath {
+        const ctx: mut CompilationContext* = this.ctx;
+        mut among: InstanceOwner = InstanceOwner::new();
+        for (mut i: i64 = 0; i < ctx.type_arena.inst_type_arg_count(owner); i++) { among.consider_type(ctx, ctx.type_arena.inst_type_arg_at(owner, i), 0); }
+        among.consider(ctx.module_graph, ctx.declaring_module(this.program.program.owner(made.function).item.definition));
+        return among.chosen(ctx.module_graph);
     }
 
     /// The definition of what a call of a closure of type `closure` runs.
@@ -451,7 +537,8 @@ private:
             written.push(types.body.local(types.body.parameters[i]).local_type);
             parameters.push(types.local_type(types.body.parameters[i]));
         }
-        return InstanceSignature { written: written, parameters: parameters, result: types.result() };
+        const result: TypeRef = if (types.body.is_async()) { types.settled(types.body.future) } else { types.result() };
+        return InstanceSignature { written: written, parameters: parameters, result: result };
     }
 
     /// The signature of a function with no body.

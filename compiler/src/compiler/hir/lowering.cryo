@@ -26,19 +26,25 @@ import compiler::ast::declaration::{
 import compiler::ast::node::{ Node, ProgramNode, StaticAssertItem };
 import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::ast::pattern::{ DirectiveNode };
+import compiler::diag::{ ErrorCode };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compile_mode::{ FrontEnd };
 import compiler::hir::directive::{ HirDirective };
-import compiler::hir::expression::{ HirAssembly, HirLocal, HirLocalKind, HirParameter };
-import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirTypeId, OwnerId };
+import compiler::hir::expression::{
+    HirAssembly, HirExpressionKind, HirLocal, HirLocalKind, HirMethodCall, HirParameter, HirPatternKind, HirStatementKind
+};
+import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirTypeId, OwnerId };
 import compiler::hir::item::{
     HirAlias, HirAssociatedBinding, HirAssociatedType, HirBound, HirEnum, HirField, HirGenericParameter, HirGlobal,
     HirDerivation, HirImplementation, HirImport, HirItem, HirItemKind, HirKindKeyword, HirSignature, HirStruct, HirTrait, HirTraitReference, HirVariant
 };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirDirectivePlace, HirModule, HirNodes, HirPlacedDirectives, HirProgram };
+import compiler::hir::types::{ HirPath, HirSegment, HirTypeKind };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::res::{ DefId, DefKey, DefTable, Res, ResSlot };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, DefKey, DefKind, DefTable, Res, ResBase, ResSlot };
 import compiler::resolver::resolutions::{ AnswersRead };
 import compiler::resolver::symbol_id::{ SymbolID, SymbolKey };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -55,6 +61,7 @@ type struct HirLoweringFailure {
 }
 
 type struct HirLowering {
+    ctx:      mut CompilationContext*;
     answers:  AnswersRead;
     defs:     DefTable*;
     /// The language items: what syntax built on one is lowered with.
@@ -73,7 +80,7 @@ type struct HirLowering {
     /// resolved and whose trees nothing has rewritten yet.
     static lower(ctx: mut CompilationContext*) -> HirProgram {
         mut lowering: HirLowering = HirLowering {
-            answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, registry: ctx.generic_registry,
+            ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, registry: ctx.generic_registry,
             intern: ctx.intern_table, program: HirProgram::new(), nodes: HirNodes::new(),
             locals: HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new(), loops: [], failures: [],
         };
@@ -81,6 +88,10 @@ type struct HirLowering {
         for (mut i: u32 = 0; i < count; i++) {
             const written: ProgramNode* = ctx.module_graph.get_module_ast(i);
             if (written != null) { lowering.lower_module(i, ctx.module_graph.get_module(i as i64).def, written); }
+        }
+        match (ctx.options.front_end) {
+            FrontEnd::Hir    => { lowering.start_async_main(); }
+            FrontEnd::Legacy => { }
         }
         for (mut i: i64 = 0; i < lowering.failures.length(); i++) {
             ctx.ice_at(f"HIR lowering has no form for {lowering.failures[i].reason}", lowering.failures[i].span);
@@ -185,11 +196,118 @@ type struct HirLowering {
             _ => {
                 const lowered: Option<OwnerId> = this.lower_item(d);
                 match (lowered) {
-                    Option::Some(owner) => { items.push(owner); }
+                    Option::Some(owner) => {
+                        items.push(owner);
+                    }
                     Option::None        => { }
                 }
             }
         }
+    }
+
+    /// Where the program's `main` is `async`, make the function it starts in:
+    ///
+    ///     { mut executor = Executor::new(); return executor.block_on(main()); }
+    ///
+    /// The threads that poll `main` publish the reactor its timers and I/O
+    /// wait on.  They end where the executor is released, once what `main`
+    /// gives is read.  One the process could not call is refused after this,
+    /// and nothing is made for it.
+    private start_async_main(mut &this) -> void {
+        const written: DefId = this.ctx.written_main;
+        const executor: DefId = this.registry.wellknown(LangItem::Executor);
+        if (!written.is_valid()) { return; }
+        const main: OwnerId = match (this.program.owner_of(this.defs.table_key(written))) {
+            Option::Some(lowered) => { lowered }
+            Option::None          => { return; }
+        };
+        const result: Option<SymbolStr> = match (&this.program.owner(main).item.kind) {
+            HirItemKind::Function(signature) if (signature.is_async && signature.generics.is_empty() && signature.parameters.is_empty()) => {
+                match (signature.result) {
+                    Option::Some(id) => { this.primitive_named(main, id) }
+                    Option::None     => { Option::Some(this.intern.intern("void")) }
+                }
+            }
+            _ => { return; }
+        };
+        const gives_nothing: boolean = match (result) {
+            Option::Some(name) => {
+                match (this.intern.resolve(name)) {
+                    "void" => { true }
+                    "i32"  => { false }
+                    _      => { return; }
+                }
+            }
+            Option::None       => { return; }
+        };
+        const span: SourceSpan = this.program.owner(main).item.span;
+        if (!executor.is_valid()) {
+            this.ctx.emit_error_at(ErrorCode::E0233_UNDEFINED_SYMBOL, "`async function main` is driven by an `Executor`; add `import std::future;`", span);
+            return;
+        }
+        this.program.add_beside(main, this.lower_start(executor, span, gives_nothing));
+    }
+
+    /// The primitive the type `id` of `owner` is, by its name or an alias's;
+    /// none for any other type.
+    private primitive_named(&this, owner: OwnerId, id: HirTypeId) -> Option<SymbolStr> {
+        mut at: OwnerId = owner;
+        mut written: HirTypeId = id;
+        // An alias of itself is refused after this.
+        for (mut followed: i64 = 0; followed < this.program.owner_count(); followed++) {
+            match (&this.program.owner(at).type_at(written).kind) {
+                HirTypeKind::Path(path) => {
+                    match (path.base) {
+                        ResBase::PrimTy(name)    => { return Option::Some(name); }
+                        ResBase::Def(definition) => { at = this.program.owner_of(this.defs.table_key(definition))?; }
+                        _                        => { return Option::None; }
+                    }
+                }
+                _ => { return Option::None; }
+            }
+            match (&this.program.owner(at).item.kind) {
+                HirItemKind::TypeAlias(alias) => { written = alias.target; }
+                _                             => { return Option::None; }
+            }
+        }
+        return Option::None;
+    }
+
+    /// The function at `span` that drives the program's `main` on the type
+    /// `executor`.
+    private lower_start(mut &this, executor: DefId, span: SourceSpan, gives_nothing: boolean) -> OwnerId {
+        const origin: HirOrigin = HirOrigin::AsyncMain;
+        const main: DefId = this.ctx.written_main;
+        const name: SymbolStr = this.intern.intern("main$start");
+        const definition: DefId = this.ctx.register_in_module(this.ctx.declaring_module(main), name, DefKind::Function, span);
+        const exit_code: HirPath = HirPath::unwritten(ResBase::PrimTy(this.intern.intern("i32")), [], [], span);
+        const result: Option<HirTypeId> = if (gives_nothing) { Option::None } else { Option::Some(this.add_type(HirTypeKind::Path(exit_code), span, origin)) };
+        const signature: HirSignature = HirSignature {
+            generics: [], parameters: [], receiver: ReceiverForm::NotReceiver, result: result, bounds: [], bounds_anchor: SourceSpan::none(),
+            visibility: Visibility::Private, is_static: true, is_async: false, is_variadic: false, is_extern: false,
+        };
+        const held: HirLocalId = this.declare(SymbolID::invalid(), this.intern.intern("executor"), HirLocalKind::Generated, true, span, SourceSpan::none());
+        const constructor: HirExpressionId = this.unwritten_path(executor, [HirSegment { name: this.intern.intern("new"), arguments: [], span: span }], span, origin);
+        const made: HirExpressionId = this.add_expression(HirExpressionKind::Call(constructor, []), span, origin);
+        const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(held), span, origin);
+        const root: HirExpressionId = this.add_expression(HirExpressionKind::Call(this.unwritten_path(main, [], span, origin), []), span, origin);
+        const driven: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
+            receiver: this.add_expression(HirExpressionKind::Local(held), span, origin),
+            method: HirSegment { name: this.intern.intern("block_on"), arguments: [], span: span }, arguments: [root], required_trait: DefId::invalid(),
+        }), span, origin);
+        const last: HirExpressionId = if (gives_nothing) { driven } else { this.add_expression(HirExpressionKind::Return(Option::Some(driven)), span, origin) };
+        const body: HirExpressionId = this.block_of([
+            this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(made)), span, origin), this.statement_of(last, span, origin),
+        ], span, origin);
+        this.ctx.entry_fn = definition;
+        return this.finish(HirItem {
+            definition: definition, name: name, kind: HirItemKind::Function(signature), directives: [], span: span, name_span: SourceSpan::none(),
+        }, origin, Option::Some(body));
+    }
+
+    /// The path to `definition` and from it by `relative`, as an expression.
+    private unwritten_path(mut &this, definition: DefId, relative: [HirSegment], span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        return this.add_expression(HirExpressionKind::Path(HirPath::unwritten(ResBase::Def(definition), [], relative, span)), span, origin);
     }
 
     /// The owner `d` is; none for a declaration that declares nothing HIR

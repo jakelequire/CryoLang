@@ -72,6 +72,7 @@ import std::fs::file::{ File };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::generic_registry::{ GenericRegistry };
+import compiler::types::user_defined::{ FieldInfo };
 import compiler::types::ownership::{ OwnershipAnswers, OwnershipQuery };
 import compiler::types::resolver::{ TypeResolver };
 import compiler::types::trait_checker::{ TraitChecker };
@@ -438,6 +439,9 @@ public:
     /// recorded once by the name layer when that module is declared;
     /// invalid when it declares none.
     entry_fn:          DefId;
+    /// The program's `main` as it is written: the function it starts in unless
+    /// that is made to drive an `async` one.
+    written_main:      DefId;
     /// The module the unit being compiled declares: set when the
     /// orchestrator switches to a module, and, while sema walks a
     /// specialization placed from another module, that template's module.
@@ -607,6 +611,7 @@ public:
             entry_file:        source_file,
             imported_headers:  [],
             entry_fn:          DefId::invalid(),
+            written_main:      DefId::invalid(),
             unit_module:       ModulePath::none(),
             closure_counts:    HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
 
@@ -947,6 +952,7 @@ public:
     /// Whether the function `entry` names is written in Cryo.
     has_body(&this, entry: OverloadId) -> boolean {
         if (this.generic_registry.heads_from_hir) {
+            if (this.future_polled_by(entry).is_some()) { return true; }
             return match (this.thir_program.program.owner_of(this.defs.table_key(this.decl_index.entry_definition(entry)))) {
                 Option::Some(owner) => { this.thir_program.program.owner(owner).body.is_some() }
                 // What a closure's call runs is no item.
@@ -960,6 +966,14 @@ public:
         }
         const function_: FunctionDecl* = this.decl_index.entry_function(entry);
         return function_ != null && function_.has_body();
+    }
+
+    /// The future whose `poll` is `entry`; none for any other function.
+    future_polled_by(&this, entry: OverloadId) -> Option<TypeRef> {
+        return match (this.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner) if (this.generic_registry.futures.is_future(this.type_arena, owner)) => { Option::Some(owner) }
+            _                                                                                            => { Option::None }
+        };
     }
 
     /// Whether `definition` is the function the program starts in.
@@ -1190,13 +1204,15 @@ public:
         return if (named.is_empty()) { OverloadId::invalid() } else { named[0] };
     }
 
-    /// Declare the struct the compiler makes as `definition`, over
-    /// `parameters`, each a type parameter standing for itself: a template
-    /// where there is one.  The type is the template's own, not an instance.
-    declare_made_struct(mut &this, definition: DefId, span: SourceSpan, parameters: &[TypeRef]) -> TypeRef {
+    /// Declare the struct or union, as `kind` says, that the compiler makes as
+    /// `definition`, over `parameters`, each a type parameter standing for
+    /// itself: a template where there is one.  The type is the template's own,
+    /// not an instance.
+    declare_made_type(mut &this, definition: DefId, kind: TemplateKind, span: SourceSpan, parameters: &[TypeRef]) -> TypeRef {
         const path: SymbolStr = this.defs.path_of(definition).spelling();
         const declared_in: ModulePath = this.declaring_module(definition);
         const made: TypeRef = this.type_arena.create_struct(path, declared_in, span);
+        this.type_arena.lookup(made).as_struct().set_union(kind == TemplateKind::Union);
         this.decl_index.register_type(definition, made, Visibility::Public);
         if (parameters.is_empty()) { return made; }
         mut names: [SymbolStr] = [];
@@ -1209,8 +1225,28 @@ public:
             types.push(parameters[i]);
         }
         this.generic_registry.register_template(TemplateEntry::new(this.defs.leaf_of(definition).spelling(), path, definition,
-            declared_in, names, symbols, types, null, TemplateKind::Struct, made));
+            declared_in, names, symbols, types, null, kind, made));
         return made;
+    }
+
+    /// Give `made`, the type the compiler made as `definition`, its `fields`,
+    /// which its instances have too.
+    give_made_fields(mut &this, definition: DefId, made: TypeRef, fields: [FieldInfo]) -> void {
+        mut recorded: [FieldInfo] = [];
+        recorded.append(&fields);
+        this.generic_registry.record_template_fields(definition, recorded);
+        this.type_arena.lookup(made).as_struct().set_fields(fields);
+    }
+
+    /// `made`, a type the compiler made, where its parameters are given
+    /// `arguments`, which may be parameters themselves.
+    made_type_at(mut &this, made: TypeRef, arguments: &[TypeRef]) -> TypeRef {
+        if (arguments.is_empty()) { return made; }
+        const was_open: boolean = this.type_arena.symbolic_no_demand_active;
+        this.type_arena.set_symbolic_no_demand(true);
+        const given: TypeRef = this.generic_registry.instantiate(made, arguments);
+        this.type_arena.set_symbolic_no_demand(was_open);
+        return given;
     }
 
     /// Register the method `decl` as a definition whose parent is `owner` -
