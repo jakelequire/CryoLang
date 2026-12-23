@@ -1,0 +1,80 @@
+/// Building the body of a future: where it is left to be polled again, and
+/// what each `await` in it does until the future it holds yields.
+
+namespace compiler::mir::build_awaits;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::mir::body::{ MirBlockId, MirLocalId, MirLocalKind };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{
+    MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSuspend, MirSwitch, MirSwitchTarget, MirTerminatorKind
+};
+import compiler::mir::scopes::{ ScheduledKind };
+import compiler::thir::body::{ LocalId, ScopeId };
+import compiler::thir::expression::{ ThirAwait };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct MirBuilder {
+    /// Leave the body until the future is polled again, with what `context`
+    /// then holds the address of.  A future released instead does what a
+    /// `return` here would.
+    suspend(mut &this, context: LocalId) -> void {
+        const resume: MirBlockId = this.new_block(false);
+        const cancel: MirBlockId = this.new_block(false);
+        this.terminate(MirTerminatorKind::Suspend(MirSuspend { context: this.place_of(context), resume: resume, cancel: cancel }));
+        this.fill(cancel);
+        this.exit_to(0);
+        this.terminate(MirTerminatorKind::Cancelled);
+        this.fill(resume);
+    }
+
+    /// Poll the future of `awaited`, suspending each time it is pending, and
+    /// put what it yields in `destination` where that is a value.  The future
+    /// is released as soon as it has yielded: the `await` took it.  Until
+    /// then `scope` holds it.
+    await_into(mut &this, awaited: &ThirAwait, scope: ScopeId, destination: &Option<MirPlace>) -> void {
+        const written: SourceSpan = this.origin.span;
+        const held: MirLocalId = this.add_named(awaited.held, MirLocalKind::Variable);
+        this.name(awaited.held, MirPlace::of(held));
+        this.push(MirStatementKind::StorageLive(held));
+        this.schedule(scope, ScheduledKind::StorageEnd(held));
+        this.give(held, awaited.future, scope);
+        this.at(written);
+
+        const next: MirBlockId = this.new_block(false);
+        const ready: MirBlockId = this.new_block(false);
+        const pending: MirBlockId = this.new_block(false);
+        this.terminate(MirTerminatorKind::Goto(next));
+        this.fill(next);
+        const polled: TypeRef = this.type_of(awaited.poll);
+        const given: MirPlace = MirPlace::of(this.unscheduled(polled));
+        this.push(MirStatementKind::StorageLive(given.local));
+        this.into(given.same(), awaited.poll);
+        this.at(written);
+        const tag: u64 = this.arena.lookup(polled).as_enum().variants[awaited.ready].tag_value;
+        this.terminate(MirTerminatorKind::Switch(MirSwitch {
+            value: this.tag_of(given.same(), polled), targets: [MirSwitchTarget { value: tag as u128, block: ready }], otherwise: pending,
+        }));
+
+        this.fill(pending);
+        this.push(MirStatementKind::StorageDead(given.local));
+        this.suspend(this.source.context.unwrap());
+        this.terminate(MirTerminatorKind::Goto(next));
+
+        this.fill(ready);
+        match (destination) {
+            Option::Some(place) => {
+                const yielded: MirPlace = given.then(MirProjection::Downcast(awaited.ready)).field(0);
+                const value: TypeRef = this.body.type_of_place(this.ctx, &yielded);
+                this.assign(place.same(), MirRvalue::Use(this.read(yielded, value)));
+            }
+            Option::None        => { }
+        }
+        this.push(MirStatementKind::StorageDead(given.local));
+        if (this.needs_release(this.body.local(held).local_type)) {
+            this.unschedule(held);
+            this.release(MirPlace::of(held), this.unwind());
+        }
+        this.end_storage(held);
+    }
+}

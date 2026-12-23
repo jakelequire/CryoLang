@@ -20,7 +20,6 @@ import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::types::{ TypeKind };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
-import std::core::intrinsics;
 
 implement struct MirBuilder {
     // ---- Values ----
@@ -65,7 +64,7 @@ implement struct MirBuilder {
             ThirExpressionKind::Move(place)        => { this.place(place, false); }
             ThirExpressionKind::Convert(value, _)  => { this.effect(value); }
             ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::<MirPlace>::None); }
-            ThirExpressionKind::Await(_)           => { this.left_to_futures(); }
+            ThirExpressionKind::Await(awaited)     => { this.await_into(&awaited, scope, &Option::<MirPlace>::None); }
             _ => { }
         }
     }
@@ -92,6 +91,7 @@ implement struct MirBuilder {
             ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::Some(place)); }
             ThirExpressionKind::Call(call)    => { this.call(&call, this.value_type(id), place); }
             ThirExpressionKind::BoundedOperator(operator) => { this.bounded(&operator, place); }
+            ThirExpressionKind::Await(awaited) => { this.await_into(&awaited, node.scope, &Option::Some(place)); }
             _ => {
                 const value: MirRvalue = this.rvalue(id);
                 this.assign(place, value);
@@ -105,12 +105,13 @@ implement struct MirBuilder {
             this.into(MirPlace::of(local), id);
             return;
         }
-        // Scopes may end between a choice's value being made and the local
-        // being whole, and a panic there releases it too.
+        // Scopes may end, or an awaited future be released, between the value
+        // being made and the local being whole, and a panic there releases it
+        // too.
         const node: &ThirExpression = this.expression(id);
         const ends_scopes: boolean = !this.is_open(node.scope) || match (&node.kind) {
             ThirExpressionKind::Block(_) | ThirExpressionKind::If(_) | ThirExpressionKind::Match(_)
-            | ThirExpressionKind::StaticMatch(_) => { true }
+            | ThirExpressionKind::StaticMatch(_) | ThirExpressionKind::Await(_) => { true }
             _ => { false }
         };
         if (ends_scopes) { this.schedule(scope, ScheduledKind::ReleaseOnUnwind(local)); }
@@ -250,13 +251,9 @@ implement struct MirBuilder {
                 }
             }
             ThirExpressionKind::New(made)             => { this.allocation(&made, this.value_type(id)) }
-            ThirExpressionKind::Await(_)              => { this.left_to_futures() }
             _                                        => { MirRvalue::Use(this.operand(id, false)) }
         };
     }
-
-    /// A body that runs as a future has no MIR as it is written.
-    private left_to_futures(&this) -> never { panic("an `await` reached MIR", intrinsics::location()); }
 
     /// A struct from its fields' values, evaluated in the order written.
     private struct_value(mut &this, fields: &[FieldValue], struct_type: TypeRef) -> MirRvalue {
