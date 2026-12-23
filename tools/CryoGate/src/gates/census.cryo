@@ -1,4 +1,4 @@
-///! `cryogate census --cryo <compiler> [--verbose] [-- <cryo test flags>...]`:
+///! `cryogate census --cryo <compiler> [--verbose] [--failing <file>] [-- <cryo test flags>...]`:
 ///! run the test suite and assert it ran the whole corpus, not just some of
 ///! it.
 ///!
@@ -22,6 +22,13 @@
 ///! this exists to see.  The suite's output goes to the run's log; the log
 ///! is printed with `--verbose`, and its tail when the suite or the census
 ///! fails.  Exit: the suite's own, unless the census fails (then 1).
+///!
+///! With `--failing <file>` the entries the file declares, one a line with
+///! the reason after its name, are the ones that fail: the census then
+///! refuses a failure the file does not declare, a declared entry that
+///! passes, and a line with no reason, and exits 0 when there is none.  A
+///! compile-fail file is named `negative/<file>.cryo`, a project by its
+///! name and a unit test by its full name.
 ///!
 ///! `cryogate census --read <log>` reads a log the runner wrote and prints
 ///! the parse as one JSON record (the line the first summary opens on, the
@@ -51,6 +58,7 @@ import cryogate::core::options::{ Options, Parsed };
 import cryogate::core::text::{ Text };
 import cryogate::corpus::census::{ CensusReading, Pinned };
 import cryogate::corpus::roster::{ TestGates };
+import cryogate::verify::declarations::{ Declaration, Declarations };
 
 /// `cryogate census`: the suite run, and its reading reconciled with what
 /// the roster pins.
@@ -117,6 +125,33 @@ public type struct Census {
         return problems;
     }
 
+    /// Every way what failed in `reading` is not what `declared`, the lines
+    /// of the file `file`, says fails.  A declared project skipped on this
+    /// host is judged where it runs.
+    public static judge_failures(declared: &Array<Declaration>, file: Str, reading: &CensusReading) -> Array<String> {
+        mut problems: Array<String> = Array::<String>::new();
+        const failed: Array<String> = reading.failed();
+        const counted: i64 = reading.unit.failed + reading.compile_fail.failed + reading.projects.failed;
+        if (counted != failed.length()) {
+            problems.push(f"the summaries count {counted} failed and {failed.length()} are named");
+        }
+        mut listed: Array<String> = Array::<String>::new();
+        for (line in declared.iterate_references()) {
+            listed.push(line.name.clone());
+            if (line.reason.is_empty()) { problems.push(f"{file} declares {line.name.as_str()} with no reason"); }
+        }
+        listed = Text::sorted_distinct(listed);
+        for (name in Census::without(&failed, &listed).iterate_references()) {
+            problems.push(f"{name.as_str()} fails, and {file} does not declare it");
+        }
+        mut unrun: Array<String> = Array::<String>::new();
+        for (skip in reading.skipped.iterate_references()) { unrun.push(skip.first.clone()); }
+        for (name in Census::without(&listed, &failed).iterate_references()) {
+            if (!unrun.contains(name)) { problems.push(f"{name.as_str()} is declared in {file} to fail, and does not"); }
+        }
+        return problems;
+    }
+
     /// The sorted `from` less every entry of the sorted `taken`.
     private static without(from: &Array<String>, taken: &Array<String>) -> Array<String> {
         mut removed: HashSet<String> = HashSet::<String>::new();
@@ -131,8 +166,9 @@ public type struct Census {
     /// Run the gate over the checkout `repository` with the command line's
     /// `arguments` from index `first`; the process's exit code.
     public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
-        mut options: Options = Options::new(Str::new("cryogate census --cryo <compiler> [--verbose] [-- <cryo test flags>...] | --read <log>"));
+        mut options: Options = Options::new(Str::new("cryogate census --cryo <compiler> [--verbose] [--failing <file>] [-- <cryo test flags>...] | --read <log>"));
         options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--failing"));
         options.valued(Str::new("--read"));
         options.flag(Str::new("--verbose"));
         const parsed: Parsed = match (options.parse(arguments, first)) {
@@ -155,6 +191,15 @@ public type struct Census {
         const compiler: String = match (parsed.value(Str::new("--cryo"))) {
             Option::Some(path) => { Host::absolute(path) }
             Option::None       => { fmt::eprintln(f"cryogate census: --cryo is required; usage: {options.usage()}"); return 2; }
+        };
+        const failing: Option<String> = match (parsed.value(Str::new("--failing"))) {
+            Option::Some(file) => {
+                match (File::read_text(repository.join(file).as_path())) {
+                    Result::Ok(text)   => { Option::Some(text) }
+                    Result::Err(error) => { fmt::eprintln(f"test-census: cannot read {file}: {error.describe()}"); return 1; }
+                }
+            }
+            Option::None => { Option::None }
         };
         // `--format=plain` is fixed, not defaulted: the project cryoconfig
         // asks for `pretty`, whose skip line the census does not read.  A
@@ -207,8 +252,15 @@ public type struct Census {
 
         const reading: CensusReading = CensusReading::of(&lines);
         const problems: Array<String> = Census::judge(&pinned, &reading);
+        const misdeclared: Array<String> = match (&failing) {
+            Option::Some(text) => {
+                Census::judge_failures(&Declarations::parse(text.as_str()), parsed.value(Str::new("--failing")).unwrap_or(Str::new("")), &reading)
+            }
+            Option::None => { Array::<String>::new() }
+        };
+        const refused: boolean = !misdeclared.is_empty() || (failing.is_none() && exit != 0);
 
-        if (!problems.is_empty() || exit != 0) { Census::print_tail(&lines, &done); }
+        if (!problems.is_empty() || refused) { Census::print_tail(&lines, &done); }
         fmt::println("");
         fmt::println(f"test-census: roster pins {pinned.unit.length()} unit, {pinned.negatives} compile-fail, {pinned.projects.length()} project(s)");
         for (line in pinned.elsewhere.iterate_references()) {
@@ -233,6 +285,18 @@ public type struct Census {
                 "  the roster (make roster-check ARGS=--merge) only if the\n"
                 "  corpus genuinely changed."));
             return 1;
+        }
+        if (!misdeclared.is_empty()) {
+            for (problem in misdeclared.iterate_references()) { fmt::eprintln(f"test-census: {problem.as_str()}"); }
+            fmt::eprintln(f"test-census: FAIL -- {misdeclared.length()} problem(s) with what is declared to fail");
+            return 1;
+        }
+        match (parsed.value(Str::new("--failing"))) {
+            Option::Some(file) => {
+                fmt::println(f"test-census: OK -- every pinned entry accounted for; {reading.failed().length()} failed, as {file} declares");
+                return 0;
+            }
+            Option::None => { }
         }
         fmt::println(f"test-census: OK -- every pinned entry accounted for; suite exited {exit}");
         return exit;

@@ -58,6 +58,12 @@ public type struct CensusReading {
     public reached: Array<String>;
     /// The unit tests that ran or were ignored, before the unit summary.
     public unit_names: Array<String>;
+    /// The unit tests that failed, sorted, by full name.
+    public unit_failed: Array<String>;
+    /// Each project and compile-fail file with a verdict line, by its
+    /// declaration name (`negative/<file>` for a compile-fail file), and
+    /// whether the verdict is `FAILED`.
+    public failures: HashMap<String, boolean>;
     /// (project, requirement) for each project skipped for a requirement.
     public skipped: Array<Pair<String, String>>;
     /// The number of ignored projects.
@@ -117,6 +123,8 @@ public type struct CensusReading {
             projects: Summary::none(),
             reached: Array::<String>::new(),
             unit_names: Array::<String>::new(),
+            unit_failed: Array::<String>::new(),
+            failures: HashMap::<String, boolean>::new(),
             skipped: Array::<Pair<String, String>>::new(),
             ignored: 0,
             passed_counts: HashMap::<String, i64>::new(),
@@ -125,6 +133,7 @@ public type struct CensusReading {
             project_warnings_listed: false,
         };
         mut last_project: Option<String> = Option::None;
+        mut unit_failed: Array<String> = Array::<String>::new();
         mut current: String = String::new();
         // (code, message) of a warning whose span line comes next.
         mut open_warning: Option<Pair<String, String>> = Option::None;
@@ -134,7 +143,18 @@ public type struct CensusReading {
             const stripped: Str = line.trim();
             const position: i64 = index;
             index++;
+            // A program with two verdicts keeps the failure.
+            match (CensusReading::verdict(line)) {
+                Option::Some(seen) => {
+                    if (seen.second || !reading.failures.contains_key(&seen.first)) { reading.failures.insert(seen.first.clone(), seen.second); }
+                }
+                Option::None => { }
+            }
             if (reading.first_summary == lines.length()) {
+                match (CensusReading::failed_unit(line)) {
+                    Option::Some(test) => { unit_failed.push(String::from_str(test)); }
+                    Option::None       => { }
+                }
                 match (&open_warning) {
                     Option::Some(warning) => {
                         reading.warnings.push(CensusReading::warning_key(warning, stripped.strip_prefix("-->")));
@@ -228,7 +248,63 @@ public type struct CensusReading {
             Option::Some(warning) => { reading.warnings.push(CensusReading::warning_key(warning, Option::None)); }
             Option::None          => { }
         }
+        reading.unit_failed = Text::sorted_distinct(unit_failed);
         return reading;
+    }
+
+
+    /// Every entry that failed, sorted, by its declaration name: the
+    /// projects and compile-fail files, and each unit test by full name.
+    public failed(&this) -> Array<String> {
+        mut failed: Array<String> = this.unit_failed.clone();
+        for (entry in this.failures.entries()) {
+            if (*entry.second) { failed.push((*entry.first).clone()); }
+        }
+        return Text::sorted_distinct(failed);
+    }
+
+    /// The verdict line of a project or a compile-fail file, `test
+    /// (project) <name> ...` or `test (negative) <file> ...` at the line's
+    /// very start: the entry's declaration name, and whether the verdict is
+    /// `FAILED`.
+    public static verdict(line: Str) -> Option<Pair<String, boolean>> {
+        const suite: Pair<Str, Str> = match (line.strip_prefix("test (project) ")) {
+            Option::Some(rest) => { Pair::new(Str::new(""), rest) }
+            Option::None       => {
+                match (line.strip_prefix("test (negative) ")) {
+                    Option::Some(rest) => { Pair::new(Str::new("negative/"), rest) }
+                    Option::None       => { return Option::None; }
+                }
+            }
+        };
+        const rest: Str = suite.second;
+        const parts: Pair<Str, Str> = match (rest.split_once(" ")) {
+            Option::Some(parts) => { parts }
+            Option::None        => { return Option::None; }
+        };
+        if (parts.first.is_empty() || !parts.second.starts_with("...")) { return Option::None; }
+        return Option::Some(Pair::new(f"{suite.first}{parts.first}", parts.second.starts_with("... FAILED")));
+    }
+
+    /// A failed unit test's line, `FAIL  <namespace>::<test>`, at the
+    /// line's very start: the test's full name.
+    private static failed_unit(line: Str) -> Option<Str> {
+        const rest: Str = match (line.strip_prefix("FAIL")) {
+            Option::Some(rest) => { rest }
+            Option::None       => { return Option::None; }
+        };
+        const spaced: boolean = match (rest.byte_at(0)) {
+            Option::Some(byte) => { byte.is_whitespace() }
+            Option::None       => { false }
+        };
+        if (!spaced) { return Option::None; }
+        for (name in rest.split_whitespace()) {
+            for (mut i: i64 = 1; i + 2 < name.length(); i++) {
+                if (name.byte_substring(i, i + 2) == "::") { return Option::Some(name); }
+            }
+            return Option::None;
+        }
+        return Option::None;
     }
 
     /// The (code, message) of a `warning[<code>]: <message>` line.

@@ -1,0 +1,108 @@
+/// Shadowed Types  (compiler::typeck::shadowed_types)
+///
+/// The types a refused member may have been meant on: each other type of the
+/// program that is named as the one it was looked for on and has the member.
+/// A name binds one of them, and the refusal says how the others are
+/// reached.
+
+namespace compiler::typeck::shadowed_types;
+
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::decl_name::{ DeclName };
+import compiler::resolver::qualified_name::{ QualifiedName };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType, MethodInfo, StructType };
+import std::collections::str::{ Str };
+
+/// Another type of a refused name's spelling: its path, as text for the
+/// message, and the module it is declared in.
+type struct ShadowedType {
+    path:   string;
+    module: ModulePath;
+}
+
+type struct ShadowedTypes {
+    ctx: mut CompilationContext*;
+
+    /// The last segment of the name of `ty`; empty for a type with none.
+    name_of(&this, ty: TypeRef) -> Str {
+        return QualifiedName::leaf_of(this.ctx.intern_table.shown(this.ctx.type_arena.get_qualified_name(ty)));
+    }
+
+    /// `refusal`, that a type written `name` has no `member`, with a note
+    /// for each other type of the name that has it and the way to reach it:
+    /// where the file imports the type's module, a help naming it through
+    /// that; otherwise, for a single one, a fix that imports the module,
+    /// after what `imports` spans.  Among several which one is meant is the
+    /// author's choice, so each is named and none imported.
+    offered(&this, refusal: Diagnostic, name: Str, member: SymbolStr, refused: TypeRef, imports: SourceSpan) -> Diagnostic {
+        const others: [ShadowedType] = this.having(name, member, refused);
+        if (others.is_empty()) { return refusal; }
+        mut diag: Diagnostic = refusal;
+        mut is_any_to_import: boolean = false;
+        for (mut i: i64 = 0; i < others.length(); i++) {
+            diag = diag.with_note(f"another `{name}` exists: `{others[i].path}`");
+            const home: string = QualifiedName::parent_of(others[i].path);
+            if (Str::new(home).is_empty()) { continue; }
+            const bound: Str = this.ctx.module_graph.import_name_of(this.ctx.current_module(), others[i].module, this.ctx.intern_table);
+            if (!bound.is_empty()) {
+                diag = diag.help(f"`{home}` is already imported; write `{bound}::{name}`");
+                continue;
+            }
+            is_any_to_import = true;
+            if (others.length() == 1 && imports.has_location()) {
+                const after: SourceSpan = SourceSpan::new(imports.file, imports.end_line, imports.end_col, imports.end_line, imports.end_col);
+                diag = diag.suggest(Suggestion::machine_applicable(after, f"\nimport {home};".into_raw(), f"import `{home}`"));
+            }
+        }
+        if (!is_any_to_import) { return diag; }
+        return diag.help(f"the unqualified name `{name}` resolved to a different type than the one you meant; import the intended module to disambiguate");
+    }
+
+    /// The first four types other than `refused` whose last segment is
+    /// `name` and which have `member`.
+    private having(&this, name: Str, member: SymbolStr, refused: TypeRef) -> [ShadowedType] {
+        mut found: [ShadowedType] = [];
+        if (name.is_empty() || !member.is_valid()) { return found; }
+        const types: &[Type*] = &this.ctx.type_arena.types;
+        for (mut i: i64 = 0; i < types.length() && found.length() < 4; i++) {
+            const t: Type* = types[i];
+            if (t == null || (refused.is_valid() && t.id == refused.key())) { continue; }
+            mut written: DeclName = DeclName::empty();
+            mut module_: ModulePath = ModulePath::none();
+            mut has_member: boolean = false;
+            match (t.kind) {
+                TypeKind::Struct => {
+                    const declared: StructType* = t.as_struct();
+                    written = declared.qualified_name;
+                    module_ = declared.declared_in;
+                    has_member = ShadowedTypes::declares(&declared.methods, member);
+                }
+                TypeKind::Enum => {
+                    const declared: EnumType* = t.as_enum();
+                    written = declared.qualified_name;
+                    module_ = declared.declared_in;
+                    has_member = declared.variant_index(member) >= 0 || ShadowedTypes::declares(&declared.methods, member);
+                }
+                _ => { }
+            }
+            if (!written.is_valid() || !has_member) { continue; }
+            const path: string = this.ctx.intern_table.shown(written);
+            if (QualifiedName::leaf_of(path) != name) { continue; }
+            if (found.iterate_references().any((other: &ShadowedType) -> boolean { return Str::new(other.path) == Str::new(path); })) { continue; }
+            found.push(ShadowedType { path: path, module: module_ });
+        }
+        return found;
+    }
+
+    private static declares(methods: &[MethodInfo], name: SymbolStr) -> boolean {
+        return methods.iterate_references().any((method: &MethodInfo) -> boolean { return method.name == name; });
+    }
+}

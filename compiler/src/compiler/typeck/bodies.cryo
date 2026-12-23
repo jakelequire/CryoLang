@@ -69,6 +69,9 @@ type struct BodyChecker {
     receiver: ReceiverForm;
     /// Whether control reaches what is being checked.
     reached:  boolean;
+    /// Whether a statement was checked whose type was not decided, one that
+    /// waits or was refused: control may not come out of it.
+    has_undecided_end: boolean;
     /// Whether each loop of the body is left by a `break`.
     left:     [boolean];
     /// Whether a `continue` ends a pass of each.
@@ -91,6 +94,8 @@ type struct BodyChecker {
     /// The calls of f-string builders that record a piece for a
     /// `fmt::Arguments`, where each would append it to a text.
     pieces: [HirExpressionId];
+    /// The members read to be called, `(value.member)(x)`.
+    called_members: [HirExpressionId];
     /// The number the first local of the lambda being checked has; 0 outside
     /// one.  A local numbered before it is captured.
     first_local: u32;
@@ -178,7 +183,7 @@ type struct BodyChecker {
             ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(), decides_result: false,
             returned_as: Option::None, checker: checker, literals: LiteralRules { ctx: ctx },
             refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
-            receiver: ReceiverForm::NotReceiver, reached: true, left: left, continued: continued, written_through: written_through, undecided: [], decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [],
+            receiver: ReceiverForm::NotReceiver, reached: true, has_undecided_end: false, left: left, continued: continued, written_through: written_through, undecided: [], decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [], called_members: [],
             first_local: 0, in_lambda: false,
             measures: owner.types.iterate_references().any((written: &HirType) -> boolean {
                 return match (&written.kind) {
@@ -254,16 +259,13 @@ type struct BodyChecker {
                 this.parameter_type(parameter, signature.is_variadic && i == signature.parameters.length() - 1);
         }
         if (form.is_some()) { this.take_closures(signature, form.unwrap()); }
-        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         this.read_scope();
         if (form.is_some()) { this.bound_copied_closures(form.unwrap()); }
         const was_open: boolean = this.enter_scope();
-        const completes: boolean = !this.is_never(this.expression(body, TypeRef::invalid()));
+        const completes: boolean = this.comes_out(body);
         this.ctx.type_arena.set_symbolic_no_demand(was_open);
         this.refuse_undecided();
-        // A construct that waits may be what ends the body, and so may one
-        // that was refused.
-        if (!completes || !this.results.waiting.is_empty() || this.ctx.diagnostics.errors_since(before) > 0) { return; }
+        if (!completes || this.has_undecided_end) { return; }
         this.refuse_missing_return(f"function `{this.ctx.resolve_str(this.owner.item.name)}`", this.owner.item.span, this.returned, body);
     }
 
@@ -352,6 +354,16 @@ type struct BodyChecker {
 
     is_never(&this, ty: TypeRef) -> boolean { return ty == this.ctx.type_arena.get_never(); }
 
+    /// Check `id`, whose value nothing reads; whether control comes out of
+    /// it.
+    comes_out(mut &this, id: HirExpressionId) -> boolean { return this.goes_on(this.expression(id, TypeRef::invalid())); }
+
+    /// Whether control goes on after something of type `given`.
+    private goes_on(mut &this, given: TypeRef) -> boolean {
+        if (!given.is_valid()) { this.has_undecided_end = true; }
+        return !this.is_never(given);
+    }
+
     /// Leave `expression` with no type: it is a `construct`, which the check
     /// does not type yet.
     wait(mut &this, expression: HirExpressionId, construct: string) -> TypeRef {
@@ -375,7 +387,7 @@ type struct BodyChecker {
     statements(mut &this, block: &HirBlock, count: i64) -> boolean {
         mut completes: boolean = true;
         for (mut i: i64 = 0; i < count; i++) {
-            if (!this.is_never(this.statement(block.statements[i]))) { continue; }
+            if (this.goes_on(this.statement(block.statements[i]))) { continue; }
             completes = false;
             this.reached = false;
         }

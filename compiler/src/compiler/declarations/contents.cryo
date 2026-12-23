@@ -15,10 +15,11 @@ namespace compiler::declarations::contents;
 
 import compiler::declarations::variant_tags::{ VariantTags };
 import compiler::diag::{ ErrorCode };
-import compiler::diag::snapshot::{ DiagnosticSnapshot };
+
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::ids::{ HirTypeId, OwnerId };
+import compiler::hir::expression::{ HirExpressionKind };
+import compiler::hir::ids::{ HirExpressionId, HirTypeId, OwnerId };
 import compiler::hir::item::{ HirEnum, HirField, HirGlobal, HirItemKind, HirStruct, HirVariant };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::resolver::res::{ DefId, DefKind };
@@ -40,10 +41,8 @@ type struct ContentDeclarations {
     waiting: i64;
 
     /// Record what every type of `program` holds and the type of every
-    /// value; whether none was refused.  `waiting` counts what is left for a
-    /// later stage.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
-        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+    /// value.  `waiting` counts what is left for a later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> void {
         mut stage: ContentDeclarations = ContentDeclarations { ctx: ctx, program: program, waiting: 0 };
         const order: &[u32] = &ctx.module_graph.topo_order;
         for (mut i: i64 = 0; i < order.length(); i++) {
@@ -53,7 +52,6 @@ type struct ContentDeclarations {
             }
         }
         *waiting = *waiting + stage.waiting;
-        return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
     private module_contents(mut &this, module_: &HirModule) -> void {
@@ -84,7 +82,7 @@ type struct ContentDeclarations {
         }
         const resolved: TypeRef = this.ctx.type_resolver.resolve_written(this.program, owner, id, scope);
         if (resolved.is_valid()) { return Option::Some(resolved); }
-        if (!this.ctx.type_resolver.written_refused(owner, id)) {
+        if (!this.ctx.type_resolver.written_refused(this.program, owner, id)) {
             this.ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE, message, span);
         }
         return Option::None;
@@ -92,7 +90,7 @@ type struct ContentDeclarations {
 
     /// The fields of a struct or a union.  A field whose type does not
     /// resolve is left out: the build stops on its refusal before a layout
-    /// is computed from the fields.  A template's are read here with its
+    /// is computed from the fields, and a use of the field waits.  A template's are read here with its
     /// parameters standing for themselves, so what is refused in one is
     /// refused where it is written, and recorded on the template in those
     /// parameters: what an instance is made of is those with its
@@ -167,9 +165,8 @@ type struct ContentDeclarations {
             match (variant.discriminant) {
                 Option::Some(written) => {
                     const span: SourceSpan = owner.expression(written).span;
-                    // A bare name that names nothing was refused by the name
-                    // layer, and such a program has no HIR.
-                    if (!tags.admits(variant.name, span, constants.discriminant(owner, declared, i), Option::None)) { continue; }
+                    const misread: Option<SymbolStr> = this.misread_variant(owner, declared, written);
+                    if (!tags.admits(variant.name, span, constants.discriminant(owner, declared, i), misread)) { continue; }
                     at = Option::Some(span);
                 }
                 Option::None => { }
@@ -177,6 +174,20 @@ type struct ContentDeclarations {
             tags.take(variant.name, variant.span, at, constants.variant_tag(owner, declared, i));
         }
         return tags.tags;
+    }
+
+    /// The variant of `declared` the discriminant `written` is the bare name
+    /// of, where the name layer refused it as naming nothing.
+    private misread_variant(&this, owner: &HirOwner, declared: &HirEnum, written: HirExpressionId) -> Option<SymbolStr> {
+        match (&owner.expression(written).kind) {
+            HirExpressionKind::Error(_) => { }
+            _                           => { return Option::None; }
+        }
+        const named: SymbolStr = this.ctx.intern(this.ctx.source_text(owner.expression(written).span));
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            if (declared.variants[i].name == named) { return Option::Some(named); }
+        }
+        return Option::None;
     }
 
     /// The constants among a type's or an implementation's `members`.

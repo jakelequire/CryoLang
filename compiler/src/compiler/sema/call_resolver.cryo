@@ -78,7 +78,7 @@ import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::decl_name::{ DeclName };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::sema::diagnostics::{ Diagnostics, ShadowCandidate };
+import compiler::sema::diagnostics::{ Diagnostics };
 import compiler::sema::helpers::{
     is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr,
     is_shift_of_constant_numeric_expr, sema_copy_type_refs, sema_expr_has_numeric_suffix
@@ -5889,11 +5889,7 @@ type struct CallResolver {
         if (args_refused) { return TypeRef::invalid(); }
 
         // Every remaining exit is a failure, diagnosed one of several ways.
-        // Counted once here so the tally is over OUTCOMES, not diagnostics.
-
-        const method_name: string = this.intern.resolve(member.member);
         const recv_t: Type* = this.arena.lookup(lookup_ref);
-        const type_display: string = if (recv_t != null) { this.ctx.type_resolver.message_display(lookup_ref) } else { this.intern.resolve(type_sym) };
         const primary_span: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { member_e.span };
 
         const checker: TraitChecker = this.trait_checker();
@@ -5965,8 +5961,7 @@ type struct CallResolver {
             obj_type, member.member, &unmet_member, &unmet_associated, &unmet_owner);
         const refusals: MethodRefusals = this.diag.methods();
         mut diag: Diagnostic = if (instance_head == "" && !str_declares_method && unmet_bound != null) {
-            this.explain_unmet_projection_bound(refusals.undefined(member.member, lookup_ref, primary_span), method_name, type_display,
-                unmet_bound, unmet_member, unmet_associated, unmet_owner)
+            refusals.unbound_default(member.member, lookup_ref, unmet_owner, unmet_associated, unmet_member, unmet_bound.definition(), primary_span)
         } else {
             refusals.missing(member.member, lookup_ref, &(if (instance_head != "") { MissingMethod::OfOtherInstances(instance_head) } else {
                 if (str_declares_method) {
@@ -5980,12 +5975,7 @@ type struct CallResolver {
         if (this.arena.get_qualified_name(lookup_ref).is_valid()) {
             const simple: Str = QualifiedName::leaf_of(this.intern.shown(this.arena.get_qualified_name(lookup_ref)));
             if (!simple.is_empty()) {
-                const shadows: [ShadowCandidate] = this.diag.find_shadowed_type_candidates(SymbolStr::empty(), member.member, lookup_ref);
-                if (shadows.length() > 0) {
-                    diag = this.diag.attach_shadow_import_suggestions(diag, simple, shadows);
-                } else {
-                    mem::drop(shadows);
-                }
+                diag = this.diag.offer_shadowed(diag, simple, member.member, lookup_ref);
             }
         }
         this.ctx.emit_diagnostic(diag);
@@ -6015,51 +6005,6 @@ type struct CallResolver {
             unwrap_depth += 1;
         }
         return lookup_ref;
-    }
-
-    /// `diag`, a call's E0358 for a trait default that a bound on one of the
-    /// trait's associated types keeps off the receiver, with the bound and
-    /// the binding that fails it.  Its help shows the fix where one is
-    /// certain: an item of a type that is no reference needs the trait, and
-    /// so does the referent of a reference that an implementation for
-    /// references gives the trait where its referent has it (`Ord for &T
-    /// where T: Ord`); a reference to a built-in value type with the trait,
-    /// which no such implementation gives it, is compared through `map`,
-    /// which copies the values out.
-    explain_unmet_projection_bound(&this, diag: Diagnostic, method_name: string, type_display: string,
-                                   unmet: const TraitRef*, member: TypeRef, associated: SymbolStr,
-                                   owner: DefId) -> Diagnostic {
-        const owner_name: string = this.ctx.type_resolver.message_display(this.ctx.decl_index.type_of_def(owner));
-        const bound_name: string = this.ctx.type_resolver.message_display(
-            this.ctx.decl_index.type_of_def(unmet.definition()));
-        const associated_name: string = this.intern.resolve(associated);
-        const member_t: Type* = this.arena.lookup(member);
-        const member_display: string = if (member_t != null) { this.ctx.type_resolver.message_display(member) } else { "" };
-        mut explained: Diagnostic = diag.with_note(
-            f"`{method_name}` is a method of `{owner_name}` only where `This::{associated_name}: {bound_name}`, and `{type_display}` binds `{associated_name}` to `{member_display}`, which does not implement `{bound_name}`");
-        if (member_t == null || member_t.kind != TypeKind::Reference) {
-            return explained.help(this.trait_checker().bound_failure_help(member, unmet.definition(),
-                f"{bound_name}".into_raw(), member_display, f"implement `{bound_name}` for `{member_display}`".into_raw()));
-        }
-        const referent: TypeRef = member_t.as_reference().referent;
-        const referent_t: Type* = this.arena.lookup(referent);
-        if (referent_t != null && this.trait_checker().reference_head_follows_referent(unmet.definition(), member)) {
-            const followed_display: string = this.ctx.type_resolver.message_display(referent);
-            explained = explained.with_note(
-                f"a reference implements `{bound_name}` where the type it refers to does, and `{followed_display}` does not");
-            return explained.help(this.trait_checker().bound_failure_help(member, unmet.definition(),
-                f"{bound_name}".into_raw(), member_display, f"implement `{bound_name}` for `{followed_display}`".into_raw()));
-        }
-        const built_in: boolean = referent_t != null && (referent_t.kind == TypeKind::Int
-            || referent_t.kind == TypeKind::Float || referent_t.kind == TypeKind::Bool
-            || referent_t.kind == TypeKind::Char);
-        if (built_in && this.trait_checker().type_implements_trait(referent, unmet.definition(), 0)) {
-            const referent_display: string = this.ctx.type_resolver.message_display(referent);
-            return explained.help(
-                f"a reference implements only what an implementation for references gives it, not what `{referent_display}` implements; call `{method_name}` on the values: `.map((value: {member_display}) -> {referent_display} {{ return *value; }}).{method_name}()`");
-        }
-        return explained.help(
-            f"a reference implements only what an implementation for references gives it, whatever it refers to");
     }
 
     /// What a call of the method `selected` chose returns on the receiver
@@ -6454,15 +6399,8 @@ type struct CallResolver {
             if (owner_key.is_valid() || !trait_sym.is_valid()) { return TypeRef::invalid(); }
         }
 
-        const scope_str: string = this.intern.resolve(scope.scope_name);
-        mut diag: Diagnostic = this.path_member_miss(scope, call.callee.span);
-        const shadows: [ShadowCandidate] = this.diag.find_shadowed_type_candidates(scope.scope_name, scope.member_name, TypeRef::invalid());
-        if (shadows.length() > 0) {
-            diag = this.diag.attach_shadow_import_suggestions(diag, scope_str, shadows);
-        } else {
-            mem::drop(shadows);
-        }
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.emit_diagnostic(this.diag.offer_shadowed(this.path_member_miss(scope, call.callee.span),
+            Str::from(this.intern.resolve(scope.scope_name)), scope.member_name, TypeRef::invalid()));
         return TypeRef::invalid();
     }
 

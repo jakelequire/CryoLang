@@ -76,6 +76,12 @@ implement struct BodyChecker {
 
     private enum_at(&this, declared: TypeRef) -> EnumType* { return this.ctx.type_arena.lookup(declared).as_enum(); }
 
+    /// The type arguments `path`, of a variant, writes for its enum: on the
+    /// enum's name, or on the variant's.
+    private static written_for_variant(path: &HirPath) -> &[HirTypeId] {
+        return if (path.arguments.is_empty()) { &path.relative[0].arguments } else { &path.arguments };
+    }
+
     /// The variant `path` names; none where it names anything else.
     named_variant(&this, path: &HirPath) -> Option<NamedVariant> {
         const declared: TypeRef = this.enum_of_member(path);
@@ -83,7 +89,7 @@ implement struct BodyChecker {
         const position: i64 = this.enum_at(declared).variant_index(path.relative[0].name);
         if (position < 0) { return Option::None; }
         const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(declared);
-        const arguments: &[HirTypeId] = if (path.arguments.is_empty()) { &path.relative[0].arguments } else { &path.arguments };
+        const arguments: &[HirTypeId] = BodyChecker::written_for_variant(path);
         mut named: NamedVariant = NamedVariant {
             declared: declared, position: position, name: path.relative[0].name, written: [],
             instance: if (template == null) { declared } else { TypeRef::invalid() }, waits: false,
@@ -103,7 +109,7 @@ implement struct BodyChecker {
             named.instance = this.ctx.type_resolver.resolve_written_instance(this.program, this.owner,
                 this.ctx.decl_index.def_of(declared, this.ctx.type_arena), arguments, &this.scope);
             named.waits = !named.instance.is_valid();
-        } else { named.waits = arguments.length() != template.param_count; }
+        }
         return Option::Some(named);
     }
 
@@ -187,7 +193,9 @@ implement struct BodyChecker {
     variant_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedVariant, expected: TypeRef) -> TypeRef {
         const instance: TypeRef = this.said_instance(named, expected);
         const payload: [TypeRef] = this.payload_of(named.declared, named.position, instance);
-        if (named.waits || (this.is_open && !payload.is_empty())) { return this.wait(id, "path"); }
+        if (named.waits) {
+            return if (this.refuse_owner_count(path, BodyChecker::written_for_variant(path))) { TypeRef::invalid() } else { this.wait(id, "path") };
+        }
         if (!payload.is_empty()) {
             this.aggregates().variant_without_payload(this.variant_text(path), payload.length(), this.owner.expression(id).span);
             return TypeRef::invalid();
@@ -202,7 +210,11 @@ implement struct BodyChecker {
     /// `arguments`, where a value of type `expected` is expected.
     variant_call(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, named: &NamedVariant,
                  arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
-        if (named.waits) { return this.wait(id, "call"); }
+        if (named.waits) {
+            if (!this.refuse_owner_count(path, BodyChecker::written_for_variant(path))) { return this.wait(id, "call"); }
+            this.arguments_for(arguments, &[]);
+            return TypeRef::invalid();
+        }
         mut instance: TypeRef = this.said_instance(named, expected);
         mut payload: [TypeRef] = if (instance.is_valid()) { this.payload_of(named.declared, named.position, instance) } else {
             this.payload_at(named.declared, named.position, &named.written)
@@ -210,7 +222,7 @@ implement struct BodyChecker {
         const waiting: i64 = this.results.waiting.length();
         const given: [TypeRef] = this.arguments_for(arguments, &payload);
         if (payload.length() != arguments.length()) {
-            if (this.is_open) { return this.wait(id, "call"); }
+
             this.calls().wrong_count(&this.written_call(id, arguments), fmt::format("variant `%s`", this.variant_text(path)).into_raw(),
                 payload.length(), false, &payload);
             return TypeRef::invalid();
@@ -224,7 +236,7 @@ implement struct BodyChecker {
             if (instance.is_valid()) { payload = this.payload_of(named.declared, named.position, instance); }
         }
         this.results.members.insert(callee.index, MemberAnswer::Variant(named.position));
-        this.hold(named, arguments, &given, payload);
+        this.hold(arguments, &given, payload);
         if (!instance.is_valid()) {
             this.undecided.push(id);
             instance = named.declared;
@@ -239,21 +251,12 @@ implement struct BodyChecker {
         return fmt::format("%s::%s", this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name)).into_raw();
     }
 
-    /// Make `arguments`, of the types `given`, what the variant `named` holds
-    /// of them: the types `payload`, invalid for one not known yet.  In a
-    /// generic body one held inside another type waits where it is another:
-    /// only the body's copies use it.
-    private hold(mut &this, named: &NamedVariant, arguments: &[HirExpressionId], given: &[TypeRef], payload: [TypeRef]) -> void {
+    /// Make `arguments`, of the types `given`, what a variant holds of them:
+    /// the types `payload`, invalid for one not known yet.
+    private hold(mut &this, arguments: &[HirExpressionId], given: &[TypeRef], payload: [TypeRef]) -> void {
         mut wanted: [TypeRef] = payload;
-        const declared: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             if (!given[i].is_valid() || !wanted[i].is_valid()) { continue; }
-            const is_within: boolean = declared[i] != wanted[i] && this.ctx.type_arena.kind_of(declared[i]) != TypeKind::GenericParam;
-            if (this.is_open && is_within && !this.checker.can_assign(given[i], wanted[i])) {
-                this.wait(arguments[i], "payload of a variant");
-                wanted[i] = TypeRef::invalid();
-                continue;
-            }
             this.closures().stored(given[i], wanted[i], this.owner.expression(arguments[i]).span, "a variant's payload", SourceSpan::none());
             this.aggregates().borrowed_payload(given[i], wanted[i], this.owner.expression(arguments[i]).span, this.checker);
         }
@@ -277,10 +280,12 @@ implement struct BodyChecker {
         return if (is_variant && this.ctx.generic_registry.is_template(this.results.type_of(value))) { Option::Some(path) } else { Option::None };
     }
 
-    /// Whether one of `arguments` is a variant still typed as its generic
-    /// enum.
+    /// Whether one of `arguments` is a variant or a struct literal still
+    /// typed as what its instances are of.
     gives_undecided(&this, arguments: &[HirExpressionId]) -> boolean {
-        for (mut i: i64 = 0; i < arguments.length(); i++) { if (this.undecided_variant(arguments[i]).is_some()) { return true; } }
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (this.undecided.contains(&arguments[i]) && this.ctx.generic_registry.is_template(this.results.type_of(arguments[i]))) { return true; }
+        }
         return false;
     }
 
@@ -326,7 +331,7 @@ implement struct BodyChecker {
             this.wait(held[i], "payload of a variant");
             given[i] = TypeRef::invalid();
         }
-        this.hold(&named, &held, &given, payload);
+        this.hold(&held, &given, payload);
         this.results.expressions[path.index as i64] = instance;
         this.results.expressions[value.index as i64] = instance;
     }
@@ -362,17 +367,12 @@ implement struct BodyChecker {
     }
 
     /// Refuse `value`, a variant, where nothing said which instance of its
-    /// enum it is of.  Which one it is in a generic body is its copies' to
-    /// say.
+    /// enum it is of.
     refuse_undecided_variant(mut &this, value: HirExpressionId) -> void {
         const path: HirExpressionId = match (this.undecided_variant(value)) {
             Option::Some(found) => { found }
             Option::None        => { return; }
         };
-        if (this.is_open) {
-            this.wait(value, "path");
-            return;
-        }
         const named: NamedVariant = match (this.variant_at(path)) {
             Option::Some(found) => { found }
             Option::None        => { return; }

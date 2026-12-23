@@ -5,7 +5,6 @@
 namespace cryogate::verify::record;
 
 import std::collections::array::{ Array };
-import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -127,27 +126,6 @@ public type struct BaselineRecord {
         mut reading: CensusReading = CensusReading::of(lines);
         reading.name_stdlib_files(stdlib);
         const exhausted: Array<String> = BaselineRecord::exhausted_programs(lines, reading.first_summary);
-        mut verdicts: HashMap<String, String> = HashMap::<String, String>::new();
-        for (line in lines.iterate_references()) {
-            match (BaselineRecord::verdict_line(line.as_str(), Str::new("project"))) {
-                Option::Some(seen) => { verdicts.insert(String::from_str(seen.first), String::from_str(Str::new("ok"))); }
-                Option::None       => { }
-            }
-            match (BaselineRecord::verdict_line(line.as_str(), Str::new("negative"))) {
-                Option::Some(seen) => { verdicts.insert(f"negative/{seen.first}", String::from_str(Str::new("ok"))); }
-                Option::None       => { }
-            }
-        }
-        for (line in lines.iterate_references()) {
-            match (BaselineRecord::verdict_line(line.as_str(), Str::new("project"))) {
-                Option::Some(seen) => { if (seen.second) { verdicts.insert(String::from_str(seen.first), String::from_str(Str::new("FAILED"))); } }
-                Option::None       => { }
-            }
-            match (BaselineRecord::verdict_line(line.as_str(), Str::new("negative"))) {
-                Option::Some(seen) => { if (seen.second) { verdicts.insert(f"negative/{seen.first}", String::from_str(Str::new("FAILED"))); } }
-                Option::None       => { }
-            }
-        }
         mut records: Array<BaselineRecord> = Array::<BaselineRecord>::new();
         const unit_suite: String = String::from_str(Str::new("unit suite"));
         for (name in names.iterate_references()) {
@@ -155,18 +133,10 @@ public type struct BaselineRecord {
                 const ran: Array<String> = Text::sorted_distinct(reading.unit_names.clone());
                 const pinned: Array<String> = Text::sorted_distinct(unit_pinned.clone());
                 if (!reading.unit.printed || ran != pinned) { continue; }
-                mut failed: Array<String> = Array::<String>::new();
-                for (mut i: i64 = 0; i < lines.length() && i < reading.first_summary; i++) {
-                    match (BaselineRecord::failed_unit(lines[i].as_str())) {
-                        Option::Some(test) => { failed.push(String::from_str(test)); }
-                        Option::None       => { }
-                    }
-                }
-                const failed_sorted: Array<String> = Text::sorted_distinct(failed);
-                if (!failed_sorted.is_empty() && exhausted.contains(name)) { continue; }
+                if (!reading.unit_failed.is_empty() && exhausted.contains(name)) { continue; }
                 mut record: BaselineRecord = BaselineRecord::new(unit_suite.as_str(),
-                    if (failed_sorted.is_empty()) { Str::new("ok") } else { Str::new("FAILED") });
-                record.unit_failed = failed_sorted;
+                    if (reading.unit_failed.is_empty()) { Str::new("ok") } else { Str::new("FAILED") });
+                record.unit_failed = reading.unit_failed.clone();
                 mut counts: Array<i64> = Array::<i64>::new();
                 counts.push(reading.unit.passed);
                 counts.push(reading.unit.failed);
@@ -177,9 +147,9 @@ public type struct BaselineRecord {
                 records.push(record);
                 continue;
             }
-            mut record: BaselineRecord = match (verdicts.get_reference(&*name)) {
-                Option::Some(verdict) => { BaselineRecord::new(name.as_str(), verdict.as_str()) }
-                Option::None          => { continue; }
+            mut record: BaselineRecord = match (reading.failures.get_reference(&*name)) {
+                Option::Some(failed) => { BaselineRecord::new(name.as_str(), if (*failed) { Str::new("FAILED") } else { Str::new("ok") }) }
+                Option::None         => { continue; }
             };
             if (record.verdict.as_str() == "FAILED" && exhausted.contains(name)) { continue; }
             if (reading.project_warnings_listed && !name.as_str().starts_with("negative/")) {
@@ -234,12 +204,8 @@ public type struct BaselineRecord {
         mut current: String = String::new();
         for (mut i: i64 = 0; i < lines.length(); i++) {
             const line: Str = lines[i].as_str();
-            match (BaselineRecord::verdict_line(line, Str::new("project"))) {
-                Option::Some(seen) => { current = String::from_str(seen.first); }
-                Option::None       => { }
-            }
-            match (BaselineRecord::verdict_line(line, Str::new("negative"))) {
-                Option::Some(seen) => { current = f"negative/{seen.first}"; }
+            match (CensusReading::verdict(line)) {
+                Option::Some(seen) => { current = seen.first.clone(); }
                 Option::None       => { }
             }
             if (!BaselineRecord::host_exhausted(line)) { continue; }
@@ -265,44 +231,6 @@ public type struct BaselineRecord {
         return line.contains(Str::new(": allocation failed")) || line.contains(Str::new("out of memory allocating "))
             || line.contains(Str::new("exit -1073741819"))
             || line.contains(Str::new("(exit 137,")) || line.contains(Str::new("(exit 139,"));
-    }
-
-    /// A census verdict line of `suite` (`project` or `negative`),
-    /// `test (<suite>) <name> ...`, at the line's very start: its name, and
-    /// whether the verdict is `FAILED`.
-    private static verdict_line(line: Str, suite: Str) -> Option<Pair<Str, boolean>> {
-        const opening: String = f"test ({suite}) ";
-        const rest: Str = match (line.strip_prefix(opening.as_str())) {
-            Option::Some(rest) => { rest }
-            Option::None       => { return Option::None; }
-        };
-        const parts: Pair<Str, Str> = match (rest.split_once(" ")) {
-            Option::Some(parts) => { parts }
-            Option::None        => { return Option::None; }
-        };
-        if (parts.first.is_empty() || !parts.second.starts_with("...")) { return Option::None; }
-        return Option::Some(Pair::new(parts.first, parts.second.starts_with("... FAILED")));
-    }
-
-    /// A failed unit test's line, `FAIL  <namespace>::<test>`, at the
-    /// line's very start: the test's full name.
-    private static failed_unit(line: Str) -> Option<Str> {
-        const rest: Str = match (line.strip_prefix("FAIL")) {
-            Option::Some(rest) => { rest }
-            Option::None       => { return Option::None; }
-        };
-        const spaced: boolean = match (rest.byte_at(0)) {
-            Option::Some(byte) => { byte.is_whitespace() }
-            Option::None       => { false }
-        };
-        if (!spaced) { return Option::None; }
-        for (name in rest.split_whitespace()) {
-            for (mut i: i64 = 1; i + 2 < name.length(); i++) {
-                if (name.byte_substring(i, i + 2) == "::") { return Option::Some(name); }
-            }
-            return Option::None;
-        }
-        return Option::None;
     }
 }
 

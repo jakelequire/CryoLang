@@ -250,7 +250,7 @@ type struct SignatureDeclarations {
         const target: TypeRef = ctx.type_resolver.resolve_written(program, owner, declared.target, &res_ctx);
         const name: string = ctx.resolve_str(owner.item.name);
         if (!target.is_valid()) {
-            if (!ctx.type_resolver.written_refused(owner, declared.target)) {
+            if (!ctx.type_resolver.written_refused(program, owner, declared.target)) {
                 ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
                     fmt::format("cannot resolve %s for `%s`", "target type", name), owner.item.span);
             }
@@ -304,7 +304,7 @@ type struct SignatureDeclarations {
             *waiting = *waiting + 1;
             return OverloadId::invalid();
         }
-        if (SignatureDeclarations::refused(ctx, owner, signature)) {
+        if (SignatureDeclarations::refused(ctx, program, owner, signature)) {
             ctx.defs.record_signature_refused(item.definition);
             return OverloadId::invalid();
         }
@@ -387,7 +387,7 @@ type struct SignatureDeclarations {
                         *waiting = *waiting + 1;
                         continue;
                     }
-                    if (SignatureDeclarations::refused(ctx, owner, &signature)) { continue; }
+                    if (SignatureDeclarations::refused(ctx, program, owner, &signature)) { continue; }
                     match (SignatureDeclarations::signature_types(ctx, program, owner, &signature, &scope, TypeRef::invalid())) {
                         Option::Some(types) => {
                             // The future of a default yields the same whichever
@@ -410,7 +410,7 @@ type struct SignatureDeclarations {
                                 signature.receiver != ReceiverForm::NotReceiver, signature.receiver == ReceiverForm::ByValue,
                                 !signature.generics.is_empty(), &types.arguments, result);
                             if (owner.body.is_none() && reason.length() > 0 && recorded.as_trait().object_blocker.is_none()) {
-                                recorded.as_trait().object_blocker = Option::Some(ObjectBlocker { method: owner.item.name, reason: reason });
+                                recorded.as_trait().object_blocker = Option::Some(ObjectBlocker { method: owner.item.name, declared_by: item.name, reason: reason });
                             }
                             if (reason.length() > 0) { recorded.as_trait().outside_tables.push(owner.item.name); }
                             recorded.as_trait().add_required_method(required);
@@ -453,12 +453,21 @@ type struct SignatureDeclarations {
     /// each the trait and its arguments.  A head for one of its own
     /// parameters is for every type, and its methods belong to none until a
     /// type asks for them.  The trait's defaults it takes follow its own.
+    /// Which instances those of a head the name layer refused are for is not
+    /// said, and each is marked refused under its name.
     private static implementation_methods(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
                                           declared: &HirImplementation, waiting: mut i64*) -> void {
         const read: ImplementationHead = ImplementationHead::read(ctx, program, owner, declared);
         if (!read.owner_type.is_valid()) { return; }
         mut defaults: [OwnerId] = [];
         SignatureDeclarations::defaults_taken(ctx, program, declared, &read, &defaults);
+        if (ctx.type_resolver.written_refused(program, owner, declared.target)) {
+            defaults.append(&declared.methods);
+            for (mut i: i64 = 0; i < defaults.length(); i++) {
+                ctx.decl_index.mark_method_signature_refused(read.owner_type, program.owner(defaults[i]).item.name);
+            }
+            return;
+        }
         const methods: MethodOwner = SignatureDeclarations::implementation_owner(ctx, owner, declared, &read);
         SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
         SignatureDeclarations::methods_of(ctx, program, &defaults, &methods, waiting);
@@ -604,7 +613,7 @@ type struct SignatureDeclarations {
                         ctx.decl_index.mark_method_signature_waiting(methods.owner_type, item.name);
                         continue;
                     }
-                    if (SignatureDeclarations::refused(ctx, owner, &signature)) {
+                    if (SignatureDeclarations::refused(ctx, program, owner, &signature)) {
                         ctx.decl_index.mark_method_signature_refused(methods.owner_type, item.name);
                         continue;
                     }
@@ -727,7 +736,14 @@ type struct SignatureDeclarations {
             declaration:  null,
         }, &methods.trait_arguments, ctx.intern_table, ctx.type_arena);
         if (entry.is_valid()) {
-            ctx.decl_index.record_method_subject(entry, MethodSubject { written_for: methods.scope.this_type, is_bounded: methods.is_bounded, is_static: signature.is_static });
+            const has_written_receiver: boolean = !signature.is_static && !signature.parameters.is_empty() && signature.parameters[0].parameter_type.is_some();
+            const taken: TypeRef = if (has_written_receiver) { ctx.type_arena.follow_alias(types.parameters[0]) } else { TypeRef::invalid() };
+            const taken_t: Type* = ctx.type_arena.lookup(taken);
+            ctx.decl_index.record_method_subject(entry, MethodSubject {
+                written_for: methods.scope.this_type,
+                receiver: if (by_reference && taken_t != null && taken_t.kind == TypeKind::Reference) { ctx.type_arena.follow_alias(taken_t.as_reference().referent) } else { taken },
+                is_bounded: methods.is_bounded, is_static: signature.is_static,
+            });
         }
         if (!methods.recorded) { return; }
         mut arguments: [TypeRef] = [];
@@ -811,11 +827,11 @@ type struct SignatureDeclarations {
         return false;
     }
 
-    /// Whether a type of the signature holds a name the name layer refused.
-    private static refused(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
+    /// Whether a type of the signature was refused where it is written.
+    private static refused(ctx: CompilationContext*, program: &HirProgram, owner: &HirOwner, signature: &HirSignature) -> boolean {
         const written: [HirTypeId] = signature.written_types();
         for (mut i: i64 = 0; i < written.length(); i++) {
-            if (ctx.type_resolver.written_refused(owner, written[i])) { return true; }
+            if (ctx.type_resolver.written_refused(program, owner, written[i])) { return true; }
         }
         return false;
     }

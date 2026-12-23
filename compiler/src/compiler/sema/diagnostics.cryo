@@ -8,11 +8,6 @@
 ///
 /// Holds the env by pointer plus `state` (for the local-name collector) and a
 /// peer pointer to `TypeUtils` (for `type_display_name`).
-///
-/// TODO(port): the import-insertion machinery lives in the entangled core region
-/// of the monolith (find_import_insertion_span, find_shadowed_*, emit_free_* - sema.cryo ~9883+).
-/// They are ported here when that region is read for the core trio.  emit_free_*
-/// stays with CallResolver.
 
 namespace compiler::sema::diagnostics;
 
@@ -33,16 +28,14 @@ import compiler::ast::expression::{ BinaryExpr, ExpressionNode, LiteralExpr, Una
 import compiler::ast::node::{ ProgramNode };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Suggestion, SuggestionPart };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::qualified_name::{ QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::resolver::decl_name::{ DeclName };
 import compiler::sema::literal_resolver::{ LiteralResolver };
 import compiler::typeck::aggregates::{ AggregateRefusals };
 import compiler::typeck::{ NarrowingRefusals };
 import compiler::typeck::members::{ MemberRefusals };
 import compiler::typeck::methods::{ MethodRefusals };
+import compiler::typeck::{ ShadowedTypes };
 import compiler::typeck::refusals::{ BodyRefusals, WrittenValue };
 import compiler::typeck::signatures::{ CallRefusals, WrittenCall };
 import compiler::typeck::type_arguments::{ TypeArgumentRefusals };
@@ -52,17 +45,9 @@ import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ PointerType, ReferenceType };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::user_defined::{ EnumType, MethodInfo, StructType };
-import compiler::modules::module_graph::{ ModulePath };
-import compiler::ast::{ ImportStyle };
-import compiler::ast::declaration::{ DeclarationNode, ImportDecl };
+import compiler::types::user_defined::{ StructType };
+import compiler::ast::declaration::{ DeclarationNode };
 
-/// Another type of a refused name's spelling: its path, as text for the
-/// message, and the module it is declared in.
-type struct ShadowCandidate {
-    path:   string;
-    module: ModulePath;
-}
 
 type struct Diagnostics {
     arena:  TypeArena*;
@@ -256,71 +241,17 @@ type struct Diagnostics {
 
     // -- Import-shadow detection --
 
-    /// A refused member access is offered the import that
-    /// would have made its written type name the one meant: the types whose
-    /// last segment is that spelling and which own the member.  The answer is
-    /// each type's path as TEXT, for the diagnostic
-    /// (`attach_shadow_import_suggestions`), and reaches no lookup.
-    ///
-    /// Other user-defined types whose simple-name matches `simple_name` - the
-    /// written type spelling, or with none the last segment of
-    /// `resolved_type`'s own path - and that own `member_name`
-    /// (import-shadow detection); `resolved_type` is excluded.
-    /// Capped at 4 candidates.
-    find_shadowed_type_candidates(&this, simple_name: SymbolStr, member_name: SymbolStr,
-                                  resolved_type: TypeRef) -> [ShadowCandidate] {
-        const needle: Str = if (simple_name.is_valid()) {
-            Str::from(this.intern.resolve(simple_name))
-        } else {
-            QualifiedName::leaf_of(this.intern.shown(this.arena.get_qualified_name(resolved_type)))
-        };
-        if (needle.is_empty()) { return []; }
-        mut results: [ShadowCandidate] = [];
-        const filter_member: boolean = member_name.is_valid();
-        const n: i64 = this.arena.type_count();
-        for (mut i: i64 = 0; i < n; i++) {
-            const t: Type* = this.arena.types[i];
-            if (t == null) { continue; }
-            if (resolved_type.is_valid() && t.id == resolved_type.key()) { continue; }
-            mut qname: DeclName = DeclName::empty();
-            mut declared_in: ModulePath = ModulePath::none();
-            mut has_member: boolean = !filter_member;
-            const no_methods: [MethodInfo] = [];
-            mut methods: &[MethodInfo] = &no_methods;
-            if (t.kind == TypeKind::Struct) {
-                const st: StructType* = t.as_struct();
-                qname = st.qualified_name;
-                declared_in = st.declared_in;
-                methods = &st.methods;
-            } else if (t.kind == TypeKind::Enum) {
-                const et: EnumType* = t.as_enum();
-                qname = et.qualified_name;
-                declared_in = et.declared_in;
-                methods = &et.methods;
-                if (filter_member && et.variant_index(member_name) >= 0) { has_member = true; }
-            } else {
-                continue;
-            }
-            for (mut k: i64 = 0; filter_member && !has_member && k < methods.length(); k++) {
-                if (methods[k].name == member_name) { has_member = true; }
-            }
-            if (!qname.is_valid() || !has_member) { continue; }
-            const qstr: string = this.intern.shown(qname);
-            if (QualifiedName::leaf_of(qstr) != needle) { continue; }
-            mut dup: boolean = false;
-            for (mut j: i64 = 0; j < results.length(); j++) {
-                if (results[j].path == qstr) { dup = true; break; }
-            }
-            if (dup) { continue; }
-            results.push(ShadowCandidate { path: qstr, module: declared_in });
-            if (results.length() >= 4) { break; }
-        }
-        return results;
+    /// `diag`, the refusal of `member_name` on a type written `name`, with
+    /// the other types of that name that have it (`ShadowedTypes.offered`).
+    offer_shadowed(&this, diag: Diagnostic, name: Str, member_name: SymbolStr, resolved_type: TypeRef) -> Diagnostic {
+        const shadowed: ShadowedTypes = ShadowedTypes { ctx: this.ctx };
+        return shadowed.offered(diag, name, member_name, resolved_type, this.import_place());
     }
 
-    /// A zero-width span for inserting a new `import ...;` line (after the last
-    /// existing import, else the first non-import top-level node), or none.
-    find_import_insertion_span(&this) -> SourceSpan {
+
+    /// What a new `import ...;` line is written after: the last existing
+    /// import, else the first top-level node that is none, or no place.
+    import_place(&this) -> SourceSpan {
         if (this.ctx == null) { return SourceSpan::none(); }
         const root: ProgramNode* = this.ctx.artifacts.ast.root;
         if (root == null) { return SourceSpan::none(); }
@@ -332,81 +263,6 @@ type struct Diagnostics {
             if (DeclarationNode::import_of(item.as_decl()) != null) { last_import_span = item.span(); }
             else if (!fallback_span.has_location()) { fallback_span = item.span(); }
         }
-        const anchor: SourceSpan = if (last_import_span.has_location()) { last_import_span } else { fallback_span };
-        if (!anchor.has_location()) { return SourceSpan::none(); }
-        return SourceSpan::new(anchor.file, anchor.end_line, anchor.end_col, anchor.end_line, anchor.end_col);
-    }
-
-    /// Attach a note for each shadowed candidate `find_shadowed_type_candidates`
-    /// answered with, and the way to reach it: when the file already imports
-    /// the candidate's module, a help naming the qualified spelling, which is
-    /// not applied for the user; otherwise, for a single candidate, a
-    /// quickfix importing the module.  Among several candidates which one
-    /// is meant is the author's choice, so each is named and none imported.
-    attach_shadow_import_suggestions(&this, diag: Diagnostic, simple_name_str: Str,
-                                     candidates: [ShadowCandidate]) -> Diagnostic {
-        if (candidates.length() == 0) { return diag; }
-        mut out: Diagnostic = diag;
-        const insert_span: SourceSpan = if (candidates.length() == 1) {
-            this.find_import_insertion_span()
-        } else { SourceSpan::none() };
-        mut any_to_import: boolean = false;
-        for (mut i: i64 = 0; i < candidates.length(); i++) {
-            const cand_str: string = candidates[i].path;
-            out = out.with_note(f"another `{simple_name_str}` exists: `{cand_str}`");
-            const import_path: string = QualifiedName::parent_of(cand_str);
-            if (import_path == "") { continue; }
-            const bound: Str = this.module_import_name(candidates[i].module);
-            if (!bound.is_empty()) {
-                out = out.help(f"`{import_path}` is already imported; write `{bound}::{simple_name_str}`");
-                continue;
-            }
-            any_to_import = true;
-            if (insert_span.has_location()) {
-                const insertion: string = fmt::format("\nimport %s;", import_path).into_raw();
-                const msg: string = fmt::format("import `%s`", import_path).into_raw();
-                out = out.suggest(Suggestion::machine_applicable(insert_span, insertion, msg));
-            }
-        }
-        if (any_to_import) {
-            out = out.help(
-                f"the unqualified name `{simple_name_str}` resolved to a different type than the one you meant; import the intended module to disambiguate");
-        }
-        return out;
-    }
-
-    /// The name the current file's import of the whole module `m` binds it
-    /// under - its alias, or the path's last segment - or "" when no such
-    /// import names `m`.
-    module_import_name(&this, m: ModulePath) -> Str {
-        if (this.ctx == null || !m.is_valid()) { return Str::from(""); }
-        const root: ProgramNode* = this.ctx.artifacts.ast.root;
-        if (root == null) { return Str::from(""); }
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const stmt: DeclarationNode* = root.statements[i].as_decl();
-            if (stmt == null) { continue; }
-            const imp: ImportDecl* = DeclarationNode::import_of(stmt);
-            if (imp == null) { continue; }
-            // `import A::B as C;` is one entry naming the sub-module.
-            if (imp.path_entry) {
-                for (mut k: i64 = 0; k < imp.specific_defs.length(); k++) {
-                    if (this.ctx.module_graph.module_of_def(imp.specific_defs[k]) != m) { continue; }
-                    const e: i64 = imp.specific_def_entries[k];
-                    if (e < imp.specific_aliases.length() && imp.specific_aliases[e].is_valid()) {
-                        return Str::from(this.intern.resolve(imp.specific_aliases[e]));
-                    }
-                    return Str::from(this.intern.resolve(imp.specific_imports[e]));
-                }
-                continue;
-            }
-            match (imp.style) {
-                ImportStyle::Module => { }
-                _ => { continue; }
-            }
-            if (imp.resolved_module != m) { continue; }
-            if (imp.alias.is_valid()) { return Str::from(this.intern.resolve(imp.alias)); }
-            return QualifiedName::leaf_of(this.intern.shown(m.decl_name()));
-        }
-        return Str::from("");
+        return if (last_import_span.has_location()) { last_import_span } else { fallback_span };
     }
 }

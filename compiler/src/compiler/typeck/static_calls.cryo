@@ -149,7 +149,11 @@ implement struct BodyChecker {
                 } else if (this.writes_every(&path.arguments)) {
                     owner.value = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
                 } else {
-                    if (!path.arguments.is_empty() && path.arguments.length() != template.param_count) { return Option::None; }
+                    if (path.arguments.length() > template.param_count) { return Option::None; }
+                    // One left out is found as a `_` is, or is its default.
+                    for (mut i: i64 = path.arguments.length(); i < template.param_count && !path.arguments.is_empty(); i++) {
+                        if (!template.defaults[i].is_valid()) { return Option::None; }
+                    }
                     for (mut i: i64 = 0; i < path.arguments.length(); i++) { owner.written.push(this.written_argument(path.arguments[i])); }
                     owner.value = arena.create_instantiation(template.base_type, &template.param_types);
                     owner.template = template;
@@ -184,7 +188,7 @@ implement struct BodyChecker {
         const owner: PathOwner = match (this.path_owner(path)) {
             Option::Some(found) => { found }
             Option::None        => {
-                if (!this.refuse_owner_count(path)) { return this.wait(id, "call"); }
+                if (!this.refuse_owner_count(path, &path.arguments)) { return this.wait(id, "call"); }
                 this.arguments_for(arguments, &[]);
                 return TypeRef::invalid();
             }
@@ -260,9 +264,9 @@ implement struct BodyChecker {
         }
         if (named.is_partial || NamedMethods::any_waits(&own) || NamedMethods::any_waits(&given_by_traits)) { return this.wait(call.id, "call"); }
         const is_only: boolean = named.own.length() + named.given.length() == 1;
-        if (!is_only && !this.is_of_generic(owner)) { return this.call_among(owner, call, &named); }
-        // The count alone says which method of a generic type is meant, its
-        // own before a trait's.
+        if (!is_only && owner.template == null) { return this.call_among(owner, call, &named); }
+        // The count alone says which method is meant of a generic type whose
+        // instance is still to be found, its own before a trait's.
         const offered: &[MethodCandidate] = if (own.is_empty()) { &given_by_traits } else { &own };
         if (offered.length() > 1) { return this.refuse_path_tie(owner, call, offered); }
         return if (owner.template == null) { this.call_on_owner(owner, call, &offered[0], Option::None) } else { this.call_on_open(owner, call, &offered[0]) };
@@ -283,7 +287,7 @@ implement struct BodyChecker {
             Option::None         => { }
         }
         if (call.required.is_valid()) { return this.no_member_of_implementation(owner, call); }
-        this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(call.shown, this.owner.expression(call.callee).span));
+        this.refuse_missing(owner, call);
         return TypeRef::invalid();
     }
 
@@ -338,9 +342,9 @@ implement struct BodyChecker {
         return true;
     }
 
-    /// Refuse the type arguments `path` writes for its type where they are
-    /// not as many as the type has parameters; whether they are not.
-    refuse_owner_count(&this, path: &HirPath) -> boolean {
+    /// Refuse `written`, the type arguments `path` writes for its type, where
+    /// they are not as many as the type has parameters; whether they are not.
+    refuse_owner_count(&this, path: &HirPath, written: &[HirTypeId]) -> boolean {
         const named: TypeRef = match (path.base) {
             ResBase::Def(_) => { this.declared_by(path) }
             _               => { return false; }
@@ -353,7 +357,7 @@ implement struct BodyChecker {
             declared = template.param_count;
             for (mut i: i64 = 0; i < declared; i++) { if (!template.defaults[i].is_valid()) { required++; } }
         }
-        return this.type_arguments().count(this.ctx.resolve_str(path.name), &this.type_spans(&path.arguments), required, declared, path.name_span);
+        return this.type_arguments().count(this.ctx.resolve_str(path.name), &this.type_spans(written), required, declared, path.name_span);
     }
 
     /// Leave `call`, and each argument, of the types `given`, that a
@@ -594,7 +598,7 @@ implement struct BodyChecker {
         if (named.is_partial || NamedMethods::any_waits(&taking)) { return this.wait(call.id, "call"); }
         if (taking.length() > 1) { return this.refuse_path_tie(&instance, call, &taking); }
         if (taking.length() == 1) { return this.call_on_owner(&instance, call, &taking[0], Option::Some(given)); }
-        this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(call.shown, this.owner.expression(call.callee).span));
+        this.refuse_missing(owner, call);
         return TypeRef::invalid();
     }
 
@@ -768,12 +772,6 @@ implement struct BodyChecker {
         return is_judged;
     }
 
-    /// Whether `id`, of type `given`, would be of another type were one
-    /// expected of it: a number made only of literals, an array literal,
-    /// `null`, and a variant whose type nothing in it decides.
-    private is_typed_by_use(&this, id: HirExpressionId, given: TypeRef) -> boolean {
-        return this.is_unsuffixed_number(id) || this.is_array_literal(id) || this.is_null(id) || this.ctx.generic_registry.is_template(given);
-    }
 
     /// Whether `id` is a number made only of literals with no suffix.
     private is_plain_number(&this, id: HirExpressionId) -> boolean { return this.is_unsuffixed_number(id) && !this.is_array_literal(id); }
@@ -810,30 +808,31 @@ implement struct BodyChecker {
 
     // ---- Several methods ----
 
-    /// Check `call` of one of several methods `named` of the type `owner`,
-    /// which is not generic: the one that takes the arguments exactly, else
-    /// the one that takes the address of a value given for a reference.
+    /// Check `call` of one of several methods `named` of the type `owner`:
+    /// the one that takes the arguments exactly, else the one that takes the
+    /// address of a value given for a reference.
     private call_among(mut &this, owner: &PathOwner, call: &PathCall, named: &NamedMethods) -> TypeRef {
         const rules: SignatureRules = this.signature_rules();
         const count: i64 = call.arguments.length();
         mut offered: [MethodCandidate] = [];
         offered.append(&named.own);
         offered.append(&named.given);
-        if (!call.written.is_empty()) { offered = this.written_for(owner, call, &offered); }
-        if (offered.is_empty()) { return this.wait(call.id, "call"); }
+        if (!call.written.is_empty()) {
+            const meant: [MethodCandidate] = this.written_for(owner.value, &offered, count, call.written.length());
+            if (meant.is_empty()) {
+                return this.refuse_written_count(&NamedMethods::taking(&rules, &offered, count)[0], owner.value, call.shown, &call.written, &call.arguments,
+                    this.owner.expression(call.id).span);
+            }
+            offered = meant;
+        }
         if (offered.length() == 1) { return this.call_on_owner(owner, call, &offered[0], Option::None); }
         const waiting: i64 = this.results.waiting.length();
         const hints: [TypeRef] = rules.agreed_parameters(&this.hinting(&offered, owner.value), count);
         const is_one: boolean = NamedMethods::taking(&rules, &offered, count).length() == 1;
         for (mut i: i64 = 0; i < hints.length(); i++) { if (!hints[i].is_valid() && !is_one) { this.decided_elsewhere.push(call.arguments[i]); } }
-        const given: [TypeRef] = this.path_arguments(call, &hints);
         // A number made only of literals is here what it is by default.
-        mut has_number: boolean = false;
+        const given: [TypeRef] = this.path_arguments(call, &hints);
         for (mut i: i64 = 0; i < given.length(); i++) {
-            if (!is_one && i < hints.length() && !hints[i].is_valid() && this.is_typed_by_use(call.arguments[i], given[i])) {
-                if (!this.is_plain_number(call.arguments[i])) { return this.wait(call.id, "call"); }
-                has_number = true;
-            }
             if (given[i].is_valid()) { continue; }
             // Only an argument's type says which is called.
             return if (this.results.waiting.length() > waiting) { this.wait(call.id, "call") } else { TypeRef::invalid() };
@@ -845,13 +844,7 @@ implement struct BodyChecker {
                 Option::Some(method) => { return this.call_on_owner(owner, call, &method, Option::Some(given)); }
                 Option::None         => { }
             }
-            // Where none has type parameters, a number may still be the type
-            // one of them takes.
-            mut takes_number: boolean = has_number;
-            for (mut i: i64 = 0; i < offered.length(); i++) { takes_number = takes_number && !offered[i].has_parameters; }
-            if (takes_number || this.is_open || call.required.is_valid() || this.any_bounded(owner, &offered)) {
-                return this.wait(call.id, "call");
-            }
+
             this.calls().no_overload(&this.written_call(call.id, &call.arguments), this.ctx.resolve_str(call.name),
                 &NamedMethods::signatures(&offered), &given, this.any_literal(&call.arguments));
             return TypeRef::invalid();
@@ -862,39 +855,27 @@ implement struct BodyChecker {
         if (meant.length() == 1) { return this.call_on_owner(owner, call, &meant[0], Option::Some(given)); }
         mut plain: [MethodCandidate] = [];
         for (mut i: i64 = 0; i < own.length(); i++) { if (!own[i].has_parameters) { plain.push(own[i]); } }
-        if (own.is_empty() || plain.length() == own.length()) { return this.refuse_path_tie(owner, call, meant); }
-        if (plain.length() > 1) { return this.wait(call.id, "call"); }
+        if (own.is_empty() || plain.length() > 1) { return this.refuse_path_tie(owner, call, meant); }
         this.refuse_generic_tie(call.name, owner.value, &own, !call.written.is_empty(), this.owner.expression(call.callee).span);
         // The tie is the one thing the call is refused for.
         return if (plain.is_empty() || !call.written.is_empty()) { TypeRef::invalid() } else { this.call_on_owner(owner, call, &plain[0], Option::Some(given)) };
     }
 
-    /// Those of `offered` that have no type parameters, or have as many as
-    /// `call`, whose arguments they are as many as, writes type arguments.
-    private written_for(&this, owner: &PathOwner, call: &PathCall, offered: &[MethodCandidate]) -> [MethodCandidate] {
+    /// Those of `offered`, methods of `value`, that a call with `count`
+    /// arguments may name by writing `written` type arguments: one with no
+    /// type parameters only where none has as many.
+    written_for(&this, value: TypeRef, offered: &[MethodCandidate], count: i64, written: i64) -> [MethodCandidate] {
         mut meant: [MethodCandidate] = [];
+        mut plain: [MethodCandidate] = [];
         for (mut i: i64 = 0; i < offered.length(); i++) {
-            if (!offered[i].has_parameters) { meant.push(offered[i]); continue; }
-            if (!SignatureRules::takes_count(this.signature_rules().function(offered[i].signature), call.arguments.length())) { continue; }
-            match (this.generic_method(&offered[i], owner.value)) {
-                Option::Some(method) => { if (method.variables.length() == call.written.length()) { meant.push(offered[i]); } }
+            if (!offered[i].has_parameters) { plain.push(offered[i]); continue; }
+            if (!SignatureRules::takes_count(this.signature_rules().function(offered[i].signature), count)) { continue; }
+            match (this.generic_method(&offered[i], value)) {
+                Option::Some(method) => { if (method.variables.length() == written) { meant.push(offered[i]); } }
                 Option::None         => { }
             }
         }
-        return meant;
-    }
-
-    /// Whether one of `offered` has a where-clause, which may be what the
-    /// arguments of a call do not meet.
-    private any_bounded(&this, owner: &PathOwner, offered: &[MethodCandidate]) -> boolean {
-        for (mut i: i64 = 0; i < offered.length(); i++) {
-            if (!offered[i].is_generic) { continue; }
-            match (this.generic_method(&offered[i], owner.value)) {
-                Option::Some(method) => { if (!method.bounds.is_empty() || !method.callable.is_empty()) { return true; } }
-                Option::None         => { return true; }
-            }
-        }
-        return false;
+        return if (meant.is_empty()) { plain } else { meant };
     }
 
     /// Those of `offered` that take the arguments of `call`, of the types
@@ -981,7 +962,14 @@ implement struct BodyChecker {
         return TypeRef::invalid();
     }
 
-    /// Refuse `call`, of a name that is no method of `owner`.
+    /// Refuse `call`, whose path names nothing of `owner`.
+    private refuse_missing(&this, owner: &PathOwner, call: &PathCall) -> void {
+        this.ctx.emit_diagnostic(this.offer_shadowed(this.method_refusals().missing_in_path(call.shown, this.owner.expression(call.callee).span),
+            owner.declared, call.name));
+    }
+
+    /// Refuse `call`, of a name that is no method of `owner`, unless what it
+    /// names is said elsewhere.
     private no_member(mut &this, owner: &PathOwner, call: &PathCall, is_partial: boolean) -> TypeRef {
         const declared: DeclarationIndex* = this.ctx.decl_index;
         const definition: DefId = declared.def_of(owner.declared, this.ctx.type_arena);
@@ -993,7 +981,7 @@ implement struct BodyChecker {
             Option::None         => { }
         }
         if (declared.method_signature_refused(owner.declared, call.name)) { return TypeRef::invalid(); }
-        this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(call.shown, this.owner.expression(call.callee).span));
+        this.refuse_missing(owner, call);
         return TypeRef::invalid();
     }
 }

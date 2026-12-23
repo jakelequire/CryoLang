@@ -1771,7 +1771,7 @@ type struct CompilerInstance {
                     // needs of its MIR what is refused as that is built.  No
                     // other program calls into what it analyses.
                     CompileMode::Lsp => {
-                        MirBuilding::run(ctx, true);
+                        CompilerInstance::build_from_hir(ctx, &checked, true);
                         mut asked_about: HirProgram = HirProgram::new();
                         mem::swap(&asked_about, &ctx.thir_program.program);
                         delete ctx.thir_program;
@@ -1784,7 +1784,7 @@ type struct CompilerInstance {
                     // The interpreter runs the program from its THIR, once its
                     // MIR refuses nothing, or from its MIR where it is asked to.
                     CompileMode::Interpret if (!ctx.options.interprets_mir()) => {
-                        MirBuilding::run(ctx, true);
+                        CompilerInstance::build_from_hir(ctx, &checked, true);
                         if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
                         CompilerInstance::print_diagnostics(ctx);
                         CompilerInstance::end_target(ast_buf);
@@ -1822,7 +1822,7 @@ type struct CompilerInstance {
         stage_start = TimeTrace::now();
         match (ctx.options.front_end) {
             FrontEnd::Hir    => {
-                mut instances: MirInstances = MirBuilding::run(ctx, CompilerInstance::has_every_caller(ctx, &config));
+                mut instances: MirInstances = CompilerInstance::build_from_hir(ctx, &checked, CompilerInstance::has_every_caller(ctx, &config));
                 TimeTrace::span("stage", Str::new("build MIR from HIR"), Str::new(config.project_name), stage_start);
                 phase6_failed = ctx.diagnostics.has_errors();
                 if (!phase6_failed && ctx.options.keeps_mir()) {
@@ -2565,7 +2565,7 @@ type struct CompilerInstance {
     /// DefaultExpansion consults the registry.
     ///
     /// The program is lowered to HIR into `program` once its names are
-    /// answered, while the build has no error.
+    /// answered: for the old front end only while the build has no error.
     run_module_resolution(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
                           ast_buf: void*, program: mut HirProgram*) -> boolean {
         const order: &[u32] = &ctx.module_graph.topo_order;
@@ -2649,6 +2649,14 @@ type struct CompilerInstance {
         if (!ctx.diagnostics.has_errors()) {
             const programs: [ProgramNode*] = ctx.module_graph.module_asts();
             for (mut i: i64 = 0; i < programs.length(); i++) { stamps.check_program(programs[i]); }
+        }
+        // The old front end reads no HIR of a program whose names were
+        // refused.
+        const is_lowered: boolean = match (ctx.options.front_end) {
+            FrontEnd::Hir    => { true }
+            FrontEnd::Legacy => { !ctx.diagnostics.has_errors() }
+        };
+        if (is_lowered) {
             // The HIR is lowered from the tree as written, before the old
             // front end's stamping rewrites it.
             const hir_start: i64 = TimeTrace::now();
@@ -2697,11 +2705,10 @@ type struct CompilerInstance {
     }
 
     /// The declaration stages that read HIR, then the declarations written
-    /// if asked; whether every declaration is recorded.  A program whose
-    /// names were refused has no HIR and stops with those refusals.  `heads`
-    /// takes where the head of each implementation of a trait is recorded.
+    /// if asked; whether the declarations say enough for the bodies to be
+    /// checked against them.  `heads` takes where the head of each
+    /// implementation of a trait is recorded.
     static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram, heads: mut &[RecordedHead]) -> boolean {
-        if (ctx.diagnostics.has_errors()) { return false; }
         mut stage_start: i64 = TimeTrace::now();
         const declared: boolean = TypeDeclarations::run(ctx, program);
         TimeTrace::span("stage", Str::new("declare types from HIR"), Str::new(""), stage_start);
@@ -2730,9 +2737,10 @@ type struct CompilerInstance {
         if (!signed || !granted) { return false; }
         CompilerInstance::check_extern_signature_clashes(ctx);
         stage_start = TimeTrace::now();
-        const recorded: boolean = ContentDeclarations::run(ctx, program, &waiting);
+        // A length or a discriminant refused still leaves its type with
+        // contents, and what else is wrong with the program is said too.
+        ContentDeclarations::run(ctx, program, &waiting);
         TimeTrace::span("stage", Str::new("record types' contents from HIR"), Str::new(""), stage_start);
-        if (!recorded) { return false; }
         stage_start = TimeTrace::now();
         const written: boolean = DeclarationChecks::run(ctx, program);
         const agreed: boolean = CoherenceChecks::run(ctx, program, heads) && written;
@@ -2770,9 +2778,6 @@ type struct CompilerInstance {
         const unbuilt: i64 = ThirBuilding::run(ctx, program, &checked, bodies);
         TimeTrace::span("stage", Str::new("build THIR from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
-        UncalledFunctions::run(ctx, program, &checked);
-        TimeTrace::span("stage", Str::new("lint bodies on HIR"), Str::new(""), stage_start);
-        stage_start = TimeTrace::now();
         LayoutDeclarations::run(ctx, program);
         GlobalValues::check(ctx, program, &checked);
         TimeTrace::span("stage", Str::new("lay out types from HIR"), Str::new(""), stage_start);
@@ -2784,6 +2789,18 @@ type struct CompilerInstance {
             _ => { }
         }
         return checked;
+    }
+
+    /// The MIR of the program `ctx` keeps the THIR of, whose bodies' check is
+    /// `checked`, and the lints of it: the last thing refused is what a body
+    /// does with what it owns, and only a program nothing refuses is linted.
+    private static build_from_hir(ctx: mut CompilationContext*, checked: &[TypeckResults], has_every_caller: boolean) -> MirInstances {
+        const instances: MirInstances = MirBuilding::run(ctx, has_every_caller);
+        if (ctx.diagnostics.has_errors()) { return instances; }
+        const start: i64 = TimeTrace::now();
+        UncalledFunctions::run(ctx, &ctx.thir_program.program, checked);
+        TimeTrace::span("stage", Str::new("lint bodies on HIR"), Str::new(""), start);
+        return instances;
     }
 
     /// The stages that read the syntax tree, from the types it declares to

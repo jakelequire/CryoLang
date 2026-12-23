@@ -110,6 +110,11 @@ type struct MethodRefusals {
 
     private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
 
+    private traits(&this) -> TraitChecker {
+        return TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, this.ctx.diagnostics,
+            this.ctx.type_resolver);
+    }
+
     /// The arguments of `call` as a path to its method takes them, quoted
     /// from the source: the receiver first - its address, which the call
     /// takes by itself, unless it is an address or a trait object already -
@@ -249,8 +254,7 @@ type struct MethodRefusals {
             }
             MissingMethod::OfTrait(declaring) => {
                 const trait_shown: string = this.shown(this.ctx.decl_index.type_of_def(declaring));
-                const traits: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table,
-                    this.ctx.diagnostics, this.ctx.type_resolver);
+                const traits: TraitChecker = this.traits();
                 diag.with_note(fmt::format("the method `%s` is defined on trait `%s`", leaf, trait_shown))
                     .help(traits.bound_failure_help(owner, declaring, trait_shown, owner_shown,
                         fmt::format("implement `%s` for `%s`, or change the receiver to a type that already does", trait_shown, owner_shown).into_raw()))
@@ -281,6 +285,47 @@ type struct MethodRefusals {
         }
         const help: string = traits.bound_failure_help(concrete, trait_def, trait_shown, shown, "");
         return if (help != "") { diag.help(help) } else { diag };
+    }
+
+    /// The refusal (E0358) of the method `name`, written at `span`, a
+    /// default of `given_by` that a type has only where its `associated`
+    /// type has the trait `trait_def`: `member`, what that is for `owner`,
+    /// does not.  Its help shows the fix where one is certain: a member that
+    /// is no reference needs the trait, and so does the referent of a
+    /// reference that an implementation for references gives the trait where
+    /// its referent has it; a reference to a built-in value type with the
+    /// trait, which no such implementation gives it, is read through `map`,
+    /// which copies the values out.
+    unbound_default(&this, name: SymbolStr, owner: TypeRef, given_by: DefId, associated: SymbolStr, member: TypeRef, trait_def: DefId,
+                    span: SourceSpan) -> Diagnostic {
+        const traits: TraitChecker = this.traits();
+        const leaf: string = this.ctx.resolve_str(name);
+        const bound_shown: string = this.shown(this.ctx.decl_index.type_of_def(trait_def));
+        const associated_shown: string = this.ctx.resolve_str(associated);
+        const member_shown: string = this.shown(member);
+        const diag: Diagnostic = this.undefined(name, owner, span).with_note(
+            f"`{leaf}` is a method of `{this.shown(this.ctx.decl_index.type_of_def(given_by))}` only where `This::{associated_shown}: {bound_shown}`, and `{this.shown(owner)}` binds `{associated_shown}` to `{member_shown}`, which does not implement `{bound_shown}`");
+        const behind: Type* = this.ctx.type_arena.lookup(member);
+        if (behind == null || behind.kind != TypeKind::Reference) {
+            return diag.help(traits.bound_failure_help(member, trait_def, bound_shown, member_shown,
+                f"implement `{bound_shown}` for `{member_shown}`".into_raw()));
+        }
+        const referent: TypeRef = behind.as_reference().referent;
+        const referent_shown: string = this.shown(referent);
+        if (traits.reference_head_follows_referent(trait_def, member)) {
+            return diag.with_note(f"a reference implements `{bound_shown}` where the type it refers to does, and `{referent_shown}` does not")
+                .help(traits.bound_failure_help(member, trait_def, bound_shown, member_shown,
+                    f"implement `{bound_shown}` for `{referent_shown}`".into_raw()));
+        }
+        const is_built_in: boolean = match (this.ctx.type_arena.kind_of(referent)) {
+            TypeKind::Int | TypeKind::Float | TypeKind::Bool | TypeKind::Char => { true }
+            _                                                                 => { false }
+        };
+        if (is_built_in && traits.type_implements_trait(referent, trait_def, 0)) {
+            return diag.help(
+                f"a reference implements only what an implementation for references gives it, not what `{referent_shown}` implements; call `{leaf}` on the values: `.map((value: {member_shown}) -> {referent_shown} {{ return *value; }}).{leaf}()`");
+        }
+        return diag.help("a reference implements only what an implementation for references gives it, whatever it refers to");
     }
 
     /// The refusal (E0358) of the method `name`, written at `span`, that an

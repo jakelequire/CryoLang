@@ -118,15 +118,19 @@ type struct NegDiag {
     file:     String;
 }
 
-/// The options of a `cryo test` its projects' own commands are given.
-type struct ProjectFlags {
-    /// `-Werror=`'s names; `-Werror` is not passed on, since a project may
-    /// assert the warnings it reports.
+/// The options of a `cryo test` that the commands it runs of its compile-fail
+/// files and its projects are given.
+type struct SuiteFlags {
+    /// `-Werror=`'s names, for a project's commands alone; `-Werror` is not
+    /// passed on, since a project may assert the warnings it reports.
     private promoted: String;
+    /// `--front-end=`, for a command that names none of its own.
+    private front_end: String;
 
-    static of(args: &ParsedArgs) -> ProjectFlags {
-        return ProjectFlags {
-            promoted: ProjectFlags::written(args, "Werror", "-Werror="),
+    static of(args: &ParsedArgs) -> SuiteFlags {
+        return SuiteFlags {
+            promoted:  SuiteFlags::written(args, "Werror", "-Werror="),
+            front_end: SuiteFlags::written(args, "front-end", "--front-end="),
         };
     }
 
@@ -134,11 +138,22 @@ type struct ProjectFlags {
         return if (args.has_arg(name)) { f"{spelled}{args.get_value(name)}" } else { String::new() };
     }
 
-    /// Add to `arguments` those the command `verb` takes: every command
-    /// that compiles reports warnings.
+    /// Add to `arguments` those a project's command `verb` takes: every
+    /// command that compiles reports warnings.
     add_to(&this, verb: Str, arguments: mut &[String]) -> void {
         const compiles: boolean = verb == "build" || verb == "run" || verb == "test" || verb == "interpret";
         if (!this.promoted.is_empty() && compiles) { arguments.push(this.promoted.clone()); }
+        if (compiles || verb == "check") { this.add_front_end(arguments); }
+    }
+
+    /// Add the front end to `arguments`, those of a command that compiles,
+    /// where they name none.
+    add_front_end(&this, arguments: mut &[String]) -> void {
+        if (this.front_end.is_empty()) { return; }
+        for (argument in arguments.iterate_references()) {
+            if (argument.as_str().starts_with("--front-end=")) { return; }
+        }
+        arguments.push(this.front_end.clone());
     }
 }
 
@@ -672,16 +687,7 @@ type struct Executor {
                 return false;
             }
         }
-        if (args.has_arg("front-end")) {
-            const written: string = args.get_value("front-end");
-            match (compile_mode::FrontEnd::named(written)) {
-                Option::Some(named) => { config.front_end = named; }
-                Option::None => {
-                    fmt::eprintln(f"Error: --front-end={written}: write `--front-end=legacy` or `--front-end=hir`.");
-                    return false;
-                }
-            }
-        }
+        if (!Executor::apply_front_end(config, args)) { return false; }
         if (args.has_arg("mir-phase")) {
             const written: string = args.get_value("mir-phase");
             config.mir_phase = match (written) {
@@ -1350,11 +1356,12 @@ type struct Executor {
         mut neg_failures: i32 = 0;
         mut proj_ran: i32 = 0;
         mut proj_failures: i32 = 0;
+        const flags: SuiteFlags = SuiteFlags::of(&args);
         if (runs_negative) {
             const neg_dir: path::PathBuf = path::Path::from(proj_root).join("tests/negative");
             const neg_res: NegSuiteResult =
                 Executor::run_negative_suite(self_exe.as_str(), stdlib_abs, neg_dir.as_path(),
-                                             &patterns, fmt_choice, col_choice, jobs);
+                                             &patterns, fmt_choice, col_choice, jobs, &flags);
             neg_ran      = neg_res.ran;
             neg_failures = neg_res.failures;
             if (neg_failures > 0 && exit_code == 0) {
@@ -1367,7 +1374,6 @@ type struct Executor {
         // as a subprocess (collect / build / run). Absent dir is a
         // clean no-op.
         if (runs_projects) {
-            const flags: ProjectFlags = ProjectFlags::of(&args);
             const proj_dir: path::PathBuf = path::Path::from(proj_root).join("tests/projects");
             const proj_res: NegSuiteResult =
                 Executor::run_projects_suite(self_exe.as_str(), stdlib_abs, proj_dir.as_path(),
@@ -1822,7 +1828,7 @@ type struct Executor {
     static run_negative_suite(self_exe: Str, stdlib_abs: Str,
                               neg_dir: path::Path, patterns: &[String],
                               fmt_choice: string, col_choice: string,
-                              jobs: u32)
+                              jobs: u32, flags: &SuiteFlags)
             -> NegSuiteResult {
         // Collect the entries in directory order first.  Only the `cryo check`
         // children run on the worker pool; every verdict below is judged and
@@ -1846,6 +1852,7 @@ type struct Executor {
                 job_of.push(cmds.length() as i64);
                 mut arguments: [String] = [String::from_str(Str::new("check")), String::from_str(full.as_path().as_str())];
                 if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+                flags.add_front_end(&arguments);
                 cmds.push([SuiteAction::Run(ProgramRun {
                     program: String::from_str(self_exe), arguments: arguments, directory: String::new(),
                     environment: [], output: out_path, appends: false, errors: String::new(),
@@ -2433,7 +2440,7 @@ type struct Executor {
     static run_projects_suite(self_exe: Str, stdlib_abs: Str,
                               projects_dir: path::Path, patterns: &[String],
                               fmt_choice: string, col_choice: string,
-                              jobs: u32, flags: &ProjectFlags)
+                              jobs: u32, flags: &SuiteFlags)
             -> NegSuiteResult {
         // Decide every project in directory order first: its test.json, its
         // requirements, and - for the ones that run - its command.  Only the
@@ -2854,7 +2861,7 @@ type struct Executor {
     /// shared.  All paths handed to the subprocess (`self_exe`, `stdlib_abs`,
     /// `tmp`) are absolute so the changed directory doesn't break them.
     static project_command(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path,
-                           spec: &ProjSpec, tmp: Str, flags: &ProjectFlags) -> [SuiteAction] {
+                           spec: &ProjSpec, tmp: Str, flags: &SuiteFlags) -> [SuiteAction] {
         // FIXTURE build (`cryo build`), run (`cryo run`), interpret (`cryo
         // interpret`), the `command` given, or collect (the project's own
         // `cryo test`).  Stdout and stderr are captured apart so the
@@ -2923,7 +2930,7 @@ type struct Executor {
     /// for the second build, else why it is not.  The first build runs here,
     /// before the worker pool starts, since the second must follow it.
     static build_first(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path, copy_dir: path::Path,
-                       spec: &ProjSpec, flags: &ProjectFlags) -> String {
+                       spec: &ProjSpec, flags: &SuiteFlags) -> String {
         const fresh: boolean = !copy_dir.exists() || Directory::remove_all(copy_dir).is_ok();
         if (!fresh || Directory::copy_all(proj_dir, copy_dir).is_err()) {
             return String::from_str(str::Str::new("the project could not be copied to build it twice"));
@@ -3357,6 +3364,21 @@ type struct Executor {
         return written.difference(&expected);
     }
 
+    /// Read `--front-end=` into `config`; false, with the reason on stderr,
+    /// when it names none.
+    static apply_front_end(config: mut instance::CompilerConfig*, args: &ParsedArgs) -> boolean {
+        if (!args.has_arg("front-end")) { return true; }
+        const written: string = args.get_value("front-end");
+        match (compile_mode::FrontEnd::named(written)) {
+            Option::Some(named) => { config.front_end = named; }
+            Option::None        => {
+                fmt::eprintln(f"Error: --front-end={written}: write `--front-end=legacy` or `--front-end=hir`.");
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// `cryo check <file>`: frontend + semantic analysis, no codegen.
     static cmd_check(args: ParsedArgs) -> int {
         const file: string = args.input_file();
@@ -3374,6 +3396,7 @@ type struct Executor {
         if (args.has_arg("target")) {
             config.target_triple_override = args.get_value("target");
         }
+        if (!Executor::apply_front_end(&config, &args)) { return 1; }
 
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
         const result: instance::CompilationResult = compiler.compile_for_check(file);
