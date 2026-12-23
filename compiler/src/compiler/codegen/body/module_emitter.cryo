@@ -2,14 +2,16 @@
 
 namespace compiler::codegen::body::module_emitter;
 
-import compiler::codegen::{ CodegenContext, LLinkage, llvm, LType, LValue, ModuleContents, ModuleDeclaration, ModuleFunction };
+import compiler::codegen::{
+    CodegenContext, LBasicBlock, LLinkage, llvm, LType, LTypeKind, LValue, ModuleContents, ModuleDeclaration, ModuleFunction, SignaturePlan,
+};
 import compiler::codegen::body::{ BodyEmitter, PendingFunction, PendingFunctions, PendingOrigin };
-import compiler::mir::{ MirInstance, ObjectTable };
+import compiler::mir::{ MirInstance, ObjectTable, TableMethod };
 import compiler::codegen::ops::{ AssemblyEmitter, StartedGlobal };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ InlineBody, MangledName, OverloadId, TypeRef };
-import compiler::names::{ SymbolStr };
+import compiler::types::{ InlineBody, MangledName, OverloadId, TypeArena, TypeRef };
+import compiler::names::{ DefId, SymbolStr };
 import std::fmt;
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
@@ -124,7 +126,41 @@ type struct ModuleEmitter {
         } else {
             LType::const_null(LType::pointer_to(LType::i8()))
         };
-        this.cg.decl.define_object_table(table, release);
+        mut methods: [LValue] = [];
+        for (mut i: i64 = 0; i < table.methods.length(); i++) { methods.push(this.table_method(&table.methods[i])); }
+        this.cg.decl.define_object_table(table, release, &methods);
+    }
+
+    /// The function the table of a trait object holds for `method`: itself,
+    /// or one that calls it, where it takes the caller's location and a call
+    /// through the table passes none, or the other way round.
+    private table_method(mut &this, method: &TableMethod) -> LValue {
+        if (!method.entry.is_valid()) { return LType::const_null(LType::pointer_to(LType::i8())); }
+        const is_same: boolean = this.ctx.decl_index.takes_location(method.entry) == method.is_located;
+        return if (is_same) { this.cg.resolver.resolve_decl(method.entry) } else { this.pending.table_method(method) };
+    }
+
+    /// Write `function_`, which a table holds for `method`: call the method
+    /// with what it is given, less the caller's location, or where that is
+    /// not given with the place the method is declared at.
+    private forward(mut &this, function_: LValue, method: &TableMethod) -> void {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const plan: SignaturePlan = this.cg.resolver.build_function_plan(arena.lookup(this.ctx.decl_index.call_signature(method.entry, arena)).as_function());
+        this.cg.builder.position_at_end(LBasicBlock::append(function_, "entry"));
+        mut given: [mut void*] = [];
+        const count: u32 = llvm::LLVMCountParamTypes(llvm::LLVMGlobalGetValueType(function_.raw));
+        for (mut i: u32 = 0; i < count; i++) { given.push(function_.get_param(i).raw); }
+        if (method.is_located) {
+            given.pop();
+        } else {
+            const declared: DefId = this.ctx.decl_index.entry_definition(method.entry);
+            this.cg.intrinsics.open_function(this.ctx.names.shown_path(declared));
+            given.push(this.cg.intrinsics.location_global(this.ctx.defs.span_of(declared)).raw);
+        }
+        const made: LValue = this.cg.builder.build_call(plan.llvm_fn_type, this.cg.resolver.resolve_decl(method.entry), given.as_pointer() as mut void*,
+            given.length() as u32, "");
+        this.cg.abi.apply_call_site_attrs_from_plan(made, &plan);
+        if (made.type_of().kind() == LTypeKind::Void) { this.cg.builder.build_ret_void(); } else { this.cg.builder.build_ret(made); }
     }
 
     // ---- Globals ----
@@ -206,6 +242,7 @@ type struct ModuleEmitter {
                 mut emitter: BodyEmitter = BodyEmitter::new(this.cg, &this.pending, instance, waiting.function_, BodyEmitter::plan_of(this.cg, instance), LValue::null());
                 emitter.write();
             }
+            PendingOrigin::TableMethod(method) => { this.forward(waiting.function_, &method); }
         }
         this.close(waiting.function_, SourceSpan::none());
     }

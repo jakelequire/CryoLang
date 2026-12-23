@@ -5,16 +5,16 @@ namespace compiler::interpret::mir_frame;
 
 import compiler::diag::{ SourceSpan };
 import compiler::thir::{ BinaryOperation, BodyOwner, IntegerKind, IntegerOperation, TrueValue };
-import compiler::typeck::{ Conversion };
+import compiler::typeck::{ CompilationContext, Conversion };
 import compiler::interpret::{
     AccessFault, Address, AllocationKind, Cell, Computed, FloatValue, Layout, Located, Machine, MachineArgument, MirArgument, MirInterpreter, MirValue, Scalar,
     Stop,
 };
 import compiler::mir::{
     ConversionStep, MirAggregateKind, MirAssert, MirBlock, MirBlockId, MirBody, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirDrop,
-    MirInstance, MirLocalId, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind, UsedCallee,
+    MirInstance, MirLocalId, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind, TableMethod, UsedCallee,
 };
-import compiler::types::{ OverloadId, TypeKind, TypeRef };
+import compiler::types::{ DeclarationIndex, TypeKind, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind };
 import std::collections::string::{ String };
 import std::core::mem;
@@ -610,14 +610,30 @@ type struct MirFrame {
         }
         return match (object) {
             Scalar::ObjectOf(address, referent) => {
-                const method: OverloadId = this.interpreter.object_method(held, referent, declaring, slot, span)?;
+                const method: TableMethod = this.interpreter.object_method(held, referent, declaring, slot, span)?;
                 arguments[0] = MirArgument {
                     value: MirValue::One(Scalar::Pointer(address)), argument_type: this.machine.ctx.type_arena.get_pointer_to(referent),
                 };
-                this.interpreter.call_function(method, arguments, result, span)
+                if (this.machine.ctx.decl_index.takes_location(method.entry)) { arguments.push(this.location_through_table(call, &method, span)?); }
+                this.interpreter.call_function(method.entry, arguments, result, span)
             }
             _ => { Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)) }
         };
+    }
+
+    /// The caller's location that `method`, which takes one, is given by
+    /// `call` through a trait object's table: the one passed, or where the
+    /// table's method takes none the place the method is declared at.
+    private location_through_table(mut &this, call: &MirCall, method: &TableMethod, span: SourceSpan) -> Result<MirArgument, Stop> {
+        const ctx: mut CompilationContext* = this.machine.ctx;
+        const value: MirValue = match (&call.location) {
+            Option::Some(location) if (method.is_located) => { this.operand(&location, span)? }
+            _                                             => {
+                const declared: DefId = ctx.decl_index.entry_definition(method.entry);
+                MirValue::One(Scalar::Pointer(this.machine.location(ctx.defs.span_of(declared), ctx.names.shown_path(declared), span)?))
+            }
+        };
+        return Result::Ok(MirArgument { value: value, argument_type: DeclarationIndex::caller_location_type(ctx.type_arena) });
     }
 
     /// Storage of the size the first of `operands` says, from the program's

@@ -5,8 +5,8 @@
 namespace compiler::codegen::body::pending_functions;
 
 import compiler::codegen::{ CodegenContext, LLinkage, LType, LValue, SignaturePlan };
-import compiler::mir::{ MirInstance };
-import compiler::types::{ MangledName, TypeKey, TypeRef };
+import compiler::mir::{ MirInstance, TableMethod };
+import compiler::types::{ DeclarationIndex, MangledName, TypeArena, TypeKey, TypeRef };
 import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 
@@ -16,6 +16,9 @@ type enum PendingOrigin {
     /// A lambda, and the name the places in it give the function it is
     /// written in.
     Lambda(MirInstance*, string);
+    /// Calls the method, which takes the caller's location where a call
+    /// through a trait object's table passes none, or the other way round.
+    TableMethod(TableMethod);
 }
 
 type struct PendingFunction {
@@ -54,7 +57,7 @@ type struct PendingFunctions {
         }
         const taken: [LType] = [LType::pointer_to(LType::i8())];
         const signature: LType = LType::function_type(LType::void_type(), taken.as_pointer() as mut void*, 1, false);
-        const function_: LValue = this.declare(f"__cryo.release.{this.untraced.length() + this.traced.length()}.{this.cg.ctx.type_arena.resolve_display_name(released)}", signature);
+        const function_: LValue = this.declare(f"__cryo.release.{this.untraced.length() + this.traced.length()}.{this.cg.ctx.type_arena.resolve_display_name(released)}".into_raw(), signature);
         if (traced) { this.traced.insert(key, function_); } else { this.untraced.insert(key, function_); }
         this.waiting.push(PendingFunction { origin: PendingOrigin::Release(released), function_: function_, traced: traced });
         return function_;
@@ -63,16 +66,37 @@ type struct PendingFunctions {
     /// The function the lambda `instance` is, called as `plan` says, and
     /// written in the function the places in it name `written_in`.
     lambda(mut &this, instance: MirInstance*, plan: &SignaturePlan, written_in: string, traced: boolean) -> LValue {
-        const function_: LValue = this.declare(f"__cryo.lambda.{this.lambdas}", plan.llvm_fn_type);
+        const function_: LValue = this.called_as(f"__cryo.lambda.{this.lambdas}".into_raw(), plan);
         this.lambdas++;
-        this.cg.abi.apply_signature_attributes(function_, if (plan.sret_slot) { plan.return_plan.pointee_ty } else { LType::null() }, &plan.param_plans);
         this.waiting.push(PendingFunction { origin: PendingOrigin::Lambda(instance, written_in), function_: function_, traced: traced });
         return function_;
     }
 
+    /// The function a table holds for `method`, which calls it.
+    table_method(mut &this, method: &TableMethod) -> LValue {
+        const arena: mut TypeArena* = this.cg.ctx.type_arena;
+        const index: mut DeclarationIndex* = this.cg.ctx.decl_index;
+        const name: string = f"__cryo.table.{this.cg.resolve(index.entry_symbol(method.entry).spelling())}".into_raw();
+        const known: LValue = this.cg.llvm_module.get_named_function(MangledName::new(name));
+        if (known.is_valid()) { return known; }
+        const written: TypeRef = index.entry_signature(method.entry);
+        const taken: TypeRef = if (method.is_located) { DeclarationIndex::with_location(written, arena) } else { written };
+        const plan: SignaturePlan = this.cg.resolver.build_function_plan(arena.lookup(taken).as_function());
+        const function_: LValue = this.called_as(name, &plan);
+        this.waiting.push(PendingFunction { origin: PendingOrigin::TableMethod(*method), function_: function_, traced: false });
+        return function_;
+    }
+
+    /// `declare`, of a function called as `plan` says.
+    private called_as(&this, name: string, plan: &SignaturePlan) -> LValue {
+        const function_: LValue = this.declare(name, plan.llvm_fn_type);
+        this.cg.abi.apply_signature_attributes(function_, if (plan.sret_slot) { plan.return_plan.pointee_ty } else { LType::null() }, &plan.param_plans);
+        return function_;
+    }
+
     /// Internal: two modules' functions of one name are two functions.
-    private declare(&this, name: String, signature: LType) -> LValue {
-        const function_: LValue = this.cg.llvm_module.add_function(MangledName::new(name.into_raw()), signature);
+    private declare(&this, name: string, signature: LType) -> LValue {
+        const function_: LValue = this.cg.llvm_module.add_function(MangledName::new(name), signature);
         function_.set_linkage(LLinkage::Internal);
         return function_;
     }
