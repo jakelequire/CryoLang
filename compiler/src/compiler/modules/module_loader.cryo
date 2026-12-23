@@ -210,6 +210,10 @@ private:
     // aggregator that declares it.
     module_lines: [ModuleLine];
 
+    // The files indexing had to lex and no module has taken yet, by the
+    // spelling a module of the file has (`ModuleGraph::module_spelling`).
+    scanned_files: HashMap<Str, ScannedFile, GlobalAllocator, FnvHasher>;
+
     // Every directory discovery has listed, each listed once.
     listings: DirectoryListings;
 
@@ -290,6 +294,7 @@ public:
             ns_map:        HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             vendor_modules: HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
             module_lines:   [],
+            scanned_files:  HashMap::<Str, ScannedFile, GlobalAllocator, FnvHasher>::new(),
             listings:       DirectoryListings::new(),
             index_cache:    NamespaceIndexCache::closed(),
             index_cache_open: false,
@@ -388,6 +393,23 @@ public:
         }
     }
 
+
+    /// Read and lex the module file `file_path`.  One that cannot be read
+    /// has no tokens, and that failure as its report.
+    private scan_file(&this, intern: mut InternTable*, file_path: string) -> ScannedFile {
+        match (this.source_for(file_path)) {
+            Option::Some(source) => { return ScannedFile::of(intern, file_path, source); }
+            Option::None         => { }
+        }
+        mut unread: ScannedFile = ScannedFile::of(intern, file_path, "");
+        unread.lexed = LexedSource { tokens: [], diagnostics: [Diagnostic::error(ErrorCode::E0801_FILE_READ_ERROR,
+            fmt::format("Could not read source file: %s", file_path))] };
+        return unread;
+    }
+
+    /// Let go of the files indexing lexed that no module turned out to be.
+    /// Called once every module is discovered.
+    forget_unloaded_files(mut &this) -> void { this.scanned_files.clear(); }
 
     /// Discover all modules starting from the entry point.
     /// Populates the module graph with ModuleInfo entries and dependency edges.
@@ -559,22 +581,19 @@ public:
     scan_file_namespace(mut &this, intern: mut InternTable*, file_path: string, relative: string) -> void {
         if (this.options != null) { this.options.yield_between_modules(); }
         // An open buffer needs no file on disk: `source_for` hands the lexer
-        // the buffer (the file may be new and unsaved).
-        const is_override: boolean =
-            SourceOverride::content_for(&this.lsp_overrides, file_path).is_some();
-        if (!is_override && !Path::from(file_path).exists()) { return; }
-
-        // An unreadable file declares nothing: it is lexed as empty.
-        const source: string = this.source_for(file_path).unwrap_or("");
+        // the buffer (the file may be new and unsaved).  An unreadable file
+        // declares nothing: it is lexed as empty.
+        const read: Option<string> = this.source_for(file_path);
+        if (read.is_none() && !Path::from(file_path).exists()) { return; }
+        const source: string = read.unwrap_or("");
         const content: string = NamespaceIndexCache::content_digest(source);
         mut declared: IndexedFile = IndexedFile::none();
         const cached: boolean = this.index_cache_open
             && this.index_cache.read_into(relative, content, &declared);
         if (!cached) {
-            mut scan_sink: DiagnosticSink = DiagnosticSink::new();
-            mut lexer: Lexer = Lexer::new(file_path, source, &scan_sink);
-            const tokens: [Token] = lexer.lex_for_parsing();
-            const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &tokens);
+            const spelled: string = ModuleGraph::module_spelling(file_path).into_raw();
+            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source);
+            const scan: &ModuleScanResult = &scanned.scan;
             declared.content = String::from_string(content);
             if (scan.namespace_name.is_valid()) {
                 declared.namespace_name = String::from_string(intern.resolve(scan.namespace_name));
@@ -585,6 +604,7 @@ public:
                 declared.module_lines.push(scan.submodule_spans[s].start_line);
                 declared.module_columns.push(scan.submodule_spans[s].start_col);
             }
+            if (read.is_some()) { this.scanned_files.insert(Str::new(spelled), scanned); }
         }
         if (this.index_cache_open) { this.index_cache.keep(relative, &declared, !cached); }
         if (declared.namespace_name.length() > 0) {
@@ -1205,10 +1225,11 @@ public:
         // A file not read yet: nothing is half done between two files.
         if (this.options != null) { this.options.yield_between_modules(); }
 
-        // Verify the file exists, unless an open buffer holds its content.
-        const is_override: boolean =
-            SourceOverride::content_for(&this.lsp_overrides, file_path).is_some();
-        if (!is_override && !Path::from(file_path).exists()) {
+        // Verify the file exists, unless an open buffer holds its content or
+        // indexing has read it.
+        const is_read: boolean = this.scanned_files.contains_key(&Str::new(file_path))
+            || SourceOverride::content_for(&this.lsp_overrides, file_path).is_some();
+        if (!is_read && !Path::from(file_path).exists()) {
             const msg: String = fmt::format("module file not found: `%s`", file_path);
             sink.emit(Diagnostic::error(ErrorCode::E0500_MODULE_NOT_FOUND, msg));
             return false;
@@ -1221,28 +1242,15 @@ public:
             Log::trace(LogArea::Loader, f"discovering {file_path}");
         }
 
-        // Lex the file once: its namespace and imports are read from the
-        // tokens here, and the module keeps the tokens and the reports
-        // lexing made for the lexing pass (`LexedSource`), which reports
-        // them in module order.  The sink keeps every report, so the
-        // compilation's own sink applies its config to them then.
+        // The file is lexed once: the module keeps the tokens its namespace
+        // and imports are read from, for the lexing pass (`LexedSource`).
         const scan_start: i64 = TimeTrace::now();
-        mut scan_sink: DiagnosticSink = DiagnosticSink::new();
-        scan_sink.set_config(DiagConfig::keeping_every_report());
-        const read: Option<string> = this.source_for(file_path);
-        mut lexer: Lexer = Lexer::new(file_path, read.unwrap_or(""), &scan_sink);
-        mut tokens: [Token] = lexer.lex_for_parsing();
-
-        // Extract namespace and imports from token stream
-        const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &tokens);
+        const scanned: ScannedFile = match (this.scanned_files.remove(&Str::new(file_path))) {
+            Option::Some(indexed) => { indexed }
+            Option::None          => { this.scan_file(intern, file_path) }
+        };
         TimeTrace::span("loader", Str::new("scan imports"), Str::new(file_path), scan_start);
-        if (read.is_none()) {
-            scan_sink.emit(Diagnostic::error(ErrorCode::E0801_FILE_READ_ERROR,
-                fmt::format("Could not read source file: %s", file_path)));
-            tokens.clear();
-        }
-        mut lexed: LexedSource = LexedSource { tokens: tokens, diagnostics: [] };
-        mem::swap(&lexed.diagnostics, &scan_sink.diagnostics);
+        const scan: ModuleScanResult = scanned.scan;
 
         // Note if this module uses an f-string so the orchestrator can
         // force-discover the f-string runtime (std::fmt::interpolation) on demand.
@@ -1269,7 +1277,7 @@ public:
         mut info: ModuleInfo = ModuleInfo::with_namespace(
             mod_name, file_path, mod_name);
         info.declared_internal = this.declared_internal(intern, norm_path.as_str());
-        info.lexed = lexed;
+        info.lexed = scanned.lexed;
 
         // Publish this module's namespace BEFORE recursing into its imports.
         // Inside a cycle the recursion comes back around and asks for this
@@ -2187,6 +2195,24 @@ public:
     }
 }
 
+
+/// A source file read and lexed once: what its tokens declare and import, and
+/// the tokens with the reports lexing them made.  Every report is kept, so the
+/// compilation's own sink applies its config when it is handed them.
+private type struct ScannedFile {
+    scan:  ModuleScanResult;
+    lexed: LexedSource;
+
+    static of(intern: mut InternTable*, file_path: string, source: string) -> ScannedFile {
+        mut reports: DiagnosticSink = DiagnosticSink::new();
+        reports.set_config(DiagConfig::keeping_every_report());
+        mut lexer: Lexer = Lexer::new(file_path, source, &reports);
+        mut lexed: LexedSource = LexedSource { tokens: lexer.lex_for_parsing(), diagnostics: [] };
+        const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &lexed.tokens);
+        mem::swap(&lexed.diagnostics, &reports.diagnostics);
+        return ScannedFile { scan: scan, lexed: lexed };
+    }
+}
 
 /// Result of scanning a file's tokens for namespace and import declarations.
 /// This avoids needing a full parse during discovery.  Every path is a
