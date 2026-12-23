@@ -1,0 +1,323 @@
+/// What a build is asked for: the flags and settings every stage reads and
+/// none changes.
+
+namespace compiler::options::build_options;
+
+import compiler::options::compile_mode::{ CompileMode, EmittedForm };
+import compiler::options::mir_options::{ MirPass, MirPhase };
+import std::collections::str::{ Str };
+import std::core::hash::{ Hasher };
+
+/// What artifact a single-file build should produce.  Inferred from the
+/// extension of `-o PATH` by the CLI; read by `run_object_emission` to
+/// pick between LLVM's emit-to-file modes and by the single-file Exe
+/// flow to drive `cc` for final linking.
+///
+/// `None` is the default; it keeps the per-origin
+/// `target/<profile>/<origin>/deps/<module>.o` layout when the user
+/// didn't pass `-o`.
+type enum OutputKind {
+    None;
+    Object;
+    Asm;
+    IRText;
+    Exe;
+}
+
+/// A single-file `-o PATH`: the artifact kind comes with its path.
+type enum OutputOverride {
+    Default;
+    Object(string);
+    Asm(string);
+    IRText(string);
+    Exe(string);
+}
+
+implement enum OutputOverride {
+    static from_cli(kind: OutputKind, path_text: string) -> OutputOverride {
+        const path: string = path_text;
+        return match (kind) {
+            OutputKind::None   => { OutputOverride::Default }
+            OutputKind::Object => { OutputOverride::Object(path) }
+            OutputKind::Asm    => { OutputOverride::Asm(path) }
+            OutputKind::IRText => { OutputOverride::IRText(path) }
+            OutputKind::Exe    => { OutputOverride::Exe(path) }
+        };
+    }
+
+    /// The path `-o` named; empty for `Default`.
+    path(&this) -> string {
+        return match (this) {
+            OutputOverride::Default   => { "" }
+            OutputOverride::Object(p) => { p }
+            OutputOverride::Asm(p)    => { p }
+            OutputOverride::IRText(p) => { p }
+            OutputOverride::Exe(p)    => { p }
+        };
+    }
+
+    is_exe(&this) -> boolean {
+        return match (this) {
+            OutputOverride::Exe(_) => { true }
+            _                      => { false }
+        };
+    }
+
+    /// An object, assembly or IR file written straight by emission, with
+    /// nothing to link.
+    is_unlinked_artifact(&this) -> boolean {
+        return match (this) {
+            OutputOverride::Object(_) => { true }
+            OutputOverride::Asm(_)    => { true }
+            OutputOverride::IRText(_) => { true }
+            _                         => { false }
+        };
+    }
+}
+
+/// How a panic leaves the function that raised it.
+type enum PanicMode {
+    Abort;
+    Unwind;
+}
+
+/// Whether the program runs on the Cryo runtime or stands alone.
+type enum Runtime {
+    Hosted;
+    Freestanding;
+}
+
+/// Where `GlobalAllocator` gets its memory.
+type enum HeapBackend {
+    Libc;
+    Native;
+}
+
+/// Editor-buffer contents that replace one module's file on disk.
+type struct SourceOverride {
+    path:    string;
+    content: string;
+
+    /// The content an overlay gives `path`, compared as spelled.  Every
+    /// reader of a source file asks here, so a module reads the same text
+    /// whichever stage reads it.
+    static content_for(overlays: &[SourceOverride], path: string) -> Option<string> {
+        for (mut i: i64 = 0; i < overlays.length(); i++) {
+            if (overlays[i].path.length() > 0 && overlays[i].path.eq(path)) {
+                return Option::Some(overlays[i].content);
+            }
+        }
+        return Option::None;
+    }
+}
+
+/// What a compilation hands control to between two modules of each stage:
+/// the language server, answering requests from its last analysis while
+/// this one runs.  It must leave this compilation's state as it found it.
+type trait YieldHook {
+    between_modules(mut &this) -> void;
+}
+
+/// What the build was asked for: CLI flags merged over cryoconfig, complete
+/// before the context is made and never written after.
+type struct BuildOptions {
+public:
+    mode:          CompileMode;
+    /// 0 (none) .. 3 (aggressive): the IR pipeline and the backend level.
+    opt_level:     u32;
+    /// `-g`: DWARF debug info.
+    debug_info:    boolean;
+    runtime:       Runtime;
+    panic:         PanicMode;
+    heap:          HeapBackend;
+    no_std:        boolean;
+    /// Where `lib.cryo` lives; empty when no stdlib was resolved.
+    stdlib_root:   string;
+    /// The triple code is generated for, resolved once: the host's when no
+    /// target was asked for, never empty.
+    target_triple: string;
+    /// `--release-static`: link libLLVM and the C++ runtime statically.
+    static_link:   boolean;
+    /// `--emit-llvm` or cryoconfig's `emit_llvm`: write each module's `.ll`
+    /// and, on a POSIX host, the linked dump beside the executable.
+    emit_llvm:     boolean;
+    /// `--mir-phase=`, when it is written: the phase of MIR the build writes
+    /// as text, or `cryo interpret` runs in place of the THIR.
+    mir_phase:     Option<MirPhase>;
+    /// `--skip-mir-pass=`: the passes over MIR the build leaves out.
+    skipped_mir_passes: [MirPass];
+    /// `--emit=`: the intermediate form written as text.
+    emitted_form:  EmittedForm;
+    /// `--trace-releases`: the program writes the functions it enters and
+    /// the values it releases to its standard error (`ReleaseTrace`).
+    trace_releases: boolean;
+    /// `-Werror`: every warning is reported, counted and failed as an error,
+    /// the stdlib archive's own build included when this build makes it.
+    warnings_as_errors: boolean;
+    /// `-Werror=W0017,...`: the warnings this build reports as errors, each
+    /// as `ErrorCode::to_u32` answers it.
+    promoted_warnings: [u32];
+    /// Integer `+`, `-`, `*`, unary `-`, `++` and `--` panic where the true
+    /// result leaves the type's range, instead of wrapping: the profile's
+    /// `overflow_checks`, true in `debug`.
+    overflow_checks: boolean;
+    output:        OutputOverride;
+    /// False under `cryo build --no-link`: the build stops at its objects.
+    link:          boolean;
+    /// The language server's open buffers, each replacing its file on disk.
+    source_overrides: [SourceOverride];
+    /// Called before each module of each stage; null for the command line.
+    yield_hook:    virtual YieldHook*;
+
+    static defaults(mode: CompileMode, target_triple: string) -> BuildOptions {
+        return BuildOptions {
+            mode:            mode,
+            opt_level:       2,
+            debug_info:      false,
+            runtime:         Runtime::Hosted,
+            panic:           PanicMode::Abort,
+            heap:            HeapBackend::Libc,
+            no_std:          false,
+            stdlib_root:     "",
+            target_triple:   target_triple,
+            static_link:     false,
+            emit_llvm:       false,
+            mir_phase:       Option::None,
+            skipped_mir_passes: [],
+            emitted_form:    EmittedForm::None,
+            trace_releases:  false,
+            warnings_as_errors: false,
+            promoted_warnings: [],
+            overflow_checks: false,
+            output:          OutputOverride::Default,
+            link:            true,
+            source_overrides: [],
+            yield_hook:      null,
+        };
+    }
+
+    /// Hand control to the language server's hook, when it gave one.
+    yield_between_modules(mut &this) -> void {
+        if (this.yield_hook != null) { this.yield_hook.between_modules(); }
+    }
+
+    /// Whether what a body releases is left as its MIR is first built:
+    /// where the interpreter runs the program from that phase.  A build that
+    /// generates code decides the releases whatever phase it writes as text.
+    leaves_drops_conditional(&this) -> boolean {
+        return this.interprets_mir() && this.names_built_mir();
+    }
+
+    /// Whether the MIR written as text is each body's as it is first built.
+    writes_built_mir(&this) -> boolean {
+        return match (this.emitted_form) {
+            EmittedForm::Mir => { this.names_built_mir() }
+            _                => { false }
+        };
+    }
+
+    /// `--mir-phase=built`.
+    private names_built_mir(&this) -> boolean {
+        return match (this.mir_phase) {
+            Option::Some(phase) => { phase.drops_are_conditional() }
+            Option::None        => { false }
+        };
+    }
+
+    /// Whether the passes over MIR run: in a build that generates code or
+    /// writes the text of its MIR, unless `--mir-phase=` names an earlier
+    /// phase, and wherever it names this one.
+    optimizes_mir(&this) -> boolean {
+        return match (this.mir_phase) {
+            Option::Some(MirPhase::Optimized) => { true }
+            Option::Some(_)                   => { false }
+            Option::None                      => {
+                this.mode.codegen_enabled() || match (this.emitted_form) {
+                    EmittedForm::Mir => { true }
+                    _                => { false }
+                }
+            }
+        };
+    }
+
+    skips_mir_pass(&this, pass: MirPass) -> boolean {
+        for (mut i: i64 = 0; i < this.skipped_mir_passes.length(); i++) { if (this.skipped_mir_passes[i] == pass) { return true; } }
+        return false;
+    }
+
+    /// Whether the MIR of each body is read after it is built.
+    keeps_mir(&this) -> boolean { return this.mode.codegen_enabled() || this.interprets_mir(); }
+
+    /// Whether the program is run from its MIR by the interpreter.
+    interprets_mir(&this) -> boolean {
+        return match (this.mode) {
+            CompileMode::Interpret => { this.mir_phase.is_some() }
+            _                      => { false }
+        };
+    }
+
+    unwinds(&this) -> boolean {
+        return match (this.panic) {
+            PanicMode::Unwind => { true }
+            PanicMode::Abort  => { false }
+        };
+    }
+
+    freestanding(&this) -> boolean {
+        return match (this.runtime) {
+            Runtime::Freestanding => { true }
+            Runtime::Hosted       => { false }
+        };
+    }
+
+    native_heap(&this) -> boolean {
+        return match (this.heap) {
+            HeapBackend::Native => { true }
+            HeapBackend::Libc   => { false }
+        };
+    }
+
+    /// Whether the compiler imports the prelude into a module declaring the
+    /// namespace `declared`: every module but the standard library's own,
+    /// unless the build has no prelude.
+    gives_prelude(&this, declared: Str) -> boolean {
+        return this.mode.auto_imports_enabled() && !this.no_std && !declared.starts_with("std::");
+    }
+
+    /// Feed `hasher` every option that shapes what a build writes, each as
+    /// resolved for this build: two builds that fold the same are one build
+    /// of the same sources.  The target is the resolved triple - a native
+    /// build's comes from probing the toolchain on PATH, so the configured
+    /// one, empty, would let objects built for one ABI pass for another's.
+    fold_build_shape<H>(&this, hasher: mut H*) -> void
+    where H: Hasher {
+        hasher.fold(this.mode.label());
+        hasher.fold(this.opt_level);
+        hasher.fold(this.target_triple);
+        hasher.fold(this.stdlib_root);
+        mut switches: u32 = 0;
+        if (this.debug_info)     { switches = switches | 1; }
+        if (this.unwinds())      { switches = switches | 2; }
+        if (this.freestanding()) { switches = switches | 4; }
+        if (this.native_heap())  { switches = switches | 8; }
+        if (this.no_std)         { switches = switches | 16; }
+        if (this.static_link)    { switches = switches | 32; }
+        if (this.emit_llvm)      { switches = switches | 64; }
+        if (this.overflow_checks) { switches = switches | 128; }
+        switches = switches | match (this.emitted_form) {
+            EmittedForm::None => { 0 }
+            EmittedForm::Syntax => { 8192 }
+            EmittedForm::Hir    => { 16384 }
+            EmittedForm::Declarations => { 32768 }
+            EmittedForm::Types => { 131072 }
+            EmittedForm::Thir  => { 512 }
+            EmittedForm::Mir  => { 1024 }
+        };
+        if (this.trace_releases) { switches = switches | 2048; }
+        if (this.leaves_drops_conditional()) { switches = switches | 4096; }
+        if (this.optimizes_mir()) { switches = switches | 262144; }
+        if (this.writes_built_mir()) { switches = switches | 524288; }
+        hasher.fold(switches);
+        for (mut i: i64 = 0; i < this.skipped_mir_passes.length(); i++) { hasher.fold(this.skipped_mir_passes[i].name()); }
+    }
+}
