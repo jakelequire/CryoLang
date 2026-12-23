@@ -169,7 +169,7 @@ implement struct Machine {
             Scalar::Integer(left_bits, left_kind) => {
                 return match (right) {
                     Scalar::Integer(right_bits, right_kind) => {
-                        this.integer_binary(operation, left_bits, left_kind, right_bits, right_kind, result, span)
+                        Machine::integer_binary(operation, left_bits, left_kind, right_bits, right_kind, this.layout.integer_kind(result), span)
                     }
                     Scalar::AddressInteger(_, _) => { this.address_integer_binary(operation, left, right, result, span) }
                     _ => { Result::Err(Machine::violation("an integer operator with a right operand that is no integer", span)) }
@@ -180,17 +180,9 @@ implement struct Machine {
                     Scalar::Boolean(second) => { second }
                     _ => { return Result::Err(Machine::violation("a boolean operator with a right operand that is no boolean", span)); }
                 };
-                return match (operation) {
-                    BinaryOperation::Equal    => { Result::Ok(Computed::truth(x == y)) }
-                    BinaryOperation::NotEqual => { Result::Ok(Computed::truth(x != y)) }
-                    BinaryOperation::And      => { Result::Ok(Computed::truth(x && y)) }
-                    BinaryOperation::Or       => { Result::Ok(Computed::truth(x || y)) }
-                    BinaryOperation::Xor      => { Result::Ok(Computed::truth(x != y)) }
-                    BinaryOperation::Less         => { Result::Ok(Computed::truth(!x && y)) }
-                    BinaryOperation::LessEqual    => { Result::Ok(Computed::truth(!x || y)) }
-                    BinaryOperation::Greater      => { Result::Ok(Computed::truth(x && !y)) }
-                    BinaryOperation::GreaterEqual => { Result::Ok(Computed::truth(x || !y)) }
-                    _ => { Result::Err(Machine::not_covered("this operator on booleans", span)) }
+                return match (Machine::boolean_binary(operation, x, y)) {
+                    Option::Some(holds) => { Result::Ok(Computed::truth(holds)) }
+                    Option::None        => { Result::Err(Machine::not_covered("this operator on booleans", span)) }
                 };
             }
             Scalar::Pointer(address) => { return this.pointer_binary(operation, address, left_type, right, span); }
@@ -225,6 +217,22 @@ implement struct Machine {
         };
     }
 
+    /// An operator on two booleans; none for one they do not have.
+    static boolean_binary(operation: BinaryOperation, x: boolean, y: boolean) -> Option<boolean> {
+        return match (operation) {
+            BinaryOperation::Equal        => { Option::Some(x == y) }
+            BinaryOperation::NotEqual     => { Option::Some(x != y) }
+            BinaryOperation::And          => { Option::Some(x && y) }
+            BinaryOperation::Or           => { Option::Some(x || y) }
+            BinaryOperation::Xor          => { Option::Some(x != y) }
+            BinaryOperation::Less         => { Option::Some(!x && y) }
+            BinaryOperation::LessEqual    => { Option::Some(!x || y) }
+            BinaryOperation::Greater      => { Option::Some(x && !y) }
+            BinaryOperation::GreaterEqual => { Option::Some(x || !y) }
+            _                             => { Option::None }
+        };
+    }
+
     /// An operator on two floats of `kind`: a comparison by IEEE 754 order,
     /// where no number equals anything, arithmetic rounded once at `kind`.
     private static float_binary(operation: BinaryOperation, x: f64, y: f64, kind: FloatKind, span: SourceSpan) -> Result<Computed, Stop> {
@@ -245,11 +253,11 @@ implement struct Machine {
     }
 
     /// An operator on two integers.  A comparison compares true values
-    /// whatever the types; arithmetic computes in the result type, each
-    /// operand converted to it keeping its value; a shift's amount is read
-    /// at its own type.
-    private integer_binary(&this, operation: BinaryOperation, left_bits: u128, left_kind: IntegerKind, right_bits: u128,
-                           right_kind: IntegerKind, result: TypeRef, span: SourceSpan) -> Result<Computed, Stop> {
+    /// whatever the types; arithmetic computes in `result`, the result's type,
+    /// each operand converted to it keeping its value; a shift's amount is
+    /// read at its own type.
+    static integer_binary(operation: BinaryOperation, left_bits: u128, left_kind: IntegerKind, right_bits: u128,
+                          right_kind: IntegerKind, result: Option<IntegerKind>, span: SourceSpan) -> Result<Computed, Stop> {
         const left: TrueValue = TrueValue::of(left_kind, left_bits);
         const right: TrueValue = TrueValue::of(right_kind, right_bits);
         const arithmetic: IntegerOperation = match (operation) {
@@ -271,7 +279,7 @@ implement struct Machine {
             BinaryOperation::ShiftRight => { IntegerOperation::ShiftRight }
             _ => { return Result::Err(Machine::violation("an address operator on integers", span)); }
         };
-        const kind: IntegerKind = match (this.layout.integer_kind(result)) {
+        const kind: IntegerKind = match (result) {
             Option::Some(k) => { k }
             Option::None => { return Result::Err(Machine::violation("integer arithmetic whose type is no integer", span)); }
         };
@@ -299,19 +307,8 @@ implement struct Machine {
     unary(&this, operation: UnaryOperation, value: Scalar, result: TypeRef, span: SourceSpan) -> Result<Computed, Stop> {
         match (value) {
             Scalar::Integer(bits, from) => {
-                const kind: IntegerKind = match (this.layout.integer_kind(result)) {
-                    Option::Some(k) => { k }
-                    Option::None    => { from }
-                };
-                const operand: u128 = Machine::widened(bits, from, kind, span)?;
-                if (operation != UnaryOperation::Negate) { return Result::Ok(Computed::of(Scalar::Integer(kind.reduce(~operand), kind))); }
-                const subtract: IntegerOperation = IntegerOperation::Subtract;
-                const negated: IntegerResult = subtract.apply(kind, 0, operand, kind);
-                const overflowed: boolean = kind.overflowed(subtract, 0, operand, negated.bits);
-                return Result::Ok(Computed {
-                    value: Scalar::Integer(negated.bits, kind),
-                    overflow: if (overflowed) { Option::Some(subtract.overflow_message(true)) } else { Option::None },
-                });
+                const kind: IntegerKind = this.layout.integer_kind(result).unwrap_or(from);
+                return Result::Ok(Machine::integer_unary(operation, Machine::widened(bits, from, kind, span)?, kind));
             }
             Scalar::Boolean(b) => {
                 if (operation != UnaryOperation::Negate) { return Result::Ok(Computed::truth(!b)); }
@@ -324,6 +321,18 @@ implement struct Machine {
             Scalar::AddressInteger(_, _) => { return Result::Err(Machine::not_covered("a prefix operator on an integer made from an address", span)); }
             _ => { return Result::Err(Machine::not_covered("a prefix operator on this kind of value", span)); }
         }
+    }
+
+    /// `operation` on the integer `operand` of `kind`.
+    static integer_unary(operation: UnaryOperation, operand: u128, kind: IntegerKind) -> Computed {
+        if (operation != UnaryOperation::Negate) { return Computed::of(Scalar::Integer(kind.reduce(~operand), kind)); }
+        const subtract: IntegerOperation = IntegerOperation::Subtract;
+        const negated: IntegerResult = subtract.apply(kind, 0, operand, kind);
+        const overflowed: boolean = kind.overflowed(subtract, 0, operand, negated.bits);
+        return Computed {
+            value: Scalar::Integer(negated.bits, kind),
+            overflow: if (overflowed) { Option::Some(subtract.overflow_message(true)) } else { Option::None },
+        };
     }
 
     // ---- Addresses ----
