@@ -4268,6 +4268,8 @@ type struct Counter {
 }
 ```
 
+Whichever arm an instance keeps gives the value of the whole `static match`, so where one is read each arm's value is of the type expected of it (E0200 otherwise), or, where nothing is expected, of the type of the first arm's, and an arm that gives none leaves the `static match` (E0238).
+
 `static match` is also permitted in a trait's default method body, which is what lets `io::Write::write<T>` dispatch on the payload type without each implementor restating the arms.
 
 **A primitive-trait bound makes the arm list checkable.** When a [primitive trait](#118-primitive-traits) bounds the subject - written on it, or the supertrait of a trait written on it - the bound names a closed set of types, and a `static match` with no `_` arm must name every one of them. A missing type is an error (E0645) in the generic body itself, before any instantiation asks for it:

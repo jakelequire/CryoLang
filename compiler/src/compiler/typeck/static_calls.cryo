@@ -183,7 +183,11 @@ implement struct BodyChecker {
         }
         const owner: PathOwner = match (this.path_owner(path)) {
             Option::Some(found) => { found }
-            Option::None        => { return this.wait(id, "call"); }
+            Option::None        => {
+                if (!this.refuse_owner_count(path)) { return this.wait(id, "call"); }
+                this.arguments_for(arguments, &[]);
+                return TypeRef::invalid();
+            }
         };
         return this.call_by_path(&owner, &this.path_call(id, callee, path, arguments, expected));
     }
@@ -292,12 +296,11 @@ implement struct BodyChecker {
     /// its arguments of the types `checked` where they were checked already.
     call_on_owner(mut &this, owner: &PathOwner, call: &PathCall, candidate: &MethodCandidate, checked: Option<[TypeRef]>) -> TypeRef {
         if (candidate.is_generic) { return this.generic_call_on_owner(owner, call, candidate, checked); }
-        // A method with no type parameters is not given type arguments.
-        if (!call.written.is_empty()) { return this.wait(call.id, "call"); }
+        if (this.refuse_written(call)) { return TypeRef::invalid(); }
         const wanted: &[TypeRef] = &this.signature_rules().function(candidate.signature).param_types;
         mut passed: [TypeRef] = match (checked) {
             Option::Some(types) => { types }
-            Option::None        => { this.path_arguments(call, &this.said_to_arguments(owner, wanted)) }
+            Option::None        => { this.path_arguments(call, wanted) }
         };
         this.settle_arguments(&call.arguments, &passed, wanted);
         if (this.passes_closure_as_function(&passed, wanted)) {
@@ -324,6 +327,33 @@ implement struct BodyChecker {
         this.give_arguments(&call.arguments, &passed, wanted);
         if (this.signature_rules().function(candidate.signature).is_variadic) { this.refuse_unreadable(&call.arguments, &passed, wanted.length()); }
         return this.called_on(owner, call, candidate);
+    }
+
+    /// Refuse the type arguments `call` writes, of a method that has no type
+    /// parameters; whether it writes any.
+    private refuse_written(mut &this, call: &PathCall) -> boolean {
+        if (call.written.is_empty()) { return false; }
+        this.type_arguments().excess(call.shown, 0, call.written.length(), this.owner.expression(call.id).span);
+        this.path_arguments(call, &[]);
+        return true;
+    }
+
+    /// Refuse the type arguments `path` writes for its type where they are
+    /// not as many as the type has parameters; whether they are not.
+    refuse_owner_count(&this, path: &HirPath) -> boolean {
+        const named: TypeRef = match (path.base) {
+            ResBase::Def(_) => { this.declared_by(path) }
+            _               => { return false; }
+        };
+        if (!named.is_valid() || this.ctx.type_arena.kind_of(named) == TypeKind::Trait) { return false; }
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(named);
+        mut declared: i64 = 0;
+        mut required: i64 = 0;
+        if (template != null) {
+            declared = template.param_count;
+            for (mut i: i64 = 0; i < declared; i++) { if (!template.defaults[i].is_valid()) { required++; } }
+        }
+        return this.type_arguments().count(this.ctx.resolve_str(path.name), &this.type_spans(&path.arguments), required, declared, path.name_span);
     }
 
     /// Leave `call`, and each argument, of the types `given`, that a
@@ -364,18 +394,6 @@ implement struct BodyChecker {
         return Option::Some(if (this.results.waiting.length() > waiting) { this.wait(call.id, "call") } else { TypeRef::invalid() });
     }
 
-    /// What the parameters `wanted` of a method of `owner` say of their
-    /// arguments.  One that names a type parameter of the body says nothing
-    /// where `owner` names one: the argument is held to it in the copies of
-    /// the body, and is here what it is by itself.
-    private said_to_arguments(&this, owner: &PathOwner, wanted: &[TypeRef]) -> [TypeRef] {
-        mut said: [TypeRef] = [];
-        for (mut i: i64 = 0; i < wanted.length(); i++) {
-            said.push(if (this.is_unsettled(owner.value) && this.is_unsettled(wanted[i])) { TypeRef::invalid() } else { wanted[i] });
-        }
-        return said;
-    }
-
     /// Whether the parameter in `wanted` of each argument of `call`, of the
     /// types `given`, takes it, or its address.
     private takes_each(&this, call: &PathCall, given: &[TypeRef], wanted: &[TypeRef]) -> boolean {
@@ -387,24 +405,15 @@ implement struct BodyChecker {
     }
 
     /// Whether an argument of `call`, of the types `given`, that its
-    /// parameter in `wanted` does not take is not refused: the parameter
-    /// names a type parameter of the body, whose copies say what it is, an
-    /// implementation for every type may give another method, or the call is
-    /// one each copy checks.  A parameter of no type here is not judged.
+    /// parameter in `wanted` does not take is not refused: an implementation
+    /// for every type may give another method, or the call is one each copy
+    /// checks.  A parameter of no type here is not judged.
     private is_left_to_copies(&this, owner: &PathOwner, call: &PathCall, given: &[TypeRef], wanted: &[TypeRef]) -> boolean {
-        const is_bounded: boolean = this.is_bounded_subject(owner.value);
-        const is_left: boolean = (this.is_unsettled(owner.value) && this.given_to_every_type(call.name)) || this.is_checked_in_copies(owner, call)
-            || (call.required.is_valid() && !is_bounded && this.is_of_generic(owner));
+        if (!(this.is_unsettled(owner.value) && this.given_to_every_type(call.name)) && !this.is_checked_in_copies(owner, call)) { return false; }
         for (mut i: i64 = 0; i < given.length(); i++) {
-            if (i >= wanted.length() || !wanted[i].is_valid() || (!is_left && !this.is_unsettled(wanted[i]))) { continue; }
+            if (i >= wanted.length() || !wanted[i].is_valid()) { continue; }
             if (this.is_lent(given[i], wanted[i]) || this.is_taken(i, call.arguments[i], given[i], wanted[i])) { continue; }
-            if (is_left && this.is_converted_at(given[i], wanted[i], MethodRules::last_tier())) { continue; }
-            // What a bound declares is held to here, but for what a borrow
-            // or a read through one would make of the argument.
-            const is_judged: boolean = is_bounded && !is_left && !this.checker.gives_write_access(wanted[i])
-                && !this.ctx.type_arena.contains_projection(given[i]) && !this.ctx.type_arena.contains_projection(wanted[i])
-                && this.checker.peel_indirection(given[i]) != wanted[i];
-            if (!is_judged) { return true; }
+            if (!this.is_converted_at(given[i], wanted[i], MethodRules::last_tier())) { return true; }
         }
         return false;
     }
@@ -427,7 +436,7 @@ implement struct BodyChecker {
             Option::None        => { return this.wait(call.id, "call"); }
         };
         method.is_method = this.is_of_generic(owner);
-        if (method.waits || (method.variables.is_empty() && !call.written.is_empty())) { return this.wait(call.id, "call"); }
+        if (method.waits) { return this.wait(call.id, "call"); }
         mut written: [TypeRef] = [];
         match (this.written_arguments(&method, call.shown, &call.written, this.owner.expression(call.id).span)) {
             TypeArguments::Bound(named) => { written = named; }
@@ -437,14 +446,9 @@ implement struct BodyChecker {
         const wanted: [TypeRef] = this.expected_of(&method, &written);
         const given: [TypeRef] = match (checked) {
             Option::Some(types) => { types }
-            Option::None        => { this.own_arguments(&method, call.receiver, &call.arguments, &this.said_to_arguments(owner, &wanted)) }
+            Option::None        => { this.own_arguments(&method, call.receiver, &call.arguments, &wanted) }
         };
         if (this.is_left_to_copies(owner, call, &given, &wanted)) { return this.wait(call.id, "call"); }
-        // A method of a type parameter that does not take them is the
-        // copies' to refuse.
-        const is_bounded: boolean = this.is_bounded_subject(owner.value);
-        if (is_bounded && !given.contains(&TypeRef::invalid())
-            && !this.fits(&method, &written, &call.arguments, &given, call.expected)) { return this.wait(call.id, "call"); }
 
         this.refuse_hidden_method(call.id, candidate, call.name, this.owner.expression(call.id).span);
         this.results.owners.insert(call.callee.index, owner.value);
@@ -460,7 +464,7 @@ implement struct BodyChecker {
             Option::Some(found) => { found }
             Option::None        => { return this.wait(call.id, "call"); }
         };
-        if (method.waits || (method.variables.is_empty() && !call.written.is_empty())) { return this.wait(call.id, "call"); }
+        if (method.waits) { return this.wait(call.id, "call"); }
         const span: SourceSpan = this.owner.expression(call.id).span;
         mut written: [TypeRef] = [];
         match (this.written_arguments(&method, call.shown, &call.written, span)) {
@@ -862,7 +866,7 @@ implement struct BodyChecker {
         if (plain.length() > 1) { return this.wait(call.id, "call"); }
         this.refuse_generic_tie(call.name, owner.value, &own, !call.written.is_empty(), this.owner.expression(call.callee).span);
         // The tie is the one thing the call is refused for.
-        return if (plain.is_empty()) { TypeRef::invalid() } else { this.call_on_owner(owner, call, &plain[0], Option::Some(given)) };
+        return if (plain.is_empty() || !call.written.is_empty()) { TypeRef::invalid() } else { this.call_on_owner(owner, call, &plain[0], Option::Some(given)) };
     }
 
     /// Those of `offered` that have no type parameters, or have as many as

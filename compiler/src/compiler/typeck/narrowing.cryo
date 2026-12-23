@@ -16,7 +16,7 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirExpressionId, HirExpressionKind };
 import compiler::hir::expression::{ HirStaticArm, HirStaticMatch };
 import compiler::resolver::{ DefId };
-import compiler::typeck::{ BodyChecker, Coercion, DeclaredType, GivenTo, NarrowedArm };
+import compiler::typeck::{ BodyChecker, Coercion, DeclaredType, GivenTo, NarrowedArm, PatternRefusals, WrittenValue };
 import compiler::types::{ CallableBound, GenericParamType, HeadBound, ResolutionContext, TypeArena, TypeKind, TypeRef, TypeSubstitution };
 import compiler::types::trait_checker::{ TraitChecker };
 import std::fmt;
@@ -102,10 +102,22 @@ type struct StaticArms {
     gives_value: boolean;
     /// The type expected of that value; invalid where nothing is.
     expected:    TypeRef;
-    /// The type of the first arm's value, or an invalid one; none before it.
+    /// The type of the first arm's value; none before it.
     first:       Option<TypeRef>;
+    /// Where that value is written.
+    first_at:    SourceSpan;
     /// Whether control comes out of one that gives no value.
     completes:   boolean;
+    /// The arms control comes out of with no value, where one is read.
+    valueless:   [SourceSpan];
+}
+
+implement struct StaticArms {
+    static of(gives_value: boolean, expected: TypeRef) -> StaticArms {
+        return StaticArms {
+            gives_value: gives_value, expected: expected, first: Option::None, first_at: SourceSpan::none(), completes: false, valueless: [],
+        };
+    }
 }
 
 implement struct BodyChecker {
@@ -114,7 +126,7 @@ implement struct BodyChecker {
     /// Check the `static match` `id`, written as a statement; `never` where
     /// control comes out of none of its arms.
     static_statement(mut &this, id: HirExpressionId, choice: &HirStaticMatch) -> TypeRef {
-        mut given: StaticArms = StaticArms { gives_value: false, expected: TypeRef::invalid(), first: Option::None, completes: false };
+        mut given: StaticArms = StaticArms::of(false, TypeRef::invalid());
         return if (this.static_arms(id, choice, &given)) { this.completed(given.completes) } else { TypeRef::invalid() };
     }
 
@@ -122,13 +134,19 @@ implement struct BodyChecker {
     /// expected: it is of that type, and where nothing is expected of the
     /// first arm's.
     static_value(mut &this, id: HirExpressionId, choice: &HirStaticMatch, expected: TypeRef) -> TypeRef {
-        mut given: StaticArms = StaticArms { gives_value: true, expected: expected, first: Option::None, completes: false };
+        mut given: StaticArms = StaticArms::of(true, expected);
         if (!this.static_arms(id, choice, &given)) { return TypeRef::invalid(); }
-        if (expected.is_valid()) { return expected; }
-        return match (given.first) {
-            Option::Some(first) if (first.is_valid()) => { first }
-            _                                         => { this.wait(id, "static match") }
+        const nothing: TypeRef = this.ctx.type_arena.get_void();
+        const agreed: TypeRef = if (expected.is_valid()) { expected } else {
+            given.first.unwrap_or(if (given.valueless.is_empty()) { this.ctx.type_arena.get_never() } else { nothing })
         };
+        if (!agreed.is_valid() || agreed == nothing) { return agreed; }
+        const no_value: Option<WrittenValue> = Option::None;
+        for (mut i: i64 = 0; i < given.valueless.length(); i++) {
+            this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, given.valueless[i], agreed, this.ctx.type_resolver.message_display(agreed),
+                nothing, PatternRefusals::arms_must_give(), given.first_at, &no_value);
+        }
+        return agreed;
     }
 
     /// Check the arms of the `static match` `id`; whether they could be.  An
@@ -199,12 +217,14 @@ implement struct BodyChecker {
     private narrowed_arm(mut &this, body: HirExpressionId, subject: TypeRef, listed: TypeRef, given: mut &StaticArms) -> void {
         const known: TypeSubstitution = TypeSubstitution::from_params(&[subject], &[listed]);
         mut within: BodyChecker = this.narrowed(&known);
-        mut made: StaticArms = StaticArms {
-            gives_value: given.gives_value, expected: this.known_as(&known, given.expected), first: given.first, completes: given.completes,
-        };
+        mut made: StaticArms = StaticArms::of(given.gives_value, this.known_as(&known, given.expected));
+        made.first = given.first;
+        made.first_at = given.first_at;
         within.static_arm(body, &made);
         given.first = made.first;
-        given.completes = made.completes;
+        given.first_at = made.first_at;
+        given.completes = given.completes || made.completes;
+        given.valueless.append(&made.valueless);
         within.refuse_undecided();
         for (mut i: i64 = 0; i < this.left.length(); i++) {
             if (within.left[i]) { this.left[i] = true; }
@@ -269,13 +289,16 @@ implement struct BodyChecker {
     }
 
     /// Check the arm whose body is `body`, and add what it gives to `given`.
-    /// A value that is not of the type the others are waits.
+    /// Its value is of the type expected, or of the first arm's where
+    /// nothing is, and is refused where it is not.
     private static_arm(mut &this, body: HirExpressionId, given: mut &StaticArms) -> void {
         const value: HirExpressionId = match (if (given.gives_value) { this.owner.value_of(body) } else { Option::None }) {
             Option::Some(last) => { last }
             Option::None       => {
-                if (!this.is_never(this.expression(body, TypeRef::invalid()))) { given.completes = true; }
-                if (given.first.is_none()) { given.first = Option::Some(TypeRef::invalid()); }
+                if (!this.is_never(this.expression(body, TypeRef::invalid()))) {
+                    given.completes = true;
+                    if (given.gives_value) { given.valueless.push(this.owner.expression(body).span); }
+                }
                 return;
             }
         };
@@ -285,24 +308,26 @@ implement struct BodyChecker {
             _                               => { }
         }
         const wanted: TypeRef = if (given.expected.is_valid()) { given.expected } else { given.first.unwrap_or(TypeRef::invalid()) };
-        const narrows: boolean = match (this.constant_of(value)) {
-            Option::Some(constant) => { this.literals.narrows(&constant, wanted) }
-            Option::None           => { false }
-        };
-        const typed: TypeRef = if (wanted.is_valid() && !narrows) { this.value_wanted_as(value, wanted) } else { this.expression(value, wanted) };
+        const typed: TypeRef = if (wanted.is_valid()) { this.value_wanted_as(value, wanted) } else { this.expression(value, wanted) };
         this.reached = entered;
         if (body != value) { this.results.expressions[body.index as i64] = this.results.type_of(value); }
-        if (given.first.is_none()) { given.first = Option::Some(typed); }
+        const at: SourceSpan = this.owner.expression(value).span;
+        if (given.first.is_none() && !this.is_never(typed)) {
+            given.first = Option::Some(typed);
+            given.first_at = at;
+        }
         if (!wanted.is_valid() || !typed.is_valid()) { return; }
-        const made: Coercion = if (narrows) {
-            Coercion::Mismatch
-        } else {
-            this.coercion(value, typed, &DeclaredType {
-                named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: GivenTo::Return,
-            })
-        };
+        const made: Coercion = this.coercion(value, typed, &DeclaredType {
+            named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: GivenTo::Return,
+        });
         match (made) {
-            Coercion::Mismatch => { this.wait(value, "static match"); }
+            Coercion::Mismatch => {
+                const is_expected: boolean = given.expected.is_valid();
+                this.refusals.mismatch(if (is_expected) { ErrorCode::E0200_TYPE_MISMATCH } else { ErrorCode::E0238_BRANCH_TYPE_MISMATCH }, at, wanted,
+                    this.ctx.type_resolver.message_display(wanted), typed,
+                    if (is_expected) { "each arm of a `static match` gives a value of the type expected of it" } else { PatternRefusals::arms_must_agree() },
+                    if (is_expected) { SourceSpan::none() } else { given.first_at }, &Option::Some(this.written_value(value)));
+            }
             _                  => {
                 this.settle(value, &made);
                 if (body != value) { this.results.expressions[body.index as i64] = wanted; }
