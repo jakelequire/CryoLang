@@ -10,62 +10,34 @@
 
 namespace compiler::driver::instance;
 
-import compiler::link::tool::{ ToolCommand };
-import compiler::codegen::program_code::{ ProgramCode };
-import compiler::mir::program::{ MirProgram };
-import compiler::typeck::checked_program::{ CheckedProgram };
-import compiler::{ diag, codegen, lex };
-import compiler::options::{ compile_mode };
-import compiler::typeck::{ compilation_context };
-import compiler::codegen::{ artifacts };
-import compiler::project::host_llvm::{ HostLlvm };
-import compiler::project::{ project_config, build_manifest };
-import compiler::modules::{ module_graph, module_loader };
-import compiler::driver::{ pass_id, pass_registry };
-import compiler::codegen::{ llvm, llvm_types, passes, test_main_codegen, type_map };
-import compiler::codegen::program_contents::{ ProgramContents };
-import compiler::names::{ intern_table, symbol_str };
-import compiler::types::{ mangled_name };
+import compiler::link::{ codegen_emit_job, EmitJob, EmitTarget, Linker, ObjectOutput, ToolCommand };
+import compiler::codegen::{
+    clear_codegen_context_ptr, CodegenPasses, ctx_audit_module, current_codegen_context, dispose_codegen_context, IROutput, llvm, llvm_types, LModule,
+    LTargetMachine, passes, ProgramCode, ProgramContents, set_codegen_context_new, set_codegen_context_new_keep_prior, type_map, TypeMapperCache,
+};
+import compiler::mir::{ GlobalValues, MirBuilding, MirProgram };
+import compiler::typeck::{ BodyChecker, CheckedProgram, CompilationContext, TypeckResults, TypesPrinter };
+import compiler::{ codegen };
+import compiler::project::{
+    BinTarget, build_manifest, ContentHasher, LibTarget, Manifest, ModuleEntry, ModuleObjectCache, PackageDeclaration, PanicStrategy, PrebuiltRuntime,
+    PrebuiltStdlib, ProjectConfig, TargetType,
+};
+import compiler::host_llvm::{ HostLlvm };
+import compiler::types::{ ExternDeclaration, mangled_name, set_lsp_safe };
 import compiler::names::res;
-import compiler::resolver::name_resolution::{ NameResolutionPass };
-import compiler::hir::lowering::{ HirLowering };
-import compiler::hir::printer::{ HirPrinter };
-import compiler::hir::program::{ HirModule, HirProgram };
-import compiler::resolver::stamp_check::{ StampCheck };
-import compiler::ast::{ node, declaration, dumper};
-import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome };
-import compiler::deps::lockfile::{ LockedVendor, Lockfile };
-import compiler::deps::native::{ NativeCopy, NativeLibraries, NativeRequest };
-import compiler::vendor::registry::{ VendorRegistry };
-import compiler::types::decl_index::{ ExternDeclaration };
-import compiler::diag::diagnostic::{ Diagnostic };
-import compiler::diag::fix_applier::{ FixApplier };
-import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
-import compiler::lex::lexer;
-import compiler::declarations::{ LayoutDeclarations, TypeBounds };
-import compiler::declarations::checks::{ DeclarationChecks };
-import compiler::declarations::coherence::{ CoherenceChecks };
-import compiler::declarations::contents::{ ContentDeclarations };
-import compiler::declarations::derivations::{ DerivationChecks };
-import compiler::declarations::directives::{ DirectiveDeclarations };
-import compiler::declarations::futures::{ FutureDeclarations };
-import compiler::declarations::heads::{ HeadDeclarations, RecordedHead };
-import compiler::declarations::printer::{ DeclarationPrinter };
-import compiler::declarations::signatures::{ SignatureDeclarations };
-import compiler::declarations::traits::{ TraitDeclarations };
-import compiler::declarations::templates::{ TemplateDeclarations };
-import compiler::declarations::types::{ TypeDeclarations };
+import compiler::resolver::{ NameResolutionPass, StampCheck };
+import compiler::hir::{ HirLowering, HirModule, HirPrinter, HirProgram };
+import compiler::deps::{ DepResolver, LockedVendor, Lockfile, NativeCopy, NativeLibraries, NativeRequest, ResolveMode, ResolveOutcome };
+import compiler::vendor::{ VendorRegistry };
+import compiler::diag::{ Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, SourceSpan };
+import compiler::declarations::{
+    CoherenceChecks, ContentDeclarations, DeclarationChecks, DeclarationPrinter, DerivationChecks, DirectiveDeclarations, FutureDeclarations, HeadDeclarations,
+    LayoutDeclarations, LinkNames, RecordedHead, SignatureDeclarations, TemplateDeclarations, TraitDeclarations, TypeBounds, TypeDeclarations,
+};
 import compiler::lints::{ UncalledFunctions };
-import compiler::names::{ DefId };
+import compiler::names::{ DefId, InternTable, LangModule };
 import compiler::thir::{ ItemBody, ThirBuilding, ThirProgram };
-import compiler::typeck::bodies::{ BodyChecker };
-import compiler::typeck::expressions;
-import compiler::typeck::printer::{ TypesPrinter };
-import compiler::typeck::results::{ TypeckResults };
-import compiler::declarations::link_names::{ LinkNames };
-import compiler::utils;
-import compiler::utils::log::{ Log, LogArea, LogLevel };
-import compiler::utils::time_trace::{ TimeTrace };
+import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace, WorkerPool };
 import std::fmt;
 import std::fs::path::{ Path, PathBuf };
 import std::env;
@@ -75,43 +47,15 @@ import std::time::duration::{ Duration };
 import std::time::clock::{ Instant, sleep };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
-import compiler::project::build_manifest::{ ContentHasher, ModuleObjectCache };
-import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
-import compiler::project::prebuilt_runtime::{ PrebuiltRuntime };
 import std::core::cmp::{ Ordering };
 import std::core::mem;
 import std::ffi::libc;
-import compiler::codegen::artifacts::{ IROutput };
-import compiler::ast::declaration::{ DeclarationNode, ImportDecl };
-import compiler::ast::dumper::{ ASTDumper };
-import compiler::ast::node::{ ProgramNode };
-import compiler::ast::node_id::{ NodeNumbering };
-import compiler::codegen::llvm_types::{ LModule, LTargetMachine };
-import compiler::codegen::passes::{ CodegenPasses };
-import compiler::link::linker::{ Linker };
-import compiler::link::object_output::{ codegen_emit_job, EmitJob, EmitTarget, ObjectOutput };
-import compiler::options::build_options::{
-    BuildOptions, HeapBackend, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook
+import compiler::ast::{ ASTDumper, DeclarationNode, ImportDecl, NodeNumbering, ProgramNode };
+import compiler::options::{
+    BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook,
 };
-import compiler::typeck::compilation_context::{ CompilationContext };
-import compiler::options::compile_mode::{ CompileMode, EmittedForm };
-import compiler::mir::{ GlobalValues, MirBuilding };
-import compiler::options::mir_options::{ MirPhase };
-import compiler::options::mir_options::{ MirPass };
-import compiler::diag::{ ErrorCode };
-import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
-import compiler::modules::module_loader::{ ModuleLoader, PathLine };
-import compiler::driver::pass_id::{ PassID, Provision, ProvisionSet };
-import compiler::diag::pass_result::{ PassResult };
-import compiler::driver::pass_registry::{ PassRegistry };
-import compiler::project::project_config::{
-    BinTarget, LibTarget, PanicStrategy, ProjectConfig, TargetType
-};
-import compiler::names::intern_table::{ InternTable };
-import compiler::names::symbol_str::{ SymbolStr };
-import compiler::modules::module_graph::{ ModulePath };
-import compiler::names::lang_item::{ LangModule };
-import compiler::utils::worker_pool::{ WorkerPool };
+import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, PackageLibrary, PackageRoots, PathLine };
+import compiler::driver::{ PassID, PassRegistry, Provision, ProvisionSet };
 
 // Default codegen worker count: the online CPU count.  Each module is emitted
 // on a worker thread in its own LLVM context (see the codegen loop).
