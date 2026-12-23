@@ -22,14 +22,13 @@ import compiler::ast::{
     TupleAnnotation, TypeAnnotation, TypeofAnnotation, PathSegment, WrittenPath
 };
 import compiler::ast::node_locator::{ annotation_span };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::source_context::{ SourceContext };
 import compiler::names::{ symbol_str, qualified_name };
 import compiler::names::res::{ Res };
 import compiler::parser::cursor::{ Parser };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::suggestion::{ Suggestion };
-import compiler::types::generic_registry;
 import compiler::names::lang_item::{ LangItem };
 import std::fmt;
 import compiler::ast::declaration::{ DeclarationNode, DeclKind, VarDecl };
@@ -151,7 +150,7 @@ implement struct Parser {
             }
             const span: SourceSpan = Parser::merge_spans(left.span, right.span);
             const binding: NodeId = NodeNumbering::take();
-            const binding_name: SymbolStr = this.ctx.intern(
+            const binding_name: SymbolStr = this.ctx.intern_table.intern(
                 fmt::format("__cryo_coalesce_%llu", binding.position()).into_raw());
             left = ExpressionNode::coalesce_expr(left, right, binding, binding_name,
                                                  this.span_from_token(op_tok), span);
@@ -272,7 +271,7 @@ implement struct Parser {
                         fmt::format("expected expression after `%s`", op.lexeme));
                     diag = diag.at(this.current_span());
                     diag = diag.with_note("`<` after a name is a comparison; generic arguments in expression position follow `::` - `Name::<T>::member`, `f::<T>(x)`, `Name::<T> { .. }`");
-                    this.ctx.emit_diagnostic(diag);
+                    this.ctx.diagnostics.emit(diag);
                     return left;
                 }
                 this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION,
@@ -484,7 +483,7 @@ implement struct Parser {
         diag = diag.at_with_label(mut_span, "remove this `mut`");
         diag = diag.with_note("`&x` is a writable borrow wherever a writable one is wanted - a `mut &T` parameter, binding or field - and `x` is writable");
         diag = diag.suggest(Suggestion::machine_applicable(removal, "", "write the borrow as `&`"));
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.diagnostics.emit(diag);
     }
 
 
@@ -538,7 +537,7 @@ implement struct Parser {
                     "`->` is not a valid operator; use `.` for member access");
                 diag = diag.at(arrow_span);
                 diag = diag.with_note("Cryo has no `->` operator: `.` auto-dereferences, so `foo.bar` resolves the member whether `foo` is a value or a pointer");
-                this.ctx.emit_diagnostic(diag);
+                this.ctx.diagnostics.emit(diag);
                 expr = this.parse_member_access_expr(expr);
             } else if (this.check(TokenType::ColonColon)) {
                 // Scope resolution.  A path continued past its member
@@ -1535,7 +1534,7 @@ implement struct Parser {
                     "lambda parameters need explicit type annotations");
                 diag = diag.at(this.span_from_token(name_tok));
                 diag = diag.with_note("annotate each parameter, e.g. `(x: T) -> ...`; Cryo does not infer lambda parameter types");
-                this.ctx.emit_diagnostic(diag);
+                this.ctx.diagnostics.emit(diag);
                 reported_untyped = true;
             }
 
@@ -2137,7 +2136,7 @@ implement struct Parser {
                 TokenType::KwFalse         => { LiteralKind::Boolean }
                 _                          => { LiteralKind::Integer }
             };
-            const text: SymbolStr = if (negative) { this.ctx.intern("-" + lit_tok.lexeme) } else { this.intern_lexeme(lit_tok) };
+            const text: SymbolStr = if (negative) { this.ctx.intern_table.intern("-" + lit_tok.lexeme) } else { this.intern_lexeme(lit_tok) };
             return this.finish_range_pattern(
                 Pattern::literal(text, lk, lit_tok.numeric_suffix, this.span_from(start)));
         }
@@ -2236,7 +2235,7 @@ implement struct Parser {
         mut hi_text: string = hi_tok.lexeme;
         if (neg) { hi_text = "-" + hi_text; }
         pat.kind = PatternKind::Range(
-            RangePattern::new(lit.value, lit.suffix, this.ctx.intern(hi_text), hi_tok.numeric_suffix,
+            RangePattern::new(lit.value, lit.suffix, this.ctx.intern_table.intern(hi_text), hi_tok.numeric_suffix,
                               lit.literal_kind));
         return pat;
     }
@@ -2254,7 +2253,7 @@ implement struct Parser {
         diag = diag.at_with_label(operator_span, "write `..=`");
         diag = diag.with_note("a range pattern includes its upper bound; the range expression `a..b` stops before `b`");
         diag = diag.suggest(Suggestion::machine_applicable(operator_span, "..=", "write the range as `..=`"));
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.diagnostics.emit(diag);
     }
 
     /// Parse an enum pattern: EnumName::Variant or EnumName::Variant(bindings)
@@ -2526,8 +2525,8 @@ implement struct Parser {
                 const lexeme: Str = Str::new(member_tok.lexeme);
                 const first_str: Str = lexeme.byte_substring(0, dot_pos);
                 const rest_str: Str = lexeme.byte_substring(dot_pos + 1, lex_len);
-                const first_sym: SymbolStr = this.ctx.intern(first_str);
-                const rest_sym: SymbolStr = this.ctx.intern(rest_str);
+                const first_sym: SymbolStr = this.ctx.intern_table.intern(first_str);
+                const rest_sym: SymbolStr = this.ctx.intern_table.intern(rest_str);
                 const tok_span: SourceSpan = this.span_from_token(member_tok);
                 const inner_span: SourceSpan = Parser::merge_spans(
                     object.span, tok_span);
@@ -2672,7 +2671,7 @@ implement struct Parser {
                 "an empty type-argument list: `<>` writes no type");
             diag = diag.at_with_label(written, "no type between `<` and `>`");
             diag = diag.suggest(Suggestion::machine_applicable(written, "", "delete the empty list"));
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
             this.advance(); // consume '>'
             return args;
         }
@@ -3021,7 +3020,7 @@ implement struct Parser {
         // Void
         if (tok.kind == TokenType::KwVoid) {
             this.advance();
-            const name: SymbolStr = this.ctx.intern("void");
+            const name: SymbolStr = this.ctx.intern_table.intern("void");
             const ann: PrimitiveAnnotation* = new PrimitiveAnnotation {
                 name: name,
                 span: this.span_from_token(tok),
@@ -3046,7 +3045,7 @@ implement struct Parser {
                 const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
                     id: NodeNumbering::take(),
                     base:         base_ann,
-                    member:       this.ctx.intern(mem_tok.lexeme),
+                    member:       this.ctx.intern_table.intern(mem_tok.lexeme),
                     span:         this.span_from(tok),
                 };
                 base_ann = new TypeAnnotation::Projection(pj);
@@ -3073,7 +3072,7 @@ implement struct Parser {
         // Primitive types
         if (this.is_primitive_type_token()) {
             this.advance();
-            const name: SymbolStr = this.ctx.intern(tok.lexeme);
+            const name: SymbolStr = this.ctx.intern_table.intern(tok.lexeme);
             const ann: PrimitiveAnnotation* = new PrimitiveAnnotation {
                 name: name,
                 span: this.span_from_token(tok),
@@ -3270,7 +3269,7 @@ implement struct Parser {
             diag = diag.at(written);
             diag = diag.suggest(Suggestion::machine_applicable(written, rewritten,
                 fmt::format("write `%s`", rewritten)));
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
         }
         this.refuse_unpointed_mark(pending);
         return result;

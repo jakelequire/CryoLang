@@ -1,0 +1,285 @@
+/// Pass Registry
+///
+/// Pipeline builder and executor using a data-driven approach: PassRegistry
+/// holds a list of PassIDs, validates their dependency graph, and runs them
+/// in order via enum dispatch.
+///
+/// Pipeline construction is a pure function (build_standard_pipeline, etc.)
+/// so each CompileMode gets exactly the passes it needs.
+
+namespace compiler::driver::pass_registry;
+
+import compiler::passes::source_passes::{ SourcePasses };
+import compiler::diag;
+import compiler::driver::{ artifacts, compilation_context };
+import compiler::modules::{ module_graph, module_loader };
+import compiler::diag::{ ErrorCode, sink, snapshot, source_span };
+import compiler::lex::{ Token, TokenType };
+import compiler::ast::{ declaration, ImportStyle, Visibility };
+import compiler::types::{ type_ref };
+import compiler::driver::{ pass_id };
+import compiler::passes::{ ast_validation, config_gating };
+import compiler::bindgen::importer::{ Importer };
+import compiler::parser;
+import compiler::parser::parser::{ Parser };
+import compiler::names::{ symbol_str, intern_table };
+import compiler::resolver::{ name_resolution };
+import compiler::codegen::passes::{ CodegenPasses };
+import compiler::utils;
+import compiler::utils::log::{ Log, LogArea, LogLevel };
+import compiler::utils::time_trace::{ TimeTrace };
+import std::core::mem;
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fmt;
+import compiler::ast::declaration::{
+    DeclarationNode, DeclKind, ImplBlock, ImportDecl,
+    StructDecl,
+    TraitDecl, UnionDecl
+};
+import compiler::ast::node::{ Expansion, Node, ProgramNode };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::modules::module_graph::{ LexedSource, ModuleGraph };
+import compiler::modules::module_loader::{ ModuleLoader, PathLine };
+import compiler::passes::ast_validation::{ ASTValidationPass };
+import compiler::passes::config_gating::{ ConfigGatingPasses };
+import compiler::driver::pass_id::{ PassID, PassMetadata, PassRequirement, PassStage, ProvisionSet };
+import compiler::diag::pass_result::{ PassResult };
+import compiler::resolver::name_resolution::{ NameDeclarationPass, NameResolutionPass };
+import compiler::names::symbol_str::{ SymbolStr };
+import compiler::names::lang_item::{ LangModule };
+import compiler::names::res::{ Res, ResBase };
+import compiler::ast::expression::{ ExpressionNode, MemberAccessExpr };
+import compiler::ast::pattern::{ Pattern };
+import std::thread;
+
+// PassStats: Per-pass execution statistics
+
+type struct PassStats {
+    id:              PassID;
+    executed:        boolean;
+    success:         boolean;
+    errors_emitted:  u32;
+    warnings_emitted: u32;
+
+    static new(id: PassID) -> PassStats {
+        return PassStats {
+            id:               id,
+            executed:         false,
+            success:          false,
+            errors_emitted:   0,
+            warnings_emitted: 0,
+        };
+    }
+}
+
+
+
+// PassRegistry: Pipeline container and executor
+
+type struct PassRegistry {
+    passes:     [PassID];
+    stats:      [PassStats];
+    validated:  boolean;
+
+    static new() -> PassRegistry {
+        return PassRegistry {
+            passes:     [],
+            stats:      [],
+            validated:  false,
+        };
+    }
+
+    /// Validate the dependency graph: for each pass, check that all required
+    /// provisions will be satisfied by earlier passes.
+    validate(mut &this) -> boolean {
+        mut available: ProvisionSet = ProvisionSet::empty();
+
+        for (mut i: i64 = 0; i < this.passes.length(); i++) {
+            const meta: PassMetadata = this.passes[i].metadata();
+
+            // Check required dependencies
+            for (mut j: i64 = 0; j < meta.requirements.length(); j++) {
+                const req: PassRequirement = meta.requirements[j];
+                if (req.is_required && !available.has(req.provision)) {
+                    Log::error(LogArea::Driver, f"pipeline validation failed: {meta.name} requires {req.provision.name()}, which no earlier pass provides");
+                    this.validated = false;
+                    return false;
+                }
+            }
+
+            // Register this pass's provisions
+            for (mut k: i64 = 0; k < meta.provisions.length(); k++) {
+                available.mark(meta.provisions[k]);
+            }
+        }
+
+        this.validated = true;
+        return true;
+    }
+
+    /// Validate assuming the given provisions are already available.
+    /// Used by the multi-module orchestrator where sub-pipelines start
+    /// with provisions from previous stages.
+    validate_with_initial(mut &this, initial: ProvisionSet) -> boolean {
+        mut available: ProvisionSet = initial;
+
+        for (mut i: i64 = 0; i < this.passes.length(); i++) {
+            const meta: PassMetadata = this.passes[i].metadata();
+
+            for (mut j: i64 = 0; j < meta.requirements.length(); j++) {
+                const req: PassRequirement = meta.requirements[j];
+                if (req.is_required && !available.has(req.provision)) {
+                    Log::error(LogArea::Driver, f"pipeline validation failed: {meta.name} requires {req.provision.name()}, which neither the initial provisions nor an earlier pass provides");
+                    this.validated = false;
+                    return false;
+                }
+            }
+
+            for (mut k: i64 = 0; k < meta.provisions.length(); k++) {
+                available.mark(meta.provisions[k]);
+            }
+        }
+
+        this.validated = true;
+        return true;
+    }
+
+    /// Replace the pass list with a new set of passes.
+    set_passes(mut &this, new_passes: [PassID]) -> void {
+        this.passes = new_passes;
+        this.validated = false;
+        // Reset stats.  `new_passes` was moved into `this.passes` above, so
+        // read the pass list back through its new owner.
+        this.stats = [];
+        for (mut i: i64 = 0; i < this.passes.length(); i++) {
+            this.stats.push(PassStats::new(this.passes[i]));
+        }
+    }
+
+    /// Run all passes in order.  Returns true if no fatal pass failed.
+    run_all(mut &this, ctx: mut CompilationContext*) -> boolean {
+        if (!this.validated) {
+            Log::error(LogArea::Driver, "pipeline run before it was validated");
+            return false;
+        }
+
+        // Track explicit pass failures separately from emitted diagnostics: a
+        // non-fatal pass can return PassResult::failure(n) WITHOUT recording a
+        // diagnostic, which a diagnostics-only gate would swallow and report
+        // as a green build.
+        mut any_failed: boolean = false;
+
+        for (mut i: i64 = 0; i < this.passes.length(); i++) {
+            const id: PassID = this.passes[i];
+            const meta: PassMetadata = id.metadata();
+
+            // A refused tree is analysed to the end and built from never:
+            // an analysis pass reads `Err` and reports nothing further, so
+            // the errors a program has are reported together, while a pass
+            // that would clone, lower or emit from it is where the
+            // compilation stops.
+            if (ctx.diagnostics.has_errors() && meta.stage.builds_from_tree()) {
+                return false;
+            }
+
+            if (Log::enabled(LogArea::Driver, LogLevel::Trace)) {
+                Log::trace(LogArea::Driver, f"pass {i + 1} of {this.passes.length()}: {meta.name} ({meta.stage.label()})");
+            }
+
+            const pass_start: i64 = TimeTrace::now();
+            const result: PassResult = PassRegistry::run_pass(id, ctx);
+            if (TimeTrace::enabled()) {
+                TimeTrace::span("pass", Str::new(meta.name), Str::new(ctx.source.source_file), pass_start);
+            }
+
+            // Update stats
+            this.stats[i].executed = true;
+            this.stats[i].success = result.success;
+            this.stats[i].errors_emitted = result.errors_emitted;
+            this.stats[i].warnings_emitted = result.warnings_emitted;
+
+            // A failure that reported itself is a refusal the walk continues
+            // past; one that reported nothing is the signal itself.
+            if (!result.success && result.errors_emitted == 0) { any_failed = true; }
+
+            // Abort on fatal failure
+            if (!result.success && id.fatal_on_failure()) {
+                Log::debug(LogArea::Driver, f"pass {i + 1} of {this.passes.length()}: {meta.name} failed (fatal); aborting the pipeline");
+                return false;
+            }
+
+        }
+
+        return !any_failed;
+    }
+
+    /// Reset stats for the next module in a batch.
+    reset(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.stats.length(); i++) {
+            this.stats[i] = PassStats::new(this.passes[i]);
+        }
+    }
+
+    // run_pass: Central dispatch function
+
+    /// Dispatches to the pass implementation for the given PassID.
+    /// A pass that lives in its own module is called there; the few written
+    /// below as `PassRegistry` methods are called on it.
+    static run_pass(id: PassID, ctx: mut CompilationContext*) -> PassResult {
+        return match (id) {
+            PassID::Lexing => {
+                SourcePasses::lex(ctx.source)
+            }
+            PassID::Parsing => {
+                SourcePasses::parse(ctx.source)
+            }
+            PassID::ConfigGating => {
+                ConfigGatingPasses::run(ctx.source)
+            }
+            PassID::ASTValidation => {
+                ASTValidationPass::run(ctx.source)
+            }
+            PassID::CHeaderImport => {
+                Importer::run(ctx.source)
+            }
+            PassID::NameDeclaration => {
+                NameDeclarationPass::run(ctx)
+            }
+            PassID::NameResolution => {
+                NameResolutionPass::run(ctx)
+            }
+            PassID::AutoImport => {
+                SourcePasses::import_prelude(ctx.source)
+            }
+            PassID::ImportResolution => {
+                SourcePasses::check_imports(ctx.source)
+            }
+            PassID::IRGeneration => {
+                CodegenPasses::run_ir_generation(ctx)
+            }
+            PassID::ObjectEmission => {
+                CodegenPasses::run_object_emission(ctx)
+            }
+            PassID::Linking => {
+                CodegenPasses::run_linking(ctx)
+            }
+        };
+    }
+
+    // Lexing Pass
+
+    // Parsing Pass
+
+    // AST Validation Pass: delegates to ASTValidationPass::run()
+
+    // CHeaderImport pass: see bindgen/importer.cryo (compiler::bindgen::importer)
+    // for the libclang-driven implementation.
+
+
+    // AutoImport Pass
+
+    // ImportResolution Pass
+}

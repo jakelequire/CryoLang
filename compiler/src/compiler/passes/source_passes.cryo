@@ -1,0 +1,273 @@
+/// The stages that turn one module's source text into its tree, and the
+/// imports the compiler writes into it.
+
+namespace compiler::passes::source_passes;
+
+import compiler::ast::{ ImportStyle };
+import compiler::ast::declaration::{ DeclarationNode, DeclKind, ImportDecl };
+import compiler::ast::node::{ Expansion, Node, ProgramNode };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::pass_result::{ PassResult };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::lex::{ Token, TokenType };
+import compiler::modules::module_graph::{ LexedSource, ModuleGraph };
+import compiler::modules::module_loader::{ ModuleLoader, PathLine };
+import compiler::modules::source_context::{ SourceContext };
+import compiler::names::lang_item::{ LangModule };
+import compiler::names::symbol_str::{ SymbolStr };
+import compiler::parser::parser::{ Parser };
+import compiler::utils::log::{ Log, LogArea, LogLevel };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::mem;
+import std::fmt;
+import std::thread;
+
+/// The stack the parser runs on: 64 MiB, reserved rather than committed, so
+/// the nesting limit trips long before the stack can run out.
+private const PARSER_STACK_BYTES: u64 = 64 << 20;
+
+type struct SourcePasses {
+    /// Takes the module's tokens as discovery lexed them for parsing, reports
+    /// what lexing them reported, and merges adjacent string literals.
+    /// Leaves them in `ctx.tokens`.
+    static lex(ctx: mut SourceContext*) -> PassResult {
+        const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const source_path: string = ctx.source_file;
+
+        if (Log::enabled(LogArea::Lex, LogLevel::Debug)) {
+            Log::debug(LogArea::Lex, f"lexing {source_path}");
+        }
+
+        mut lexed: LexedSource = ctx.module_graph.modules[ctx.active_module_index].take_lexed();
+        lexed.diagnostics.reverse();
+        loop {
+            match (lexed.diagnostics.pop()) {
+                Option::Some(report) => { ctx.diagnostics.emit(report); }
+                Option::None => { break; }
+            }
+        }
+        mut tokens: [Token] = [];
+        mem::swap(&tokens, &lexed.tokens);
+
+        // A file discovery could not read has no tokens and its read
+        // failure already reported.
+        if (tokens.length() == 0) {
+            if (ctx.diagnostics.errors_since(snap) == 0) {
+                ctx.diagnostics.error(ErrorCode::E0011_LEXING_EXCEPTION, fmt::format("Lexer produced no tokens for: %s", source_path));
+            }
+            return PassResult::failure(1);
+        }
+
+        // Merge adjacent string literals: "abc" "def" -> "abcdef" (C-style).
+        // The lexer strips quotes from string lexemes, so concatenation
+        // is just `combined + next`; no quote-stripping dance required.
+        // Only wrap into a fresh Token when there's an actual merge;
+        // singleton strings flow through unchanged so the lexer's
+        // `source_length` (which tracks the original source extent
+        // including quotes and escape digraphs) survives the pass.
+        mut merged_tokens: [Token] = [];
+        {
+            mut j: i64 = 0;
+            while (j < tokens.length()) {
+                if (tokens[j].kind == TokenType::StringLiteral
+                    && j + 1 < tokens.length()
+                    && tokens[j + 1].kind == TokenType::StringLiteral) {
+                    mut combined: string = tokens[j].lexeme;
+                    // Each piece's byte count, not its text's: a NUL inside
+                    // one is kept with what follows it.
+                    mut clen: i64 = tokens[j].text_length;
+                    const start_line:    int = tokens[j].line;
+                    const start_col:     int = tokens[j].column;
+                    mut total_src_extent: int = tokens[j].source_length;
+                    while (j + 1 < tokens.length() &&
+                           tokens[j + 1].kind == TokenType::StringLiteral) {
+                        j += 1;
+                        const next: string = tokens[j].lexeme;
+                        const nlen: i64 = tokens[j].text_length;
+                        mut sb: String = String::with_capacity(clen + nlen + 1);
+                        sb.append(Str::from_raw(combined as u8*, clen));
+                        sb.append(Str::from_raw(next as u8*, nlen));
+                        combined = sb.into_raw();
+                        clen = clen + nlen;
+                        total_src_extent += tokens[j].source_length;
+                    }
+                    const merged: Token = Token::new_string(combined, clen, start_line, start_col,
+                                                            total_src_extent);
+                    merged_tokens.push(merged);
+                } else {
+                    merged_tokens.push(tokens[j]);
+                }
+                j += 1;
+            }
+        }
+
+        ctx.tokens = merged_tokens;
+        return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// Parses the token stream into an AST.
+    static parse(ctx: mut SourceContext*) -> PassResult {
+        const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+
+        // Verify we have tokens
+        if (ctx.tokens.is_empty()) {
+            ctx.diagnostics.error(ErrorCode::E0116_PARSE_EXCEPTION,
+                "no tokens available for parsing (lexing pass may have failed)");
+            return PassResult::failure(1);
+        }
+
+        // The parser recurses once per level of nesting and refuses past its
+        // limit (E0111); a thread of its own gives that limit a stack many
+        // times what it needs, where the main thread's default stack is
+        // barely enough and runs out first when a parser frame grows.
+        mut tokens: [Token] = [];
+        mem::swap(&tokens, &ctx.tokens);
+        mut parser: Parser = Parser::new(tokens, ctx.source_file, ctx);
+        const parser_at: mut Parser* = &parser;
+        const parsing: thread::JoinHandle<mut ProgramNode*> = thread::Builder::new()
+            .stack_size(PARSER_STACK_BYTES)
+            .spawn(move () -> mut ProgramNode* { return parser_at.parse(); });
+        const root: mut ProgramNode* = parsing.join().unwrap();
+
+        if (root == null) {
+            ctx.diagnostics.error(ErrorCode::E0116_PARSE_EXCEPTION,
+                "parser produced null AST root");
+            return PassResult::failure(1);
+        }
+
+        ctx.tree = root;
+
+        if (Log::enabled(LogArea::Parse, LogLevel::Debug)) {
+            Log::debug(LogArea::Parse, f"parsed {ctx.source_file}: {root.statements.length()} top-level statements");
+        }
+
+        // Parse errors are already recorded in ctx.diagnostics via the DiagnosticSink.
+        // PassResult::from_snapshot below will pick them up automatically.
+
+        return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// Injects synthetic import declarations (prelude, stdlib) into the AST
+    /// based on the compilation mode and project configuration.
+    static import_prelude(ctx: SourceContext*) -> PassResult {
+        const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+
+        const root: mut ProgramNode* = Expansion::writable(ctx.tree);
+        if (root == null) {
+            return PassResult::ok();
+        }
+
+        // A mode without auto-imports (Raw, StdlibBatch), a `no_std` build and
+        // a standard library module take no prelude; a standard library module
+        // importing it would import itself through the modules it re-exports.
+        const ns: string = root.namespace_name;
+        if (!ctx.options.gives_prelude(Str::new(ns))) {
+            if (Log::enabled(LogArea::Loader, LogLevel::Debug)) {
+                Log::debug(LogArea::Loader, f"auto-imports skipped for '{ns}' (mode '{ctx.options.mode.label()}', no_std {ctx.options.no_std})");
+            }
+            return PassResult::ok();
+        }
+
+        // Skip injection when the file already GLOBS the prelude, so it is not
+        // bound twice.  The style is part of the test: a plain
+        // `import std::prelude;` binds no names, so treating it as the
+        // injection would leave the file with no prelude at all - and a
+        // wildcard that binds nothing looks exactly like a module that exports
+        // nothing, so it would present as thousands of unresolved names with
+        // no diagnostic of its own.
+        const prelude_path: SymbolStr = ctx.intern_table.intern(LangModule::Prelude.path());
+        for (mut i: i64 = 0; i < root.statements.length(); i++) {
+            const stmt: DeclarationNode* = root.statements[i].as_decl();
+            const imp: ImportDecl* = DeclarationNode::import_of(stmt);
+            if (imp != null) {
+                if (LangModule::Prelude.is_written(imp.module_path, ctx.intern_table)
+                    && imp.style == ImportStyle::Wildcard) {
+                    Log::debug(LogArea::Loader, "prelude auto-import skipped: an explicit 'import std::prelude' is present");
+                    return PassResult::ok();
+                }
+            }
+        }
+
+        // Inject a synthetic `import std::prelude;` (wildcard) as the first statement.
+        const prelude_import: DeclarationNode* = DeclarationNode::of(
+            DeclKind::Import(ImportDecl::new(prelude_path, ImportStyle::Wildcard)), SourceSpan::none());
+
+        // Build a new statement list with the prelude import at position 0.
+        const old_len: i64 = root.statements.length();
+        mut new_stmts: [Node] = [];
+        new_stmts.push(Node::Decl(prelude_import));
+        for (mut i: i64 = 0; i < old_len; i++) {
+            new_stmts.push(root.statements[i]);
+        }
+        root.statements = new_stmts;
+
+        if (Log::enabled(LogArea::Loader, LogLevel::Debug)) {
+            Log::debug(LogArea::Loader, f"injected 'import std::prelude' ({root.statements.length()} statements in all)");
+        }
+
+        return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// Validates that all import declarations in the current module reference
+    /// known modules in the ModuleGraph.  In whole-program multi-module mode,
+    /// module discovery has already happened, so this pass is a validation step.
+    /// For single-file mode, imports are not expected (unless auto-imported).
+    static check_imports(ctx: mut SourceContext*) -> PassResult {
+        const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+
+        const root: ProgramNode* = ctx.tree;
+        if (root == null) {
+            return PassResult::ok();
+        }
+
+        mut import_count: i64 = 0;
+        mut error_count: i64 = 0;
+
+        // Single-file mode (e.g. `cryo check <file>`) never runs project
+        // discovery, so imports were not verified against disk. Build a loader
+        // off the file's directory + stdlib root to resolve them here; an
+        // unresolvable import is E0500, matching what a project build reports.
+        // Project builds (graph already populated) skip this - discovery owns
+        // E0500 there.
+        const graph: ModuleGraph* = ctx.module_graph;
+        const single_file_mode: boolean = graph.module_count() == 0;
+        mut sf_loader: ModuleLoader = ModuleLoader::new(
+            "", ctx.source_file, ctx.options.stdlib_root, ctx.options.no_std, []);
+
+        for (mut i: i64 = 0; i < root.statements.length(); i++) {
+            const stmt: DeclarationNode* = root.statements[i].as_decl();
+            if (stmt == null) { continue; }
+            const import_node: ImportDecl* = DeclarationNode::import_of(stmt);
+            if (import_node == null) { continue; }
+            const module_path: string = ctx.intern_table.resolve(import_node.module_path);
+            import_count += 1;
+
+            if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
+                Log::trace(LogArea::Loader, f"validating import '{module_path}'");
+            }
+
+            // Only verify imports the user actually wrote. Compiler-injected
+            // imports (e.g. the synthetic `std::prelude`) carry no source
+            // location and are trusted; blaming the user for them - or for a
+            // virtual module with no backing file - would be wrong.
+            if (single_file_mode && stmt.span.has_location()) {
+                const resolved: string = sf_loader.resolve_import_path(
+                    ctx.intern_table, import_node.module_path, "", PathLine::Names);
+                if (resolved.length() == 0) {
+                    ctx.diagnostics.error_at(ErrorCode::E0500_MODULE_NOT_FOUND,
+                        fmt::format("module `%s` not found", module_path),
+                        stmt.span);
+                    error_count += 1;
+                }
+            }
+        }
+
+        if (Log::enabled(LogArea::Loader, LogLevel::Debug)) {
+            Log::debug(LogArea::Loader, f"validated {import_count} imports ({error_count} errors)");
+        }
+
+        return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+}

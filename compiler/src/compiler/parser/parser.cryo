@@ -16,13 +16,12 @@ import compiler::ast::{
     statement, ThisTypeAnnotation, TraitBound, TraitRef, TupleAnnotation, TypeAnnotation,
     Visibility, WrittenPath
 };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::source_context::{ SourceContext };
 import compiler::names::{ symbol_str, qualified_name };
 import compiler::names::symbol_id::{ SymbolID };
 import compiler::parser::{ cursor, derive, expr_parser };
 import compiler::parser::derive::{ DeriveClause };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
-import compiler::types::generic_registry;
 import compiler::names::lang_item::{ LangItem };
 import std::ffi::libc;
 import std::fmt;
@@ -154,25 +153,6 @@ implement struct Parser {
         return block;
     }
 
-    /// Create a parser from the compilation context's token stream.
-    /// The parser OWNS its `tokens` buffer, so it must
-    /// receive an independent copy rather than aliasing the ctx-owned lexer
-    /// output (`ctx.artifacts.tokens.tokens`): otherwise both the parser and
-    /// the context would free the same buffer.  Token is Copy, so this is a
-    /// shallow element-wise duplication.
-    static from_context(ctx: mut CompilationContext*) -> Parser {
-        mut toks_copy: [Token] = [];
-        const src_len: i64 = ctx.artifacts.tokens.tokens.length();
-        for (mut i: i64 = 0; i < src_len; i++) {
-            toks_copy.push(ctx.artifacts.tokens.tokens[i]);
-        }
-        return Parser::new(
-            toks_copy,
-            ctx.artifacts.tokens.source_file,
-            ctx
-        );
-    }
-
     /// What `parse_declaration` parsed where a statement stands, as a
     /// statement of the block: a declaration wrapped in a declaration
     /// statement, the statement it fell back to as itself, null for nothing.
@@ -285,7 +265,7 @@ implement struct Parser {
                             "expected a declaration, found a statement");
                         diag = diag.at_with_label(statement.span, "a statement outside every function");
                         diag = diag.help("a file holds declarations only: move the statement into the body of `main` or of another function");
-                        this.ctx.emit_diagnostic(diag);
+                        this.ctx.diagnostics.emit(diag);
                     } else if (!parsed) {
                         previous_item_failed = true;
                     }
@@ -557,7 +537,7 @@ implement struct Parser {
             } else {
                 diag = diag.help(fmt::format("a type is declared with `%s Name`", written));
             }
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
             return declaration;
         }
 
@@ -581,7 +561,7 @@ implement struct Parser {
             } else {
                 diag = diag.help("a function is declared with `function name(parameters) -> ReturnType { ... }`");
             }
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
             if (func_decl != null && doc != "") {
                 func_decl.set_documentation(doc_text);
             }
@@ -925,7 +905,7 @@ implement struct Parser {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, message);
         diag = diag.at_with_label(this.span_from_token(found), label);
         diag = diag.help(help);
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.diagnostics.emit(diag);
         mut depth: int = 0;
         while (!this.is_at_end() && !(depth == 0 && this.check(TokenType::RParen))) {
             if (this.check(TokenType::LParen)) { depth += 1; }
@@ -943,14 +923,14 @@ implement struct Parser {
                 "a tuple pattern needs at least one element");
             diag = diag.at_with_label(span, "an empty tuple pattern");
             diag = diag.help("write a name to bind the whole value, or `_` to discard it");
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
         } else if (arity == 1 && !trailing_comma) {
             this.error_count += 1;
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
                 "a tuple pattern of one element is written with a trailing comma");
             diag = diag.at_with_label(span, "parentheses around one element");
             diag = diag.help("write `(x,)` to take apart a one-element tuple, or the name alone to bind the whole value");
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
         }
     }
 
@@ -1040,7 +1020,7 @@ implement struct Parser {
         if (replacement != "" && exact) {
             diag = diag.suggest(Suggestion::machine_applicable(span, replacement, fmt::format("write `%s`", replacement)));
         }
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.diagnostics.emit(diag);
     }
 
     /// Refuse `protected` (`protected:` when `is_block`) at its keyword and
@@ -1145,7 +1125,7 @@ implement struct Parser {
                 parts.push(SuggestionPart::new(SourceSpan::covering(params[i - 1].span.end_point(), receiver.span), ""));
                 diag = diag.suggest(Suggestion::multipart(parts, "write the receiver first",
                     Applicability::MachineApplicable));
-                this.ctx.emit_diagnostic(diag);
+                this.ctx.diagnostics.emit(diag);
                 params.insert(0, params.remove(i));
                 break;
             }
@@ -1173,7 +1153,7 @@ implement struct Parser {
         // from here; asking the keyword table restores it.
         if (TokenType::from_keyword(Keyword::new(this.current_type_name)).is_primitive_type()) {
             const prim_ann: PrimitiveAnnotation* = new PrimitiveAnnotation {
-                name: this.ctx.intern(this.current_type_name),
+                name: this.ctx.intern_table.intern(this.current_type_name),
                 span: span,
             };
             inner = new TypeAnnotation::Primitive(prim_ann);
@@ -1213,7 +1193,7 @@ implement struct Parser {
             if (DeclarationNode::var_of(func.parameters[i]).is_receiver()) { return; }
         }
         const at: SourceSpan = if (func_decl.name_span.has_location()) { func_decl.name_span } else { func_decl.span };
-        const name: string = this.ctx.get_intern_table().resolve(func.name);
+        const name: string = this.ctx.intern_table.resolve(func.name);
         this.error_count += 1;
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0118_MISSING_RECEIVER,
             fmt::format("method `%s` does not say how it takes its receiver", name));
@@ -1223,10 +1203,10 @@ implement struct Parser {
         // No edit is offered: which receiver the method needs - or whether
         // it is static, which changes how its callers call it - is the
         // author's choice, not one the declaration settles.
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.diagnostics.emit(diag);
         const span: SourceSpan = SourceSpan::new(at.file, at.start_line, at.start_col,
                                                  at.start_line, at.start_col);
-        mut param: mut VarDecl* = VarDecl::new(this.ctx.intern("&this"));
+        mut param: mut VarDecl* = VarDecl::new(this.ctx.intern_table.intern("&this"));
         const param_decl: DeclarationNode* = DeclarationNode::of(DeclKind::Variable(param), span);
         param.set_mutable(false);
         param.set_receiver(ReceiverForm::ByReference);
@@ -1277,7 +1257,7 @@ implement struct Parser {
         if (this.check(TokenType::Amp) && this.peek_at(1).kind == TokenType::KwThis) {
             this.advance(); // consume '&'
             this.advance(); // consume 'this'
-            const pname: SymbolStr = this.ctx.intern("&this");
+            const pname: SymbolStr = this.ctx.intern_table.intern("&this");
             const span: SourceSpan = this.span_from(start);
             mut param: mut VarDecl* = VarDecl::new(pname);
             const param_decl: DeclarationNode* = DeclarationNode::of(DeclKind::Variable(param), span);
@@ -1352,7 +1332,7 @@ implement struct Parser {
             diag = diag.at_with_label(name_span, "no `: Type` written");
             diag = diag.suggest(Suggestion::single(name_span.end_point(), ": <type>",
                 "write the parameter's type", Applicability::HasPlaceholders));
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
         }
 
         // Default value
@@ -1980,7 +1960,7 @@ implement struct Parser {
             diag = diag.with_note("each variant of an enum ends with `;`, the last one too: `type enum Color { Red; Green; }`");
             diag = diag.suggest(Suggestion::multipart(separator_fixes,
                 "end each variant with `;`", Applicability::MachineApplicable));
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
         }
 
         this.consume(TokenType::RBrace, "`}`");
@@ -2218,7 +2198,7 @@ implement struct Parser {
             first_tok = this.consume(TokenType::Identifier, "module name");
         }
         // Intern the first segment to get a heap-pinned copy
-        mut path_sym: SymbolStr = this.ctx.intern(first_tok.lexeme);
+        mut path_sym: SymbolStr = this.ctx.intern_table.intern(first_tok.lexeme);
         // The path without its last segment, once it has two.
         mut prefix_sym: SymbolStr = SymbolStr::empty();
 
@@ -2227,7 +2207,7 @@ implement struct Parser {
         // hover/go-to-def can target an individual segment.
         mut seg_names: [SymbolStr] = [];
         mut seg_spans: [SourceSpan] = [];
-        seg_names.push(this.ctx.intern(first_tok.lexeme));
+        seg_names.push(this.ctx.intern_table.intern(first_tok.lexeme));
         seg_spans.push(this.span_from_token(first_tok));
 
         while (this.check(TokenType::ColonColon)) {
@@ -2292,10 +2272,10 @@ implement struct Parser {
                 return DeclarationNode::of(DeclKind::Import(imp), this.span_from(start));
             }
             // Append "::segment" and intern to pin on the heap
-            const prev: string = this.ctx.resolve_str(path_sym);
+            const prev: string = this.ctx.intern_table.resolve(path_sym);
             prefix_sym = path_sym;
-            path_sym = this.ctx.intern(fmt::format("%s::%s", prev, next.lexeme).as_str());
-            seg_names.push(this.ctx.intern(next.lexeme));
+            path_sym = this.ctx.intern_table.intern(fmt::format("%s::%s", prev, next.lexeme).as_str());
+            seg_names.push(this.ctx.intern_table.intern(next.lexeme));
             seg_spans.push(this.span_from_token(next));
             this.advance();
         }
@@ -2356,8 +2336,8 @@ implement struct Parser {
         } else {
             first_tok = this.consume(TokenType::Identifier, "namespace name");
         }
-        qn.push(this.ctx.get_intern_table(), first_tok.lexeme);
-        seg_names.push(this.ctx.intern(first_tok.lexeme));
+        qn.push(this.ctx.intern_table, first_tok.lexeme);
+        seg_names.push(this.ctx.intern_table.intern(first_tok.lexeme));
         seg_spans.push(this.span_from_token(first_tok));
 
         while (this.check(TokenType::ColonColon)) {
@@ -2368,8 +2348,8 @@ implement struct Parser {
             } else {
                 next = this.consume(TokenType::Identifier, "namespace segment");
             }
-            qn.push(this.ctx.get_intern_table(), next.lexeme);
-            seg_names.push(this.ctx.intern(next.lexeme));
+            qn.push(this.ctx.intern_table, next.lexeme);
+            seg_names.push(this.ctx.intern_table.intern(next.lexeme));
             seg_spans.push(this.span_from_token(next));
         }
 
@@ -2377,7 +2357,7 @@ implement struct Parser {
 
         // Create a module declaration node representing the namespace
         const span: SourceSpan = this.span_from(start);
-        const m: mut ModuleDecl* = ModuleDecl::namespace(qn.display(this.ctx.get_intern_table()));
+        const m: mut ModuleDecl* = ModuleDecl::namespace(qn.display(this.ctx.intern_table));
         for (mut i: i64 = 0; i < seg_names.length(); i++) {
             m.add_path_segment(seg_names[i], seg_spans[i]);
         }
@@ -2443,8 +2423,8 @@ implement struct Parser {
         mut qn: QualifiedName = QualifiedName::empty();
         mut seg_names: [SymbolStr] = [];
         mut seg_spans: [SourceSpan] = [];
-        qn.push(this.ctx.get_intern_table(), name_tok.lexeme);
-        seg_names.push(this.ctx.intern(name_tok.lexeme));
+        qn.push(this.ctx.intern_table, name_tok.lexeme);
+        seg_names.push(this.ctx.intern_table.intern(name_tok.lexeme));
         seg_spans.push(this.span_from_token(name_tok));
         while (this.check(TokenType::ColonColon)) {
             this.advance();
@@ -2454,14 +2434,14 @@ implement struct Parser {
             } else {
                 next = this.consume(TokenType::Identifier, "module name segment");
             }
-            qn.push(this.ctx.get_intern_table(), next.lexeme);
-            seg_names.push(this.ctx.intern(next.lexeme));
+            qn.push(this.ctx.intern_table, next.lexeme);
+            seg_names.push(this.ctx.intern_table.intern(next.lexeme));
             seg_spans.push(this.span_from_token(next));
         }
 
         this.consume(TokenType::Semicolon, "`;`");
         const span: SourceSpan = this.span_from(start);
-        const m: mut ModuleDecl* = ModuleDecl::submodule(qn.display(this.ctx.get_intern_table()), visibility);
+        const m: mut ModuleDecl* = ModuleDecl::submodule(qn.display(this.ctx.intern_table), visibility);
         for (mut i: i64 = 0; i < seg_names.length(); i++) {
             m.add_path_segment(seg_names[i], seg_spans[i]);
         }
@@ -2660,7 +2640,7 @@ implement struct Parser {
             const lparen: Token = this.advance();         // consume '('
             const _rparen: Token = this.advance();         // consume ')'
             type_tok = lparen;
-            type_name = this.ctx.intern("()");
+            type_name = this.ctx.intern_table.intern("()");
             type_text = "()";
         } else if (type_tok.kind == TokenType::Identifier
                 || type_tok.kind.is_keyword()) {
@@ -3699,7 +3679,7 @@ implement struct Parser {
             diag = diag.help_with_example(
                 "`const` binds a value that is never assigned again, `mut` one that is; either is followed by the name and its type",
                 "const count: i32 = 3;\nmut total: i32 = 0;");
-            this.ctx.emit_diagnostic(diag);
+            this.ctx.diagnostics.emit(diag);
             const var_decl: DeclarationNode* = this.parse_variable_declaration();
             if (var_decl != null) {
                 return Stmt::decl_stmt(var_decl, var_decl.span);
@@ -3922,7 +3902,7 @@ implement struct Parser {
         mut written: mut DeclarationNode* = null;
         if (pattern != null) {
             binding_span = pattern.tuples[0].span;
-            binding_name = this.ctx.intern(fmt::format("__cryo_for_item_%llu", binding.position()).into_raw());
+            binding_name = this.ctx.intern_table.intern(fmt::format("__cryo_for_item_%llu", binding.position()).into_raw());
             written = DeclarationNode::of(DeclKind::Destructure(pattern), binding_span);
         }
         const block_body: Stmt* = if (body == null) {
@@ -3941,7 +3921,7 @@ implement struct Parser {
             binding: binding, binding_name: binding_name, binding_span: binding_span,
             pattern: written, collection: collection, body: block_body,
             iterator: iterator,
-            iterator_name: this.ctx.intern(fmt::format("__cryo_for_iter_%llu", iterator.position()).into_raw()),
+            iterator_name: this.ctx.intern_table.intern(fmt::format("__cryo_for_iter_%llu", iterator.position()).into_raw()),
             next: NodeNumbering::take(),
         }, full_span);
     }
@@ -4073,7 +4053,7 @@ implement struct Parser {
                     "expected `;`, found `}`");
                 diag = diag.at_with_label(this.current_span(), "the `return` statement ends without `;`");
                 diag = diag.suggest(Suggestion::machine_applicable(end, ";", "end the statement with `;`"));
-                this.ctx.emit_diagnostic(diag);
+                this.ctx.diagnostics.emit(diag);
             } else {
                 this.consume(TokenType::Semicolon, "`;`");
             }

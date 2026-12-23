@@ -5,6 +5,7 @@
 
 namespace compiler::driver::compilation_context;
 
+import compiler::modules::source_context::{ SourceContext };
 import compiler::analysis::checked_program::{ CheckedProgram };
 import compiler::thir::{ FunctionInstances, ThirProgram };
 import compiler::thir::expression::{ ThirFunctionUse };
@@ -14,7 +15,7 @@ import compiler::driver::{ artifacts };
 import compiler::options::{ BuildOptions };
 import compiler::project::{ project_config };
 import compiler::modules::{ module_graph };
-import compiler::diag::{ config, diagnostic, ErrorCode, renderer, severity, sink, snapshot };
+import compiler::diag::{ config, diagnostic, ErrorCode, severity, sink, snapshot };
 import compiler::types::{ type_ref, arena, resolver, generic_registry };
 import compiler::types::{ decl_index, const_table };
 import compiler::names::{ symbol_str, intern_table, qualified_name };
@@ -26,7 +27,6 @@ import compiler::declarations::{ InstanceTypes };
 import compiler::types::compound::{ ObjectType };
 import compiler::mir::bodies::{ MirBodies };
 import compiler::ast::{ Visibility };
-import compiler::ast::node_id::{ NodeId };
 import compiler::ast::declaration::{ DeclarationNode };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{ DirectiveArgKind, DirectiveNode };
@@ -36,8 +36,6 @@ import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
 import compiler::utils::keyword::{ Keyword };
 import compiler::names::lang_item::{ LangItem };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
-import std::ffi::libc;
-import std::sys;
 import std::core::mem;
 import std::core::hash::{ FnvHasher };
 import std::collections::hashmap::{ HashMap };
@@ -50,9 +48,7 @@ import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::types::const_table::{ ConstantTable };
 import compiler::resolver::resolutions::{ Resolutions };
 import compiler::types::decl_index::{ DeclarationIndex, GlobalEntry, OverloadId };
-import compiler::diag::config::{ DiagConfig };
 import compiler::diag::diagnostic::{ Diagnostic };
-import compiler::diag::renderer::{ DiagRenderer, RenderConfig };
 import compiler::diag::severity::{ Severity };
 import compiler::diag::sink::{ DiagnosticSink };
 import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo, ModuleKey, ModuleSpellingMatch };
@@ -92,30 +88,12 @@ type struct AliasPathRef {
     path: ExpressionNode*;
 }
 
-/// A reference a C import made to one of its own records: the node naming
-/// it, the import's alias module, the C tag named, and the declaration the importer emitted
-/// for that tag (null when it emitted none, or has not pinned it yet).
-type struct CRecordRef {
-    node:  NodeId;
-    alias: ModulePath;
-    tag:   SymbolStr;
-    decl:  DeclarationNode*;
-}
-
 type struct CompilationContext {
 public:
-    options:           BuildOptions;
-    /// The file of the module the pipeline stands in; moved by
-    /// `switch_to_module`.
-    source_file:       string;
-    /// The file the compilation was started on: an executable's entry point,
-    /// a library's root.
-    entry_file:        string;
-    /// Every non-system file an `extern "C" { #include "..." }` read - the
-    /// header it names and each file that header includes in turn, as
-    /// libclang reports them.  Inputs no module source names, so the
-    /// whole-build fingerprint folds them in.
-    imported_headers:  [String];
+    /// What the stages that read source share, the module the pipeline stands
+    /// in among it.
+    source:            mut SourceContext*;
+    options:           mut BuildOptions*;
     /// The program's entry point: the entry file's module-level `main`,
     /// recorded once by the name layer when that module is declared;
     /// invalid when it declares none.
@@ -123,10 +101,6 @@ public:
     /// The program's `main` as it is written: the function it starts in unless
     /// that is made to drive an `async` one.
     written_main:      DefId;
-    /// The module the unit being compiled declares: set when the
-    /// orchestrator switches to a module.
-    /// None for a unit declaring no namespace.
-    unit_module:       ModulePath;
     /// How many closures the check on HIR has given a definition, in each
     /// module: a closure is numbered within its module.
     closure_counts:    HashMap<ModuleKey, u32, GlobalAllocator, FnvHasher>;
@@ -134,7 +108,6 @@ public:
     artifacts: mut PhaseArtifacts*;
 
     diagnostics:   mut DiagnosticSink*;
-    diag_renderer: mut DiagRenderer*;
 
     module_graph: mut ModuleGraph*;
 
@@ -185,19 +158,7 @@ public:
     alias_decls: [AliasDeclRef];
     alias_paths: [AliasPathRef];
 
-    /// References a C import made to its own records before the name layer
-    /// declared anything (`NameDeclarationPass::settle_c_refs` answers them).
-    c_refs: [CRecordRef];
 
-    // -- Inactive-region tracking (LSP tooling) --
-    // Source spans of top-level declarations, methods, and inline `![dir] { }`
-    // blocks that ConfigGating stripped as inactive for the target OS.  Those
-    // decls are removed from the AST, so this is the only surviving record of
-    // where they were; the LSP reads it to publish dimmed ("compiled out")
-    // ranges to the editor.  Populated only by the ConfigGating pass.  Fresh
-    // per compilation (the LSP builds a new CompilationContext on every
-    // recompile), so it needs no explicit reset.
-    inactive_spans: [SourceSpan];
 
     // Every module was lexed and parsed without error, so the name layer ran
     // over the whole tree and its stamps are there to read.  The language
@@ -216,10 +177,6 @@ public:
     /// The driver's view of cryoconfig; passes read `options`.  Null for a
     /// compile with no project.
     project_config:      mut ProjectConfig*;
-    active_module_index: i64;
-    /// Where the active module stands in the build order: every module it
-    /// depends on stands before it.  -1 when the order does not hold it.
-    active_order_position: i64;
 
     /// The stdlib archive this program links in place of generating code
     /// for the stdlib modules it reaches; null when the build compiles them.
@@ -244,12 +201,11 @@ public:
                project_config: mut ProjectConfig*) -> CompilationContext {
         // On the heap for a stable address: the components point at each
         // other.  Drop deletes each one.
-        const renderer: mut DiagRenderer* = new DiagRenderer::new(RenderConfig::default());
+        const source: mut SourceContext* = new SourceContext::new(options, source_file);
+        const intern: mut InternTable* = source.intern_table;
+        const defs: mut DefTable* = source.defs;
+        const graph: mut ModuleGraph* = source.module_graph;
         const artifacts: mut PhaseArtifacts* = new PhaseArtifacts::new();
-        const diagnostics: mut DiagnosticSink* = new DiagnosticSink::new();
-        const intern: mut InternTable* = new InternTable::new();
-        const defs: mut DefTable* = new DefTable::new(intern);
-        const graph: mut ModuleGraph* = new ModuleGraph::new(defs);
         const decls: mut DeclarationIndex* = new DeclarationIndex::new(defs);
         const consts: mut ConstantTable* = new ConstantTable::new(defs);
         const resolver: mut Resolver* = new Resolver::new(intern, defs, graph);
@@ -258,22 +214,18 @@ public:
         const registry: mut GenericRegistry* = new GenericRegistry::new(arena, decls, resolutions);
         const type_resolver: mut TypeResolver* = new TypeResolver::new(
             arena, intern, registry, resolver, decls, consts);
-        type_resolver.set_diagnostics(diagnostics);
+        type_resolver.set_diagnostics(source.diagnostics);
         registry.type_resolver = type_resolver;
 
-        mut ctx: CompilationContext = CompilationContext {
-            options:           options,
-            source_file:       source_file,
-            entry_file:        source_file,
-            imported_headers:  [],
+        return CompilationContext {
+            source:            source,
+            options:           &source.options,
             entry_fn:          DefId::invalid(),
             written_main:      DefId::invalid(),
-            unit_module:       ModulePath::none(),
             closure_counts:    HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
 
             artifacts:     artifacts,
-            diagnostics:   diagnostics,
-            diag_renderer: renderer,
+            diagnostics:   source.diagnostics,
             module_graph:  graph,
             intern_table:  intern,
             defs:          defs,
@@ -289,15 +241,11 @@ public:
             lang_claims:          [],
             alias_decls:          [],
             alias_paths:          [],
-            c_refs:               [],
-            inactive_spans:       [],
             frontend_complete:    false,
             modules_discovered:   false,
             type_arena:    arena,
 
             project_config:      project_config,
-            active_module_index: -1,
-            active_order_position: -1,
             prebuilt_stdlib:     null,
             runtime_archive:     String::new(),
             program_file_names:  ProgramFileNames::new(""),
@@ -306,13 +254,6 @@ public:
             type_resolver:        type_resolver,
             generic_registry:     registry,
         };
-
-        diagnostics.set_renderer(renderer);
-        mut diag_config: DiagConfig = DiagConfig::default();
-        diag_config.warnings_as_errors = ctx.options.warnings_as_errors;
-        diag_config.promoted_codes = ctx.options.promoted_warnings.clone();
-        diagnostics.set_config(diag_config);
-        return ctx;
     }
 
     /// Register the primitive types in the declaration index, so that an
@@ -375,14 +316,7 @@ public:
     /// The source text under a single-line `span`, or "" when it spans lines
     /// or the file is not readable: a suggestion quotes the program's own
     /// spelling of an expression, never a rendering of it.
-    source_text(&this, span: SourceSpan) -> string {
-        if (this.diag_renderer == null || !span.has_location()) { return ""; }
-        if (span.start_line != span.end_line || span.end_col <= span.start_col) { return ""; }
-        if (!this.diag_renderer.load_source(span.file)) { return ""; }
-        const line: string = this.diag_renderer.get_line(span.file, span.start_line);
-        if ((line.length() as u32) < span.end_col - 1 || span.start_col == 0) { return ""; }
-        return String::from_str(Str::new(line).byte_substring((span.start_col - 1) as i64, (span.end_col - 1) as i64)).into_raw();
-    }
+    source_text(&this, span: SourceSpan) -> string { return this.source.diag_renderer.source_text(span); }
 
     /// Get a pointer to the intern table.
     get_intern_table(mut &this) -> mut InternTable* {
@@ -391,15 +325,6 @@ public:
 
     get_resolver(mut &this) -> mut Resolver* {
         return this.resolver;
-    }
-
-    /// Record `path` among the files a C import read, once however many
-    /// imports read it.
-    note_imported_header(mut &this, path: Str) -> void {
-        for (mut i: i64 = 0; i < this.imported_headers.length(); i++) {
-            if (this.imported_headers[i].as_str() == path) { return; }
-        }
-        this.imported_headers.push(String::from_str(path));
     }
 
     /// Claim `def` as the language item its declaration `decl` names with
@@ -553,12 +478,12 @@ public:
 
     /// Whether the unit being compiled declares a module.
     has_namespace(&this) -> boolean {
-        return this.unit_module.is_valid();
+        return this.source.unit_module.is_valid();
     }
 
     /// The unit's module path as text, for display.
     namespace_display(&this) -> string {
-        return this.intern_table.shown(this.unit_module.decl_name());
+        return this.intern_table.shown(this.source.unit_module.decl_name());
     }
 
     /// Which modules a spelling names, as one file can see them: the module
@@ -598,10 +523,10 @@ public:
         if (QualifiedName::segment_count(this.intern_table.resolve(sym)) > 1) {
             return sym;
         }
-        if (!this.unit_module.is_valid()) {
+        if (!this.source.unit_module.is_valid()) {
             return sym;
         }
-        return this.unit_module.qualified(sym, this.intern_table);
+        return this.source.unit_module.qualified(sym, this.intern_table);
     }
 
     /// The qualifier the span's OWN module would mint - the module that WROTE
@@ -647,10 +572,10 @@ public:
     /// Register the closure written at `span`, in the module being compiled,
     /// as a type no program names.
     register_closure(mut &this, span: SourceSpan) -> DefId {
-        const count: mut &u32 = this.closure_counts.get_or_insert(this.unit_module.table_key(), 0);
+        const count: mut &u32 = this.closure_counts.get_or_insert(this.source.unit_module.table_key(), 0);
         const leaf: SymbolStr = this.intern(f"__Closure_{*count}".as_str());
         *count += 1;
-        return this.register_in_module(this.unit_module, leaf, DefKind::Type, span);
+        return this.register_in_module(this.source.unit_module, leaf, DefKind::Type, span);
     }
 
     /// The name of the method a call of a closure runs.
@@ -737,7 +662,7 @@ public:
     /// unit registers - or a synthesizer mints while lowering it - is
     /// declared in.  None for a unit the graph did not load.
     current_module(&this) -> ModulePath {
-        return this.module_of_file(this.source_file);
+        return this.module_of_file(this.source.source_file);
     }
 
     /// The module the definition `d` is declared in; none for a definition
@@ -841,33 +766,14 @@ public:
         this.resolver.set_prelude_modules(this.decl_index.prelude_namespaces());
     }
 
-
-    /// Record a source span that ConfigGating stripped as inactive for the
-    /// target OS (a decl / method / inline block gated to another platform).
-    /// The LSP reads `inactive_spans` to dim compiled-out code.  Ignores
-    /// location-less spans so a synthesized node never produces a phantom
-    /// range.
-    note_inactive(mut &this, span: SourceSpan) -> void {
-        if (span.has_location()) {
-            this.inactive_spans.push(span);
-        }
-    }
-
-
     // Diagnostic convenience
 
     /// Emit an error diagnostic.
-    emit_error<T>(mut &this, code: ErrorCode, message: T) -> void where T: Display {
-        this.diagnostics.emit(Diagnostic::error(code, message));
-    }
+    emit_error<T>(mut &this, code: ErrorCode, message: T) -> void where T: Display { this.diagnostics.error(code, message); }
 
 
     /// Emit an error with source location.
-    emit_error_at<T>(mut &this, code: ErrorCode, message: T, span: SourceSpan) -> void where T: Display {
-        mut diag: Diagnostic = Diagnostic::error(code, message);
-        diag = diag.at(span);
-        this.diagnostics.emit(diag);
-    }
+    emit_error_at<T>(mut &this, code: ErrorCode, message: T, span: SourceSpan) -> void where T: Display { this.diagnostics.error_at(code, message, span); }
 
     /// Emit a fully-built diagnostic. Use this when the diagnostic was
     /// composed via the builder pattern (`.at()`, `.with_note_at()`,
@@ -886,32 +792,12 @@ public:
     }
 
     /// Internal compiler error: emit, print help, and abort.
-    ice<T>(mut &this, message: T) -> void where T: Display {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-            f"internal compiler error: {message}");
-        diag = diag.help("please report this bug");
-        this.diagnostics.emit(diag);
-        // The sink defers rendering until flush() at end of compilation;
-        // exiting without flushing here would make every ICE a silent
-        // exit-1 with no message printed at all.
-        this.diagnostics.flush();
-        // `sys::exit` ends the process without flushing the C runtime's
-        // buffered output, so whatever was printed before the error is
-        // written out first.
-        libc::fflush(null);
-        sys::exit(1);
-    }
+    ice<T>(mut &this, message: T) -> void where T: Display { this.diagnostics.ice(message); }
 
     /// Internal compiler error at a place in the source, reported like any
     /// other error so the ones a program has are reported together; the
     /// compilation stops before anything is built from the tree.
-    ice_at<T>(mut &this, message: T, span: SourceSpan) -> void where T: Display {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-            f"internal compiler error: {message}");
-        diag = diag.at(span);
-        diag = diag.help("please report this bug");
-        this.diagnostics.emit(diag);
-    }
+    ice_at<T>(mut &this, message: T, span: SourceSpan) -> void where T: Display { this.diagnostics.ice_at(message, span); }
 
 
     /// The path of `definition` as text.
@@ -949,33 +835,16 @@ public:
 
     // Multi-module: switch active module
 
-    /// Switch the context to a different module by index.
-    /// Updates source_file, namespace, AST, and resolver module.
-    /// Used by the whole-program multi-pass orchestrator.
+    /// Stand in the module at `index`, for a stage that reads the program one
+    /// module at a time.
     switch_to_module(mut &this, index: i64) -> void {
         if (index < 0 || index >= this.module_graph.module_count() as i64) {
             this.ice(fmt::format("switch_to_module: index %lld out of range (have %u modules)",
                 index, this.module_graph.module_count()));
             return;
         }
-
-        this.active_module_index = index;
-        this.active_order_position = this.module_graph.order_position(index);
-        // Borrow the stored ModuleInfo; a value copy would shallow-alias its
-        // owning arrays (dependencies/exports/...) and double-free them when
-        // the copy drops at scope exit.
+        this.source.enter(index);
         const info: ModuleInfo* = &this.module_graph.modules[index];
-        this.source_file = info.file_path;
-
-        // Set namespace from module info
-        this.unit_module = if (info.declares_namespace()) { info.path() } else { ModulePath::none() };
-
-        // NOTE: AST swap is handled by the orchestrator (compile_project) because
-        // nested struct assignment (this.artifacts.ast = ...) through mut &this
-        // doesn't reliably store back through the pointer chain.  The orchestrator
-        // calls set_active_ast() separately after switch_to_module().
-
-        // Update resolver's active module (scope restore handled by orchestrator)
         this.resolver.set_module(info.path());
 
         if (Log::enabled(LogArea::Driver, LogLevel::Debug)) {
@@ -1004,14 +873,10 @@ implement trait Drop for struct CompilationContext {
         if (this.checked_program != null) { delete this.checked_program; }
         if (this.thir_program != null) { delete this.thir_program; }
         delete this.resolutions;
-        delete this.module_graph;
-        delete this.defs;
-        delete this.diagnostics;
-        delete this.diag_renderer;
         delete this.artifacts;
         if (this.project_config != null) {
             mem::drop(Box::<ProjectConfig>::from_raw(this.project_config));
         }
-        delete this.intern_table;
+        delete this.source;
     }
 }

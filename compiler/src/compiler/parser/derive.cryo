@@ -39,8 +39,8 @@ import compiler::ast::pattern::{ EnumPattern, Pattern };
 import compiler::ast::node::{ Expansion };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::ast::walk::{ Walk };
-import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::directive::{ HirDirective, JsonFieldOptions };
+import compiler::modules::source_context::{ SourceContext };
+import compiler::ast::directive::{ Directive, JsonFieldOptions };
 import compiler::parser::cursor::{ Parser };
 import compiler::names::lang_item::{ LangItem };
 import compiler::names::symbol_str::{ SymbolStr };
@@ -93,7 +93,7 @@ type struct DeriveClause {
 /// Turns the placeholders in one generated implementation into references
 /// to the language items they stand for.
 type struct DerivedNames {
-    ctx: mut CompilationContext*;
+    ctx: mut SourceContext*;
 
     /// The item a placeholder spelling's rest stands for, or none.
     static item_spelled(rest: string) -> Option<LangItem> {
@@ -162,7 +162,7 @@ implement trait Walk for DerivedNames {
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
         // A placeholder is one segment, the whole scope.
         const rest: string = if (n.scope.length() == 1) {
-            DerivedNames::placeholder_rest(this.ctx.resolve_str(n.scope.head()))
+            DerivedNames::placeholder_rest(this.ctx.intern_table.resolve(n.scope.head()))
         } else { "" };
         match (DerivedNames::item_spelled(rest)) {
             Option::Some(item) => { Expansion::writable(n).language_item = Option::Some(item); }
@@ -181,10 +181,10 @@ implement trait Walk for DerivedNames {
     }
 
     walk_member_access(mut &this, e: ExpressionNode*, n: MemberAccessExpr*) -> void {
-        const rest: string = DerivedNames::placeholder_rest(this.ctx.resolve_str(n.member));
+        const rest: string = DerivedNames::placeholder_rest(this.ctx.intern_table.resolve(n.member));
         match (DerivedNames::item_spelled(rest)) {
             Option::Some(item) => {
-                Expansion::writable(n).member = this.ctx.intern(rest);
+                Expansion::writable(n).member = this.ctx.intern_table.intern(rest);
                 Expansion::writable(n).language_item = Option::Some(item);
             }
             Option::None => { }
@@ -249,8 +249,8 @@ type struct DerivedShape {
     /// `Name::Variant(a0, a1)` binding each payload as `<prefix><index>`,
     /// `Name::Variant(_, _)` with an empty prefix, `Name::Variant` without
     /// a payload.
-    variant_pattern(&this, variant: EnumVariant*, prefix: string, ctx: CompilationContext*) -> string {
-        mut text: string = this.type_name + "::" + ctx.resolve_str(variant.name);
+    variant_pattern(&this, variant: EnumVariant*, prefix: string, ctx: SourceContext*) -> string {
+        mut text: string = this.type_name + "::" + ctx.intern_table.resolve(variant.name);
         const count: i64 = variant.associated_types.length();
         if (count == 0) { return text; }
         text = text + "(";
@@ -275,7 +275,7 @@ type struct DerivedShape {
 
     /// `match (<subject>) { V(_) => { 0 } W => { 1 } }`: the variant's
     /// position among the enum's variants.
-    ordinal_of(&this, subject: string, ctx: CompilationContext*) -> string {
+    ordinal_of(&this, subject: string, ctx: SourceContext*) -> string {
         mut text: string = "match (" + subject + ") { ";
         for (mut v: i64 = 0; v < this.variants.length(); v++) {
             text = text + this.variant_pattern(this.variants[v], "", ctx)
@@ -322,7 +322,7 @@ implement struct Parser {
                 d = d.suggest(Suggestion::multipart(parts, f"move the `with` clause before `where`: `{header}`",
                     Applicability::MachineApplicable));
             }
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
             this.error_count += 1;
             if (!clause.written) {
                 clause = late;
@@ -401,7 +401,7 @@ implement struct Parser {
         mut parameters: [DeclarationNode*] = [];
         match (&decl.kind) {
             DeclKind::Struct(s) => {
-                shape.type_name = this.ctx.resolve_str(s.name);
+                shape.type_name = this.ctx.intern_table.resolve(s.name);
                 for (mut i: i64 = 0; i < s.generic_params.length(); i++) { parameters.push(s.generic_params[i]); }
                 for (mut i: i64 = 0; i < s.fields.length(); i++) {
                     const field: FieldDecl* = DeclarationNode::field_of(s.fields[i]);
@@ -412,7 +412,7 @@ implement struct Parser {
                 }
             }
             DeclKind::Enum(e) => {
-                shape.type_name = this.ctx.resolve_str(e.name);
+                shape.type_name = this.ctx.intern_table.resolve(e.name);
                 shape.is_enum = true;
                 for (mut i: i64 = 0; i < e.generic_params.length(); i++) { parameters.push(e.generic_params[i]); }
                 for (mut i: i64 = 0; i < e.variants.length(); i++) {
@@ -428,7 +428,7 @@ implement struct Parser {
             }
         }
         for (mut i: i64 = 0; i < parameters.length(); i++) {
-            shape.parameters.push(this.ctx.resolve_str(DeclarationNode::generic_param_of(parameters[i]).name));
+            shape.parameters.push(this.ctx.intern_table.resolve(DeclarationNode::generic_param_of(parameters[i]).name));
         }
 
         // What each entry generated, the trait it asked for and its text:
@@ -441,7 +441,7 @@ implement struct Parser {
             mut item: Option<LangItem> = Option::None;
             match (*entry.annotation) {
                 TypeAnnotation::Named(n) => {
-                    item = LangItem::derivable_spelled(this.ctx.resolve_str(n.path.leaf()));
+                    item = LangItem::derivable_spelled(this.ctx.intern_table.resolve(n.path.leaf()));
                 }
                 _ => { }
             }
@@ -507,7 +507,7 @@ implement struct Parser {
                                         _                            => { false }
                                     };
                                     if (named) { continue; }
-                                    const field_name: string = this.ctx.resolve_str(shape.fields[f].name);
+                                    const field_name: string = this.ctx.intern_table.resolve(shape.fields[f].name);
                                     const written: string = this.written_text_of(annotation_span(field_type));
                                     // The entry's removal is offered once.
                                     this.refuse_derive(annotation_span(field_type),
@@ -538,7 +538,7 @@ implement struct Parser {
         if (removal.has_location()) {
             d = d.suggest(Suggestion::single(removal, "", fix, Applicability::MachineApplicable));
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         this.error_count += 1;
     }
 
@@ -664,7 +664,7 @@ implement struct Parser {
                 body = "true";
             } else {
                 for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                    const name: string = this.ctx.resolve_str(shape.fields[i].name);
+                    const name: string = this.ctx.intern_table.resolve(shape.fields[i].name);
                     if (i > 0) { body = body + " && "; }
                     body = body + "this." + name + ".__derived_equals(&other." + name + ")";
                 }
@@ -710,7 +710,7 @@ implement struct Parser {
                 mut lefts: [string] = [];
                 mut rights: [string] = [];
                 for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                    const name: string = this.ctx.resolve_str(shape.fields[i].name);
+                    const name: string = this.ctx.intern_table.resolve(shape.fields[i].name);
                     lefts.push("this." + name);
                     rights.push("&other." + name);
                 }
@@ -773,7 +773,7 @@ implement struct Parser {
         mut body: string = "";
         if (!shape.is_enum) {
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                body = body + "this." + this.ctx.resolve_str(shape.fields[i].name) + ".__derived_hash(hasher); ";
+                body = body + "this." + this.ctx.intern_table.resolve(shape.fields[i].name) + ".__derived_hash(hasher); ";
             }
         } else if (shape.variants.length() > 0) {
             body = "const ordinal: i64 = " + shape.ordinal_of("&this", this.ctx) + "; ordinal.__derived_hash(hasher); ";
@@ -801,7 +801,7 @@ implement struct Parser {
         if (!shape.is_enum) {
             value = shape.literal_type() + " { ";
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                const name: string = this.ctx.resolve_str(shape.fields[i].name);
+                const name: string = this.ctx.intern_table.resolve(shape.fields[i].name);
                 if (i > 0) { value = value + ", "; }
                 value = value + name + ": this." + name + ".__derived_clone()";
             }
@@ -811,7 +811,7 @@ implement struct Parser {
             for (mut v: i64 = 0; v < shape.variants.length(); v++) {
                 const variant: EnumVariant* = shape.variants[v];
                 const count: i64 = variant.associated_types.length();
-                mut built: string = shape.type_name + "::" + this.ctx.resolve_str(variant.name);
+                mut built: string = shape.type_name + "::" + this.ctx.intern_table.resolve(variant.name);
                 if (count > 0) {
                     built = built + "(";
                     for (mut p: i64 = 0; p < count; p++) {
@@ -834,7 +834,7 @@ implement struct Parser {
         if (!shape.is_enum) {
             value = "f.debug_struct(\"" + shape.type_name + "\")";
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                const name: string = this.ctx.resolve_str(shape.fields[i].name);
+                const name: string = this.ctx.intern_table.resolve(shape.fields[i].name);
                 value = value + ".field(\"" + name + "\", &this." + name + ")";
             }
             value = value + ".finish()";
@@ -844,7 +844,7 @@ implement struct Parser {
             value = "match (&this) { ";
             for (mut v: i64 = 0; v < shape.variants.length(); v++) {
                 const variant: EnumVariant* = shape.variants[v];
-                mut written: string = "f.debug_tuple(\"" + this.ctx.resolve_str(variant.name) + "\")";
+                mut written: string = "f.debug_tuple(\"" + this.ctx.intern_table.resolve(variant.name) + "\")";
                 for (mut p: i64 = 0; p < variant.associated_types.length(); p++) {
                     written = written + ".field(a" + fmt::format("%lld", p).into_raw() + ")";
                 }
@@ -865,7 +865,7 @@ implement struct Parser {
             const field: FieldDecl* = shape.fields[i];
             if (field.has_default_value()) { continue; }
             if (written > 0) { value = value + ", "; }
-            value = value + this.ctx.resolve_str(field.name) + ": (__derived_Default for "
+            value = value + this.ctx.intern_table.resolve(field.name) + ": (__derived_Default for "
                 + this.defaulted_type_text(field.type_annotation) + ")::default()";
             written++;
         }
@@ -885,15 +885,15 @@ implement struct Parser {
                 body = "const name: __derived_Str = match (&this) { ";
                 for (mut v: i64 = 0; v < shape.variants.length(); v++) {
                     body = body + shape.variant_pattern(shape.variants[v], "", this.ctx) + " => { __derived_Str::new(\""
-                        + this.ctx.resolve_str(shape.variants[v].name) + "\") } ";
+                        + this.ctx.intern_table.resolve(shape.variants[v].name) + "\") } ";
                 }
                 body = body + "}; return name.__derived_to_value(); ";
             }
         } else {
             mut written: [string] = [];
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                const name: string = this.ctx.resolve_str(shape.fields[i].name);
-                const directives: [HirDirective] = HirDirective::all_of(&shape.field_nodes[i].attached_directives);
+                const name: string = this.ctx.intern_table.resolve(shape.fields[i].name);
+                const directives: [Directive] = Directive::all_of(&shape.field_nodes[i].attached_directives);
                 const options: JsonFieldOptions = JsonFieldOptions::of(&directives, name);
                 if (options.skip) { continue; }
                 const key: string = f"{Str::new(options.key):?}".into_raw();
@@ -926,7 +926,7 @@ implement struct Parser {
         if (shape.is_enum) {
             body = "match (value) { __derived_Value::String(text) => { ";
             for (mut v: i64 = 0; v < shape.variants.length(); v++) {
-                const variant: string = this.ctx.resolve_str(shape.variants[v].name);
+                const variant: string = this.ctx.intern_table.resolve(shape.variants[v].name);
                 body = body + "if (text.as_str() == __derived_Str::new(\"" + variant + "\")) { return __derived_Result::Ok("
                     + shape.type_name + "::" + variant + "); } ";
             }
@@ -940,8 +940,8 @@ implement struct Parser {
             mut literal: string = shape.literal_type() + " { ";
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
                 const field: FieldDecl* = shape.fields[i];
-                const name: string = this.ctx.resolve_str(field.name);
-                const directives: [HirDirective] = HirDirective::all_of(&shape.field_nodes[i].attached_directives);
+                const name: string = this.ctx.intern_table.resolve(field.name);
+                const directives: [Directive] = Directive::all_of(&shape.field_nodes[i].attached_directives);
                 const options: JsonFieldOptions = JsonFieldOptions::of(&directives, name);
                 const type_text: string = this.defaulted_type_text(field.type_annotation);
                 const local: string = "read_" + fmt::format("%lld", i).into_raw();

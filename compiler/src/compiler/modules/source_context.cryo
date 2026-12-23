@@ -1,0 +1,134 @@
+/// What the stages that read source text share: the build's options, the
+/// module being read, and the stores its tokens, its tree and its names go to.
+
+namespace compiler::modules::source_context;
+
+import compiler::ast::declaration::{ DeclarationNode };
+import compiler::ast::node::{ ProgramNode };
+import compiler::ast::node_id::{ NodeId };
+import compiler::diag::config::{ DiagConfig };
+import compiler::diag::renderer::{ DiagRenderer, RenderConfig };
+import compiler::diag::sink::{ DiagnosticSink };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::lex::{ Token };
+import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo, ModulePath };
+import compiler::names::intern_table::{ InternTable };
+import compiler::names::res::{ DefTable };
+import compiler::names::symbol_str::{ SymbolStr };
+import compiler::options::{ BuildOptions };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+/// A reference a C import made to one of its own records: the node naming
+/// it, the import's alias module, the C tag named, and the declaration the importer emitted
+/// for that tag (null when it emitted none, or has not pinned it yet).
+type struct CRecordRef {
+    node:  NodeId;
+    alias: ModulePath;
+    tag:   SymbolStr;
+    decl:  DeclarationNode*;
+}
+
+type struct SourceContext {
+    options:           BuildOptions;
+    /// The file of the module being read.
+    source_file:       string;
+    /// The file the compilation was started on: an executable's entry point,
+    /// a library's root.
+    entry_file:        string;
+    /// The module the unit being read declares; none for a unit declaring no
+    /// namespace.
+    unit_module:       ModulePath;
+    /// The position of the module being read; -1 before any is.
+    active_module_index: i64;
+    /// Where the active module stands in the build order: every module it
+    /// depends on stands before it.  -1 when the order does not hold it.
+    active_order_position: i64;
+    /// The module's tokens, from when they are lexed until they are parsed.
+    tokens:            [Token];
+    /// The module's tree.
+    tree:              ProgramNode*;
+
+    diagnostics:       mut DiagnosticSink*;
+    diag_renderer:     mut DiagRenderer*;
+    module_graph:      mut ModuleGraph*;
+    intern_table:      mut InternTable*;
+    /// The one place a `DefId` is made and its path composed.
+    defs:              mut DefTable*;
+
+    /// Every non-system file an `extern "C" { #include "..." }` read - the
+    /// header it names and each file that header includes in turn, as
+    /// libclang reports them.  Inputs no module source names, so the
+    /// whole-build fingerprint folds them in.
+    imported_headers:  [String];
+    /// References a C import made to its own records before the name layer
+    /// declared anything (`NameDeclarationPass::settle_c_refs` answers them).
+    c_refs: [CRecordRef];
+    /// Where a declaration, method or `![...] { }` block that is not for the
+    /// target stood.  It is no longer in the tree, so this is the only record
+    /// of it; the language server dims these ranges in the editor.
+    inactive_spans:    [SourceSpan];
+
+    static new(options: BuildOptions, source_file: string) -> SourceContext {
+        // On the heap for a stable address: the components point at each
+        // other.  Drop deletes each one.
+        const renderer: mut DiagRenderer* = new DiagRenderer::new(RenderConfig::default());
+        const diagnostics: mut DiagnosticSink* = new DiagnosticSink::new();
+        const intern: mut InternTable* = new InternTable::new();
+        const defs: mut DefTable* = new DefTable::new(intern);
+        diagnostics.set_renderer(renderer);
+        mut diag_config: DiagConfig = DiagConfig::default();
+        diag_config.warnings_as_errors = options.warnings_as_errors;
+        diag_config.promoted_codes = options.promoted_warnings.clone();
+        diagnostics.set_config(diag_config);
+        return SourceContext {
+            options: options, source_file: source_file, entry_file: source_file, unit_module: ModulePath::none(),
+            active_module_index: -1, active_order_position: -1, tokens: [], tree: null,
+            diagnostics: diagnostics, diag_renderer: renderer, module_graph: new ModuleGraph::new(defs), intern_table: intern, defs: defs,
+            imported_headers: [], c_refs: [], inactive_spans: [],
+        };
+    }
+
+    /// Stand in the module at `index`, whose tree is still to be given.
+    enter(mut &this, index: i64) -> void {
+        this.active_module_index = index;
+        this.active_order_position = this.module_graph.order_position(index);
+        // Borrow the stored ModuleInfo; a value copy would shallow-alias its
+        // owning arrays (dependencies/exports/...) and double-free them when
+        // the copy drops at scope exit.
+        const info: ModuleInfo* = &this.module_graph.modules[index];
+        this.source_file = info.file_path;
+        this.unit_module = if (info.declares_namespace()) { info.path() } else { ModulePath::none() };
+    }
+
+    /// Record `path` among the files a C import read, once however many
+    /// imports read it.
+    note_imported_header(mut &this, path: Str) -> void {
+        for (mut i: i64 = 0; i < this.imported_headers.length(); i++) {
+            if (this.imported_headers[i].as_str() == path) { return; }
+        }
+        this.imported_headers.push(String::from_str(path));
+    }
+
+    /// Record a source span that ConfigGating stripped as inactive for the
+    /// target OS (a decl / method / inline block gated to another platform).
+    /// The LSP reads `inactive_spans` to dim compiled-out code.  Ignores
+    /// location-less spans so a synthesized node never produces a phantom
+    /// range.
+    note_inactive(mut &this, span: SourceSpan) -> void {
+        if (span.has_location()) {
+            this.inactive_spans.push(span);
+        }
+    }
+}
+
+/// Releases what the context placed, users before what they use.
+implement trait Drop for struct SourceContext {
+    drop(mut &this) -> void {
+        delete this.module_graph;
+        delete this.defs;
+        delete this.diagnostics;
+        delete this.diag_renderer;
+        delete this.intern_table;
+    }
+}

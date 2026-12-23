@@ -17,7 +17,7 @@ import compiler::driver::{ compilation_context, artifacts };
 import compiler::project::host_llvm::{ HostLlvm };
 import compiler::project::{ project_config, build_manifest };
 import compiler::modules::{ module_graph, module_loader };
-import compiler::passes::{ pass_id, pass_registry };
+import compiler::driver::{ pass_id, pass_registry };
 import compiler::codegen::{ llvm, llvm_types, passes, test_main_codegen, type_map };
 import compiler::codegen::program_contents::{ ProgramContents };
 import compiler::names::{ intern_table, symbol_str };
@@ -58,7 +58,7 @@ import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::expressions;
 import compiler::typeck::printer::{ TypesPrinter };
 import compiler::typeck::results::{ TypeckResults };
-import compiler::passes::link_names::{ LinkNames };
+import compiler::declarations::link_names::{ LinkNames };
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::utils::time_trace::{ TimeTrace };
@@ -76,7 +76,7 @@ import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::project::prebuilt_runtime::{ PrebuiltRuntime };
 import std::core::mem;
 import std::ffi::libc;
-import compiler::driver::artifacts::{ ASTOutput, IROutput, TokenStream };
+import compiler::driver::artifacts::{ IROutput };
 import compiler::ast::declaration::{ DeclarationNode, ImportDecl };
 import compiler::ast::dumper::{ ASTDumper };
 import compiler::ast::node::{ ProgramNode };
@@ -98,8 +98,9 @@ import compiler::options::mir_options::{ MirPass };
 import compiler::diag::{ ErrorCode };
 import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
 import compiler::modules::module_loader::{ ModuleLoader, PathLine };
-import compiler::passes::pass_id::{ PassID, PassResult, Provision, ProvisionSet };
-import compiler::passes::pass_registry::{ PassRegistry };
+import compiler::driver::pass_id::{ PassID, Provision, ProvisionSet };
+import compiler::diag::pass_result::{ PassResult };
+import compiler::driver::pass_registry::{ PassRegistry };
 import compiler::project::project_config::{
     BinTarget, LibTarget, PanicStrategy, ProjectConfig, TargetType
 };
@@ -651,14 +652,7 @@ type struct CompilerInstance {
             const slot: void** = (ast_buf as void**) + mod_idx;
             const ast: ProgramNode* = *slot as ProgramNode*;
             if (ast != null) {
-                // Borrow the stored ModuleInfo; a value copy would shallow-alias
-                // its owning arrays and double-free them at scope exit.
-                const info: ModuleInfo* = &ctx.module_graph.modules[mod_idx];
-                const ns: string = intern.shown(info.namespace_path().decl_name());
-                ctx.artifacts.ast = ASTOutput {
-                    root: ast,
-                    namespace_name: ns,
-                };
+                ctx.source.tree = ast;
             }
         }
     }
@@ -1163,7 +1157,7 @@ type struct CompilerInstance {
             overlays.push(ctx.options.source_overrides[oi]);
         }
         loader.set_lsp_overrides(overlays);
-        loader.set_options(&ctx.options);
+        loader.set_options(&*ctx.options);
         // The language server analyses its open buffers, which no index
         // cache may stand in for; it keeps none.
         if (ctx.options.mode != CompileMode::Lsp) {
@@ -1194,8 +1188,8 @@ type struct CompilerInstance {
             };
             if (!skip_flush_disc) {
                 ctx.diagnostics.flush();
-                if (ctx.diag_renderer != null) {
-                    ctx.diag_renderer.print_summary(
+                if (ctx.source.diag_renderer != null) {
+                    ctx.source.diag_renderer.print_summary(
                         ctx.diagnostics.error_count, ctx.diagnostics.warning_count,
                         ctx.diagnostics.error_report_count());
                 }
@@ -1529,7 +1523,7 @@ type struct CompilerInstance {
             && !ctx.options.freestanding() && !ctx.options.native_heap();
         stage_start = TimeTrace::now();
         if (links_prebuilt_stdlib) {
-            match (PrebuiltStdlib::ensure(&ctx.options)) {
+            match (PrebuiltStdlib::ensure(&*ctx.options)) {
                 Result::Ok(found) => {
                     ctx.prebuilt_stdlib = Box::<PrebuiltStdlib>::new(found).into_raw();
                     Log::debug(LogArea::Driver, f"linking the stdlib archive {ctx.prebuilt_stdlib.archive()}");
@@ -1857,8 +1851,8 @@ type struct CompilerInstance {
             && CodegenPasses::links(ctx) && !ctx.options.mode.skip_user_main()
             && !ctx.entry_fn.is_valid()) {
             ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0366_MISSING_MAIN,
-                    fmt::format("`%s` declares no `main`, where a program starts", ctx.entry_file))
-                .at(SourceSpan::new(ctx.entry_file, 1, 1, 1, 1))
+                    fmt::format("`%s` declares no `main`, where a program starts", ctx.source.entry_file))
+                .at(SourceSpan::new(ctx.source.entry_file, 1, 1, 1, 1))
                 .help("declare `function main() -> i32` in the program's entry file, or build the project as a library (`target_type = \"library\"`)"));
             phase6_failed = true;
         }
@@ -2377,8 +2371,8 @@ type struct CompilerInstance {
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
             const runtime_archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
             const built_fp_hex: string = compiler::project::build_manifest::Manifest::hex128(
-                manifest.compute_fingerprint(&mod_entries, &ctx.imported_headers, &runtime_archives));
-            manifest.write_fingerprint(built_fp_hex, &ctx.imported_headers, ctx.diagnostics.has_warnings());
+                manifest.compute_fingerprint(&mod_entries, &ctx.source.imported_headers, &runtime_archives));
+            manifest.write_fingerprint(built_fp_hex, &ctx.source.imported_headers, ctx.diagnostics.has_warnings());
             manifest.write_manifest(&mod_entries, built_fp_hex, &manifest_artifacts);
             // Per-module cache keys for the NEXT build to consult: every
             // module with an object, emitted or reused, under the key of the
@@ -2470,12 +2464,12 @@ type struct CompilerInstance {
             }
             // Save the parsed AST using local buffer
             const ast_slot: mut (mut void*)* = (ast_buf as mut (mut void*)*) + mod_idx;
-            *ast_slot = ctx.artifacts.ast.root as mut void*;
+            *ast_slot = ctx.source.tree as mut void*;
             // Mirror into the module_graph's per-module AST table so
             // out-of-band consumers (the LSP for hover/definition) can
             // retrieve a module's AST after the orchestrator returns;
             // the local `ast_buf` goes out of scope at end of function.
-            ctx.module_graph.set_module_ast(mod_idx, ctx.artifacts.ast.root);
+            ctx.module_graph.set_module_ast(mod_idx, ctx.source.tree);
             pipeline.reset();
         }
         return true;
@@ -2805,8 +2799,8 @@ type struct CompilerInstance {
     static print_diagnostics(ctx: mut CompilationContext*) -> void {
         if (!ctx.diagnostics.has_errors() && !ctx.diagnostics.has_warnings()) { return; }
         ctx.diagnostics.flush();
-        if (ctx.diag_renderer != null) {
-            ctx.diag_renderer.print_summary(ctx.diagnostics.error_count, ctx.diagnostics.warning_count, ctx.diagnostics.error_report_count());
+        if (ctx.source.diag_renderer != null) {
+            ctx.source.diag_renderer.print_summary(ctx.diagnostics.error_count, ctx.diagnostics.warning_count, ctx.diagnostics.error_report_count());
         }
     }
 
@@ -2852,8 +2846,8 @@ type struct CompilerInstance {
         };
         if (!skip_flush) {
             ctx.diagnostics.flush();
-            if (ctx.diag_renderer != null) {
-                ctx.diag_renderer.print_summary(
+            if (ctx.source.diag_renderer != null) {
+                ctx.source.diag_renderer.print_summary(
                     ctx.diagnostics.error_count, ctx.diagnostics.warning_count,
                     ctx.diagnostics.error_report_count());
             }
@@ -2875,7 +2869,7 @@ type struct CompilerInstance {
             return String::from_str(Str::new(
                 "cannot find the runtime's sources to link this program with: set CRYO_RUNTIME to the runtime directory of a Cryo installation"));
         }
-        match (PrebuiltRuntime::ensure(root.as_c_string() as string, &ctx.options)) {
+        match (PrebuiltRuntime::ensure(root.as_c_string() as string, &*ctx.options)) {
             Result::Ok(found) => {
                 ctx.runtime_archive = String::from_str(found.archive().as_path().as_str());
                 Log::debug(LogArea::Driver, f"linking the runtime archive {ctx.runtime_archive}");
