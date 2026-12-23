@@ -1,0 +1,648 @@
+/// Putting the body of a small function where it is called, so that what it
+/// does is worked out with what it is given.  Code generated for one module
+/// is never shown what another's functions do; a body is shown to every
+/// other.
+
+namespace compiler::mir::inlined_calls;
+
+import compiler::declarations::effects::{ FunctionEffects, Inlining };
+import compiler::declarations::{ InstanceTypes };
+import compiler::mir::bodies::{ MirBodies };
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirScopeId, MirSourceScope };
+import compiler::mir::instance::{ ConversionStep, MirInstance, UsedCallee };
+import compiler::mir::instruction::{
+    MirAssert, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirDrop, MirFunction, MirFunctionUse, MirOperand, MirPlace, MirProjection, MirRvalue,
+    MirStatement, MirStatementKind, MirStaticSwitch, MirStaticTarget, MirStaticTest, MirSwitch, MirSwitchTarget, MirTerminator, MirTerminatorKind, MirUnwind
+};
+import compiler::mir::place_visitor::{ AddressedLocals, LocalCounts };
+import compiler::names::{ DefId };
+import compiler::names::intrinsic_kind::{ IntrinsicKind };
+import compiler::options::mir_options::{ MirPhase };
+import compiler::thir::{ FunctionInstances, UsedFunction };
+import compiler::thir::body::{ BodyOwner };
+import compiler::thir::expression::{ BinaryOperation };
+import compiler::typeck::compilation_context::{ CompilationContext };
+import compiler::typeck::conversion::{ Conversion };
+import compiler::types::{ OverloadId, TypeRef, TypeSubstitution };
+import compiler::utils::bit_set::{ BitSet };
+import std::core::intrinsics;
+import std::core::mem;
+import std::core::panic::{ panic };
+
+/// The most a body put where it is called may do: one that asks to be, and
+/// any other.
+const MOST_ASKED: i64 = 24;
+const MOST_UNASKED: i64 = 8;
+
+/// The body a call runs in every instance of the body making it.
+type struct CalledBody {
+    body:     MirBody*;
+    /// What the places in it name the function it is of.
+    name:     string;
+    /// What its type parameters stand for, by the types of the body making
+    /// the call.
+    bindings: TypeSubstitution;
+    /// What it is an instance of in each instance of that body; null in one
+    /// that does not come to the call.
+    at:       [MirInstance*];
+
+    /// Whether the block at `position` runs in one of them.
+    runs(&this, position: i64) -> boolean {
+        for (mut i: i64 = 0; i < this.at.length(); i++) { if (this.at[i] != null && this.at[i].runs(position)) { return true; } }
+        return false;
+    }
+
+    /// One that comes to the call.
+    any(&this) -> MirInstance* {
+        mut i: i64 = 0;
+        while (this.at[i] == null) { i++; }
+        return this.at[i];
+    }
+}
+
+type struct InlinedCalls {
+    private ctx:       mut CompilationContext*;
+    private functions: FunctionInstances*;
+    private bodies:    MirBodies*;
+    private body:      mut MirBody*;
+    /// Those of `body`.
+    private instances: &[mut MirInstance*];
+
+    /// Put in `body`, whose instances are `instances`, each small function
+    /// it calls that every pass has run over; whether there was one.
+    static put(ctx: mut CompilationContext*, functions: FunctionInstances*, bodies: MirBodies*, body: mut MirBody*, instances: &[mut MirInstance*]) -> boolean {
+        mut calls: InlinedCalls = InlinedCalls { ctx: ctx, functions: functions, bodies: bodies, body: body, instances: instances };
+        const addressed: BitSet = AddressedLocals::of(body);
+        const counts: LocalCounts = LocalCounts::of(body);
+        const written: i64 = body.blocks.length();
+        mut found: boolean = false;
+        for (mut b: i64 = 0; b < written; b++) {
+            if (body.blocks[b].cleanup) { continue; }
+            const called: CalledBody = match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) => {
+                    match (calls.called(b, &call)) {
+                        Option::Some(small) => { small }
+                        Option::None        => { continue; }
+                    }
+                }
+                _                             => { continue; }
+            };
+            calls.replace(b, &called, &addressed, &counts);
+            found = true;
+        }
+        return found;
+    }
+
+    /// The bodies the calls `body` makes run, each of which may be put in it.
+    static called_by(bodies: MirBodies*, body: MirBody*, instances: &[mut MirInstance*]) -> [mut MirBody*] {
+        mut called: [mut MirBody*] = [];
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) => {
+                    match (&call.callee) {
+                        MirCallee::Function(named) => {
+                            for (mut i: i64 = 0; i < instances.length(); i++) {
+                                const run: MirInstance* = InlinedCalls::run_by(bodies, instances[i], b, named);
+                                if (run != null) { called.push(run.body as mut MirBody*); }
+                            }
+                        }
+                        _                          => { }
+                    }
+                }
+                _                             => { }
+            }
+        }
+        return called;
+    }
+
+    /// What the call of `named` at the end of `block` runs in `instance`;
+    /// null where it runs nothing known.
+    private static run_by(bodies: MirBodies*, instance: MirInstance*, block: i64, named: MirFunction) -> MirInstance* {
+        if (!instance.runs(block)) { return null; }
+        return match (instance.callee_found(named)) {
+            Option::Some(UsedCallee::Entry(entry)) => { bodies.function_body(entry) }
+            _                                      => { null }
+        };
+    }
+
+    // ---- Which calls ----
+
+    private called(&this, block: i64, call: &MirCall) -> Option<CalledBody> {
+        const named: MirFunction = match (&call.callee) {
+            MirCallee::Function(named) => { named }
+            _                          => { return Option::None; }
+        };
+        mut found: CalledBody = CalledBody { body: null, name: "", bindings: TypeSubstitution::empty(), at: [] };
+        for (mut i: i64 = 0; i < this.instances.length(); i++) {
+            if (!this.instances[i].runs(block)) { found.at.push(null); continue; }
+            const run: MirInstance* = InlinedCalls::run_by(this.bodies, this.instances[i], block, named);
+            if (run == null || (found.body != null && found.body != run.body)) { return Option::None; }
+            if (found.body == null) {
+                if (!this.is_small(run, call)) { return Option::None; }
+                found.body = run.body;
+                found.name = this.ctx.names.shown_path(this.definition_of(run.body)?);
+            }
+            found.at.push(run);
+        }
+        if (found.body == null || !this.bind(&found, named) || !this.agree_on_ways(&found)) { return Option::None; }
+        return Option::Some(found);
+    }
+
+    /// Whether `run` does little enough, and nothing that is told by the
+    /// function it is in.
+    private is_small(&this, run: MirInstance*, call: &MirCall) -> boolean {
+        const body: MirBody* = run.body;
+        const entry: OverloadId = match (run.owner) {
+            BodyOwner::Function(entry) => { entry }
+            _                          => { return false; }
+        };
+        const is_done: boolean = match (body.phase) {
+            MirPhase::Optimized => { true }
+            _                   => { false }
+        };
+        if (!is_done || body == this.body || body.variadic.is_some() || !body.nested.is_empty()) { return false; }
+        const located: boolean = this.ctx.decl_index.takes_location(entry);
+        if (body.argument_count as i64 != call.arguments.length() + if (located) { 1 } else { 0 } || (located && call.location.is_none())) { return false; }
+        mut most: i64 = MOST_UNASKED;
+        match (this.ctx.decl_index.function_effects(this.ctx.decl_index.entry_definition(entry))) {
+            Option::Some(asked) => {
+                if (asked.weak || asked.naked || asked.link_name.is_some() || asked.section.is_some()) { return false; }
+                match (asked.inlining) {
+                    Inlining::Never   => { return false; }
+                    Inlining::Always  => { most = MOST_ASKED; }
+                    Inlining::Unasked => { }
+                }
+            }
+            Option::None        => { }
+        }
+        return InlinedCalls::weight(body, most) <= most && !this.calls_itself(run);
+    }
+
+    /// Whether `run` calls itself, and so would only be called again from
+    /// where it is put.
+    private calls_itself(&this, run: MirInstance*) -> boolean {
+        for (mut b: i64 = 0; b < run.body.blocks.length(); b++) {
+            match (&run.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) => {
+                    match (&call.callee) {
+                        MirCallee::Function(named) if (InlinedCalls::run_by(this.bodies, run, b, named) == run) => { return true; }
+                        _                                                                                       => { }
+                    }
+                }
+                _                             => { }
+            }
+        }
+        return false;
+    }
+
+    /// The function `body` is written as; none for a body that is no
+    /// function's of its own.
+    private definition_of(&this, body: MirBody*) -> Option<DefId> {
+        return match (body.owner) {
+            BodyOwner::Function(entry)          => { Option::Some(this.ctx.decl_index.entry_definition(entry)) }
+            BodyOwner::TraitDefault(definition) => { Option::Some(definition) }
+            _                                   => { Option::None }
+        };
+    }
+
+    /// How much `body` does, counted no further than past `most`: more than
+    /// that for one that cannot stand in another.
+    private static weight(body: MirBody*, most: i64) -> i64 {
+        mut weight: i64 = 0;
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            const block: &MirBlock = &body.blocks[b];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                weight += match (&block.statements[s].kind) {
+                    MirStatementKind::StorageLive(_) | MirStatementKind::StorageDead(_) | MirStatementKind::Nop          => { 0 }
+                    MirStatementKind::Assembly(_) | MirStatementKind::BeginArguments(_) | MirStatementKind::EndArguments(_) => { most + 1 }
+                    MirStatementKind::Assign(_, MirRvalue::Intrinsic(IntrinsicKind::FrameAddress, _, _))
+                    | MirStatementKind::Assign(_, MirRvalue::Intrinsic(IntrinsicKind::ReturnAddress, _, _))                => { most + 1 }
+                    _                                                                                                    => { 1 }
+                };
+            }
+            weight += match (&block.terminator.kind) {
+                MirTerminatorKind::Goto(_) | MirTerminatorKind::Return | MirTerminatorKind::Unreachable | MirTerminatorKind::Resume => { 0 }
+                MirTerminatorKind::Switch(_) | MirTerminatorKind::StaticSwitch(_)                                                   => { 1 }
+                MirTerminatorKind::Drop(_)                                                                                        => { 2 }
+                MirTerminatorKind::Call(call)                                                                                       => {
+                    match (&call.callee) {
+                        MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { most + 1 }
+                        _                                                => { 2 + call.arguments.length() }
+                    }
+                }
+                MirTerminatorKind::Assert(_)                                                                                      => { 1 }
+                MirTerminatorKind::Suspend(_) | MirTerminatorKind::Cancelled => { most + 1 }
+            };
+            if (weight > most) { break; }
+        }
+        return weight;
+    }
+
+    /// Whether each choice by type in `found` whose subject the types of this
+    /// body settle goes one way in every instance: an arm may list a type
+    /// that they do not.
+    private agree_on_ways(&this, found: &CalledBody) -> boolean {
+        for (mut b: i64 = 0; b < found.body.blocks.length(); b++) {
+            match (&found.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::StaticSwitch(choice) if (this.is_settled(found, choice.subject)) => {
+                    const way: Option<MirBlockId> = found.any().target_taken(&choice);
+                    for (mut i: i64 = 0; i < found.at.length(); i++) {
+                        if (found.at[i] != null && found.at[i].target_taken(&choice) != way) { return false; }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return true;
+    }
+
+    /// Whether `t`, a type of the body `found` runs, has no type parameter
+    /// of this body left.
+    private is_settled(&this, found: &CalledBody, t: TypeRef) -> boolean {
+        return !this.ctx.type_arena.contains_generic_param(InstanceTypes { ctx: this.ctx }.settled(&found.bindings, t));
+    }
+
+    /// Fill the bindings of `found`, which the call of `named` runs; false
+    /// where the types of this body do not say what they are.
+    private bind(&this, found: mut &CalledBody, named: MirFunction) -> boolean {
+        match (named) {
+            MirFunction::At(position) => {
+                const used: &MirFunctionUse = &this.body.uses[position as i64];
+                match (this.functions.chosen(used.used.called, used.used.owner, &used.used.trait_arguments, &used.used.arguments, &used.used.lent)) {
+                    Option::Some(UsedFunction::Function(chosen)) => {
+                        found.bindings = TypeSubstitution::from_params(&chosen.bindings.params, &chosen.bindings.replacements);
+                    }
+                    _                                            => { return false; }
+                }
+            }
+            _                         => { }
+        }
+        for (mut i: i64 = 0; i < found.at.length(); i++) {
+            if (found.at[i] != null && !found.at[i].is_at(&found.bindings, this.instances[i])) { return false; }
+        }
+        return true;
+    }
+
+    // ---- What takes the place of a call ----
+
+    private replace(mut &this, block: i64, called: &CalledBody, addressed: &BitSet, counts: &LocalCounts) -> void {
+        const origin: MirOrigin = this.body.blocks[block].terminator.origin;
+        mut ended: MirTerminator = MirTerminator { kind: MirTerminatorKind::Unreachable, origin: origin };
+        mem::swap(&ended, &this.body.blocks[block].terminator);
+        const { kind, origin: _ }: MirTerminator = ended;
+        const call: MirCall = match (kind) {
+            MirTerminatorKind::Call(call) => { call }
+            _                             => { return; }
+        };
+        mut copied: BodyCopy = BodyCopy {
+            types: InstanceTypes { ctx: this.ctx }, ctx: this.ctx, into: this.body, bindings: &called.bindings, only: null, any: called.any(), origin: origin, unwind: call.unwind,
+            first_block: this.body.blocks.length() as u32 + 1, first_use: this.body.uses.length() as u32, after: MirBlockId { index: this.body.blocks.length() as u32 }, locals: [], scopes: [],
+        };
+        // A body with no type parameters is generated as it is, so what is
+        // put in it is what is run at its types.
+        for (mut i: i64 = 0; i < this.instances.length(); i++) {
+            if (this.instances[i].is_as_written()) { copied.only = called.at[i]; }
+        }
+        this.keep_uses(&copied, called);
+        this.keep_scopes(&copied, called);
+        // The result.
+        const held: TypeRef = copied.type_of(called.body.locals[0].local_type);
+        // Nothing can hold the address of a local that is given only this
+        // before it is.
+        const into: i64 = call.destination.local.index as i64;
+        const is_unseen: boolean = !addressed.contains(into) || (counts.given[into] == 1 && !this.body.locals[into].mutable);
+        const is_put: boolean = call.destination.is_local() && is_unseen
+            && this.ctx.type_arena.concrete(this.body.local(call.destination.local).local_type) == held;
+        copied.locals.push(if (is_put) { call.destination.local } else { this.add_local(MirLocalKind::Temporary, held, &called.body.locals[0]) });
+        for (mut i: i64 = 1; i < called.body.locals.length(); i++) {
+            const kind: MirLocalKind = match (called.body.locals[i].kind) {
+                MirLocalKind::DropFlag => { MirLocalKind::DropFlag }
+                _                      => { MirLocalKind::Temporary }
+            };
+            copied.locals.push(this.add_local(kind, copied.type_of(called.body.locals[i].local_type), &called.body.locals[i]));
+        }
+        // What is given is read before anything runs.
+        const before: mut &[MirStatement] = &this.body.blocks[block].statements;
+        if (!is_put) { before.push(MirStatement { kind: MirStatementKind::StorageLive(copied.locals[0]), origin: origin }); }
+        for (mut i: i64 = 0; i < called.body.argument_count as i64; i++) {
+            const given: MirOperand = if (i < call.arguments.length()) { call.arguments[i].same() } else { InlinedCalls::location_of(&call) };
+            before.push(MirStatement { kind: MirStatementKind::StorageLive(copied.locals[i + 1]), origin: origin });
+            before.push(MirStatement { kind: MirStatementKind::Assign(MirPlace::of(copied.locals[i + 1]), MirRvalue::Use(given)), origin: origin });
+        }
+        this.body.blocks[block].terminator.kind = MirTerminatorKind::Goto(MirBlockId { index: copied.first_block });
+        // Where it returns to.
+        mut after: MirBlock = MirBlock::ending(match (call.target) {
+            Option::Some(next) => { MirTerminatorKind::Goto(next) }
+            Option::None       => { MirTerminatorKind::Unreachable }
+        }, origin, false);
+        for (mut i: i64 = 1; i <= called.body.argument_count as i64; i++) {
+            after.statements.push(MirStatement { kind: MirStatementKind::StorageDead(copied.locals[i]), origin: origin });
+        }
+        if (!is_put) {
+            after.statements.push(MirStatement { kind: MirStatementKind::Assign(call.destination.same(), MirRvalue::Use(MirOperand::Move(MirPlace::of(copied.locals[0])))), origin: origin });
+            after.statements.push(MirStatement { kind: MirStatementKind::StorageDead(copied.locals[0]), origin: origin });
+        }
+        this.body.add_block(after);
+        for (mut b: i64 = 0; b < called.body.blocks.length(); b++) { this.body.add_block(copied.block(called, b)); }
+    }
+
+    private static location_of(call: &MirCall) -> MirOperand {
+        return match (&call.location) {
+            Option::Some(location) => { location.same() }
+            Option::None           => { panic("a function that takes its caller's location is given none", intrinsics::location()) }
+        };
+    }
+
+    private add_local(mut &this, kind: MirLocalKind, held: TypeRef, written: &MirLocal) -> MirLocalId {
+        return this.body.add_local(MirLocal { kind: kind, local_type: held, mutable: written.mutable, span: written.span });
+    }
+
+    /// Give `body` a source scope for `called` and for each that was put in
+    /// it: what a check in one reports names its function.
+    private keep_scopes(mut &this, copied: mut &BodyCopy, called: &CalledBody) -> void {
+        for (mut i: i64 = 0; i < called.body.source_scopes.length(); i++) {
+            const written: &MirSourceScope = &called.body.source_scopes[i];
+            const outer: MirScopeId = match (written.parent) {
+                Option::Some(parent) => { copied.scopes[parent.index as i64] }
+                Option::None         => { copied.origin.scope }
+            };
+            const inside: Option<string> = if (written.parent.is_none()) { Option::Some(called.name) } else { written.inside };
+            if (inside.is_none()) { copied.scopes.push(outer); continue; }
+            copied.scopes.push(MirScopeId { index: this.body.source_scopes.length() as u32 });
+            this.body.source_scopes.push(MirSourceScope { parent: Option::Some(outer), span: written.span, inside: inside });
+        }
+    }
+
+    /// Have `body` use at types what `called` does, each being in every
+    /// instance what it is there.
+    private keep_uses(mut &this, copied: &BodyCopy, called: &CalledBody) -> void {
+        for (mut i: i64 = 0; i < called.body.uses.length(); i++) {
+            const used: &MirFunctionUse = &called.body.uses[i];
+            this.body.uses.push(copied.used(used));
+        }
+        for (mut i: i64 = 0; i < this.instances.length(); i++) { this.instances[i].add_callees_of(called.at[i], called.body.uses.length()); }
+    }
+}
+
+/// Copies the blocks of one body for another.
+type struct BodyCopy {
+    ctx:         mut CompilationContext*;
+    types:       InstanceTypes;
+    /// The body it is copied to.
+    into:        mut MirBody*;
+    bindings:    &TypeSubstitution;
+    /// The one instance it is copied for; null where it is for any.
+    only:        MirInstance*;
+    /// One of those it is copied for.
+    any:         MirInstance*;
+    origin:      MirOrigin;
+    /// What a panic that leaves it does.
+    unwind:      MirUnwind;
+    /// Where its first block, and the first of its uses, are.
+    first_block: u32;
+    first_use:   u32;
+    /// Where its return goes on.
+    after:       MirBlockId;
+    /// Each of its locals, and each of its source scopes.
+    locals:      [MirLocalId];
+    scopes:      [MirScopeId];
+
+    type_of(&this, t: TypeRef) -> TypeRef {
+        if (!t.is_valid()) { return t; }
+        return this.ctx.type_arena.concrete(this.types.settled(this.bindings, t));
+    }
+
+    every_type(&this, written: &[TypeRef]) -> [TypeRef] {
+        mut made: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { made.push(this.type_of(written[i])); }
+        return made;
+    }
+
+    used(&this, written: &MirFunctionUse) -> MirFunctionUse {
+        mut made: MirFunctionUse = MirFunctionUse { used: written.used.same(), span: written.span };
+        made.used.owner = this.type_of(written.used.owner);
+        made.used.arguments = this.every_type(&written.used.arguments);
+        made.used.lent = this.every_type(&written.used.lent);
+        made.used.trait_arguments = this.every_type(&written.used.trait_arguments);
+        made.used.signature = this.type_of(written.used.signature);
+        return made;
+    }
+
+    /// The block of `called` at `position`.  One that no instance comes to may
+    /// do what its types have no way to, so nothing of it is kept; what a
+    /// panic goes through is told apart by `unwinding`.
+    block(&this, called: &CalledBody, position: i64) -> MirBlock {
+        const written: &MirBlock = &called.body.blocks[position];
+        mut made: MirBlock = MirBlock::ending(MirTerminatorKind::Unreachable, this.at(&written.terminator.origin), written.cleanup);
+        if (if (this.only == null) { !written.cleanup && !called.runs(position) } else { !this.only.runs(position) }) { return made; }
+        for (mut s: i64 = 0; s < written.statements.length(); s++) {
+            const origin: MirOrigin = this.at(&written.statements[s].origin);
+            match (&written.statements[s].kind) {
+                MirStatementKind::Assign(place, MirRvalue::Convert(operand, Conversion::OfParameter)) => { this.convert(&made, this.place(&place), this.operand(&operand), origin); }
+                _ => { made.statements.push(MirStatement { kind: this.statement(&written.statements[s].kind), origin: origin }); }
+            }
+        }
+        made.terminator.kind = this.terminator(&written.terminator.kind);
+        return made;
+    }
+
+    /// Have `block` put `value` in `place` as a value of its type: by the
+    /// conversions the types ask for, where no argument is left to say which.
+    private convert(&this, block: mut &MirBlock, place: MirPlace, value: MirOperand, origin: MirOrigin) -> void {
+        const from: TypeRef = this.into.type_of_operand(this.ctx, &value);
+        const to: TypeRef = this.into.type_of_place(this.ctx, &place);
+        const is_open: boolean = Conversion::is_of_argument(this.ctx.type_arena.kind_of(from)) || Conversion::is_of_argument(this.ctx.type_arena.kind_of(to));
+        const steps: [ConversionStep] = if (is_open) { [ConversionStep { conversion: Conversion::OfParameter, gives: to }] }
+            else { this.any.conversions(Conversion::OfParameter, from, to) };
+        mut reached: MirOperand = value;
+        for (mut i: i64 = 0; i < steps.length(); i++) {
+            const step: MirLocalId = this.into.add_made_local(MirLocalKind::Temporary, steps[i].gives);
+            block.statements.push(MirStatement { kind: MirStatementKind::Assign(MirPlace::of(step), MirRvalue::Convert(reached, steps[i].conversion)), origin: origin });
+            reached = MirOperand::Copy(MirPlace::of(step));
+        }
+        block.statements.push(MirStatement { kind: MirStatementKind::Assign(place, MirRvalue::Use(reached)), origin: origin });
+    }
+
+    private at(&this, written: &MirOrigin) -> MirOrigin { return MirOrigin { span: written.span, scope: this.scopes[written.scope.index as i64] }; }
+
+    private to(&this, block: MirBlockId) -> MirBlockId { return MirBlockId { index: this.first_block + block.index }; }
+
+    private statement(&this, written: &MirStatementKind) -> MirStatementKind {
+        return match (written) {
+            MirStatementKind::Assign(place, value)   => { MirStatementKind::Assign(this.place(&place), this.value(&value)) }
+            MirStatementKind::Displace(local, place) => { MirStatementKind::Displace(this.local(local), this.place(&place)) }
+            MirStatementKind::StorageLive(local)     => { MirStatementKind::StorageLive(this.local(local)) }
+            MirStatementKind::StorageDead(local)     => { MirStatementKind::StorageDead(this.local(local)) }
+            _                                        => { MirStatementKind::Nop }
+        };
+    }
+
+    private local(&this, written: MirLocalId) -> MirLocalId { return this.locals[written.index as i64]; }
+
+    private place(&this, written: &MirPlace) -> MirPlace {
+        mut made: MirPlace = written.same();
+        made.seen_as = this.type_of(written.seen_as);
+        made.expression = Option::None;
+        made.renumber(&this.locals);
+        // What an address in a value leads to has its parts only once
+        // something asks for them.
+        for (mut i: i64 = 0; i < made.projections.length(); i++) {
+            match (made.projections[i]) {
+                MirProjection::Dereference => { this.types.settle(this.into.type_at(this.ctx, &made, i + 1)); }
+                _                          => { }
+            }
+        }
+        return made;
+    }
+
+    private operand(&this, written: &MirOperand) -> MirOperand {
+        return match (written) {
+            MirOperand::Copy(place)        => { MirOperand::Copy(this.place(&place)) }
+            MirOperand::Move(place)        => { MirOperand::Move(this.place(&place)) }
+            MirOperand::Take(place)        => { MirOperand::Take(this.place(&place)) }
+            MirOperand::Constant(constant) => { MirOperand::Constant(this.constant(&constant)) }
+        };
+    }
+
+    private every_operand(&this, written: &[MirOperand]) -> [MirOperand] {
+        mut made: [MirOperand] = Array::with_capacity(written.length());
+        for (mut i: i64 = 0; i < written.length(); i++) { made.push(this.operand(&written[i])); }
+        return made;
+    }
+
+    private constant(&this, written: &MirConstant) -> MirConstant {
+        const value: MirConstantValue = match (written.value) {
+            MirConstantValue::Width(measured) => { MirConstantValue::Width(this.type_of(measured)) }
+            MirConstantValue::Function(named) => { MirConstantValue::Function(this.function_(named)) }
+            _                                 => { written.value }
+        };
+        return MirConstant { value: value, constant_type: this.type_of(written.constant_type) };
+    }
+
+    private function_(&this, named: MirFunction) -> MirFunction {
+        return match (named) {
+            MirFunction::Declared(entry) => { MirFunction::Declared(entry) }
+            MirFunction::At(position)    => { MirFunction::At(this.first_use + position) }
+            MirFunction::Closure(called) => { MirFunction::Closure(this.type_of(called)) }
+        };
+    }
+
+    private value(&this, written: &MirRvalue) -> MirRvalue {
+        return match (written) {
+            MirRvalue::Use(operand)                          => { MirRvalue::Use(this.operand(&operand)) }
+            MirRvalue::AddressOf(place)                      => { MirRvalue::AddressOf(this.place(&place)) }
+            MirRvalue::Unary(operation, operand)             => { MirRvalue::Unary(operation, this.operand(&operand)) }
+            MirRvalue::Binary(operation, left, right)        => {
+                const between: BinaryOperation = if (this.only == null) { operation } else { this.only.operation_between(operation, this.only.type_of_operand(&left)) };
+                MirRvalue::Binary(between, this.operand(&left), this.operand(&right))
+            }
+            MirRvalue::CheckedBinary(operation, left, right) => { MirRvalue::CheckedBinary(operation, this.operand(&left), this.operand(&right)) }
+            MirRvalue::Convert(operand, conversion)          => { MirRvalue::Convert(this.operand(&operand), conversion) }
+            MirRvalue::Discriminant(place)                   => { MirRvalue::Discriminant(this.place(&place)) }
+            MirRvalue::Aggregate(kind, operands)             => { MirRvalue::Aggregate(kind, this.every_operand(&operands)) }
+            MirRvalue::Repeat(operand)                       => { MirRvalue::Repeat(this.operand(&operand)) }
+            MirRvalue::SizeOf(measured)                      => { MirRvalue::SizeOf(this.type_of(measured)) }
+            MirRvalue::AlignOf(measured)                     => { MirRvalue::AlignOf(this.type_of(measured)) }
+            MirRvalue::StorageSizeOf(measured)               => { MirRvalue::StorageSizeOf(this.type_of(measured)) }
+            MirRvalue::Intrinsic(kind, named, operands)      => { MirRvalue::Intrinsic(kind, this.function_(named), this.every_operand(&operands)) }
+        };
+    }
+
+    private terminator(&this, written: &MirTerminatorKind) -> MirTerminatorKind {
+        return match (written) {
+            MirTerminatorKind::Goto(next)           => { MirTerminatorKind::Goto(this.to(next)) }
+            MirTerminatorKind::Switch(choice)       => {
+                mut targets: [MirSwitchTarget] = Array::with_capacity(choice.targets.length());
+                for (mut i: i64 = 0; i < choice.targets.length(); i++) { targets.push(MirSwitchTarget { value: choice.targets[i].value, block: this.to(choice.targets[i].block) }); }
+                MirTerminatorKind::Switch(MirSwitch { value: this.operand(&choice.value), targets: targets, otherwise: this.to(choice.otherwise) })
+            }
+            MirTerminatorKind::StaticSwitch(choice) => { this.static_switch(&choice) }
+            MirTerminatorKind::Return               => { MirTerminatorKind::Goto(this.after) }
+            MirTerminatorKind::Call(call)           => { MirTerminatorKind::Call(this.call(&call)) }
+            MirTerminatorKind::Drop(drop)           => {
+                const place: MirPlace = this.place(&drop.place);
+                const held: TypeRef = this.into.type_of_place(this.ctx, &place);
+                const holds_nothing: boolean = !this.ctx.type_arena.contains_generic_param(held) && !this.ctx.needs_release(held);
+                const made: MirTerminatorKind = if (holds_nothing) { MirTerminatorKind::Goto(this.to(drop.target)) } else { MirTerminatorKind::Drop(MirDrop { place: place, target: this.to(drop.target), unwind: this.unwinding(drop.unwind) }) };
+                made
+            }
+            MirTerminatorKind::Resume               => {
+                match (this.unwind) {
+                    MirUnwind::Cleanup(block) => { MirTerminatorKind::Goto(block) }
+                    MirUnwind::Continue       => { MirTerminatorKind::Resume }
+                    _                         => { MirTerminatorKind::Unreachable }
+                }
+            }
+            MirTerminatorKind::Assert(made)         => {
+                MirTerminatorKind::Assert(MirAssert {
+                    condition: this.operand(&made.condition), expected: made.expected, check: this.check(&made.check), target: this.to(made.target), unwind: this.unwinding(made.unwind),
+                })
+            }
+            _                                       => { MirTerminatorKind::Unreachable }
+        };
+    }
+
+    private check(&this, written: &MirCheck) -> MirCheck {
+        return match (written) {
+            MirCheck::Bounds(index, length)      => { MirCheck::Bounds(this.operand(&index), this.operand(&length)) }
+            MirCheck::ShiftAmount(amount, width) => { MirCheck::ShiftAmount(this.operand(&amount), this.constant(&width)) }
+            MirCheck::DivisionByZero             => { MirCheck::DivisionByZero }
+            MirCheck::DivisionOverflow           => { MirCheck::DivisionOverflow }
+            MirCheck::Overflow(operation)        => { MirCheck::Overflow(operation) }
+            MirCheck::NegationOverflow           => { MirCheck::NegationOverflow }
+            MirCheck::NoArmMatched               => { MirCheck::NoArmMatched }
+        };
+    }
+
+    private static_switch(&this, choice: &MirStaticSwitch) -> MirTerminatorKind {
+        const subject: TypeRef = this.type_of(choice.subject);
+        if (this.only != null || !this.ctx.type_arena.contains_generic_param(subject)) {
+            return match (this.any.target_taken(choice)) {
+                Option::Some(way) => { MirTerminatorKind::Goto(this.to(way)) }
+                Option::None      => { MirTerminatorKind::Unreachable }
+            };
+        }
+        mut targets: [MirStaticTarget] = [];
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            const test: MirStaticTest = match (&choice.targets[i].test) {
+                MirStaticTest::Listed(types) => { MirStaticTest::Listed(this.every_type(&types)) }
+                _                            => { choice.targets[i].test.same() }
+            };
+            targets.push(MirStaticTarget { test: test, block: this.to(choice.targets[i].block) });
+        }
+        return MirTerminatorKind::StaticSwitch(MirStaticSwitch { subject: subject, targets: targets });
+    }
+
+    private call(&this, written: &MirCall) -> MirCall {
+        const callee: MirCallee = match (&written.callee) {
+            MirCallee::Function(named)         => { MirCallee::Function(this.function_(named)) }
+            MirCallee::Intrinsic(kind, named)  => { MirCallee::Intrinsic(kind, this.function_(named)) }
+            MirCallee::Object(declaring, slot) => { MirCallee::Object(declaring, slot) }
+            MirCallee::Value(called)           => { MirCallee::Value(this.operand(&called)) }
+            MirCallee::Allocate                => { MirCallee::Allocate }
+            MirCallee::Deallocate              => { MirCallee::Deallocate }
+        };
+        return MirCall {
+            callee: callee, arguments: this.every_operand(&written.arguments),
+            location: match (&written.location) {
+                Option::Some(location) => { Option::Some(this.operand(&location)) }
+                Option::None           => { Option::None }
+            },
+            destination: this.place(&written.destination),
+            target: match (written.target) {
+                Option::Some(next) => { Option::Some(this.to(next)) }
+                Option::None       => { Option::None }
+            },
+            unwind: this.unwinding(written.unwind),
+        };
+    }
+
+    private unwinding(&this, written: MirUnwind) -> MirUnwind {
+        return match (if (this.only == null) { written } else { this.only.unwinding(written) }) {
+            MirUnwind::Continue       => { this.unwind }
+            MirUnwind::Cleanup(block) => { MirUnwind::Cleanup(this.to(block)) }
+            MirUnwind::Unreachable    => { MirUnwind::Unreachable }
+            MirUnwind::Terminate      => { MirUnwind::Terminate }
+        };
+    }
+}

@@ -56,9 +56,10 @@ type struct MirBuilding {
     thir:      ThirProgram*;
     bodies:    mut MirBodies*;
     instances: mut MirInstances*;
-    /// The text of each module, by its position in the program, where it is
-    /// written.
+    /// The text of each module's bodies, by its position in the program,
+    /// where it is written, and that of the instances emitted in it.
     texts:     [String];
+    instanced: [String];
     /// The text of each body as it was first built, by where the THIR it is
     /// built from lies, until it is written, where that is the phase asked for.
     built:     HashMap<u64, String>;
@@ -71,7 +72,7 @@ type struct MirBuilding {
     /// Build the MIR of every body of `program`, and the instances they ask
     /// for.
     static run(ctx: mut CompilationContext*, program: mut MirProgram*, has_every_caller: boolean) -> void {
-        mut building: MirBuilding = MirBuilding { ctx: ctx, thir: program.thir, bodies: program.bodies, instances: &program.instances, texts: [], built: HashMap::new(), position: 0, refused: [] };
+        mut building: MirBuilding = MirBuilding { ctx: ctx, thir: program.thir, bodies: program.bodies, instances: &program.instances, texts: [], instanced: [], built: HashMap::new(), position: 0, refused: [] };
         const modules: &[HirModule] = ctx.program.modules();
         const bodies: &[ItemBody] = &program.thir.bodies;
         // A body is let go as soon as it is written, which the arena would
@@ -82,6 +83,7 @@ type struct MirBuilding {
         mut next: i64 = 0;
         for (mut i: i64 = 0; i < modules.length(); i++) {
             building.texts.push(String::new());
+            building.instanced.push(String::new());
             building.position = i;
             while (next < bodies.length() && bodies[next].module_index == modules[i].index) {
                 building.body(&bodies[next], next);
@@ -105,8 +107,10 @@ type struct MirBuilding {
         }
         if (Log::enabled(LogArea::Mono, LogLevel::Debug)) { Log::debug(LogArea::Mono, f"made {made} instances"); }
         building.instances.settle_names();
+        building.finish(bodies);
         program.bodies.end_instances();
         for (mut i: i64 = 0; i < modules.length(); i++) {
+            building.texts[i].append(&building.instanced[i]);
             match (ctx.options.emitted_form) {
                 EmittedForm::Mir => { ctx.write_module_text(modules[i].index as i64, "mir", &building.texts[i]); }
                 _                => { }
@@ -150,7 +154,7 @@ type struct MirBuilding {
             const source: ThirBody* = &bodies[i].body;
             if (!source.is_async()) { continue; }
             this.lay_out(source);
-            for (part in [MirPart::Own, MirPart::Poll, MirPart::Release]) {
+            for (part in MirPart::every()) {
                 const body: mut MirBody* = this.bodies.written_body(source, part);
                 if (body == null) { continue; }
                 // A future one of its locals holds led to no type with parts
@@ -206,18 +210,13 @@ type struct MirBuilding {
             for (mut i: i64 = 0; i < sources.length(); i++) { this.bodies.drop_written(sources[i]); }
             return;
         }
-        // A type is refused wherever a body has a local of it, so they are
-        // judged before a pass takes out the ones nothing reads.
         for (mut i: i64 = 0; i < written.length(); i++) {
             if (this.instances.judge_types(&written[i].instance)) { this.instances.ask_for_uses(&written[i].instance); }
         }
         for (mut i: i64 = 0; i < sources.length(); i++) {
-            for (part in [MirPart::Own, MirPart::Poll, MirPart::Release]) {
+            for (part in MirPart::every()) {
                 const body: mut MirBody* = this.bodies.written_body(sources[i], part);
-                if (body == null) { continue; }
-                this.finish(body);
-                if (this.ctx.options.writes_built_mir()) { this.write_built(sources[i], part); }
-                else                                     { this.write(body); }
+                if (body != null && !this.ctx.options.leaves_drops_conditional()) { MirVerifier::check(this.ctx, body); }
             }
         }
         written.reverse();
@@ -266,7 +265,7 @@ type struct MirBuilding {
             InstanceSource::OfArray(method)  => {
                 const instance: MirInstance* = this.bodies.add(this.ctx, method.body(this.ctx));
                 MirVerifier::check(this.ctx, instance.body);
-                this.write(instance.body);
+                if (this.writes_text()) { this.instanced[this.position].append(MirPrinter::print(this.ctx, instance.body)); }
                 this.trace_placed(instance.owner);
                 return;
             }
@@ -281,19 +280,16 @@ type struct MirBuilding {
         this.instances.find_uses(&instance, made.source);
         if (this.ctx.diagnostics.errors_since(before) > 0 || !this.instances.judge_types(&instance)) { return; }
         this.instances.ask_for_uses(&instance);
-        match (this.ctx.options.emitted_form) {
-            EmittedForm::Mir => { this.texts[this.position].append(MirPrinter::instance(this.ctx, &instance)); }
-            _                => { }
-        }
+        if (this.writes_text()) { this.instanced[this.position].append(MirPrinter::instance(this.ctx, &instance)); }
         this.keep(made.source, made.part, instance);
     }
 
-    /// Write `body` where the build was asked for the text.
-    private write(mut &this, body: MirBody*) -> void {
-        match (this.ctx.options.emitted_form) {
-            EmittedForm::Mir => { this.texts[this.position].append(MirPrinter::print(this.ctx, body)); }
-            _                => { }
-        }
+    /// Whether the build was asked for the text of what is built.
+    private writes_text(&this) -> boolean {
+        return match (this.ctx.options.emitted_form) {
+            EmittedForm::Mir => { true }
+            _                => { false }
+        };
     }
 
     /// Write the text of what was first built from `source`: its own body,
@@ -330,12 +326,31 @@ type struct MirBuilding {
         for (mut i: i64 = 0; i < source.nested.length(); i++) { this.lay_out(&source.nested[i]); }
     }
 
-    /// Run the passes the build asks for over `body`, whose ownership is
-    /// settled, and check what it has become.
-    private finish(&this, body: mut MirBody*) -> void {
-        if (this.ctx.options.optimizes_mir()) { MirOptimization::run(this.ctx, this.bodies, body); }
-        this.bodies.note_constant(body);
-        if (!this.ctx.options.leaves_drops_conditional()) { MirVerifier::check(this.ctx, body); }
+    /// Run the passes the build asks for over the bodies built from `items`,
+    /// and write each as it is then.  What a body is refused for, at whatever
+    /// types, is found in it as it was written: a pass takes out what is not
+    /// read or does not run, and a build that runs none must refuse the same.
+    private finish(mut &this, items: &[ItemBody]) -> void {
+        const modules: &[HirModule] = this.ctx.program.modules();
+        const writes: boolean = this.writes_text();
+        if (!writes) { this.bodies.let_go_unused(); }
+        if (!this.ctx.diagnostics.has_errors()) { this.bodies.link(); }
+        if (this.ctx.options.optimizes_mir()) { MirOptimization::run(this.ctx, &this.instances.functions, this.bodies, items); }
+        if (!writes) { return; }
+        mut next: i64 = 0;
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            this.position = i;
+            while (next < items.length() && items[next].module_index == modules[i].index) {
+                for (source in items[next].body.every_body()) {
+                    for (part in MirPart::every()) {
+                        const body: MirBody* = this.bodies.written_body(source, part);
+                        if (body == null) { continue; }
+                        if (this.ctx.options.writes_built_mir()) { this.write_built(source, part); } else { this.texts[i].append(MirPrinter::print(this.ctx, body)); }
+                    }
+                }
+                next++;
+            }
+        }
     }
 
     private static report_refused(ctx: mut CompilationContext*, mut refused: [Diagnostic]) -> void {

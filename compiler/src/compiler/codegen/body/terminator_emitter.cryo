@@ -12,7 +12,7 @@ import compiler::codegen::ops::declaration_emitter::{ ObjectMethod };
 import compiler::codegen::ops::expr_ops::{ ExprOps, OverflowOperation };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::expression::{ BinaryOperation };
-import compiler::mir::body::{ MirBlockId, MirLocalId };
+import compiler::mir::body::{ MirBlockId, MirLocalId, MirOrigin };
 import compiler::mir::instance::{ UsedCallee };
 import compiler::mir::instruction::{
     MirAssert, MirCall, MirCallee, MirCheck, MirDrop, MirOperand, MirPlace, MirSwitch, MirTerminator, MirTerminatorKind,
@@ -56,7 +56,7 @@ implement struct BodyEmitter {
             MirTerminatorKind::Unreachable    => { this.cg.builder.build_unreachable(); }
             MirTerminatorKind::Call(call)     => { this.call(&call, written.origin.span); }
             MirTerminatorKind::Drop(drop)     => { this.release(&drop); }
-            MirTerminatorKind::Assert(made)   => { this.check(&made, written.origin.span); }
+            MirTerminatorKind::Assert(made)   => { this.check(&made, &written.origin); }
             MirTerminatorKind::Resume         => { this.resume(); }
             MirTerminatorKind::Suspend(_) | MirTerminatorKind::Cancelled => { panic("a suspension reached code generation", intrinsics::location()); }
         }
@@ -336,7 +336,7 @@ implement struct BodyEmitter {
 
     // ---- Checks ----
 
-    private check(mut &this, made: &MirAssert, span: SourceSpan) -> void {
+    private check(mut &this, made: &MirAssert, origin: &MirOrigin) -> void {
         const condition: LValue = this.scalar(&made.condition);
         const failed: LBasicBlock = LBasicBlock::append(this.function_, "failed");
         const holds: LBasicBlock = this.blocks[made.target.index as i64];
@@ -348,17 +348,17 @@ implement struct BodyEmitter {
         this.cg.builder.position_at_end(failed);
         match (&made.check) {
             MirCheck::Bounds(index, length)      => {
-                this.fail("__cryo_panic_bounds_check", [this.scalar(&index), this.scalar(&length)], made.unwind, span);
+                this.fail("__cryo_panic_bounds_check", [this.scalar(&index), this.scalar(&length)], made.unwind, origin);
             }
-            MirCheck::DivisionByZero             => { this.fail("__cryo_panic_div_zero", [], made.unwind, span); }
-            MirCheck::DivisionOverflow           => { this.fail("__cryo_panic_div_overflow", [], made.unwind, span); }
+            MirCheck::DivisionByZero             => { this.fail("__cryo_panic_div_zero", [], made.unwind, origin); }
+            MirCheck::DivisionOverflow           => { this.fail("__cryo_panic_div_overflow", [], made.unwind, origin); }
             MirCheck::ShiftAmount(amount, width) => {
                 const reported: [LValue] = this.cg.expr_ops.shift_report(this.scalar(&amount), this.is_signed(this.type_of_operand(&amount)), this.instance.integer_bits(&width) as u64);
-                this.fail("__cryo_panic_shift", reported, made.unwind, span);
+                this.fail("__cryo_panic_shift", reported, made.unwind, origin);
             }
-            MirCheck::Overflow(operation)        => { this.fail_overflow(BodyEmitter::overflow_of(operation), made.unwind, span); }
-            MirCheck::NegationOverflow           => { this.fail_overflow(OverflowOperation::Negate, made.unwind, span); }
-            MirCheck::NoArmMatched               => { this.fail("__cryo_panic_no_match", [], made.unwind, span); }
+            MirCheck::Overflow(operation)        => { this.fail_overflow(BodyEmitter::overflow_of(operation), made.unwind, origin); }
+            MirCheck::NegationOverflow           => { this.fail_overflow(OverflowOperation::Negate, made.unwind, origin); }
+            MirCheck::NoArmMatched               => { this.fail("__cryo_panic_no_match", [], made.unwind, origin); }
         }
     }
 
@@ -370,14 +370,14 @@ implement struct BodyEmitter {
         };
     }
 
-    private fail_overflow(mut &this, operation: OverflowOperation, unwind: MirUnwind, span: SourceSpan) -> void {
-        this.fail("__cryo_panic_overflow", [LType::const_int(LType::i32(), operation.code() as u64, false)], unwind, span);
+    private fail_overflow(mut &this, operation: OverflowOperation, unwind: MirUnwind, origin: &MirOrigin) -> void {
+        this.fail("__cryo_panic_overflow", [LType::const_int(LType::i32(), operation.code() as u64, false)], unwind, origin);
     }
 
-    /// Have the runtime's `handler` report a failure at `span`.
-    private fail(mut &this, handler: string, operands: [LValue], unwind: MirUnwind, span: SourceSpan) -> void {
+    /// Have the runtime's `handler` report a failure at `origin`.
+    private fail(mut &this, handler: string, operands: [LValue], unwind: MirUnwind, origin: &MirOrigin) -> void {
         const function_: LValue = this.cg.intrinsics.get_or_decl_check_handler(MangledName::new(handler), &operands);
-        mut slots: [LValue] = [this.cg.intrinsics.location_global(span)];
+        mut slots: [LValue] = [this.location(origin.span, this.function_at(origin.scope))];
         for (mut i: i64 = 0; i < operands.length(); i++) { slots.push(operands[i]); }
         this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &slots, unwind);
         this.cg.builder.build_unreachable();

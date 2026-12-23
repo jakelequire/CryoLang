@@ -3,58 +3,173 @@
 
 namespace compiler::mir::optimization;
 
-import compiler::mir::bodies::{ MirBodies };
+import compiler::mir::bodies::{ MirBodies, MirPart };
 import compiler::options::build_options::{ BuildOptions };
 import compiler::typeck::compilation_context::{ CompilationContext };
 import compiler::mir::body::{ MirBody };
 import compiler::options::mir_options::{ MirPass, MirPhase };
 import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::inlined_calls::{ InlinedCalls };
+import compiler::mir::instance::{ MirInstance };
+import compiler::mir::instruction::{ MirConstantValue, MirOperand, MirRvalue, MirStatement, MirStatementKind };
 import compiler::mir::forwarded_values::{ ForwardedValues };
 import compiler::mir::known_constants::{ KnownConstants };
 import compiler::mir::known_flags::{ KnownFlags };
 import compiler::mir::unused_locals::{ UnusedLocals };
+import compiler::mir::verifier::{ MirVerifier };
+import compiler::thir::{ FunctionInstances, ItemBody };
+import compiler::thir::body::{ BodyOwner, ThirBody };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 
 implement enum MirPass {
     /// Whether a build that is not optimized runs it too.
     private is_tidying(&this) -> boolean {
         return match (this) {
-            MirPass::KnownFlags | MirPass::UnusedLocals        => { true }
-            MirPass::KnownConstants | MirPass::ForwardedValues => { false }
+            MirPass::KnownFlags | MirPass::UnusedLocals                                => { true }
+            MirPass::InlinedCalls | MirPass::KnownConstants | MirPass::ForwardedValues => { false }
         };
     }
 
-    /// Whether `options` has it run.
+    /// Whether `options` has it run.  A debugger is shown each call the
+    /// source makes, and so is a trace of what is released.
     private runs(&this, options: &BuildOptions) -> boolean {
+        if (*this == MirPass::InlinedCalls && (options.debug_info || options.trace_releases)) { return false; }
         return !options.skips_mir_pass(*this) && (this.is_tidying() || options.opt_level > 0 || options.interprets_mir());
     }
+}
 
-    /// Run it over `body`; whether that left blocks to tidy.
-    private run(&this, ctx: mut CompilationContext*, bodies: MirBodies*, body: mut MirBody*) -> boolean {
-        return match (this) {
+/// A body on the way to being optimized, and those it uses, which are
+/// before it.
+type struct OpenBody {
+    body:   mut MirBody*;
+    used:   [mut MirBody*];
+    next:   i64;
+}
+
+type struct MirOptimization {
+    private ctx:       mut CompilationContext*;
+    private functions: FunctionInstances*;
+    private bodies:    mut MirBodies*;
+    /// The passes the build does not leave out, in order.
+    private passes:    [MirPass];
+    /// The instances of each body.
+    private instances: HashMap<u64, [mut MirInstance*]>;
+    /// The bodies met so far.
+    private met:       HashSet<u64>;
+
+    /// Run them over every body built from `items` that is still held.  One
+    /// over type parameters is made smaller for all its instances at once,
+    /// so what a pass does to it must hold at any types.
+    static run(ctx: mut CompilationContext*, functions: FunctionInstances*, bodies: mut MirBodies*, items: &[ItemBody]) -> void {
+        mut optimization: MirOptimization = MirOptimization {
+            ctx: ctx, functions: functions, bodies: bodies, passes: MirPass::every(), instances: bodies.by_body(), met: HashSet::<u64>::new(),
+        };
+        optimization.passes.retain((pass: &MirPass) -> boolean { return pass.runs(&*ctx.options); });
+        for (mut i: i64 = 0; i < items.length(); i++) { optimization.item(&items[i].body); }
+    }
+
+    private item(mut &this, written: ThirBody*) -> void {
+        for (source in written.every_body()) {
+            for (part in MirPart::every()) {
+                const body: mut MirBody* = this.bodies.written_body(source, part);
+                if (body != null) { this.with_used(body); }
+            }
+        }
+    }
+
+    /// Run over `body`, and before it over each it uses: one it calls may then
+    /// be put in it as the passes left it, and a constant it reads is known
+    /// by its number.
+    private with_used(mut &this, body: mut MirBody*) -> void {
+        mut path: [OpenBody] = [];
+        this.open(body, &path);
+        while (!path.is_empty()) {
+            const top: i64 = path.length() - 1;
+            if (path[top].next < path[top].used.length()) {
+                const next: mut MirBody* = path[top].used[path[top].next];
+                path[top].next += 1;
+                this.open(next, &path);
+                continue;
+            }
+            const done: mut MirBody* = path[top].body;
+            path.truncate(top);
+            this.body(done);
+            // What is put in another body is read through these.
+            for (instance in this.instances_of(done)) { instance.read_again(); }
+            this.bodies.note_constant(done);
+            MirVerifier::check(this.ctx, done);
+        }
+    }
+
+    private open(mut &this, body: mut MirBody*, path: mut &[OpenBody]) -> void {
+        const is_function: boolean = match (body.owner) {
+            BodyOwner::Release(_) => { false }
+            _                     => { true }
+        };
+        if (!is_function || !this.met.insert(body as u64)) { return; }
+        mut used: [mut MirBody*] = [];
+        if (this.passes.contains(&MirPass::KnownConstants)) { this.find_constants(body, &used); }
+        if (this.passes.contains(&MirPass::InlinedCalls)) { this.find_called(body, &used); }
+        path.push(OpenBody { body: body, used: used, next: 0 });
+    }
+
+    /// Add to `read` the bodies of the globals `body` reads.
+    private find_constants(&this, body: MirBody*, read: mut &[mut MirBody*]) -> void {
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            const statements: &[MirStatement] = &body.blocks[b].statements;
+            for (mut s: i64 = 0; s < statements.length(); s++) {
+                match (&statements[s].kind) {
+                    MirStatementKind::Assign(_, MirRvalue::Use(MirOperand::Constant(constant))) => {
+                        match (constant.value) {
+                            MirConstantValue::Global(definition) => {
+                                const given: MirInstance* = this.bodies.global_body(definition);
+                                if (given != null) { read.push(given.body as mut MirBody*); }
+                            }
+                            _                                    => { }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.find_constants(&body.nested[i], read); }
+    }
+
+    private find_called(&this, body: mut MirBody*, called: mut &[mut MirBody*]) -> void {
+        called.append(&InlinedCalls::called_by(this.bodies, body, &this.instances_of(body)));
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.find_called(&body.nested[i], called); }
+    }
+
+    private instances_of(&this, body: MirBody*) -> [mut MirInstance*] {
+        mut found: [mut MirInstance*] = [];
+        match (this.instances.get_reference(&(body as u64))) {
+            Option::Some(known) => { found.append(known); }
+            Option::None        => { }
+        }
+        return found;
+    }
+
+    /// Run over `body` and the lambdas written in it.
+    private body(&this, body: mut MirBody*) -> void {
+        for (mut i: i64 = 0; i < this.passes.length(); i++) {
+            if (this.pass(this.passes[i], body)) { MirCleanup::run(body); }
+        }
+        body.phase = MirPhase::Optimized;
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.body(&body.nested[i]); }
+    }
+
+    /// Run `pass` over `body`; whether it left blocks to tidy up.
+    private pass(&this, pass: MirPass, body: mut MirBody*) -> boolean {
+        return match (pass) {
+            MirPass::InlinedCalls    => { InlinedCalls::put(this.ctx, this.functions, this.bodies, body, &this.instances_of(body)) }
             MirPass::KnownFlags      => { KnownFlags::answer(body) }
-            MirPass::KnownConstants  => { KnownConstants::fold(ctx, bodies, body) }
+            MirPass::KnownConstants  => { KnownConstants::fold(this.ctx, this.bodies, body) }
             MirPass::ForwardedValues => {
                 ForwardedValues::forward(body);
                 false
             }
             MirPass::UnusedLocals    => { UnusedLocals::remove(body) }
         };
-    }
-}
-
-type struct MirOptimization {
-    /// Run over `body`, whose releases are decided, and over the lambdas
-    /// written in it, every pass the build does not leave out.
-    static run(ctx: mut CompilationContext*, bodies: MirBodies*, body: mut MirBody*) -> void {
-        // A body over type parameters is read by the instances of it, so it
-        // stays as it was made.
-        if (!body.is_open) {
-            const passes: [MirPass] = MirPass::every();
-            for (mut i: i64 = 0; i < passes.length(); i++) {
-                if (passes[i].runs(&*ctx.options) && passes[i].run(ctx, bodies, body)) { MirCleanup::run(body); }
-            }
-            body.phase = MirPhase::Optimized;
-        }
-        for (mut i: i64 = 0; i < body.nested.length(); i++) { MirOptimization::run(ctx, bodies, &body.nested[i]); }
     }
 }
