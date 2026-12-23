@@ -735,6 +735,26 @@ make test ARGS="--ignored some_filter"
 project with the freshly built compiler. Both `make test` and `make examples`
 run in CI on every push and pull request to `main`.
 
+### The compiler's layers
+
+`make layers-check` (`cryogate layers`) reads `compiler/src`, runs no
+compiler, and is part of `make check-fast`. The compiler's directories stand
+in layers, listed in `tools/CryoGate/src/layers/rules.cryo`: the source text
+first, then syntax, names, HIR, the type check, THIR, MIR, the interpreter,
+code generation, linking, the driver and the command line. It refuses
+
+- a file that names a directory of a later layer: move what it needs down to
+  the first stage that makes it, or hand it in from above;
+- a file outside `AST`, `parser`, `bindgen` and `passes` that takes a syntax
+  tree node mutably: nothing writes the tree once it is expanded;
+- a file of `codegen` that reports an error of the program: a stage before it
+  refuses the program, and the emitter reports only the compiler's own faults,
+  with `ice_at`;
+- a directory no layer holds: add it to the list, in the layer it belongs to.
+
+It reads what a file spells. A call of a function that itself reports an
+error, declared in an earlier layer, is not seen.
+
 ### Declaring what a change moves
 
 `make verify` runs its gates concurrently; `ARGS="--sequential"` runs them

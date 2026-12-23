@@ -1,0 +1,114 @@
+///! The layering gate's decisions: what a file's tokens are, and each thing a
+///! file may not spell where it stands, beside the spelling next to it that it
+///! may.
+![config(testing)]
+namespace cryogate::tests::layers;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::test::error::{ TestError };
+import std::test::assert::{ expect };
+
+import cryogate::core::text::{ Text };
+import cryogate::layers::rules::{ CompilerLayers };
+import cryogate::layers::source::{ SourceToken };
+
+type struct Fixture {
+    private static layers() -> CompilerLayers {
+        mut layers: CompilerLayers = CompilerLayers::compiler();
+        layers.read_tree_types(Str::new("type struct BlockStmt { }\ntype enum Node { A; }\ntype struct Expansion { }\n"));
+        return layers;
+    }
+
+    /// The problems of `text` standing in `directory`, one a line.
+    private static found(directory: Str, text: Str) -> String {
+        const problems: Array<String> = Fixture::layers().problems(Str::new("f"), directory, text);
+        return Text::joined(&problems, Str::new("\n"));
+    }
+
+    private static accepts(directory: Str, text: Str, what: Str) -> Result<(), TestError> {
+        return expect(Fixture::found(directory, text).is_empty(), what);
+    }
+
+    /// `text` in `directory` is one problem, starting with `start`.
+    private static refuses(directory: Str, text: Str, start: Str, what: Str) -> Result<(), TestError> {
+        const found: String = Fixture::found(directory, text);
+        return expect(found.as_str().starts_with(start) && Text::lines(found.as_str()).length() == 1, what);
+    }
+}
+
+![test]
+function a_file_is_read_without_its_comments_and_literals() -> Result<(), TestError> {
+    const text: Str = Str::new("a::b // c \"d\ne \"f // \\\" g\" h '\"' i /* j\nk */ l\n\"open\nm");
+    mut read: Array<String> = Array::<String>::new();
+    for (token in SourceToken::all(text).iterate_references()) { read.push(f"{token.text}{token.line}"); }
+    return expect(Text::joined(&read, Str::new(" ")).as_str() == Str::new("a1 :1 :1 b1 e2 h2 i2 l3 m5"), Str::new("words and marks with their lines"));
+}
+
+![test]
+function a_file_names_only_its_own_layer_and_the_ones_before() -> Result<(), TestError> {
+    Fixture::accepts(Str::new("mir"), Str::new("import compiler::thir::body::{ Body };\nimport compiler::ast::node;"), Str::new("an earlier layer"))?;
+    Fixture::accepts(Str::new("typeck"), Str::new("import compiler::declarations::x;"), Str::new("a directory of the same layer"))?;
+    Fixture::accepts(Str::new("mir"), Str::new("// compiler::driver\nconst s: string = \"compiler::driver\";"), Str::new("a name in a comment or a string"))?;
+    Fixture::accepts(Str::new("mir"), Str::new("import cryogate::compiler::driver;"), Str::new("another namespace's part"))?;
+    Fixture::refuses(Str::new("mir"), Str::new("\nimport compiler::codegen::context::{ X };"), Str::new("f:2: names `codegen`"), Str::new("a later layer, by its import"))?;
+    Fixture::refuses(Str::new("mir"), Str::new("const x: i64 = compiler::driver::y();"), Str::new("f:1: names `driver`"), Str::new("a later layer, by a path"))?;
+    Fixture::refuses(Str::new("mir"), Str::new("import compiler::{ diag,\n  link };"), Str::new("f:2: names `link`"), Str::new("a later layer in a list"))?;
+    return Fixture::refuses(Str::new("driver"), Str::new("import cli::commands;"), Str::new("f:1: names `cli`"), Str::new("the program, from its library"));
+}
+
+![test]
+function only_expansion_writes_the_syntax_tree() -> Result<(), TestError> {
+    const taken: Str = Str::new("lower(block: mut BlockStmt*) -> void { }");
+    Fixture::accepts(Str::new("parser"), taken, Str::new("a stage of expansion"))?;
+    Fixture::accepts(Str::new("hir"), Str::new("mut block: BlockStmt* = null; mut nodes: [Node*] = [];"), Str::new("a variable holding a read-only node"))?;
+    Fixture::accepts(Str::new("hir"), Str::new("f(block: mut HirBlock*) -> void { }"), Str::new("a type of the stage's own"))?;
+    const node: Str = Str::new("f:1: takes a `BlockStmt` of the syntax tree mutably");
+    Fixture::refuses(Str::new("hir"), taken, node, Str::new("a pointer"))?;
+    Fixture::refuses(Str::new("hir"), Str::new("f(block: mut &BlockStmt) -> void { }"), node, Str::new("a reference"))?;
+    Fixture::refuses(Str::new("hir"), Str::new("f(blocks: mut &[BlockStmt*]) -> void { }"), node, Str::new("an array of them"))?;
+    Fixture::refuses(Str::new("hir"), Str::new("const b = p as mut statement::BlockStmt*;"), node, Str::new("a cast, by its path"))?;
+    return Fixture::refuses(Str::new("hir"), Str::new("Expansion::writable(block).span = span;"), Str::new("f:1: takes a syntax tree node to write it"), Str::new("the way expansion asks"));
+}
+
+![test]
+function the_emitter_reports_only_the_compilers_own_faults() -> Result<(), TestError> {
+    const reported: Str = Str::new("ctx.emit_error(ErrorCode::E0600_CODEGEN_FAILED, message);");
+    Fixture::accepts(Str::new("mir"), reported, Str::new("a stage before it"))?;
+    Fixture::accepts(Str::new("link"), reported, Str::new("the link after it"))?;
+    Fixture::accepts(Str::new("codegen"), Str::new("this.ctx.ice_at(\"ErrorCode\", span); // ErrorCode"), Str::new("a fault of the compiler's"))?;
+    Fixture::refuses(Str::new("codegen"), reported, Str::new("f:1: `ErrorCode` reports"), Str::new("an error by its code"))?;
+    Fixture::refuses(Str::new("codegen"), Str::new("sink.emit(Diagnostic::warning(code, text));"), Str::new("f:1: `Diagnostic` reports"), Str::new("one built elsewhere"))?;
+    return Fixture::refuses(Str::new("codegen"), Str::new("ctx.emit_help(text);"), Str::new("f:1: `emit_help` reports"), Str::new("a help, which has no code"));
+}
+
+![test]
+function a_directory_with_no_layer_is_refused_and_so_is_a_layer_with_no_directory() -> Result<(), TestError> {
+    const layers: CompilerLayers = CompilerLayers::parse(Str::new("first: a b\nsecond: c\n"));
+    mut seen: Array<String> = Array::<String>::new();
+    seen.push(String::from_str(Str::new("a")));
+    seen.push(String::from_str(Str::new("c")));
+    seen.push(String::from_str(Str::new("d")));
+    const problems: Array<String> = layers.unmatched(&seen);
+    expect(problems.length() == 2, Str::new("`a` and `c` are matched"))?;
+    expect(problems[0].as_str().contains("`b`") && problems[1].as_str().contains("no layer holds the directory `d`"), Str::new("each named"))?;
+    const compiler: CompilerLayers = CompilerLayers::compiler();
+    for (directory in CompilerLayers::EXPANSION.split_whitespace()) {
+        expect(compiler.layer_of(directory).is_some(), Str::new("a stage of expansion is a directory of the layers"))?;
+    }
+    return expect(compiler.layer_of(CompilerLayers::EMITTER).is_some(), Str::new("and so is the emitter"));
+}
+
+![test]
+function a_file_belongs_to_the_directory_below_the_library_or_the_program() -> Result<(), TestError> {
+    const library: Option<String> = CompilerLayers::directory_of(Str::new("compiler/AST/node.cryo"));
+    expect(library.unwrap_or(String::new()).as_str() == Str::new("ast"), Str::new("in lower case, as its namespace is"))?;
+    const nested: Option<String> = CompilerLayers::directory_of(Str::new("compiler/codegen/ops/expr_ops.cryo"));
+    expect(nested.unwrap_or(String::new()).as_str() == Str::new("codegen"), Str::new("the outermost"))?;
+    const program: Option<String> = CompilerLayers::directory_of(Str::new("CLI/commands.cryo"));
+    expect(program.unwrap_or(String::new()).as_str() == Str::new("cli"), Str::new("the program's own"))?;
+    return expect(CompilerLayers::directory_of(Str::new("compiler/lib.cryo")).is_none(), Str::new("the file listing the library is in none"));
+}

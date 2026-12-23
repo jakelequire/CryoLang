@@ -1,0 +1,203 @@
+///! The layer each directory of the compiler stands in, and what a source file
+///! may not spell where it stands:
+///!
+///! - the namespace of a directory in a later layer, so a stage is built from
+///!   what comes before it and nothing after;
+///! - a syntax tree node it may write, once the tree is expanded;
+///! - an error of the program being compiled, in the LLVM emitter, which
+///!   reports the compiler's own faults (`ice`, `ice_at`) and nothing else.
+///!
+///! What is read is the file's own text.  A file calling a function of an
+///! earlier layer that reports an error, or that makes a read-only pointer
+///! writable through a type that is no tree node, spells neither.
+
+namespace cryogate::layers::rules;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+
+import cryogate::layers::source::{ SourceToken };
+
+/// The layers, and the names of the types a syntax tree is made of.
+public type struct CompilerLayers {
+    /// The layers' names, the earliest first.
+    names: Array<String>;
+    /// The directories of the layer at the same index.
+    directories: Array<Array<String>>;
+    /// The types declared by the files read with `read_tree_types`.
+    public tree_types: Array<String>;
+
+    /// The compiler's layers.  A directory may name its own layer's
+    /// directories and those of the lines above it.
+    public static compiler() -> CompilerLayers {
+        return CompilerLayers::parse(Str::new(
+            "source text:     utils command_line diag lex\n"
+            "syntax:          names options ast modules project deps vendor parser bindgen passes format\n"
+            "names:           resolver\n"
+            "HIR:             hir\n"
+            "type check:      types declarations typeck\n"
+            "THIR:            thir\n"
+            "MIR:             mir\n"
+            "interpreter:     interpret\n"
+            "code generation: codegen\n"
+            "linking:         link\n"
+            "driver:          lints analysis driver\n"
+            "command line:    cli\n"));
+    }
+
+    /// The layers `table` states, one a line: a name, `:`, the directories.
+    public static parse(table: Str) -> CompilerLayers {
+        mut layers: CompilerLayers = CompilerLayers {
+            names: Array::<String>::new(), directories: Array::<Array<String>>::new(), tree_types: Array::<String>::new()
+        };
+        for (line in table.split_nonempty("\n")) {
+            match (line.split_once(":")) {
+                Option::Some(halves) => {
+                    layers.names.push(String::from_str(halves.first));
+                    layers.directories.push(CompilerLayers::words(halves.second));
+                }
+                Option::None => { }
+            }
+        }
+        return layers;
+    }
+
+    /// The directory the source file `path`, relative to compiler/src,
+    /// belongs to, in lower case as namespaces are written; none for the
+    /// file at the root of the program or of the library, which list what
+    /// is below them.
+    public static directory_of(path: Str) -> Option<String> {
+        const inner: Str = if (path.starts_with("compiler/")) { path.byte_substring(9, path.length()) } else { path };
+        return match (inner.split_once("/")) {
+            Option::Some(halves) => { Option::Some(halves.first.to_ascii_lowercase()) }
+            Option::None         => { Option::None }
+        };
+    }
+
+    /// Add the types `text`, a file of the syntax tree's directory, declares.
+    public read_tree_types(mut &this, text: Str) -> void {
+        const tokens: Array<SourceToken> = SourceToken::all(text);
+        for (mut i: i64 = 0; i + 2 < tokens.length(); i++) {
+            const form: Str = tokens[i + 1].text;
+            if (tokens[i].text == "type" && (form == "struct" || form == "enum" || form == "union")) {
+                this.tree_types.push(String::from_str(tokens[i + 2].text));
+            }
+        }
+    }
+
+    /// The directories of the table that `seen` lacks, and those of `seen`
+    /// the table has no layer for: with either, a rule reads less than it
+    /// says.
+    public unmatched(&this, seen: &Array<String>) -> Array<String> {
+        mut problems: Array<String> = Array::<String>::new();
+        for (layer in this.directories.iterate_references()) {
+            for (directory in layer.iterate_references()) {
+                if (!seen.contains(directory)) { problems.push(f"no source file is in `{directory.as_str()}`, which the layers name"); }
+            }
+        }
+        for (directory in seen.iterate_references()) {
+            if (this.layer_of(directory.as_str()).is_none()) { problems.push(f"no layer holds the directory `{directory.as_str()}`"); }
+        }
+        return problems;
+    }
+
+    /// What `text`, the source file `path` of `directory`, spells that it
+    /// may not, each with its place.
+    public problems(&this, path: Str, directory: Str, text: Str) -> Array<String> {
+        mut problems: Array<String> = Array::<String>::new();
+        const tokens: Array<SourceToken> = SourceToken::all(text);
+        const own: Option<i64> = this.layer_of(directory);
+        const writes_tree: boolean = CompilerLayers::words(CompilerLayers::EXPANSION).contains(&String::from_str(directory));
+        const reports: Array<String> = if (directory == CompilerLayers::EMITTER) { CompilerLayers::words(CompilerLayers::REPORTS) } else { Array::<String>::new() };
+        for (mut i: i64 = 0; i < tokens.length(); i++) {
+            const token: &SourceToken = &tokens[i];
+            match (own) {
+                Option::Some(layer) => { this.later_named(path, layer, &tokens, i, &problems); }
+                Option::None        => { }
+            }
+            if (!writes_tree) {
+                if (token.text == "Expansion") {
+                    problems.push(f"{path}:{token.line}: takes a syntax tree node to write it, after the tree is expanded");
+                }
+                match (this.mutable_node(&tokens, i)) {
+                    Option::Some(node) => { problems.push(f"{path}:{token.line}: takes a `{node}` of the syntax tree mutably, after the tree is expanded"); }
+                    Option::None       => { }
+                }
+            }
+            if (reports.contains(&String::from_str(token.text))) {
+                problems.push(f"{path}:{token.line}: `{token.text}` reports an error of the program from the LLVM emitter; refuse the program before code generation, or report the compiler's own fault with `ice_at`");
+            }
+        }
+        return problems;
+    }
+
+    /// Add to `problems` each directory of a layer after `own` that the
+    /// `compiler::` path starting at token `at` names: the word after it, or
+    /// each word of the list after it.
+    private later_named(&this, path: Str, own: i64, tokens: &Array<SourceToken>, at: i64, problems: mut &Array<String>) -> void {
+        const after: i64 = at + 3;
+        const program: boolean = tokens[at].text == "cli";
+        const library: boolean = tokens[at].text == "compiler";
+        if (!(program || library) || after >= tokens.length() || tokens[at + 1].text != ":" || tokens[at + 2].text != ":") { return; }
+        if (at > 0 && tokens[at - 1].text == ":") { return; }
+        if (program) { this.name_later(path, own, &tokens[at], problems); return; }
+        if (tokens[after].text != "{") { this.name_later(path, own, &tokens[after], problems); return; }
+        for (mut i: i64 = after + 1; i < tokens.length() && tokens[i].text != "}"; i++) {
+            const before: Str = tokens[i - 1].text;
+            if (before == "{" || before == ",") { this.name_later(path, own, &tokens[i], problems); }
+        }
+    }
+
+    private name_later(&this, path: Str, own: i64, named: &SourceToken, problems: mut &Array<String>) -> void {
+        const directory: String = named.text.to_ascii_lowercase();
+        match (this.layer_of(directory.as_str())) {
+            Option::Some(layer) => {
+                if (layer > own) {
+                    problems.push(f"{path}:{named.line}: names `{directory.as_str()}` ({this.names[layer].as_str()}), which comes after this file's layer ({this.names[own].as_str()})");
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// The syntax tree's type that the `mut` at token `at` makes writable,
+    /// behind a reference or an array too; none for any other token.
+    private mutable_node(&this, tokens: &Array<SourceToken>, at: i64) -> Option<String> {
+        if (tokens[at].text != "mut") { return Option::None; }
+        mut i: i64 = at + 1;
+        while (i < tokens.length() && (tokens[i].text == "&" || tokens[i].text == "[")) { i++; }
+        while (i + 3 < tokens.length() && tokens[i + 1].text == ":" && tokens[i + 2].text == ":") { i = i + 3; }
+        if (i >= tokens.length()) { return Option::None; }
+        const name: String = String::from_str(tokens[i].text);
+        return if (this.tree_types.contains(&name)) { Option::Some(name) } else { Option::None };
+    }
+
+    /// The index of the layer holding `directory`.
+    public layer_of(&this, directory: Str) -> Option<i64> {
+        for (mut i: i64 = 0; i < this.directories.length(); i++) {
+            for (held in this.directories[i].iterate_references()) {
+                if (held.as_str() == directory) { return Option::Some(i); }
+            }
+        }
+        return Option::None;
+    }
+
+    private static words(text: Str) -> Array<String> {
+        mut words: Array<String> = Array::<String>::new();
+        for (word in text.split_whitespace()) { words.push(String::from_str(word)); }
+        return words;
+    }
+
+    /// The directories that make the syntax tree: the tree's own, the parser
+    /// and its derives, C header import, and what is configured away.
+    public const EXPANSION: Str = "ast parser bindgen passes";
+
+    /// The directory of the LLVM emitter.
+    public const EMITTER: Str = "codegen";
+
+    /// What reporting an error of the program spells: the code it has, the
+    /// diagnostic it is built as, and the report that takes neither.
+    const REPORTS: Str = "ErrorCode Diagnostic emit_help";
+}

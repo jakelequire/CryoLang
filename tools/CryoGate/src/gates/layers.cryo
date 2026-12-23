@@ -1,0 +1,83 @@
+///! `cryogate layers`: the order of the compiler's stages against its source.
+///!
+///! Reads every `.cryo` file below compiler/src - no compiler runs - and
+///! refuses:
+///!
+///! - a file that names a directory of a later layer (`CompilerLayers`);
+///! - a file outside the stages that make the syntax tree that takes one of
+///!   its nodes mutably, or asks for one to write (`Expansion`);
+///! - a file of the LLVM emitter that spells an error of the program;
+///! - a directory no layer holds, or a layer's directory with no file, so a
+///!   directory added or renamed is never left unread.
+///!
+///! The verdict is the last line: `layers-check: OK (...)` or
+///! `layers-check: FAIL (...)`.
+
+namespace cryogate::gates::layers;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+import cryogate::core::text::{ Text };
+import cryogate::core::tree::{ Tree };
+import cryogate::layers::rules::{ CompilerLayers };
+
+/// The layering gate.
+public type struct LayersGate {
+    /// Run `cryogate layers` with `arguments` from index `first`.
+    public static run(repository: Path, arguments: &Array<String>, first: i64) -> i32 {
+        if (arguments.length() > first) {
+            fmt::eprintln("cryogate layers: usage: cryogate layers");
+            return 2;
+        }
+        const root: PathBuf = repository.join(Str::new("compiler/src"));
+        const listed: Array<String> = match (Tree::files(root.as_path(), &Array::<String>::new())) {
+            Result::Ok(files)   => { files }
+            Result::Err(reason) => { return LayersGate::refused(reason); }
+        };
+        mut layers: CompilerLayers = CompilerLayers::compiler();
+        mut paths: Array<String> = Array::<String>::new();
+        mut directories: Array<String> = Array::<String>::new();
+        mut texts: Array<String> = Array::<String>::new();
+        for (file in listed.iterate_references()) {
+            if (!file.as_str().ends_with(".cryo")) { continue; }
+            const directory: String = match (CompilerLayers::directory_of(file.as_str())) {
+                Option::Some(directory) => { directory }
+                Option::None            => { continue; }
+            };
+            const path: PathBuf = root.join(file.as_str());
+            match (File::read_text(path.as_path())) {
+                Result::Ok(text)   => { texts.push(text); }
+                Result::Err(error) => { return LayersGate::refused(f"cannot read {path.as_path().as_str()}: {error.describe()}"); }
+            }
+            paths.push(f"compiler/src/{file.as_str()}");
+            if (directory.as_str() == "ast") { layers.read_tree_types(texts[texts.length() - 1].as_str()); }
+            directories.push(directory);
+        }
+        const seen: Array<String> = Text::sorted_distinct(directories.clone());
+        mut problems: Array<String> = layers.unmatched(&seen);
+        for (mut i: i64 = 0; i < paths.length(); i++) {
+            for (problem in layers.problems(paths[i].as_str(), directories[i].as_str(), texts[i].as_str())) { problems.push(problem); }
+        }
+        for (problem in problems.iterate_references()) { fmt::println(f"  FAIL  {problem.as_str()}"); }
+        const read: String = f"{paths.length()} files of {seen.length()} directories, {layers.tree_types.length()} syntax tree types";
+        if (!problems.is_empty()) {
+            fmt::println(f"layers-check: FAIL ({problems.length()} problem(s); {read.as_str()})");
+            return 1;
+        }
+        fmt::println(f"layers-check: OK ({read.as_str()})");
+        return 0;
+    }
+
+    /// The run cannot be judged: `reason`, as the verdict line.
+    private static refused(reason: String) -> i32 {
+        fmt::println(f"layers-check: FAIL ({reason.as_str()})");
+        return 1;
+    }
+}
