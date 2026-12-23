@@ -1,38 +1,43 @@
-# The reference interpreter
+# The interpreter
 
-`cryo interpret <file>` runs a Cryo program without generating code. It is
-the oracle of CryoSmith's corpus check (DESIGN.md section 9, item 12): a
-second executor of the language that shares the compiler's front end and
-nothing after it, so a program it runs and a compiled build print the same
-`cryosmith-hash` line, or one of them is wrong.
+`cryo interpret <file>` runs a Cryo program without generating code. It runs
+the program's **MIR**, the graph of basic blocks the compiler builds of every
+body and generates code from, on a machine with an explicit memory model. It
+is a configuration of CryoSmith's corpus check (DESIGN.md section 9, item
+12): a program it runs and a compiled build print the same `cryosmith-hash`
+line, or something between MIR and the executable is wrong.
 
 Comparing `-O0` with `-O2` cannot see a mistake both levels make. The
-interpreter is written against the language reference, not against code
-generation, so it sees three classes the agreement check is blind to:
+interpreter sees three classes of them:
 
-- **a miscompile shared by every optimisation level** - wrong IR before the
-  optimiser runs, such as a `match` binding that aliases its subject where
-  the language copies it;
-- **a standard library defect both builds link** - the library is the same
-  archive at every level, so a miscounting `Rc` passes the agreement check;
-- **aliasing and ownership errors** - a read after a move, a double drop, a
-  drop that never runs - which a compiled program may survive silently.
+- **a miscompile shared by every optimisation level** - wrong IR made of
+  right MIR, before LLVM's passes run;
+- **a pass over MIR that changes the program** - the same program runs from
+  its MIR before the passes and after them, and must do the same;
+- **ownership and aliasing errors** - a read after a move, a double drop, a
+  use after `free`, a value never released - which a compiled program may
+  survive silently, whether the compiler decided them or the standard
+  library did.
 
-It also checks CryoSmith's own guarantees: a generated program that reads
-an uninitialised value, indexes out of range, divides by zero or shifts by
-the width is refused by the interpreter even where a compiled build happens
-to print a hash.
+It also checks CryoSmith's own guarantees: a generated program that reads an
+uninitialised value is refused by the interpreter even where a compiled build
+happens to print a hash.
 
-It is slow - a walk over the typed bodies, two orders of magnitude
-behind a compiled build - which suits the small programs CryoSmith writes.
+What it cannot see is MIR that was built wrong from the start: the build and
+the interpreter then do the same wrong thing. A pinned corpus is what sees
+that (section 9): the hash and the releases written beside each seed are the
+program's meaning, whatever the compiler makes of it now.
+
+It is slow - two orders of magnitude behind a compiled build - which suits
+the small programs CryoSmith writes.
 
 ## 1. Where it lives
 
 The interpreter is a module of the compiler, `compiler/src/compiler/interpret/`
 (namespace `compiler::interpret`), reached by the command `cryo interpret`.
-It is part of the compiler because the program it needs - parsed, resolved
-and type-checked - exists only inside the compiler, and a second front end
-would be a second set of name and type rules to drift.
+It is part of the compiler because the program it needs exists only inside
+the compiler, and a second front end would be a second set of name and type
+rules to drift.
 
 The command builds the program as `cryo check` does, through the same
 multi-module project driver, with the standard library loaded and
@@ -42,55 +47,43 @@ type-checked from source, in a compile mode of its own,
 ```
 parse -> resolve names -> lower to HIR -> declare -> type-check bodies
       -> build THIR -> build MIR, check moves and borrows
-      -> [interpret main from its THIR]
+      -> decide releases, lower `async` -> [interpret main]
 ```
 
-What runs is the THIR of the bodies (`interpret/thir_interpreter.cryo`, with
-`thir_frame.cryo`, `thir_values.cryo` and `thir_matches.cryo`). The
-interpreter reads no MIR and shares nothing with the MIR builder: it keeps
-its own account of moves and releases by the rules of section 5, since one
-that read the releases MIR decides would agree with them by construction.
-MIR is built only for what it refuses: a program that reads a moved value is
-refused with the build's diagnostic and never run. A read after a move that
-the check let through is still the interpreter's own finding.
+`interpret/machine.cryo` is the **machine**: the memory of section 4, the
+operators, the casts and the functions of section 6. `mir_interpreter.cryo`
+finds the body a call runs, a global's first value and a release's
+destructor, and `mir_frame.cryo` does what each MIR instruction says.
 
-A generic body is not copied. It runs at the types a use of it gives: each
-set of them is an instance of its own, the type of every expression in it
-settled through what its parameters stand for, and the function a call in
-it runs found from those types (`thir/instances.cryo`), by the
-implementation the types select. A function with type parameters of its own
-is named in the release trace as a compiled program names its copy: with
-what they stand for. A closure given where a function is declared runs as
-its own copy of the function, named by the closure too.
+A generic body runs at the types a use of it gives: each set of them is an
+instance of its own (`MirInstance`), as it is in a build.
 
-It does not run an `async` function, which it reports as not covered; the
-interpreter of section 1.1 does.
+### 1.1 The phase it runs
 
-### 1.1 The second interpreter
+A program runs from the MIR in which every release is decided and `async`
+functions are lowered, before any pass optimizes it: nothing the program
+does has been removed from it, so nothing it does wrong goes unseen.
 
-`cryo interpret --mir-phase=elaborated <file>` runs the program from its MIR, the
-graph of basic blocks the compiler builds of every body, in place of its
-THIR. Both interpreters run on one **machine**
-(`interpret/machine.cryo`): the memory of section 4, the operators, the casts
-and the functions of section 6. They differ only in how they walk a body,
-`interpret/thir_interpreter.cryo` by the rules of section 5 and
-`interpret/mir_interpreter.cryo` by doing what each MIR instruction says, so
-where they disagree, the MIR was built wrong or the language was read wrong.
+`--mir-phase=` names another phase, for work on the compiler:
 
-The phase named is the one that runs: `built` as the body is first made,
-`elaborated` with every release decided, `optimized` after the passes a build
-that generates code runs over it. `--skip-mir-pass=<name>,...` leaves passes
-out, here and in a build: where a program runs wrongly only at `optimized`,
-the pass whose absence mends it is the one at fault.
+- `built` - as each body is first made. A release there is of whatever its
+  place still holds, which the interpreter finds out from its own memory as
+  it runs, where the compiler decides it afterwards from what it knows of
+  each path. A program that releases other values at `built` than later has
+  a release decided wrongly. `await` is not lowered yet, and is not covered;
+- `elaborated` - the phase above;
+- `optimized` - after the passes a build that generates code runs.
+  `--skip-mir-pass=<name>,...` leaves passes out, here and in a build: where
+  a program runs wrongly only at `optimized`, the pass whose absence mends
+  it is the one at fault.
 
 What MIR writes out it also decides: a division by zero, a shift by the
 width and an index out of range are its checks, which panic as a compiled
-program's do (exit 101), where the reference interpreter reports a
-violation. A panic unwinds through MIR's cleanup blocks, so `catch_unwind`
-runs, where the reference interpreter stops at the panic and releases
-nothing more. A program built without the standard library allocates with
-its own `__cryo_alloc` and `__cryo_dealloc` where it defines them. `Rc`'s
-handles are not counted again (section 6).
+program's do (exit 101). A panic unwinds through MIR's cleanup blocks, so
+`catch_unwind` runs. A program built without the standard library allocates
+with its own `__cryo_alloc` and `__cryo_dealloc` where it defines them, and a
+`![weak]` function another module defines too runs that definition, as it does
+after a link.
 
 ### 1.2 The command
 
@@ -105,27 +98,23 @@ interpreter itself reports exits with a code of its own (section 7).
 
 ## 2. What it reads from the compiler
 
-Everything the interpreter knows about a name comes from the THIR it walks,
+Everything the interpreter knows about a name comes from the MIR it runs,
 where the resolver's and the type checker's answers stand in place of what
 the source wrote. It never looks a spelling up, never adds a finder, and
 never branches on a name.
 
 | question | answered by |
 |---|---|
-| which binding a name reads | the `Local` or `Global` the place names: a local by its number in the body, a global by its definition |
-| which function a call runs | the call's callee, read at the instance's types through `thir/instances.cryo` |
-| which field a member access reads | the `Field` place's position |
-| which implementation a trait object calls | the type the object was made from, asked for its own function for the method the call names |
-| which language item a lowering calls | the declaration that claims it |
-| what type a value has | the expression's `value_type`, settled at the instance's types |
-| how a generic body runs at a type | the one body, at the types a use of it gives |
+| which binding a name reads | the place's local, by its number in the body, or the global a constant names |
+| which function a call runs | the call's callee, read at the instance's types (`MirInstance::callee`) |
+| which field a member access reads | the place's `Field` projection |
+| which function a trait object calls | the table of the object's type, as a build lays it out, at the slot the call names |
+| what type a value has | the type of the local, constant or place, settled at the instance's types |
 | whether a callee is an intrinsic | the kind its registration put on the entry |
-| where a value is released | the scope each local and each temporary belongs to |
+| where a value is released | a `Drop` of its place |
 
-If something the interpreter needs is not recorded in THIR, it is not
-reconstructed from text: the construct is reported as not covered
-(section 7), and the missing record is raised as a question for the front
-end's owners.
+If something the interpreter needs is not in MIR, it is not reconstructed
+from text: the construct is reported as not covered (section 7).
 
 ## 3. Values
 
@@ -159,11 +148,12 @@ A value is one of:
   two words where they lie, and a slice method's receiver is them;
 - **a function** - a declaration-index entry, for a named function used as
   a value;
-- **a closure that captures nothing** - its lambda node, a function value
-  whose body a call runs; a closure that captures is an aggregate, the
+- **a closure that captures nothing** - its body, a function value a call
+  runs; a closure that captures is an aggregate, the
   struct the type checker made for it, holding each capture by copy or, for
   a capture by reference, its address;
-- **a trait object** - an address and the implementation its table is.
+- **a trait object** - an address and the type of the value there, whose table
+  it is.
 
 The width of `usize` and `isize` is the target's, read from the target the
 build was given.
@@ -285,7 +275,7 @@ Not covered, each naming what was met:
   integer pattern, each of which would take the base apart.
 
 A raw pointer's own `==`, `!=` and pointer arithmetic are unchanged:
-section 5.1's rules over addresses already decide them without integers.
+the operators over addresses already decide them without integers.
 
 **Why provenance, and not the numbering alone.** With the numbering alone,
 every construct above would run and print a number, and a program folding
@@ -298,12 +288,14 @@ so the checks of section 4 still hold of the address that comes back.
 
 ## 5. Execution
 
-The interpreter walks the typed body of each function. A call pushes a
-frame holding the frame's allocations, binds each parameter to a fresh
-allocation, runs the body, and pops the frame - ending its allocations in
-reverse order of creation, dropping first what section 5.3 says to drop.
-Calls nested more than 4096 deep are a violation, so a recursion that does
-not end stops the run before it uses up the interpreter's own stack.
+A call makes a frame: storage for each local of the body, the parameters
+given their arguments. A local whose storage the body starts and ends
+(`StorageLive`, `StorageDead`) has it between the two, and a use outside them
+is a violation; any other has it throughout. The blocks run from the first,
+each instruction reading its operands before it writes its result, until one
+returns or a panic leaves the frame, whose storage then ends. Calls nested
+more than 4096 deep are a violation, so a recursion that does not end stops
+the run before it uses up the interpreter's own stack.
 
 Before `main` the library is told of the program's arguments - one, the
 program's own name - and of an empty environment, and the program's
@@ -311,103 +303,28 @@ module-level variables whose values are computed are computed: a module's
 after those of the modules it depends on, each module's as declared. One of
 the standard library's is computed when it is first reached.
 
-### 5.1 Expressions
+**Moves.** A `move` of a place leaves its cells moved-from, so a later read
+of them is a violation, whatever the compiler's own move check said. Reading
+a place that holds nothing by a move is one too.
 
-Operands are evaluated **left to right**, each completely before the next
-(docs/cryo.md section 5.8): a binary operator's left operand first, `&&`
-and `||` the right one only when the left does not decide; an assignment's
-place before its value; a call's arguments in written order, the receiver
-first.
+**Releases.** A `Drop` runs the body the compiler makes for releasing the
+type, which calls the type's own `drop` and then releases its parts, and
+leaves the place moved-from. Where the releases are decided, a place that
+does not hold its whole value when it is released is a violation; at `built`
+the interpreter releases the value where all of it is there, else the parts
+that are.
 
-| construct | rule |
-|---|---|
-| literal | the value its text spells, at the literal's resolved type, reduced as two's complement reads it: the only literal past its type's range the type checker admits is the magnitude of a least value, `-9223372036854775808`, which is negated at once |
-| name | a read of the binding's place: a copy for a `Copy` type, a move otherwise (section 5.3) |
-| implicit conversion | the type checker records none as a node: a value stored where another integer type is expected (an initializer, an assignment, an argument, a return, a field, an arm) is converted keeping its value, and a conversion that would change the value is a violation; where a float type is expected, an integer or a narrower float is converted to it |
-| `+ - *` | each operand converted to the expression's type keeping its value (docs/cryo.md section 2.9: two operands compute in the type that holds both), computed exactly, then reduced to that type's width (wrapping, docs/cryo.md section 5.1) |
-| `=` and the compound assignments | the place found once, then the value, then the store. As a value, what the place then holds, at the place's type; one whose type is not `Copy` has none |
-| `/ %` | truncating toward zero; a zero divisor, and `MIN / -1` / `MIN % -1`, are violations |
-| `& \| ^ ~` | on the bits at the result type's width |
-| `<< >>` | arithmetic right shift on a signed type, logical on an unsigned one; a shift amount not below the width is a violation |
-| unary `-` | wrapping negation |
-| `== != < <= > >=` | integers compare by their true values whatever their types (docs/cryo.md section 2.9); `string`s by their bytes; booleans, addresses and enums as the type checker allows |
-| implicit widening | the value kept, at the wider type: an unsigned value widens as unsigned and a signed one as signed |
-| `as` between integers | reduced to the target width (sign-extended from a signed source, zero-extended from an unsigned one, truncated when narrowing) |
-| `if` expression, ternary | the condition, then the chosen arm only |
-| `match` | the subject once; arms tried in order; the first whose pattern matches runs (section 5.2) |
-| call | the callee by its pin; a method's receiver first.  In a `&this` or `mut &this` method `this` names the receiver's value where it lies - the type checker types `this` as the owner type, not a reference - reached from the object through as many references and pointers as it takes; a `this` method gets the value moved in. A method called through its type's path takes its receiver as its first argument, by the same rule. What a call passes past a variadic function's own parameters is kept as a list its last parameter, `args...`, is the address of |
-| field | the member at the pin's index of the place or value |
-| struct literal | each field's value in the order written, then defaults for the fields not written, stored in declaration order |
-| array literal of `[T]` | the elements in the order written (a repeat's value once, then its count) in a heap block the function claiming the `alloc` language item gives, its body interpreted; the array holds the block's address, its length and its capacity, both the number of elements - the growable array's first three members, checked to be an address and two integers; no elements, no block |
-| `&x`, `mut &x` | the address of `x`'s place |
-| `*p` | the cell `p` addresses, checked as section 4 says |
-| closure | one that captures: the value of its struct, each field initialized in capture order from the capture's value where the closure is made (the type checker's `capture_values`: the binding, or `&binding` for a capture by reference); a call is the struct's `__call__` method, by the call's pin. One that captures nothing: a function value naming the lambda; a call binds its parameters and runs its body |
-| trait object call | the method in the object's implementation at the call's slot |
-| `?` | the type checker's desugaring (`Try::branch` and `FromResidual::from_residual`), interpreted |
-
-### 5.2 Patterns
-
-A pattern is tested against the subject's value without moving it, and
-every alternative of an arm is tested before any binding is made. A
-binding is made on entering the arm, by docs/cryo.md section 7.2: in a
-subject matched by value, a binding not written `mut` whose type is `Copy`
-is a **copy** of the payload - so assigning the subject in the arm does not
-change the binding; every other binding (a `mut` one, one of a type that is
-not `Copy`, and every binding of a subject reached through a borrow or a
-pointer) names the payload where it lies, owning nothing, so moving out of
-it moves out of the subject. A nested pattern tests the payload's own
-value; `_` matches anything and binds nothing. An arm that moved part of
-a subject matched by value out has taken it apart: when the arm ends, the
-rest of the subject is released, as the subject's own release would
-release it, where the compiled program releases what the arm did not give
-away.
-
-### 5.3 Moves and drops
-
-The interpreter keeps its own account, by the rules of docs/cryo.md
-section 15, and reads nothing the compiler's ownership passes decided:
-
-- a read of a place whose type is not `Copy` moves it: the cell becomes
-  moved-from, and a later read of it is a violation;
-- assigning a place releases the value it held, if any, and that value is
-  the oldest in play, so it is released last: the right side's value is
-  completed, the statement's temporaries are released, the value is
-  stored, and then the displaced one is dropped; what the place holds is
-  read only after the right side has run, so a right side that moves the
-  place itself out (`v = if (c) { v } else { .. }`) leaves nothing to drop;
-  a place with nothing to release, whose type has no destructor, is
-  stored as soon as the right side's value is complete, before the
-  statement's temporaries are released;
-- a statement's temporaries are released when it ends, the newest first,
-  and a result the statement discards is the newest of them, so it is
-  released before any temporary it borrows (docs/cryo.md section 15); a
-  temporary is made when its value is complete, so a struct, tuple, array,
-  variant or closure built while its members made temporaries of their own
-  is newer than all of them; a declaration the language marks as keeping them (a `for` loop's iterable)
-  keeps them until its block ends, after the block's bindings are dropped;
-  one whose type owns nothing has nothing to release, and its storage lasts
-  until the block ends (docs/cryo.md section 15);
-- a declaration that takes a value apart moves each named part out and
-  drops no part twice: the value itself is moved from with its parts;
-- what an async function holds is released once the value its `return`
-  gives is made and the function's own locals are dropped;
-- at the end of a scope, every live binding the scope declared that is not
-  moved-from and whose type has a destructor is dropped, in reverse order
-  of declaration; a struct's members are dropped after its own `drop`, in
-  declaration order, and a moved-from member is skipped;
-- `mem::drop(v)` and a discarded value drop at once.
-
-A type has a destructor when it implements the `Drop` language item, or
-holds a member that does. Dropping runs the implementation's `drop` body,
-interpreted like any other.
+**Panics.** A failed check, `panic` and a trap stop the run where they
+stand. A panic goes on in the cleanup block the instruction names, where one
+is named, and to the caller at its end; one raised while another unwinds, or
+in a build that does not unwind, ends the program at once.
 
 ## 6. The machine
 
 Every function with a body is interpreted, the standard library's included:
 `wrapping_add` runs its body (`this + other` at its type), `fmt::println`
 runs its body down to the C library call that writes the bytes, and `Rc`
-counts with its own code, held to the interpreter's own count of its
-handles (below). A function with no body is the **machine**, and
+counts with its own code. A function with no body is the **machine**, and
 the machine is exactly two kinds of declaration:
 
 - **intrinsics**, identified by the `IntrinsicKind` the compiler registered
@@ -446,37 +363,10 @@ the C boundary, keeps one set of rules (the language's), and checks the
 library as strictly as the program: a `clone` that counts twice leaves the
 block alive at exit (a leak), and one that forgets to count frees it while
 a handle still points at it (a read of an ended allocation). What that
-alone does not check is a library function whose every result is wrong in
-the same way at every call, such as a `strong_count` that answers one more
-than the count: the hash agrees with the compiled program's because both
-ran the same code.
-
-**`Rc`'s count, checked against the interpreter's own.** So `Rc`'s three
-count-keeping functions claim language items - `rc_clone` (its `clone`),
-`rc_strong_count` (its `strong_count`) and `rc_release` (its `Drop`
-implementation's `drop`) - and the interpreter, still running their
-bodies, holds them to a count it keeps itself
-(`compiler/src/compiler/interpret/shared_handles.cryo`). A handle is a
-value of the type the `rc` item claims, and the block it points at is the
-heap allocation its one member addresses. A struct literal of that type
-makes a handle, the only construct that makes one; `rc_release` on a live
-handle ends one; a move keeps the same handle, and a copy by bytes makes
-none. Which function a call runs is read off its pin and compared with the
-receiver's entry for the claimed definition (`method_entry_on`), never off
-a name. The rules:
-
-- `rc_clone` makes exactly one handle, to its receiver's block;
-- `rc_strong_count` answers the number of live handles pointing at its
-  receiver's block;
-- `rc_release` of the last handle drops the shared value (the block's
-  value of the type `Rc`'s first argument names, when that type has a
-  destructor) before it returns; a release of any other handle drops
-  nothing there and leaves the block allocated;
-- a release of a handle whose block no live handle points at, and a call
-  on a handle already released, is a violation.
-
-Each broken rule is a violation (section 7). The leak check still judges
-whether the block is freed once nothing points at it.
+does not check is a library function whose every result is wrong in the same
+way at every call, such as a `strong_count` that answers one more than the
+count: the interpreter and the build both run it. The standard library's own
+tests and the pinned hashes are what see it.
 
 ## 7. What it reports
 
@@ -488,55 +378,44 @@ and exits with its code:
 | main's value | (none) | ran to the end |
 | 1 | the front end's diagnostics | the front end refused the program |
 | 101 | `interpret: panic: <message> at <file>:<line>:<column>` | the program panicked, as a compiled build would |
-| 70 | `interpret: violation: <what> at <file>:<line>:<column>` | the program broke a rule of section 4 or 5: undefined or spec-forbidden behaviour, or an interpreter defect |
+| 70 | `interpret: violation: <what> at <file>:<line>:<column>` | the program broke a rule of section 4 or 5: undefined or spec-forbidden behaviour, a value the compiler releases or moves wrongly, or an interpreter defect |
 | 71 | `interpret: not covered: <construct> at <file>:<line>:<column>` | the program uses a construct the interpreter does not run yet |
 | 72 | `interpret: step limit reached` | the program ran more steps than `--step-limit` (default 200 000 000) |
 
-A violation is a finding about the program or the compiler's front end, not
-a refusal: CryoSmith promises programs that never commit one.
+A violation is a finding about the program or the compiler, not a refusal: CryoSmith promises programs that never commit one.
 
-## 8. Coverage, by generator stage
+## 8. Coverage
 
-Each unit lands with its forms, its tests and a corpus agreement run over
-seeds generated with only the features covered so far.
+Every construct the language has runs, `async` functions, trait objects,
+closures and unwinding included, and the standard library runs through its
+own bodies. What stops a run as not covered is what lies past the machine:
 
-| unit | stage | forms |
-|---|---|---|
-| I1 | 1 | integers and booleans, exact wrapping, guarded operators, shifts, division, casts, widening, `if` expressions and statements, the three loop shapes, `break`/`continue`, calls, early returns, module-level `observed`, `mix`, and everything `fmt::println` and the f-string's lowering run: structs, `match` on the library's enums, arrays, raw pointers, the allocator, trait objects (`Formatter`'s sink) |
-| I2 | 2, 3 | structs, defaults, literals, field reads and writes, methods (static, `&this`, `mut &this`), constants; generic functions, structs and methods at the types each use gives; overloads by the function each call names |
-| I3 | 4 | enums, payloads, generic enums, `match` statements and expressions, nested patterns, the copy rule for bindings |
-| I4 | 5 | closures, captures by copy, function values, generic closures, callable bounds |
-| I5 | 6 | traits, bounded calls, trait objects, default methods, supertraits, enum implementations |
-| I6 | 7 | owned values, moves, references, `mem::drop`, discarded results, `Box`, `Rc`, `Option`, `Result`, `?` |
-| I7 | 8 | strings, arrays, collections |
-| - | 9 | checksums and identity checks: an enum's own methods matching `this`, `&` of a local given to a static method, a closure capturing a struct or an enum, a generic function at an owned struct; they ran with no change to the interpreter |
+- a foreign function with no rule of section 6: files, sockets, processes,
+  clocks and threads among them. `async main` is one of these, since the
+  executor that runs it asks the system for its number of processors to
+  start its threads; an `async` function polled by the program's own code
+  runs;
+- inline assembly;
+- an integer made from an address where its numeric value would show
+  (section 4.1);
+- a trait object read as the two words it is made of, and a run of bytes
+  that begins or ends inside a value.
 
-A generic body is interpreted at the types a call gives it. The interpreter
-checks the language's rules on the instance it runs, which is what the
-compiled program runs too.
-
-**Status.** I1 to I5 are done, and I6 to I8 run: closures as section 5.1
-says; a call through a trait object, a supertrait's method included, by
-the implementation the type of the value behind the object has; moves,
-drops and the release rules of section 5.3; `Box`, `Rc`, `Option`, `Result`
-and `?`, strings and slices through the standard library's own bodies.
-Every construct the default features generate runs: a 200-seed default
-corpus reports nothing not covered.  Anything the interpreter meets that it
-does not run stops the run as not covered; the corpus check reports such a
-program as not covered, never as agreeing.
-
+The corpus check reports such a program as not covered, never as agreeing.
+Every program CryoSmith writes at its default options and at `--swarm` runs.
 
 ## 9. The corpus check's comparisons
 
-`cryogate corpus-check --interpret` adds both interpreters to the
-comparison as configurations on the runner it shares with `smith-diff`
-(CryoGate's `smith/run/programs.cryo`): each seed is built at `-O0` and
-`-O2` as before and also run with `cryo interpret` and with `cryo interpret
---mir-phase=optimized`. The builds are judged first, exactly as without
-`--interpret`; a seed whose builds pass then passes when each interpreter
-prints the same line and exits 0, and the releases agree (below).
-`smith-diff --interpret` puts the reference interpreter among its others,
-and its verdict leaves a not-covered configuration out of the comparison.
+`cryogate corpus-check --interpret` adds the interpreter to the comparison
+as two configurations on the runner it shares with `smith-diff` (CryoGate's
+`smith/run/programs.cryo`): each seed is built at `-O0` and `-O2` as before
+and also run with `cryo interpret --mir-phase=built` and with `cryo interpret
+--mir-phase=optimized`, the two ends of what the compiler does to MIR. The
+builds are judged first, exactly as without `--interpret`; a seed whose
+builds pass then passes when each interpretation prints the same line and
+exits 0, and the releases agree (below). `smith-diff --interpret` puts the
+same two among its others, and its verdict leaves a not-covered configuration
+out of the comparison.
 
 **The releases.** A hash says nothing of where a value is released, so the
 `-O0` build and both interpretations run with `--trace-releases`, which
@@ -545,22 +424,28 @@ own, `[trace] enter <function> <file>:<line>`, and one for each destructor
 run by a release those functions make, of a value or of a part of one,
 `[trace] release <type>`. The three must write the same lines in the same
 order, and where they part the seed fails, named by the first line that
-differs. The interpreters' runs never vary; a build that walks a hash map
+differs. An interpretation never varies; a build that walks a hash map
 releases in an order of its own each time, so where it writes the same
-lines as the interpreters in another order it is run up to twenty times
-more, and its order is judged only if every run keeps it. The option is the MIR
-work's instrument, left out of the command line's help, and goes when
-compiled code is made from MIR.
+lines as the interpretations in another order it is run up to twenty times
+more, and its order is judged only if every run keeps it. The option is an
+instrument for work on the compiler, left out of the command line's help.
 
-The interpreters' verdict for a seed is one of: **agrees**, **disagrees**
+**The pinned releases.** Three runs that agree may all follow one release
+that MIR was built with in the wrong place. A pinned corpus therefore holds,
+beside each seed's hash, what its release trace comes to: the number of its
+lines and a digest of them. A seed whose trace comes to anything else fails.
+The digest says that a release moved and not which: run the compiler that
+pinned the corpus and the one under test on the program with `cryo interpret
+--trace-releases`, and compare the two traces. A change that is meant to
+move a release re-pins the corpus (`make smith-corpus-pin`) and says why.
+
+The interpretations' verdict for a seed is one of: **agrees**, **disagrees**
 (a different hash or other releases, which fails the seed and names which
-side differs), a
-**violation**, a **panic** or a **step limit** (each fails the seed), or
-**not covered** - which does not fail the seed but is never counted as
-agreement: the summary line counts the seeds the interpreter ran and the
-seeds it did not cover, each by its construct, so a corpus the interpreter
-skipped entirely reads as `0 interpreted`, never as a pass. A seed either
-interpreter does not cover counts as not covered. A pinned corpus
+side differs), a **violation**, a **panic** or a **step limit** (each fails
+the seed), or **not covered** - which does not fail the seed but is never
+counted as agreement: the summary line counts the seeds interpreted and the
+seeds not covered, each by its construct, so a corpus the interpreter skipped
+entirely reads as `0 interpreted`, never as a pass. A pinned corpus
 (`--expect`, verify's `smith` gate, and `--pin`, which writes one) is the
 exception: there a seed the interpreter does not cover fails, so the pinned
 seeds are interpreted whole.

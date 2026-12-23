@@ -516,8 +516,9 @@ row, printed whatever the count.
   own tests are these: what a program prints when interpreted, and the
   line and exit code of each ending it reports (a violation, a construct
   not covered, a panic).  `arguments` carries the interpreter's options
-  too, before the file: `--mir-phase=elaborated` runs the program from its
-  MIR.
+  too, before the file: `--mir-phase=built` runs the program from its MIR
+  as it is first built, and `--mir-phase=optimized` as a build generates
+  code from it.
 
   ```json
   { "outcome": "interpret", "arguments": ["main.cryo"], "expect": { "exit_code": 70 } }

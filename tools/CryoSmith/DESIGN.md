@@ -70,7 +70,7 @@ generated as text.
   body, and every struct before the free functions.
 
 The model is a structure an evaluator can walk later: the plan's expected
-output (a value model) and the reference interpreter both start from it.
+output (a value model) and the interpreter both start from it.
 
 ## 2. Type-directed generation
 
@@ -2097,19 +2097,23 @@ generator never reads through an `Rc`.
     evaluates each program with the interpreter (item 12, `--interpret`)
     and requires the pinned line there too; a seed the interpreter does
     not cover fails the gate, and fails a re-pin, rather than being
-    skipped, so the pinned set stays wholly interpreted.
-12. **The reference interpreter.** `cryo interpret`, a module of the
-    compiler that runs the typed program the front end leaves - not
-    CryoSmith's own model, which would check the generator against itself
-    - by the language reference, with an explicit memory model and its own
-    account of moves and drops: an oracle that does not share code
-    generation's mistakes. It is one more configuration on the runner
-    smith-diff and corpus-check share (`Configuration::interpreted`):
-    `cryogate corpus-check --interpret` and `smith-diff --interpret`
-    compare its hash with the compiled programs', and a program it does
-    not cover (exit 71, the construct named) is left out of the
-    comparison, never counted as agreeing. Its design, its coverage by
-    stage and the comparison are in INTERPRETER.md.
+    skipped, so the pinned set stays wholly interpreted. Each seed's
+    releases are pinned beside its hash, as the number of lines of the
+    interpreter's trace of them and a digest, since a value released in the
+    wrong place changes no hash and every run agrees on it.
+12. **The interpreter.** `cryo interpret`, a module of the compiler that
+    runs the program's MIR - not CryoSmith's own model, which would check
+    the generator against itself - on a machine with an explicit memory
+    model: an oracle that does not share code generation's mistakes, and
+    that finds a moved or freed value read. It is two more configurations
+    on the runner smith-diff and corpus-check share
+    (`Configuration::interpretations`), on MIR as it is built and as it is
+    optimized, so that every step the compiler takes between the two is
+    checked: `cryogate corpus-check --interpret` and `smith-diff
+    --interpret` compare their hashes with the compiled programs', and a
+    program it does not cover (exit 71, the construct named) is left out of
+    the comparison, never counted as agreeing. Its design, its coverage and
+    the comparison are in INTERPRETER.md.
 
 **Merging the interpreter's branch into this one.** The interpreter was
 built on its own branch, `cryosmith-interp`, which took this branch's
