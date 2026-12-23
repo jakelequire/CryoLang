@@ -134,6 +134,10 @@ type struct Uses {
             TypeAnnotation::Generic(g) => {
                 if (g != null) { this.annotation(g.base); this.annotations(&g.args); }
             }
+            TypeAnnotation::Optional(o) => {
+                this.add(o.question, this.analysis.optional_type(o), false);
+                this.annotation(o.inner);
+            }
             TypeAnnotation::ImplTrait(it) => { if (it != null) { this.annotations(&it.bounds); } }
             TypeAnnotation::Projection(p) => { if (p != null) { this.annotation(p.base); } }
             _ => { }
@@ -187,7 +191,7 @@ type struct Uses {
                 for (mut i: i64 = 0; i < d.methods.length(); i++) { this.function(d.methods[i], false); }
             }
             DeclKind::Impl(d) => {
-                this.add(d.target_type_span, this.analysis.implementation_head(d), false);
+                this.add(d.target_type_span, this.analysis.implementation_head(h), false);
                 this.annotations(&d.target_args);
                 this.annotation(d.trait_annotation);
                 this.annotation(d.derived_entry);
@@ -214,7 +218,7 @@ type struct Uses {
                 }
                 // A brace entry names each definition it bound, and so
                 // does its alias, whose uses carry the same identity.
-                const names: [ImportedName] = this.analysis.imported_names(imp);
+                const names: [ImportedName] = this.analysis.imported_names(h);
                 for (mut k: i64 = 0; k < names.length(); k++) {
                     this.add(imp.specific_spans[names[k].entry], names[k].target, false);
                     this.add(imp.specific_alias_spans[names[k].entry], names[k].target, false);
@@ -303,6 +307,7 @@ type struct Uses {
             StmtKind::Decl(d) => { this.node(Node::Decl(d.declaration)); }
             StmtKind::Loop(l) => { this.node(Node::Stmt(l.body)); }
             StmtKind::ForIn(f) => {
+                this.add(f.binding_span, this.analysis.loop_target(f), true);
                 if (f.pattern != null) { this.node(Node::Decl(f.pattern)); }
                 this.expr(f.collection, null);
                 this.node(Node::Stmt(f.body));
@@ -376,12 +381,19 @@ type struct Uses {
     pattern(mut &this, p: Pattern*) -> void {
         if (p == null) { return; }
         match (p.kind) {
-            PatternKind::Binding(_)  => { this.add(p.span, this.analysis.pattern_target(p), true); }
+            PatternKind::Binding(_)  => { this.pattern_name(p.span, this.analysis.pattern_target(p)); }
             PatternKind::Constant(_) => { this.add(p.span, this.analysis.pattern_target(p), false); }
             PatternKind::Enum(ep)    => { this.enum_pattern(p, ep); }
             PatternKind::Tuple(_)    => { this.pattern_elements(p); }
             _                        => { }
         }
+    }
+
+    /// A bare name in a pattern: the binding it declares, or the constant it
+    /// compares with.
+    pattern_name(mut &this, span: SourceSpan, target: Target) -> void {
+        const declares: boolean = target.is_local();
+        this.add(span, target, declares);
     }
 
     /// An enum pattern's type and variant, then its elements.  A pattern
@@ -402,7 +414,7 @@ type struct Uses {
         for (mut i: i64 = 0; i < p.element_count(); i++) {
             const b: PatternBinding* = p.binding_element(i);
             if (b != null) {
-                if (!b.generated) { this.add(b.span, this.analysis.element_target(b), true); }
+                if (!b.generated) { this.pattern_name(b.span, this.analysis.element_target(b)); }
                 continue;
             }
             this.pattern(p.sub_element(i));
@@ -416,8 +428,9 @@ type struct Uses {
     }
 
     /// An expression; `call` is the call it is the callee of, or null.
-    expr(mut &this, e: ExpressionNode*, call: ExpressionNode*) -> void {
-        if (e == null) { return; }
+    expr(mut &this, written: ExpressionNode*, call: ExpressionNode*) -> void {
+        if (written == null) { return; }
+        const e: ExpressionNode* = this.analysis.as_read(written);
         const n: ExpressionNode* = e;
         if (n.generated) {
             // The compiler wrote it, so it names nothing; the written code
@@ -459,11 +472,12 @@ type struct Uses {
             }
             ExprKind::ScopeResolution(s) => {
                 if (!s.scope_is_this_type) {
-                    this.add(s.scope_span, this.analysis.name_target(e), false);
+                    this.add(s.written_scope(), this.analysis.name_target(e), false);
                 }
                 this.add(s.member_span, this.analysis.member_target(e, call), false);
                 this.annotations(&s.generic_args);
                 this.annotations(&s.scope_generic_args);
+                for (mut i: i64 = 0; i < s.scope.length(); i++) { this.annotations(&s.scope.segments[i].type_args); }
             }
             ExprKind::Sizeof(so)  => { this.annotation(so.type_ann); }
             ExprKind::Alignof(ao) => { this.annotation(ao.type_ann); }
@@ -490,7 +504,9 @@ type struct Uses {
                 this.expr(c.value, null); this.expr(c.fallback, null);
             }
             ExprKind::Pipe(p)     => {
-                this.expr(p.callable, null); this.expr(p.value, null);
+                // A callable that is no call is called with the value alone.
+                this.expr(p.callable, if (ExpressionNode::call_of(p.callable) == null) { e } else { null });
+                this.expr(p.value, null);
             }
             ExprKind::Range(r)    => {
                 this.expr(r.start, null); this.expr(r.end, null);
@@ -529,8 +545,10 @@ type struct Uses {
                 this.expr(ne.struct_init, null);
             }
             ExprKind::Struct(sl)  => {
-                const name_len: i64 = this.analysis.ctx.intern_table.resolve(sl.struct_type).length();
-                this.add(Uses::head(n.span, name_len), this.analysis.name_target(e), false);
+                const name: SourceSpan = if (sl.type_path.is_empty()) {
+                    Uses::head(n.span, this.analysis.ctx.intern_table.resolve(sl.struct_type).length())
+                } else { sl.type_path.span() };
+                this.add(name, this.analysis.name_target(e), false);
                 this.annotations(&sl.generic_args);
                 for (mut i: i64 = 0; i < sl.field_inits.length(); i++) {
                     const field_len: i64 =

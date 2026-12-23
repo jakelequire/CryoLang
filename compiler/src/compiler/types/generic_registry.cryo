@@ -27,7 +27,7 @@ import compiler::resolver::res::{ DefId, DefKey, DefKind, DefTable, FamilyOwner 
 import std::core::hash::{ Hash };
 import compiler::resolver::res::{ Res };
 import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::ast::{ AnswersOnNodes, TypeAnnotation, GenericAnnotation, WrittenTypeAnswers };
+import compiler::ast::{ TypeAnnotation, GenericAnnotation };
 import compiler::types::{ TypeKind };
 import compiler::types::compound::{ PointerType, ReferenceType };
 import compiler::types::type_base::{ Type };
@@ -36,6 +36,7 @@ import std::collections::{ hashmap };
 import std::core::{ pair };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::const_table::{ ConstantTable };
+import compiler::resolver::resolutions::{ Resolutions };
 import compiler::ast::declaration::{
     DeclarationNode, FieldDecl, FunctionDecl, GenericParamDecl,
     ImplBlock, MethodDecl, StructDecl, TraitDecl, UnionDecl, VarDecl
@@ -339,6 +340,9 @@ type struct GenericRegistry {
     /// The declaration index a written head's stamped definition is
     /// compared against a subject's through (`annotation_unifies`).
     decls: DeclarationIndex*;
+    /// What the name layer answered: the definition of each method a trait
+    /// declares, and the trait each supertrait names.
+    names: Resolutions*;
     /// What says which type an implementation binds an associated type to;
     /// the context gives it, once there is one.
     type_resolver: TypeResolver*;
@@ -489,10 +493,11 @@ type struct GenericRegistry {
     futures: AsyncFutures;
 
 
-    static new(arena: mut TypeArena*, decls: DeclarationIndex*) -> GenericRegistry {
+    static new(arena: mut TypeArena*, decls: DeclarationIndex*, names: Resolutions*) -> GenericRegistry {
         return GenericRegistry {
             arena:             arena,
             decls:             decls,
+            names:             names,
             type_resolver:     null,
             entries:           [],
             tmpl_type_ids:     [],
@@ -1848,6 +1853,14 @@ type struct GenericRegistry {
         return m != null && m.is_static;
     }
 
+    /// The definition of the trait `trait_def`'s `slot`-th declared method;
+    /// invalid when it declares none there.
+    trait_item_definition(&this, trait_def: DefId, slot: i64) -> DefId {
+        const decl: TraitDecl* = this.get_trait_decl(trait_def);
+        if (decl == null || slot < 0 || slot >= decl.methods.length() || decl.methods[slot] == null) { return DefId::invalid(); }
+        return this.names.definition(decl.methods[slot].id);
+    }
+
     /// The position of the trait method definition `d` among its trait's
     /// declared methods, or -1 when `d` is not one of them.  Asked by the
     /// definition, so a caller holding a trait method's identity never
@@ -1857,7 +1870,7 @@ type struct GenericRegistry {
         const decl: TraitDecl* = this.get_trait_decl(this.arena.defs.parent_of(d));
         if (decl == null) { return -1; }
         for (mut i: i64 = 0; i < decl.methods.length(); i++) {
-            if (decl.methods[i] != null && DeclarationNode::fn_of(decl.methods[i]).def == d) { return i; }
+            if (decl.methods[i] != null && this.names.definition(decl.methods[i].id) == d) { return i; }
         }
         return -1;
     }
@@ -1899,18 +1912,10 @@ type struct GenericRegistry {
 
     /// `trait_def` followed by every trait it inherits, directly or through
     /// another supertrait, each once: the traits whose methods a bound
-    /// naming `trait_def` gives its subject.  Walked by the identities the
-    /// name layer stamped on each supertrait where it is written; a
-    /// supertrait it could not place has none, and `definition()` records
-    /// the missing answer.  A cycle ends at the first trait seen twice.
+    /// naming `trait_def` gives its subject.  Walked by what the name layer
+    /// answered for each supertrait where it is written; one it could not
+    /// place adds nothing.  A cycle ends at the first trait seen twice.
     trait_and_supertraits(&this, trait_def: DefId) -> [DefId] {
-        const on_nodes: AnswersOnNodes = AnswersOnNodes {};
-        return this.trait_and_supertraits_in(trait_def, &on_nodes);
-    }
-
-    /// `trait_and_supertraits`, reading which trait each supertrait names
-    /// from `answers`.
-    trait_and_supertraits_in<A>(&this, trait_def: DefId, answers: &A) -> [DefId] where A: WrittenTypeAnswers {
         mut out: [DefId] = [];
         if (!trait_def.is_valid()) { return out; }
         out.push(trait_def);
@@ -1920,7 +1925,7 @@ type struct GenericRegistry {
             next += 1;
             if (decl == null) { continue; }
             for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
-                const sup: DefId = answers.trait_of(&decl.base_traits[i]);
+                const sup: DefId = this.names.trait_of(&decl.base_traits[i]);
                 if (!sup.is_valid()) { continue; }
                 mut seen: boolean = false;
                 for (mut j: i64 = 0; j < out.length(); j++) {
@@ -1984,7 +1989,7 @@ type struct GenericRegistry {
         if (decl == null) { return; }
         open.push(trait_def);
         for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
-            this.lay_out_object_table(decl.base_traits[i].definition(), out, open);
+            this.lay_out_object_table(this.names.trait_of(&decl.base_traits[i]), out, open);
         }
         out.push(trait_def);
     }

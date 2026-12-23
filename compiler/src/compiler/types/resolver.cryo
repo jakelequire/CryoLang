@@ -391,10 +391,10 @@ type struct TypeResolver {
         mut out: TypeRef = ty;
         mut params: [TypeRef] = [];
         mut bound: [TypeRef] = [];
-        for (mut g: i64 = 0; g < decl.generic_params.length() && g < args.length(); g++) {
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[g]);
-            if (gp == null || !args[g].is_valid()) { continue; }
-            params.push(this.arena.create_generic_param(gp.sym_id, gp.name, g as u64));
+        const template: const TemplateEntry* = this.generic_registry.template_of(trait_def);
+        for (mut g: i64 = 0; template != null && g < template.param_types.length() && g < args.length(); g++) {
+            if (!args[g].is_valid()) { continue; }
+            params.push(template.param_types[g]);
             bound.push(args[g]);
         }
         if (params.length() > 0) {
@@ -425,11 +425,14 @@ type struct TypeResolver {
     /// such as an associated type of a supertrait written without
     /// arguments, is invalid.  Empty when no path reaches `declaring`.
     object_trait_arguments(&this, object: ObjectType*, declaring: DefId) -> [TypeRef] {
+        // The type behind an object is not known: its `This` stays the placeholder.
+        const subject: TypeRef = this.arena.this_placeholder(this.intern_table.intern("This"));
+        if (this.generic_registry.heads_from_hir) {
+            return this.recorded_arguments_to(object.trait_def, &object.args, subject, declaring);
+        }
         mut open: [DefId] = [];
         mut out: [TypeRef] = [];
-        // The type behind an object is not known: its `This` stays the placeholder.
-        this.trait_arguments_along(object.trait_def, &object.args,
-            this.arena.this_placeholder(this.intern_table.intern("This")), declaring, &open, &out);
+        this.trait_arguments_along(object.trait_def, &object.args, subject, declaring, &open, &out);
         return out;
     }
 
@@ -2432,6 +2435,62 @@ type struct TypeResolver {
             result += this.message_display(this.arena.inst_type_arg_at(ty, i));
         }
         return result + ">";
+    }
+
+    /// `ty` for a message, as the annotation `ann` that declared it writes
+    /// it: an array written `Array<T>` shows as that instantiation, one
+    /// written `[T]` as `[T]`.  The written spelling is for display only;
+    /// with no annotation, or a part of `ty` the annotation does not spell,
+    /// the type as a message writes it.
+    written_display_name(&this, ty: TypeRef, ann: TypeAnnotation*) -> string {
+        if (ann == null || !ty.is_valid()) { return this.message_display(ty); }
+        const t: Type* = this.arena.lookup(ty);
+        if (t == null) { return "?"; }
+        match (*ann) {
+            TypeAnnotation::Pointer(p) => {
+                if (t.kind == TypeKind::Pointer) {
+                    return this.arena.spell_pointer(t.as_pointer(),
+                        this.written_display_name(t.as_pointer().pointee, p.inner));
+                }
+            }
+            TypeAnnotation::Reference(r) => {
+                if (t.kind == TypeKind::Reference) {
+                    const rt: ReferenceType* = t.as_reference();
+                    const inner: string = this.written_display_name(rt.referent, r.inner);
+                    if (rt.is_mutable()) { return "mut &" + inner; }
+                    return "&" + inner;
+                }
+            }
+            TypeAnnotation::Array(a) => {
+                const elem: TypeRef = this.arena.default_array_element(ty);
+                if (elem.is_valid()) { return "[" + this.written_display_name(elem, a.element) + "]"; }
+                if (t.kind == TypeKind::Array) {
+                    const at: ArrayType* = t.as_array();
+                    return at.spelled(this.written_display_name(at.element, a.element));
+                }
+            }
+            TypeAnnotation::Generic(g)  => { return this.written_instance_name(ty, &g.args); }
+            TypeAnnotation::Optional(o) => { return this.written_instance_name(ty, &[o.inner]); }
+            _ => { }
+        }
+        return this.message_display(ty);
+    }
+
+    /// `ty`, where it is an instance, with each of its arguments as the
+    /// annotation at its position in `written` spells it.
+    private written_instance_name(&this, ty: TypeRef, written: &[mut TypeAnnotation*]) -> string {
+        const base: TypeRef = this.arena.inst_generic_base(ty);
+        if (!base.is_valid()) { return this.message_display(ty); }
+        const shown: i64 = this.arguments_shown(ty, base);
+        mut out: string = this.message_display(base);
+        if (shown == 0) { return out; }
+        out += "<";
+        for (mut i: i64 = 0; i < shown; i++) {
+            if (i > 0) { out += ", "; }
+            const argument: TypeAnnotation* = if (i < written.length()) { written[i] } else { null };
+            out += this.written_display_name(this.arena.inst_type_arg_at(ty, i), argument);
+        }
+        return out + ">";
     }
 
     /// The type definition `d` - a struct, an enum, a union, a trait or an

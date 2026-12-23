@@ -1,0 +1,117 @@
+/// The module an instance is emitted in.
+
+namespace compiler::mir::instance_owner;
+
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModuleGraph, ModulePath };
+import compiler::types::{ FunctionType, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::compound::{ TupleType };
+import compiler::types::generic::{ InstantiatedType };
+
+/// The modules an instance's owner is chosen from, in the order they were
+/// considered.
+type struct InstanceOwner {
+    /// Each candidate once, as a module of the build.
+    modules: [ModulePath];
+    /// The graph index of each of `modules`.
+    indices: [i64];
+
+    static new() -> InstanceOwner {
+        return InstanceOwner { modules: [], indices: [] };
+    }
+
+    /// Add `m` when it is a module of the build not already a candidate.
+    consider(mut &this, graph: ModuleGraph*, m: ModulePath) -> void {
+        if (!m.is_valid()) { return; }
+        const index: i64 = graph.find_module_index(m);
+        if (index < 0) { return; }
+        for (mut i: i64 = 0; i < this.indices.length(); i++) {
+            if (this.indices[i] == index) { return; }
+        }
+        this.modules.push(m);
+        this.indices.push(index);
+    }
+
+    /// The first candidate no other candidate depends on; none when there
+    /// is no candidate.
+    chosen(&this, graph: ModuleGraph*) -> ModulePath {
+        for (mut i: i64 = 0; i < this.indices.length(); i++) {
+            mut beneath_another: boolean = false;
+            for (mut j: i64 = 0; j < this.indices.length(); j++) {
+                if (graph.depends_on(this.indices[j], this.indices[i])) { beneath_another = true; }
+            }
+            if (!beneath_another) { return this.modules[i]; }
+        }
+        return ModulePath::none();
+    }
+
+    /// Consider the module declaring each named type `tref` is built from.
+    /// Pointers, references, arrays, optionals, tuples, function types and
+    /// instantiations are walked through, since a type argument is usually
+    /// a compound wrapping the type that forced the instance:
+    /// `Option<fn(Request) -> Response>`'s sole argument is a function type,
+    /// which names no module.  A named type's own module is a candidate; a
+    /// monomorph's arguments are candidates before it, since a monomorph is
+    /// declared in its TEMPLATE's module (`BufferedStream<TlsStream>` in
+    /// `io::buffered`, which every buffered reader links) and its arguments
+    /// name the module that forced it.  A named type's fields are not
+    /// walked, which keeps the answer stable and makes cycles impossible.
+    consider_type(mut &this, ctx: CompilationContext*, tref: TypeRef, depth: i64) -> void {
+        if (depth > 8 || !tref.is_valid()) { return; }
+        const arena: TypeArena* = ctx.type_arena;
+        const t: Type* = arena.lookup(tref);
+        if (t == null) { return; }
+
+        match (t.kind) {
+            TypeKind::Pointer => {
+                this.consider_type(ctx, t.as_pointer().pointee, depth + 1);
+                return;
+            }
+            TypeKind::Reference => {
+                this.consider_type(ctx, t.as_reference().referent, depth + 1);
+                return;
+            }
+            TypeKind::Array => {
+                this.consider_type(ctx, t.as_array().element, depth + 1);
+                return;
+            }
+            TypeKind::Optional => {
+                this.consider_type(ctx, t.as_optional().wrapped, depth + 1);
+                return;
+            }
+            TypeKind::Tuple => {
+                const tp: TupleType* = t.as_tuple();
+                for (mut i: i64 = 0; i < tp.elements.length(); i++) {
+                    this.consider_type(ctx, tp.elements[i], depth + 1);
+                }
+                return;
+            }
+            TypeKind::Function => {
+                const ft: FunctionType* = t.as_function();
+                for (mut i: i64 = 0; i < ft.param_types.length(); i++) {
+                    this.consider_type(ctx, ft.param_types[i], depth + 1);
+                }
+                this.consider_type(ctx, ft.return_type, depth + 1);
+                return;
+            }
+            TypeKind::InstantiatedType => {
+                const inst: InstantiatedType* = t.as_instantiated();
+                for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
+                    this.consider_type(ctx, inst.type_args[i], depth + 1);
+                }
+                this.consider(ctx.module_graph, arena.declared_in(arena.lookup(inst.generic_base)));
+                return;
+            }
+            _ => { }
+        }
+
+        if (!arena.get_qualified_name(tref).is_valid()) { return; }
+        if (arena.inst_generic_base(tref).is_valid()) {
+            const n_args: i64 = arena.inst_type_arg_count(tref);
+            for (mut i: i64 = 0; i < n_args; i++) {
+                this.consider_type(ctx, arena.inst_type_arg_at(tref, i), depth + 1);
+            }
+        }
+        this.consider(ctx.module_graph, arena.declared_in(t));
+    }
+}
