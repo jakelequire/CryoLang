@@ -23,16 +23,16 @@ an uninitialised value, indexes out of range, divides by zero or shifts by
 the width is refused by the interpreter even where a compiled build happens
 to print a hash.
 
-It is slow - a tree walk over the typed program, two orders of magnitude
+It is slow - a walk over the typed bodies, two orders of magnitude
 behind a compiled build - which suits the small programs CryoSmith writes.
 
 ## 1. Where it lives
 
 The interpreter is a module of the compiler, `compiler/src/compiler/interpret/`
 (namespace `compiler::interpret`), reached by the command `cryo interpret`.
-It is part of the compiler because the program it needs - parsed, resolved,
-type-checked and monomorphised - exists only inside the compiler, and a
-second front end would be a second set of name and type rules to drift.
+It is part of the compiler because the program it needs - parsed, resolved
+and type-checked - exists only inside the compiler, and a second front end
+would be a second set of name and type rules to drift.
 
 The command builds the program as `cryo check` does, through the same
 multi-module project driver, with the standard library loaded and
@@ -40,29 +40,40 @@ type-checked from source, in a compile mode of its own,
 `CompileMode::Interpret`:
 
 ```
-parse -> resolve names -> declare -> resolve types -> type-check bodies
-      -> monomorphise -> resolve generic expressions -> validate generics
-      -> check moves -> lower bodies to THIR and MIR -> lay types out
-      -> [interpret main]
+parse -> resolve names -> lower to HIR -> declare -> type-check bodies
+      -> build THIR -> build MIR, check moves and borrows
+      -> [interpret main from its THIR]
 ```
 
-The mode leaves drop insertion **out**. Drop insertion
-rewrites the program for code generation (it writes drop calls and drop
-flags into the tree), and the interpreter keeps its own account of moves and
-drops (section 5); reading a tree that pass had rewritten would make the
-interpreter agree with the pass by construction. The move check reports
-rather than rewrites, and it runs here as in every build: a program it
-refuses is refused with the build's diagnostic and never run. A read after
-a move that the check let through is still the interpreter's own finding.
+What runs is the THIR of the bodies (`interpret/thir_interpreter.cryo`, with
+`thir_frame.cryo`, `thir_values.cryo` and `thir_matches.cryo`). The
+interpreter reads no MIR and shares nothing with the MIR builder: it keeps
+its own account of moves and releases by the rules of section 5, since one
+that read the releases MIR decides would agree with them by construction.
+MIR is built only for what it refuses: a program that reads a moved value is
+refused with the build's diagnostic and never run. A read after a move that
+the check let through is still the interpreter's own finding.
+
+A generic body is not copied. It runs at the types a use of it gives: each
+set of them is an instance of its own, the type of every expression in it
+settled through what its parameters stand for, and the function a call in
+it runs found from those types (`thir/instances.cryo`), by the
+implementation the types select. A function with type parameters of its own
+is named in the release trace as a compiled program names its copy: with
+what they stand for. A closure given where a function is declared runs as
+its own copy of the function, named by the closure too.
+
+It does not run an `async` function, which it reports as not covered; the
+interpreter of section 1.1 does.
 
 ### 1.1 The second interpreter
 
 `cryo interpret --mir-phase=elaborated <file>` runs the program from its MIR, the
-graph of basic blocks the compiler builds of every body, in place of the
-typed tree. Both interpreters run on one **machine**
+graph of basic blocks the compiler builds of every body, in place of its
+THIR. Both interpreters run on one **machine**
 (`interpret/machine.cryo`): the memory of section 4, the operators, the casts
 and the functions of section 6. They differ only in how they walk a body,
-`interpret/interpreter.cryo` by the rules of section 5 and
+`interpret/thir_interpreter.cryo` by the rules of section 5 and
 `interpret/mir_interpreter.cryo` by doing what each MIR instruction says, so
 where they disagree, the MIR was built wrong or the language was read wrong.
 
@@ -81,36 +92,19 @@ nothing more. A program built without the standard library allocates with
 its own `__cryo_alloc` and `__cryo_dealloc` where it defines them. `Rc`'s
 handles are not counted again (section 6).
 
-### 1.2 The interpreter of THIR
+### 1.2 The interpreter of the typed tree
 
-`cryo interpret --front-end=hir <file>` checks the program on HIR and runs
-the THIR of its bodies (`interpret/thir_interpreter.cryo`, with
-`thir_frame.cryo`, `thir_values.cryo` and `thir_matches.cryo`), on the same
-machine. It is the reference interpreter of the HIR front end: it reads no
-MIR and shares nothing with the MIR builder, and it keeps its own account of
-moves and releases by the rules of section 5. Where the program has a body
-whose THIR the HIR front end cannot build yet, the command refuses it with
-E0900, as a build does.
-
-A generic body is not copied. It runs at the types a use of it gives: each
-set of them is an instance of its own, the type of every expression in it
-settled through what its parameters stand for, and the function a call in
-it runs found from those types (`thir/instances.cryo`), by the
-implementation the types select. A function with type parameters of its own
-is named in the release trace as a compiled program names its copy: with
-what they stand for. A closure given where a function is declared runs as
-its own copy of the function, named by the closure too.
-
-What it does not run yet: an `async` function (reported as not covered, as
-the tree interpreter reports `await`). A program whose move the move check
-refuses is not refused before it runs: that check runs on MIR, which this
-front end does not build yet, so the interpreter reports the read of the
-moved value itself (exit 70).
+`cryo interpret --front-end=legacy <file>` checks the program on its syntax
+tree and runs that tree (`interpret/interpreter.cryo`), monomorphised, on the
+same machine and by the same rules of section 5. It leaves drop insertion
+out, which writes drop calls and drop flags into the tree for code
+generation. It runs no `await`. Section 2 names the records of the tree it
+reads.
 
 The command line:
 
 ```
-cryo interpret <file> [--front-end=hir] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret <file> [--front-end=legacy] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
 ```
 
 What the program writes to standard output is written there. The exit code
@@ -313,7 +307,7 @@ so the checks of section 4 still hold of the address that comes back.
 
 ## 5. Execution
 
-The interpreter walks the typed tree of each function body. A call pushes a
+The interpreter walks the typed body of each function. A call pushes a
 frame holding the frame's allocations, binds each parameter to a fresh
 allocation, runs the body, and pops the frame - ending its allocations in
 reverse order of creation, dropping first what section 5.3 says to drop.

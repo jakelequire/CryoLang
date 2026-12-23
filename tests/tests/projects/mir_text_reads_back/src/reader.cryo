@@ -5,7 +5,9 @@
 /// rest of its line.  Nothing read knows where in the source it comes from.
 ///
 /// A name in the text is looked up in tables of what `ProgramNames` calls
-/// each of the program's definitions, built here from the whole program.
+/// each of the program's definitions, built here from the whole program.  A
+/// type parameter and a function used at types are of the body that names
+/// them, so those are looked up in the MIR built again for that body.
 /// That is a test's way back from printed text to a definition, and no part
 /// of the compiler asks it: a name the compiler meets is answered by the
 /// name layer.
@@ -16,23 +18,31 @@ import compiler::ast::declaration::{ TraitDecl };
 import compiler::ast::statement::{ AsmConstraintKind, AsmDialect };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::thir::body::{ BodyOwner, NestedId };
+import compiler::thir::body::{ BodyOwner, NestedId, ThirBody };
 import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ AssemblyPiece, BinaryOperation, UnaryOperation };
+import compiler::thir::expression::{ AssemblyPiece, BinaryOperation, ThirFunctionUse, UnaryOperation };
 import compiler::thir::names::{ ProgramNames };
+import compiler::thir::program::{ ItemBody };
+import compiler::hir::{ OwnerId };
+import compiler::hir::item::{ HirGenericParameter };
 import compiler::lex::lexer::{ Lexer };
 import compiler::mir::body::{
     MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirPhase, MirScopeId, MirSourceScope, MirVariable
 };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::printer::{ MirPrinter };
 import compiler::mir::instruction::{
     MirAggregateKind, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirAssert, MirCall, MirCallee, MirCheck,
     MirConstant, MirConstantValue, MirDrop, MirFunction, MirInteger, MirLocation, MirOperand, MirPlace, MirProjection, MirRvalue,
-    MirStatement, MirStatementKind, MirSuspend, MirSwitch, MirSwitchTarget, MirTerminator, MirTerminatorKind, MirUnwind
+    MirStatement, MirStatementKind, MirStaticSwitch, MirStaticTarget, MirStaticTest, MirSuspend, MirSwitch, MirSwitchTarget, MirTerminator, MirTerminatorKind, MirUnwind
 };
 import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::res::{ DefId, DefKind, FamilyOwner };
 import compiler::types::{ TypeKind };
+import compiler::typeck::{ CalledFunction };
 import compiler::types::arena::{ TypeArena };
+import compiler::types::generic_registry::{ TemplateEntry };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::hashmap::{ HashMap };
@@ -46,28 +56,74 @@ type struct NamedTraitMethod {
     slot:      i64;
 }
 
+/// What a body the program is written with is of, and what it names that
+/// only it does.
+type struct NamedBody {
+    owner:      BodyOwner;
+    /// Where the MIR built from the same source is among
+    /// `NamedProgram.built`: it uses the same functions, and the same bounds
+    /// hold in it.
+    built:      i64;
+    /// Where the type parameters it may name are among
+    /// `NamedProgram.parameters`.
+    parameters: i64;
+    /// Its first line from its name on: two implementations for every type a
+    /// reference is to are called alike, and what their methods take tells
+    /// them apart.
+    head:       String;
+}
+
+/// What a line that says an instance is made calls the function it is, and
+/// the one whose body it runs.
+type struct NamedInstance {
+    owner: String;
+    of:    String;
+    /// How many bodies are written before it.
+    after: i64;
+}
+
+/// What a text writes.
+type struct MirText {
+    bodies:    [MirBody];
+    instances: [NamedInstance];
+}
+
 /// A program's types, functions and globals by what `ProgramNames` calls
 /// them: nothing for a name that two of them have.
 type struct NamedProgram {
+    built:         [MirBody];
+    parameters:    [[TypeRef]];
+    bodies:        HashMap<String, [NamedBody]>;
+    /// The types that name type parameters or associated types: those of two
+    /// declarations may have one name.
+    open_types:    HashMap<String, [TypeRef]>;
+    methods:       HashMap<String, Option<DefId>>;
     types:         HashMap<String, Option<TypeRef>>;
     functions:     HashMap<String, Option<OverloadId>>;
     globals:       HashMap<String, Option<DefId>>;
     trait_methods: HashMap<String, Option<NamedTraitMethod>>;
 
-    static of(ctx: CompilationContext*) -> NamedProgram {
+    static of(ctx: mut CompilationContext*) -> NamedProgram {
         const names: ProgramNames = ProgramNames { ctx: ctx };
         mut program: NamedProgram = NamedProgram {
+            built: [], parameters: [], bodies: HashMap::new(), open_types: HashMap::new(), methods: HashMap::new(),
             types: HashMap::new(), functions: HashMap::new(), globals: HashMap::new(), trait_methods: HashMap::new(),
         };
+        program.build_again(ctx, names);
         const types: [TypeRef] = ctx.type_arena.every_type();
         for (mut i: i64 = 0; i < types.length(); i++) {
             const held: TypeRef = ctx.type_arena.concrete(types[i]);
-            // No body has a type written with a type parameter or a
-            // projection, and a function template is no value's type.
+            // Unit is `()`, and a tuple of nothing is no value's type.
+            if (ctx.type_arena.kind_of(types[i]) == TypeKind::Tuple && ctx.type_arena.part_count(types[i]) == 0) { continue; }
+            // A function template is no value's type.
             if (ctx.type_arena.kind_of(types[i]) == TypeKind::FunctionTemplate
                 || ctx.type_arena.kind_of(ctx.type_arena.inst_generic_base(types[i])) == TypeKind::FunctionTemplate) { continue; }
-            if (ctx.type_arena.contains_generic_param(held) || ctx.type_arena.contains_projection(held)) { continue; }
             const name: String = String::from(names.type_name(types[i]));
+            if (ctx.type_arena.contains_generic_param(held) || ctx.type_arena.contains_projection(held)) {
+                const alike: mut &[TypeRef] = program.open_types.get_or_insert(name, []);
+                if (!alike.contains(&held)) { alike.push(held); }
+                continue;
+            }
             const only: boolean = match (program.types.get(name.as_str())) {
                 Option::Some(Option::Some(other)) => { other == held }
                 Option::Some(Option::None)        => { false }
@@ -90,6 +146,8 @@ type struct NamedProgram {
             if (ctx.decl_index.global_slot_of_def(values[i]) < 0) { continue; }
             NamedProgram::record(&program.globals, String::from(names.definition(values[i])), values[i]);
         }
+        const methods: [DefId] = ctx.defs.of_kind(DefKind::Method);
+        for (mut i: i64 = 0; i < methods.length(); i++) { NamedProgram::record(&program.methods, String::from(names.definition(methods[i])), methods[i]); }
         const declared: [DefId] = ctx.defs.of_kind(DefKind::Type);
         for (mut i: i64 = 0; i < declared.length(); i++) {
             const declaration: TraitDecl* = ctx.generic_registry.get_trait_decl(declared[i]);
@@ -99,6 +157,60 @@ type struct NamedProgram {
             }
         }
         return program;
+    }
+
+    /// Build the MIR of every body the program is written with, and name what
+    /// each is built into.
+    private build_again(mut &this, ctx: mut CompilationContext*, names: ProgramNames) -> void {
+        const items: &[ItemBody] = &ctx.thir_program.bodies;
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const parameters: i64 = this.parameters.length();
+            this.parameters.push(NamedProgram::parameters_of(ctx, &items[i]));
+            for (source in items[i].body.every_body()) {
+                const was_open: boolean = ctx.type_arena.symbolic_no_demand_active;
+                ctx.type_arena.set_symbolic_no_demand(source.is_open);
+                const body: MirBody = MirBuilder::build(ctx, source);
+                const text: String = MirPrinter::print(ctx, &body);
+                const head: Str = text.as_str().lines().next().unwrap_or("");
+                this.built.push(body);
+                ctx.type_arena.set_symbolic_no_demand(was_open);
+                mut owners: [BodyOwner] = [source.owner];
+                if (source.is_async()) {
+                    owners.push(BodyOwner::Poll(source.future));
+                    owners.push(BodyOwner::Release(source.future));
+                }
+                for (mut o: i64 = 0; o < owners.length(); o++) {
+                    const name: String = names.body_name(owners[o]);
+                    const from_name: Str = match (head.find(name.as_str())) {
+                        Option::Some(at) => { head.byte_substring(at, head.length()) }
+                        Option::None     => { head }
+                    };
+                    const named: NamedBody = NamedBody { owner: owners[o], built: this.built.length() - 1, parameters: parameters, head: String::from(from_name) };
+                    this.bodies.get_or_insert(name, []).push(named);
+                }
+            }
+        }
+    }
+
+    /// The type parameters the body of `item` may name: those declared with
+    /// it and with what holds it, and those its types name.
+    private static parameters_of(ctx: mut CompilationContext*, item: &ItemBody) -> [TypeRef] {
+        mut parameters: [TypeRef] = [];
+        mut declaring: [OwnerId] = [item.owner];
+        match (ctx.thir_program.program.holder_of(item.owner)) {
+            Option::Some(holder) => { declaring.push(holder); }
+            Option::None         => { }
+        }
+        for (mut i: i64 = 0; i < declaring.length(); i++) {
+            const declared: &Slice<HirGenericParameter> = ctx.thir_program.program.owner(declaring[i]).item.generics();
+            for (mut p: i64 = 0; p < declared.length(); p++) { parameters.push(ctx.type_arena.create_generic_param(declared[p].symbol, declared[p].name, p as u64)); }
+        }
+        for (body in item.body.every_body()) {
+            ctx.type_arena.generic_params_in(body.future, &parameters);
+            for (mut i: i64 = 0; i < body.locals.length(); i++) { ctx.type_arena.generic_params_in(body.locals[i].local_type, &parameters); }
+            for (mut i: i64 = 0; i < body.expressions.length(); i++) { ctx.type_arena.generic_params_in(body.expressions[i].value_type, &parameters); }
+        }
+        return parameters;
     }
 
     private static record<T>(table: mut &HashMap<String, Option<T>>, name: String, value: T) -> void where T: Copy {
@@ -121,19 +233,30 @@ type struct MirParser {
     text:    Str;
     at:      i64;
     body:    MirBody;
+    /// The MIR built from the source of the body; null for one the program is
+    /// not written with.
+    source:  MirBody*;
+    /// The type parameters it may name; null with `source`.
+    open_in: [TypeRef]*;
 
-    /// The bodies `text` writes, in its order, for the program `program`
-    /// names.
-    static parse(ctx: mut CompilationContext*, program: NamedProgram*, text: Str) -> Result<[MirBody], MirTextFault> {
-        mut bodies: [MirBody] = [];
+    /// What `text` writes, in its order, for the program `program` names.
+    static parse(ctx: mut CompilationContext*, program: NamedProgram*, text: Str) -> Result<MirText, MirTextFault> {
+        mut read: MirText = MirText { bodies: [], instances: [] };
         mut at: i64 = 0;
         loop {
             mut parser: MirParser = MirParser::starting(ctx, program, text, at);
             parser.skip();
-            if (parser.at >= text.length()) { return Result::Ok(bodies); }
+            if (parser.at >= text.length()) { return Result::Ok(read); }
+            if (parser.adjacent("instance ")) {
+                const owner: String = parser.instance_name(" of ")?;
+                parser.need("of ")?;
+                read.instances.push(NamedInstance { owner: owner, of: parser.instance_name("\n")?, after: read.bodies.length() });
+                at = parser.at;
+                continue;
+            }
             parser.whole()?;
             at = parser.at;
-            bodies.push(parser.body);
+            read.bodies.push(parser.body);
         }
     }
 
@@ -142,6 +265,7 @@ type struct MirParser {
         body.source_scopes.push(MirSourceScope { parent: Option::None, span: SourceSpan::none() });
         return MirParser {
             ctx: ctx, arena: ctx.type_arena, names: ProgramNames { ctx: ctx }, program: program, text: text, at: at, body: body,
+            source: null, open_in: null,
         };
     }
 
@@ -234,14 +358,15 @@ type struct MirParser {
     /// The spelling of a type or a function that comes next.  It holds
     /// brackets and what is between them; outside them it ends at a comma, a
     /// semicolon, a closing bracket, a colon with a space after it, before
-    /// ` {` and ` by `, and at the parenthesis that opens a call's arguments.
-    private spelling(mut &this) -> Str {
+    /// ` {` and `end`, and at the parenthesis that opens a call's arguments.
+    private spelling(mut &this, end: Str) -> Str {
         this.skip();
         const start: i64 = this.at;
         mut depth: i64 = 0;
         while (this.at < this.text.length()) {
             const next: char = this.byte(this.at);
             const before: char = if (this.at > start) { this.byte(this.at - 1) } else { ' ' };
+            if (depth == 0 && this.stands(end)) { break; }
             if (next == '(' || next == '[' || next == '<') {
                 const opens_arguments: boolean = next == '(' && (MirParser::in_name(before) || before == '>' || before == ']' || before == ')');
                 if (depth == 0 && opens_arguments) { break; }
@@ -254,7 +379,7 @@ type struct MirParser {
             else if (depth == 0) {
                 if (next == ',' || next == ';') { break; }
                 if (next == ':' && this.byte(this.at + 1) == ' ') { break; }
-                if (next == ' ' && (this.byte(this.at + 1) == '{' || this.stands(" by "))) { break; }
+                if (next == ' ' && this.byte(this.at + 1) == '{') { break; }
             }
             this.at += 1;
         }
@@ -270,19 +395,108 @@ type struct MirParser {
         };
     }
 
-    private type_name(mut &this) -> Result<TypeRef, MirTextFault> {
-        const name: Str = this.spelling();
-        return this.named(this.program.types.get(name), "type", name);
+    private type_name(mut &this) -> Result<TypeRef, MirTextFault> { return this.type_before(" by "); }
+
+    /// The type whose spelling `end` ends.
+    private type_before(mut &this, end: Str) -> Result<TypeRef, MirTextFault> { return this.type_called(this.spelling(end)); }
+
+    /// The type `name` is in the body being read: one that names type
+    /// parameters names those of the body.
+    private type_called(&this, name: Str) -> Result<TypeRef, MirTextFault> {
+        if (this.open_in == null || !this.program.open_types.contains_key(name)) { return this.named(this.program.types.get(name), "type", name); }
+        const alike: &[TypeRef] = this.program.open_types.get_reference(name).unwrap();
+        mut found: [TypeRef] = [];
+        for (mut i: i64 = 0; i < alike.length(); i++) {
+            mut parameters: [TypeRef] = [];
+            this.arena.generic_params_in(alike[i], &parameters);
+            mut is_here: boolean = true;
+            for (mut p: i64 = 0; p < parameters.length(); p++) { if (!this.open_in.contains(&parameters[p])) { is_here = false; } }
+            if (is_here) { found.push(alike[i]); }
+        }
+        return match (found.length()) {
+            1 => { Result::Ok(found[0]) }
+            0 => { Result::Err(this.fault(f"no type `{name}` is of what the body may name")) }
+            _ => { Result::Err(this.fault(f"more than one type is called `{name}` in the body")) }
+        };
     }
 
-    private function_name(mut &this) -> Result<OverloadId, MirTextFault> {
-        const name: Str = this.spelling();
-        return this.named(this.program.functions.get(name), "function", name);
+    /// The function that comes next: what a call of a closure runs, one the
+    /// body uses at types, or one of the program's.
+    private function_name(mut &this) -> Result<MirFunction, MirTextFault> {
+        const name: Str = this.spelling(" by ");
+        match (name.strip_suffix("::__call__")) {
+            Option::Some(called) => { return Result::Ok(MirFunction::Closure(this.type_called(called)?)); }
+            Option::None         => { }
+        }
+        if (this.source != null) {
+            for (mut i: i64 = 0; i < this.source.uses.length(); i++) {
+                const used: &ThirFunctionUse = &this.source.uses[i].used;
+                if (this.names.used(used).as_str() == name) { return Result::Ok(this.body.function_used(this.ctx, used.same(), SourceSpan::none())); }
+            }
+        }
+        return Result::Ok(MirFunction::Declared(this.named(this.program.functions.get(name), "function", name)?));
+    }
+
+    /// The operation of the compiler's that `called` is.
+    private operation_of(&this, called: MirFunction) -> IntrinsicKind {
+        return match (called) {
+            MirFunction::Declared(entry) => { this.ctx.decl_index.entry_intrinsic_kind(entry) }
+            MirFunction::At(position)    => {
+                match (this.body.uses[position as i64].used.called) {
+                    CalledFunction::Declared(entry) => { this.ctx.decl_index.entry_intrinsic_kind(entry) }
+                    _                               => { IntrinsicKind::Call }
+                }
+            }
+            MirFunction::Closure(_)      => { IntrinsicKind::Call }
+        };
     }
 
     private global_name(mut &this) -> Result<DefId, MirTextFault> {
-        const name: Str = this.spelling();
+        const name: Str = this.spelling(" by ");
         return this.named(this.program.globals.get(name), "global", name);
+    }
+
+    /// What stands up to `end` in a line that says an instance is made: the
+    /// name of a function of the program, or of a body it is written with.
+    private instance_name(mut &this, end: Str) -> Result<String, MirTextFault> {
+        this.skip();
+        const start: i64 = this.at;
+        this.need("function ")?;
+        const name: Str = this.spelling(end);
+        const written: Str = this.text.byte_substring(start, this.at);
+        if (!this.program.bodies.contains_key(written) && !this.program.functions.contains_key(name)) { return Result::Err(this.fault(f"there is no function `{name}`")); }
+        return Result::Ok(String::from(written));
+    }
+
+    /// What the body whose name comes next is of.  One the program is written
+    /// with is read beside what is built from its source.
+    private owner(mut &this) -> Result<BodyOwner, MirTextFault> {
+        this.skip();
+        const start: i64 = this.at;
+        const is_function: boolean = this.take("function ");
+        const is_release: boolean = !is_function && this.take("release ");
+        if (!is_function && !is_release && !this.take("global ")) {
+            this.need("lambda ")?;
+            return Result::Ok(BodyOwner::Lambda);
+        }
+        const name: Str = this.spelling(" {");
+        const written: Str = this.text.byte_substring(start, this.at);
+        if (this.program.bodies.contains_key(written)) {
+            const alike: &[NamedBody] = this.program.bodies.get_reference(written).unwrap();
+            const head: Str = this.text.byte_substring(start, this.text.length()).lines().next().unwrap_or("");
+            mut only: i64 = 0;
+            if (alike.length() > 1) {
+                while (only < alike.length() && alike[only].head.as_str() != head) { only += 1; }
+                if (only == alike.length()) { return Result::Err(this.fault(f"more than one body is called `{written}`, and none takes and gives this")); }
+            }
+            const body: &NamedBody = &alike[only];
+            this.source = &this.program.built[body.built];
+            this.open_in = &this.program.parameters[body.parameters];
+            return Result::Ok(body.owner);
+        }
+        if (is_release) { return Result::Ok(BodyOwner::Release(this.type_called(name)?)); }
+        if (is_function) { return Result::Ok(BodyOwner::Function(this.named(this.program.functions.get(name), "function", name)?)); }
+        return Result::Ok(BodyOwner::Global(this.named(this.program.globals.get(name), "global", name)?));
     }
 
     // ---- The body ----
@@ -293,10 +507,12 @@ type struct MirParser {
             Option::Some(reached) => { reached }
             Option::None          => { return Result::Err(this.fault(f"`{phase}` is no phase")); }
         };
-        if (this.take("function "))    { this.body.owner = BodyOwner::Function(this.function_name()?); }
-        else if (this.take("global ")) { this.body.owner = BodyOwner::Global(this.global_name()?); }
-        else if (this.take("release ")) { this.body.owner = BodyOwner::Release(this.type_name()?); }
-        else                           { this.need("lambda ")?; }
+        this.body.is_open = this.take("generic ");
+        this.body.owner = this.owner()?;
+        if (this.source != null) {
+            this.body.copied.append(&this.source.copied);
+            for (mut i: i64 = 0; i < this.source.bounds.length(); i++) { this.body.bounds.push(this.source.bounds[i].same()); }
+        }
         this.body.locals.push(MirLocal {
             kind: MirLocalKind::Result, local_type: TypeRef::invalid(), mutable: true, span: SourceSpan::none(),
         });
@@ -328,6 +544,12 @@ type struct MirParser {
         this.skip();
         while (!this.stands("bb") && !this.stands("cleanup ") && !this.stands("}")) {
             mut inner: MirParser = MirParser::starting(this.ctx, this.program, this.text, this.at);
+            if (this.source != null) {
+                const position: i64 = this.body.nested.length();
+                if (position >= this.source.nested.length()) { return Result::Err(this.fault("the source has no such lambda")); }
+                inner.source = &this.source.nested[position];
+                inner.open_in = this.open_in;
+            }
             inner.whole()?;
             this.at = inner.at;
             this.body.nested.push(inner.body);
@@ -428,7 +650,14 @@ type struct MirParser {
         }
         const whole: MirPlace = this.place()?;
         this.need("as")?;
-        const variant: i64 = this.variant_of(this.body.type_of_place(this.ctx, &whole))?;
+        const held: TypeRef = this.body.type_of_place(this.ctx, &whole);
+        if (whole.is_local() && !this.stands_variant(held)) {
+            mut seen: MirPlace = whole;
+            seen.seen_as = this.type_name()?;
+            this.need(")")?;
+            return Result::Ok(seen);
+        }
+        const variant: i64 = this.variant_of(held)?;
         this.need(")")?;
         return Result::Ok(whole.then(MirProjection::Downcast(variant)));
     }
@@ -441,13 +670,27 @@ type struct MirParser {
 
     private field(mut &this, owner: TypeRef) -> Result<i64, MirTextFault> {
         const name: Str = this.word()?;
-        if (this.arena.kind_of(owner) == TypeKind::Struct) {
-            const count: i64 = this.arena.lookup(owner).as_struct().fields.length();
-            for (mut i: i64 = 0; i < count; i++) {
-                if (this.names.field(owner, i).as_str() == name) { return Result::Ok(i); }
-            }
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(this.arena.inst_generic_base(owner));
+        const count: i64 = if (template != null) { template.fields.length() }
+                           else { match (this.arena.kind_of(owner)) {
+                               TypeKind::Struct => { this.arena.lookup(owner).as_struct().fields.length() }
+                               _                => { 0 }
+                           } };
+        for (mut i: i64 = 0; i < count; i++) {
+            if (this.names.field(owner, i).as_str() == name) { return Result::Ok(i); }
         }
         return Result::Err(this.fault(f"`{this.names.type_name(owner)}` has no field `{name}`"));
+    }
+
+    /// Whether a variant of `owner` comes next, up to a closing parenthesis.
+    private stands_variant(mut &this, owner: TypeRef) -> boolean {
+        this.skip();
+        if (this.arena.kind_of(owner) != TypeKind::Enum) { return false; }
+        const count: i64 = this.arena.lookup(owner).as_enum().variants.length();
+        for (mut i: i64 = 0; i < count; i++) {
+            if (this.stands(f"{this.names.variant(owner, i)})".as_str())) { return true; }
+        }
+        return false;
     }
 
     private variant_of(mut &this, owner: TypeRef) -> Result<i64, MirTextFault> {
@@ -481,10 +724,16 @@ type struct MirParser {
     private constant(mut &this) -> Result<MirConstant, MirTextFault> {
         this.skip();
         if (this.take("(null:"))     { return this.constant_typed(MirConstantValue::Null); }
-        if (this.take("(function ")) {
-            const entry: OverloadId = this.function_name()?;
+        if (this.take("(least:"))    { return this.constant_typed(MirConstantValue::Least); }
+        if (this.take("(width "))    {
+            const measured: TypeRef = this.type_name()?;
             this.need(":")?;
-            return this.constant_typed(MirConstantValue::Function(MirFunction::Declared(entry)));
+            return this.constant_typed(MirConstantValue::Width(measured));
+        }
+        if (this.take("(function ")) {
+            const called: MirFunction = this.function_name()?;
+            this.need(":")?;
+            return this.constant_typed(MirConstantValue::Function(called));
         }
         if (this.take("(global "))   {
             const definition: DefId = this.global_name()?;
@@ -565,7 +814,7 @@ type struct MirParser {
         while (this.in_number()) { this.at += 1; }
         const end: i64 = this.at;
         const name: Str = this.word()?;
-        const held: TypeRef = this.named(this.program.types.get(name), "type", name)?;
+        const held: TypeRef = this.type_called(name)?;
         const after: i64 = this.at;
         if (this.arena.kind_of(held) != TypeKind::Float) {
             this.at = start;
@@ -606,9 +855,9 @@ type struct MirParser {
         if (this.take("alignof("))        { return Result::Ok(MirRvalue::AlignOf(this.measured()?)); }
         if (this.take("storage_sizeof(")) { return Result::Ok(MirRvalue::StorageSizeOf(this.measured()?)); }
         if (this.take("intrinsic "))    {
-            const entry: OverloadId = this.function_name()?;
+            const called: MirFunction = this.function_name()?;
             this.need("(")?;
-            return Result::Ok(MirRvalue::Intrinsic(this.ctx.decl_index.entry_intrinsic_kind(entry), MirFunction::Declared(entry), this.operands(")")?));
+            return Result::Ok(MirRvalue::Intrinsic(this.operation_of(called), called, this.operands(")")?));
         }
         if (this.take("variant "))      {
             const variant: i64 = this.variant_of(held)?;
@@ -618,7 +867,7 @@ type struct MirParser {
         if (this.take("struct {"))      { return this.fields(held); }
         if (this.take("["))             { return Result::Ok(MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands("]")?)); }
         const constant: boolean = this.stands("(null:") || this.stands("(function ") || this.stands("(lambda ") || this.stands("(global ")
-            || this.stands("(location ");
+            || this.stands("(location ") || this.stands("(least:") || this.stands("(width ");
         if (!constant && this.take("(")) { return Result::Ok(MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(")")?)); }
         if (this.take("checked "))      {
             const left: MirOperand = this.operand()?;
@@ -627,7 +876,7 @@ type struct MirParser {
         }
         const first: MirOperand = this.operand()?;
         if (this.take("as "))           {
-            const target: TypeRef = this.type_name()?;
+            this.type_name()?;
             this.need("by ")?;
             const conversion: Conversion = this.conversion()?;
             return Result::Ok(MirRvalue::Convert(first, conversion));
@@ -769,6 +1018,7 @@ type struct MirParser {
         if (this.take("resume"))      { return Result::Ok(Option::Some(MirTerminatorKind::Resume)); }
         if (this.take("cancelled"))   { return Result::Ok(Option::Some(MirTerminatorKind::Cancelled)); }
         if (this.take("goto "))       { return Result::Ok(Option::Some(MirTerminatorKind::Goto(this.target()?))); }
+        if (this.take("static switch ")) { return Result::Ok(Option::Some(MirTerminatorKind::StaticSwitch(this.static_choice()?))); }
         if (this.take("switch "))     { return Result::Ok(Option::Some(MirTerminatorKind::Switch(this.choice()?))); }
         if (this.take("drop "))       {
             const place: MirPlace = this.place()?;
@@ -812,6 +1062,36 @@ type struct MirParser {
         return Result::Ok(MirSwitch { value: value, targets: targets, otherwise: otherwise });
     }
 
+    private static_choice(mut &this) -> Result<MirStaticSwitch, MirTextFault> {
+        const subject: TypeRef = this.type_before(" [")?;
+        mut targets: [MirStaticTarget] = [];
+        this.need("[")?;
+        while (!this.take("]")) {
+            if (!targets.is_empty()) { this.need(",")?; }
+            const test: MirStaticTest = this.static_test()?;
+            targets.push(MirStaticTarget { test: test, block: this.target()? });
+        }
+        return Result::Ok(MirStaticSwitch { subject: subject, targets: targets });
+    }
+
+    /// Which types a target takes, and the colon after it.
+    private static_test(mut &this) -> Result<MirStaticTest, MirTextFault> {
+        if (this.take("signed:"))    { return Result::Ok(MirStaticTest::SignedInteger); }
+        if (this.take("integer:"))   { return Result::Ok(MirStaticTest::Integer); }
+        if (this.take("by_method:")) { return Result::Ok(MirStaticTest::ByMethod); }
+        if (this.take("else:"))      { return Result::Ok(MirStaticTest::Otherwise); }
+        if (this.take("given "))     {
+            const name: Str = this.spelling(" by ");
+            const method: DefId = this.named(this.program.methods.get(name), "method", name)?;
+            this.need(":")?;
+            return Result::Ok(MirStaticTest::GivenBy(method));
+        }
+        mut listed: [TypeRef] = [this.type_before(" | ")?];
+        while (this.take("|")) { listed.push(this.type_before(" | ")?); }
+        this.need(":")?;
+        return Result::Ok(MirStaticTest::Listed(listed));
+    }
+
     private call(mut &this, destination: MirPlace) -> Result<MirCall, MirTextFault> {
         const callee: MirCallee = this.callee()?;
         this.need("(")?;
@@ -825,13 +1105,13 @@ type struct MirParser {
     private callee(mut &this) -> Result<MirCallee, MirTextFault> {
         if (this.take("allocate"))   { return Result::Ok(MirCallee::Allocate); }
         if (this.take("deallocate")) { return Result::Ok(MirCallee::Deallocate); }
-        if (this.take("function "))  { return Result::Ok(MirCallee::Function(MirFunction::Declared(this.function_name()?))); }
+        if (this.take("function "))  { return Result::Ok(MirCallee::Function(this.function_name()?)); }
         if (this.take("intrinsic ")) {
-            const entry: OverloadId = this.function_name()?;
-            return Result::Ok(MirCallee::Intrinsic(this.ctx.decl_index.entry_intrinsic_kind(entry), MirFunction::Declared(entry)));
+            const called: MirFunction = this.function_name()?;
+            return Result::Ok(MirCallee::Intrinsic(this.operation_of(called), called));
         }
         if (this.take("virtual "))   {
-            const name: Str = this.spelling();
+            const name: Str = this.spelling(" by ");
             const method: NamedTraitMethod = this.named(this.program.trait_methods.get(name), "trait method", name)?;
             return Result::Ok(MirCallee::Object(method.declaring, method.slot));
         }
@@ -879,6 +1159,11 @@ type struct MirParser {
                 const amount: MirOperand = this.operand()?;
                 this.need(",")?;
                 this.skip();
+                if (this.stands("(")) {
+                    const width: MirConstant = this.constant()?;
+                    this.need(")")?;
+                    return Result::Ok(MirCheck::ShiftAmount(amount, width));
+                }
                 const width: MirConstant = MirConstant { value: MirConstantValue::Integer(MirInteger::of(this.digits::<u128>()?)), constant_type: this.arena.get_u64() };
                 this.need(")")?;
                 return Result::Ok(MirCheck::ShiftAmount(amount, width));

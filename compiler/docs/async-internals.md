@@ -39,37 +39,37 @@ borrow checker, and an `unsafe` with teeth - Cryo deliberately has none of the t
 written here would enforce nothing. The move checker is the language's one *enforced* ownership mechanism, so
 routing the rule through it is the only soundly-enforced option available.
 
-The cost is real and bounded: an `async function` taking `x: &T` cannot use `x` after an await, and
-no `&mut` into a field may cross one. The owned-value rewrite is always available and is the idiom
-the standard library follows - see §5.
+The cost is real and bounded: no reference a body binds may cross an await, though a reference it was
+given may, since its caller answers for it, and so may a pointer to one of its own locals. The
+owned-value rewrite is always available and is the idiom the standard library follows - see §5.
 
 The rule is conservative on purpose. Adding lifetimes and an enforced pinning type later would relax
 it without breaking existing code.
 
 ## 3. What the lowering guarantees
 
-- **Carried values live in place.** A value held across a suspension is built directly into its
-  `Option<T>` field and stays there for the life of the future; it is reached through a pointer
-  rather than moved in and out per state. A state that hands the value away takes it
-  (`take().unwrap()`); a state that rebuilds it stores the new value with `replace(value)`, whose
-  result - the option it displaced - is an owning temporary, released as any discarded one is, so a
-  reassignment releases the displaced value wherever the same assignment over a live local does.
-- **A `&this` / `mut &this` receiver is re-addressed before every poll.** An async method stores the
-  receiver's address in a `this$recv` field, and an owning receiver promoted across states is taken
-  into a fresh block-local on each poll - so the address legitimately changes. The frame re-writes
-  `this$recv` immediately before each poll rather than trusting the value written at construction.
-
-  The alternative was making the method sugar consuming, or adopting an address-stability contract.
-  Both were rejected: consuming changes the surface for every caller, and an address-stability
-  contract would bind the receiver, which is the caller's to move, and not the future (§2). Two shapes cannot be re-addressed and
-  are rejected rather than silently corrupted - a receiver that names no storage (a temporary or call
-  result), and awaiting a method future the awaited expression did not itself produce.
-- **Drop timing is preserved explicitly.** A carried value is released where its scope ends, and
-  at a completion `return` after the value is produced and the locals still on the stack are
-  released (`release_at_completion`), rather than at future-drop. Deferring a carried socket's
-  close to future-drop deadlocks real code. At a scope's end, the part of the scope the exit's
-  state ran is wrapped in a block of its own, so its stack locals are released before the
-  scope's carried ones, in reverse declaration order.
+- **A body is built once and then split.** The body of an `async` function is lowered to MIR as any
+  other is, with a `Suspend` where it starts and one in the loop of each `await`
+  (`mir/build_awaits.cryo`). `Coroutine` (`mir/coroutine.cryo`) then writes three bodies from it: the
+  function itself, which puts its arguments into the future; `poll`, which branches on the state to
+  the block a suspension resumes at; and the release.
+- **What is held lives in place.** `HeldLocals` (`mir/suspension.cryo`) finds what each suspension
+  needs: every local that is live there, and every one whose address was taken, until its storage
+  ends. Each is a field of the future from its declaration on, so its address is the future's own and
+  holds still across polls. Locals that no suspension holds together share a field, a union of their
+  types.
+- **An address needs no repair.** The receiver of an `async` method, a slice of a local and a pointer
+  to one are ordinary addresses: what they lead to does not move, since a future stays put from its
+  first poll on (§2). What a temporary holds is another matter: a future that keeps a borrow of one
+  past the statement that releases it is refused (`E0460`).
+- **Drop timing is the synchronous one.** Releases are decided on the body before it is split
+  (`mir/elaboration.cryo`), so a held value is released where its scope ends, as in a function that
+  never suspends, and not when the future is dropped. Deferring a held socket's close to future-drop
+  deadlocks real code. An awaited future is released as soon as it has yielded.
+- **A future given up unwinds its body.** Each `Suspend` names a `cancel` block, which releases what a
+  `return` there would, and the release branches to the one of the state it finds. A body that is
+  running is in the finished state, so a panic leaves nothing to release twice; a finished future
+  polled again gives `Pending`.
 
 ## 4. Runtime shape (`stdlib/future/`)
 
@@ -91,42 +91,24 @@ beyond a correct `Drop`.
   caller's frame is written through a stale address. Async I/O futures take an `Array<u8>` by value
   and hand it back on completion. This is also what makes the TLS futures sound: OpenSSL requires a
   `WANT_READ`/`WANT_WRITE` retry to repeat the call with the *same* arguments.
-- **A pointer obtained through a call is an address-of.** `ws.connection()` returning a pointer into
-  a carried value addresses a stale copy once the value is carried. There is no silent repair - the
-  address changes, not the lifetime - so it is rejected like `&local`.
-- **`E0455` covers frame addresses, not just references.** The address of a local or parameter may
-  not be handed to a future that outlives the current step.
+- **A future's type waits for its body.** Its fields are what the body holds, so every `async` body is
+  built before any other body, and until then nothing lays out the future's type or one that holds it.
+- **`E0455` is about bindings, not addresses.** A reference the body binds may not be held at a
+  suspension; the address of a local may, as may a slice of one handed to what is awaited.
 
 ## 6. Diagnostics
 
 | Code    | Rejects                                                                                                                                                       |
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `E0455` | A reference or frame address live across a suspension; an async method awaited on a receiver that names no storage; a method future stored and awaited later. |
+| `E0455` | A reference, or a closure that borrows, held by the body across a suspension. |
+| `E0460` | A future kept past the statement that releases a temporary it borrows.          |
 | `E0459` | Moving a future after it has been polled.                                                                                                                     |
-| `E0453` | Moving a carried value out from behind its in-place pointer (the give-away rules).                                                                            |
 | `E0364` | An `async` field.                                                                                                                                             |
 | `E0365` | A generic `main` (`async` or not), one with parameters, or a return type that is neither `i32` nor `void`.                                                                           |
-| `E0600` | A future that would contain itself; unsupported async control flow.                                                                                           |
+| `E0600` | A future that would contain itself. |
 
 ## 7. Known gaps
 
-- **Two forms are counted and rejected in sema,** each with its own span and message, because
-  neither can survive the state explosion:
-  - An **`unsafe` block** is a scope, not a control-flow form. Split across resume points it would
-    end at the first suspend, and the operations it authorises after that would be checked as safe.
-  - A **`static match` arm** is selected by pruning the arms during monomorphization
-    (`mono/ast_resolver.cryo`), which runs *after* the body is lowered and the future's field set is
-    fixed. Lowering an arm would move its body out of the node into flat states, where pruning can
-    no longer drop the arms an instantiation did not pick - so every arm's code would reach codegen,
-    narrowed to a type that instantiation does not have. Supporting it means building the state
-    machine per instantiation rather than once on the template.
-- **A tuple literal and `delete` lower normally.** Both are ordinary value operands: the suspend
-  lifts out of them like any other, and anything to the left of it is lifted with it so effects keep
-  their source order.
-- **Give-away then reuse inside one state** is caught only in the straight-line case. The branchy and
-  cross-state forms surface as a runtime `unwrap`-on-`None` panic, not a compile error, because once
-  the value lives behind an `Option` reached by method calls, flow-sensitive move tracking of it is
-  gone by construction.
 - **No async `fs` or `stdio`.** Neither fits a readiness reactor; both need the blocking pool or a
   second, completion-based backend.
 - **No async-native synchronisation.** `sync::mpsc` and `Mutex` block the calling worker.

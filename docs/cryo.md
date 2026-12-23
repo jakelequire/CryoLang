@@ -6347,7 +6347,7 @@ implement trait Future for struct Countdown {
 Each `async` function generates one struct - the state machine - plus a `Future` implementation for it. The original function becomes a constructor returning that struct.
 
 - A `state` field records which suspension point to resume at. Each poll dispatches on it and re-enters there.
-- Every parameter, and every local that is live across a suspension, becomes a field. A local with a destructor is live until the end of its scope, mentioned again or not, so it is a field whenever a suspension falls between its declaration and that end. A local with no suspension between its declaration and the end of its scope, and a local without a destructor used only between two suspensions, stays an ordinary stack local.
+- Every local and parameter that a suspension finds in use becomes a field: one that a later step reads, one with a destructor that has not run, and one whose address was taken - by `&`, as a slice or as the receiver of a method - until its scope ends, since whoever has the address may use it. Any other stays an ordinary stack local. Two that are never in use at the same suspension may share the storage of one field.
 - A local is released where its scope ends - the end of its block, or a `break`, `continue` or `return` that leaves it - latest declared first, exactly as in a function that never suspends ([section 15.2](#152-the-drop-trait)). An `await` in between does not move the release.
 - Every awaited sub-future is stored in a field and polled from the resuming state.
 - `Poll::Pending` from a sub-future records the state and returns `Pending`; the next poll resumes at that state.
@@ -6355,7 +6355,7 @@ Each `async` function generates one struct - the state machine - plus a `Future`
 Two consequences are worth stating because they are guarantees, not implementation details:
 
 - **No hidden allocation.** The state machine is a value type. Its size is known at compile time, and a future is only heap-allocated if you put it somewhere that allocates (spawning it as a task, for example).
-- **A future may be moved until it is first polled, and not after.** Before its first poll nothing in it has run, so it is built, returned, stored in a struct and handed to an executor as any value is. From its first poll on it may hold addresses of its own fields: a future it awaits is polled where it lies in it, and may keep the address of what it is polled on. Moving a future that has been polled is therefore an error, `E0459`. There is no pinning type; a driver that polls by hand keeps the future where it is until it is done with it, as `block_on` and `Executor` do.
+- **A future may be moved until it is first polled, and not after.** Before its first poll nothing in it has run, so it is built, returned, stored in a struct and handed to an executor as any value is. From its first poll on it may hold addresses of its own fields: its body may take the address of a local, and a future it awaits is polled where it lies in it. Moving a future that has been polled is therefore an error, `E0459`. There is no pinning type; a driver that polls by hand keeps the future where it is until it is done with it, as `block_on` and `Executor` do.
 
 ### 18.5 Async Methods
 
@@ -6384,7 +6384,7 @@ async function tick() -> i64 {
 }
 ```
 
-A `&this` / `mut &this` receiver stays borrowed for the whole operation, including across suspensions: the enclosing frame re-establishes the receiver's address before every poll, so a method may read and write through `this` after an `await` exactly as it does before one. The receiver must be a place the caller can name again - see [section 18.7](#187-restrictions).
+A `&this` / `mut &this` receiver stays borrowed for the whole operation, including across suspensions: a method may read and write through `this` after an `await` exactly as it does before one. The future may be awaited where the method is called or kept and awaited later, and the receiver may be a temporary where the call is awaited at once, since a temporary lives until its statement ends. A future kept past that end would point into a released temporary, and is refused (`E0460`).
 
 ### 18.6 Async Trait Methods
 
@@ -6428,36 +6428,43 @@ The rules below keep a future from holding, across a suspension, an address of s
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
 | A reference may not be held live across an `await`. Owned values are unrestricted.                                                                                         | `E0455`    |
 | A closure that borrows what it captures (one written without `move` that captures a value that is not `Copy`) may not be held live across an `await`; a `move` closure may. | `E0455`    |
-| The address of a local or parameter of the current frame may not be handed to a future that outlives the current step.                                                     | `E0455`    |
-| No slice of a local or by-value parameter may be handed to an awaited future, directly or through a binding: a slice names its elements' storage, which for a fixed-size array is the frame, and the type cannot say where the elements live - so `arr.as_slice()` of an `Array` local is refused as well. A slice the function was handed, or reaches through a reference, is the caller's. | `E0455`    |
-| An `async` method must be awaited on a receiver that names storage - a local, parameter, field, or dereference. A temporary or call result must be bound to a local first. | `E0455`    |
-| An `async` method's future must be awaited at the call, not stored and awaited later.                                                                                      | `E0455`    |
 | An `async` function may not await itself, directly or transitively - the state machine would contain itself and have no finite size. Rewrite the recursion as a loop.      | `E0600`    |
 | There are no `async` fields.                                                                                                                                               | `E0364`    |
-| An `await`, or a `break`/`continue` leaving a loop that awaits, may not stand inside an `unsafe` block or a `static match` arm (see below).                                | `E0600`    |
 
-The last rule has a different reason: a suspend and an edge out of an awaiting loop each become a transition between states, and neither form can be split into states. An `unsafe` block's scope would end at the first state boundary, and a `static match` keeps its arm only after the body has been compiled into states. Everything else is allowed inside them, `return` included. The rewrite keeps the decision inside and the transition outside: bind the awaited value to a `const` ahead of the block, or set a flag inside it and `break` after it.
+An `await` may stand in any block of an `async` body, an `unsafe` block and an arm of a `static match` among them, and so may a `break` or `continue` that leaves or repeats a loop that awaits.
 
-Each suspension runs on a fresh frame, which is why frame addresses do not survive one:
+The first rule is for a reference the body itself binds. A parameter that is a reference is the caller's, who keeps what it leads to for as long as the future is in use, and may be read after an `await`. The address of a local may be kept as a pointer, and an address or a slice of one may be handed to a future the body awaits: the local is a field of the future ([section 18.4](#184-how-an-async-function-is-compiled)), so it stays where it is until the body ends.
 
 ```cryo
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+
 async function tick() -> i64 {
     return 1;
 }
 
-async function bad(n: i64) -> i64 {
-    const p: i64* = &n;          // address into this frame
-    const step: i64 = await tick();
-    return *p + step;            // error[E0455]: `p` is dangling here
+async function sum(values: &Slice<i64>) -> i64 {
+    mut total: i64 = await tick();
+    for (mut i: i64 = 0; i < values.length() as i64; i++) {
+        total += values[i];
+    }
+    return total;
 }
 
-async function good(n: i64) -> i64 {
+async function good(n: i64, values: Array<i64>) -> i64 {
+    const p: i64* = &n;                                // the address of a local of this future
+    const total: i64 = await sum(values.as_slice());   // a slice of another
+    return *p + total;
+}
+
+async function bad(values: &Array<i64>) -> i64 {
+    const first: &i64 = &values[0];
     const step: i64 = await tick();
-    return n + step;             // the owned value is carried for you
+    return *first + step;                              // error[E0455]: `first` is held across the `await`
 }
 ```
 
-The owned-value rewrite is always available, and it is the idiom the standard library's async I/O follows: an operation that needs a buffer *owns* the buffer for the duration and hands it back on completion, rather than borrowing one from the caller's frame.
+Reading the value out before the `await` is always available. The standard library's async I/O goes further: an operation that needs a buffer *owns* the buffer for the duration and hands it back on completion, rather than borrowing one from the caller's frame.
 
 ### 18.8 `async function main`
 
@@ -6608,6 +6615,8 @@ async function status(url: Str) -> i32 {
 ### 18.11 Cancellation
 
 Cancellation is **a plain drop**. There is no cancellation token and no separate cancel operation: dropping a future before it completes cancels the operation it represents, and the future's `Drop` releases whatever it holds - deregistering a waker from the reactor, disarming a timer, closing a socket it owns. This is why `select` cancels its loser and `timeout` cancels its victim simply by releasing them, and why `Executor::drop` cancels tasks still parked.
+
+An `async` function's future given up at an `await` releases what its body holds there as a `return` at that `await` would, latest declared first.
 
 Because a future owns the resources of an in-flight operation, cancellation is complete by construction: there is no window in which a cancelled read is still writing into a buffer someone else now owns.
 

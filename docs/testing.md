@@ -516,7 +516,8 @@ row, printed whatever the count.
   own tests are these: what a program prints when interpreted, and the
   line and exit code of each ending it reports (a violation, a construct
   not covered, a panic).  `arguments` carries the interpreter's options
-  too, before the file: `--front-end=hir` runs the program from its THIR.
+  too, before the file: `--mir-phase=elaborated` runs the program from its
+  MIR.
 
   ```json
   { "outcome": "interpret", "arguments": ["main.cryo"], "expect": { "exit_code": 70 } }
@@ -909,28 +910,6 @@ change is declared to alter its build.  A baseline whose runner predates that
 listing has none to compare against - its projects summary has no `warnings`
 row, which is how "none listed" is told from "no warnings" - so its run prints
 `project build warnings  not compared` instead.
-
-### The suite from HIR
-
-`cryo test --front-end=hir` builds every suite with the front end that reads
-HIR: the unit tests, each compile-fail file and each project, but for a
-project whose own arguments name a front end. `make verify`'s `hir` gate runs
-the census so, after the other gates' objects are hashed, and requires that
-exactly the tests named in `tests/failing-from-hir` fail:
-
-- one line each: a compile-fail file as `negative/<file>.cryo`, a project by
-  its directory name, or a unit test by its full name, then the reason, which
-  is why the new front end is right to differ;
-- a failure the file does not name fails the gate, and so does a named test
-  that passes, or a line with no reason.
-
-A test that starts to fail there is a defect of one front end or the other.
-The reference says which; the file is for a test that asserts what the default
-front end alone does. To run the gate by itself:
-
-```bash
-tools/CryoGate/build/cryogate census --cryo compiler/build/cryo --failing tests/failing-from-hir -- --front-end=hir
-```
 
 ## 9. The `cryo` tool's answers
 

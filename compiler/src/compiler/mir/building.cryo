@@ -34,9 +34,11 @@ import compiler::mir::verifier::{ MirVerifier };
 import compiler::resolver::{ DefId, OverloadId };
 import compiler::thir::{ ItemBody, ThirProgram };
 import compiler::thir::body::{ BodyOwner, ThirBody };
+import compiler::thir::names::{ ProgramNames };
 import compiler::types::{ TypeArena, TypeSubstitution };
 import compiler::types::futures::{ AsyncFuture };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
+import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 import std::core::mem;
 
@@ -53,6 +55,9 @@ type struct MirBuilding {
     /// The text of each module, by its position in the program, where it is
     /// written.
     texts:     [String];
+    /// The text of each body as it was first built, by where the THIR it is
+    /// built from lies, until it is written, where that is the phase asked for.
+    built:     HashMap<u64, String>;
     /// The module of the body being built, by its position in the program.
     position:  i64;
     /// What ownership refuses in each body of the program, by its position,
@@ -62,7 +67,7 @@ type struct MirBuilding {
     /// Build the MIR of every body of the program whose THIR `ctx` keeps;
     /// the instances they ask for, each of them built.
     static run(ctx: mut CompilationContext*, has_every_caller: boolean) -> MirInstances {
-        mut building: MirBuilding = MirBuilding { ctx: ctx, instances: MirInstances::new(ctx), texts: [], position: 0, refused: [] };
+        mut building: MirBuilding = MirBuilding { ctx: ctx, instances: MirInstances::new(ctx), texts: [], built: HashMap::new(), position: 0, refused: [] };
         const program: ThirProgram* = ctx.thir_program;
         const modules: &[HirModule] = program.program.modules();
         const bodies: &[ItemBody] = &program.bodies;
@@ -220,7 +225,8 @@ type struct MirBuilding {
                 const body: mut MirBody* = this.ctx.mir_bodies.written_body(sources[i], part);
                 if (body == null) { continue; }
                 MirBuilding::finish(this.ctx, body);
-                this.write(body);
+                if (this.ctx.options.writes_built_mir()) { this.write_built(sources[i], part); }
+                else                                     { this.write(body); }
             }
         }
         written.reverse();
@@ -256,6 +262,7 @@ type struct MirBuilding {
         this.lay_out(source);
         const body: mut MirBody* = this.ctx.mir_bodies.hold_written(source, MirBuilder::build(this.ctx, source));
         MirVerifier::check(this.ctx, body);
+        if (this.ctx.options.writes_built_mir()) { this.built.insert(source as u64, MirPrinter::print(this.ctx, body)); }
         return body;
     }
 
@@ -298,6 +305,15 @@ type struct MirBuilding {
         }
     }
 
+    /// Write the text of what was first built from `source`: its own body,
+    /// from which the others of a future are made later.
+    private write_built(mut &this, source: ThirBody*, part: MirPart) -> void {
+        match (part) {
+            MirPart::Own => { this.texts[this.position].append(this.built.remove(&(source as u64)).unwrap()); }
+            _            => { }
+        }
+    }
+
     /// Keep `instance`, of the `part` of what is built from `source`, where it
     /// is read after this.
     private keep(mut &this, source: ThirBody*, part: MirPart, instance: MirInstance) -> void {
@@ -306,13 +322,10 @@ type struct MirBuilding {
     }
 
     private trace_placed(&this, owner: BodyOwner) -> void {
-        match (owner) {
-            BodyOwner::Function(entry) => {
-                const placed_in: DefId = this.ctx.thir_program.program.modules()[this.position].definition;
-                Log::trace(LogArea::Mono, f"function {this.ctx.intern_table.resolve(this.ctx.decl_index.entry_symbol(entry).spelling())} placed in {this.ctx.intern_table.shown(this.ctx.defs.path_of(placed_in))}");
-            }
-            _ => { }
-        }
+        if (!Log::enabled(LogArea::Mono, LogLevel::Trace)) { return; }
+        const placed_in: DefId = this.ctx.thir_program.program.modules()[this.position].definition;
+        const names: ProgramNames = ProgramNames { ctx: this.ctx };
+        Log::trace(LogArea::Mono, f"{names.body_name(owner)} placed in {names.definition(placed_in)}");
     }
 
     /// Settle every type a value of `source` has: what is built reads their
