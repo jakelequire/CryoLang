@@ -18,6 +18,7 @@ namespace compiler::resolver::resolutions;
 import compiler::ast::{ GenericAnnotation, TraitRef, TypeAnnotation };
 import compiler::ast::declaration::{ DeclarationNode };
 import compiler::ast::node_id::{ NodeId };
+import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -87,11 +88,19 @@ private:
     refusals:    [boolean];
     /// What each import's brace entries name, by node.
     imports:     HashMap<u64, ImportedDefinitions, GlobalAllocator, FnvHasher>;
+    /// The module each import's path names, by node; nothing for a path that
+    /// names no module the graph holds, which is refused where it is written.
+    modules:     HashMap<u64, ModulePath, GlobalAllocator, FnvHasher>;
+    /// The positions among an `export`'s brace entries of those that name a
+    /// declaration the module marks `private` and no sub-module, by node.
+    ungrantable: HashMap<u64, [i64], GlobalAllocator, FnvHasher>;
     /// How each node whose reading depends on a name is read, by node.
     readings:    HashMap<u64, Reading, GlobalAllocator, FnvHasher>;
     /// How many answers were recorded, for the stamping's own check: one
     /// for each node given a definition, a binding, a name, a member or a
-    /// refusal, and one for each import with entries and each reading.
+    /// refusal, and one for each import with entries and each reading.  The
+    /// module an import names and the entries an `export` cannot grant are
+    /// what a tool and the check of exports ask, and are not counted.
     recorded:    u64;
 
     /// Record `slot` as what `node` refers to, counting the node the first
@@ -110,6 +119,8 @@ public:
         return Resolutions {
             definitions: [], bindings: [], names: [], members: [], refusals: [],
             imports: HashMap::<u64, ImportedDefinitions, GlobalAllocator, FnvHasher>::new(),
+            modules: HashMap::<u64, ModulePath, GlobalAllocator, FnvHasher>::new(),
+            ungrantable: HashMap::<u64, [i64], GlobalAllocator, FnvHasher>::new(),
             readings: HashMap::<u64, Reading, GlobalAllocator, FnvHasher>::new(),
             recorded: 0,
         };
@@ -220,7 +231,7 @@ public:
         };
     }
 
-    private holds_refused_type(&this, anns: &[mut TypeAnnotation*]) -> boolean {
+    private holds_refused_type(&this, anns: &[TypeAnnotation*]) -> boolean {
         for (mut i: i64 = 0; i < anns.length(); i++) {
             if (this.is_refused_type(anns[i])) { return true; }
         }
@@ -321,6 +332,35 @@ public:
         if (!node.is_valid()) { return Option::None; }
         const at: u64 = node.position();
         return this.imports.get_reference(&at);
+    }
+
+    /// Record that the path of the import `node` names the module `m`.
+    import_from(mut &this, node: NodeId, m: ModulePath) -> void {
+        this.modules.insert(Resolutions::slot(node, this.names.length(), "an import's module") as u64, m);
+    }
+
+    /// The module the path of the import `node` names, or none.
+    imported_from(&this, node: NodeId) -> ModulePath {
+        if (!node.is_valid()) { return ModulePath::none(); }
+        const at: u64 = node.position();
+        return match (this.modules.get_reference(&at)) {
+            Option::Some(m) => { *m }
+            Option::None    => { ModulePath::none() }
+        };
+    }
+
+    /// Record that the brace entry at position `entry` of the export `node`
+    /// names what the export cannot grant.
+    refuse_grant(mut &this, node: NodeId, entry: i64) -> void {
+        this.ungrantable.get_or_insert(Resolutions::slot(node, this.names.length(), "an export's refusal") as u64, []).push(entry);
+    }
+
+    /// The brace entries of the export `node` that name what it cannot
+    /// grant, by position.
+    refused_grants(&this, node: NodeId) -> Option<&[i64]> {
+        if (!node.is_valid()) { return Option::None; }
+        const at: u64 = node.position();
+        return this.ungrantable.get_reference(&at);
     }
 
     /// Record that `node` is read as `reading`.
