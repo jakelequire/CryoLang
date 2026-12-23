@@ -2,14 +2,15 @@
 /// something reads after the body is left, and which of them can share the
 /// same storage because no two of them hold something at once.
 ///
-/// A local whose address was taken holds what it does until its storage
-/// ends, since something may read it through the address.
+/// A local holds nothing where no way there gave it a value.  From where its
+/// address is taken it holds what it does until its storage ends, since
+/// something may read it through the address.
 
 namespace compiler::mir::suspension;
 
 import compiler::mir::body::{ MirBody, MirLocalId };
-import compiler::mir::dataflow::{ Flow, FlowAnalysis };
-import compiler::mir::instruction::{ MirPlace, MirStatementKind, MirTerminatorKind };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
+import compiler::mir::instruction::{ MirOperand, MirOperands, MirPlace, MirRvalue, MirStatementKind, MirTerminatorKind };
 import compiler::mir::liveness::{ Liveness };
 import compiler::mir::place_visitor::{ PlaceVisitor };
 import compiler::mir::verifier::{ StorageFlow };
@@ -57,18 +58,78 @@ type struct HeldLocals {
     place_of(&this, local: MirLocalId) -> Option<HeldAt> { return this.at[local.index as i64]; }
 }
 
-/// Finds the locals whose address is taken and those given a value.
-type struct NamedLocals {
-    addressed: BitSet;
-    written:   BitSet;
-}
+/// Finds the locals given a value.
+type struct WrittenLocals { found: mut &BitSet; }
 
-implement trait PlaceVisitor for NamedLocals {
+implement trait PlaceVisitor for WrittenLocals {
     read(mut &this, place: &MirPlace) -> void { }
 
-    given(mut &this, place: &MirPlace) -> void { if (!place.is_behind_address()) { this.written.insert(place.local.index as i64); } }
+    given(mut &this, place: &MirPlace) -> void { if (!place.is_behind_address()) { this.found.insert(place.local.index as i64); } }
 
-    addressed(mut &this, place: &MirPlace) -> void { if (!place.is_behind_address()) { this.addressed.insert(place.local.index as i64); } }
+    addressed(mut &this, place: &MirPlace) -> void { }
+}
+
+/// What may have happened to each local on some way to a point since its
+/// storage started: that it was given a value it still has, by the local's
+/// number, and that its address was taken, by that number past the count of
+/// the locals.
+type struct ValueFlow {
+    body: MirBody*;
+
+    is_addressed(&this, known: &BitSet, local: i64) -> boolean { return known.contains(this.body.locals.length() + local); }
+
+    private forget(&this, known: mut &BitSet, local: MirLocalId) -> void {
+        known.remove(local.index as i64);
+        known.remove(this.body.locals.length() + local.index as i64);
+    }
+
+    /// A local moved out of as a whole has no value.
+    private move_out(&this, known: mut &BitSet, operands: MirOperands) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands.at(i)) {
+                MirOperand::Move(place) if (place.is_local()) => { known.remove(place.local.index as i64); }
+                _                                             => { }
+            }
+        }
+    }
+}
+
+implement trait FlowAnalysis for ValueFlow {
+    join(&this) -> FlowJoin { return FlowJoin::Any; }
+
+    entry(&this) -> BitSet {
+        mut known: BitSet = BitSet::empty(2 * this.body.locals.length());
+        for (mut i: i64 = 1; i <= this.body.argument_count as i64; i++) { known.insert(i); }
+        return known;
+    }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        const statement: &MirStatementKind = &this.body.blocks[block].statements[position].kind;
+        this.move_out(held, statement.operands());
+        match (statement) {
+            MirStatementKind::StorageLive(local) | MirStatementKind::StorageDead(local) => { this.forget(held, local); }
+            MirStatementKind::Assign(_, MirRvalue::AddressOf(place)) if (!place.is_behind_address()) => {
+                // It may be given its value through the address.
+                held.insert(place.local.index as i64);
+                held.insert(this.body.locals.length() + place.local.index as i64);
+            }
+            _ => { }
+        }
+        WrittenLocals { found: held }.visit_statement(statement);
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void {
+        const terminator: &MirTerminatorKind = &this.body.blocks[block].terminator.kind;
+        this.move_out(held, terminator.operands());
+        match (terminator) {
+            MirTerminatorKind::Drop(drop) if (drop.place.is_local()) => { held.remove(drop.place.local.index as i64); }
+            _                                                        => { }
+        }
+    }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void {
+        WrittenLocals { found: held }.visit_terminator(&this.body.blocks[block].terminator.kind);
+    }
 }
 
 type struct HeldSearch {
@@ -77,10 +138,12 @@ type struct HeldSearch {
     liveness:    Liveness;
     /// The storage there where each block starts.
     stored:      Flow;
-    addressed:   BitSet;
-    /// The locals whose address is taken and whose storage is there
+    /// What `values` knows where each block starts.
+    known:       Flow;
+    values:      ValueFlow;
+    /// The locals whose storage starts and ends; one's that does not is there
     /// throughout.
-    throughout:  BitSet;
+    bounded:     BitSet;
     /// Every local that holds something over a suspension.
     held:        BitSet;
     /// By local, those held ones it cannot share storage with.
@@ -89,25 +152,20 @@ type struct HeldSearch {
 
     static of(arena: TypeArena*, body: MirBody*) -> HeldSearch {
         const count: i64 = body.locals.length();
-        mut named: NamedLocals = NamedLocals { addressed: BitSet::empty(count), written: BitSet::empty(count) };
         mut bounded: BitSet = BitSet::empty(count);
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
-                const statement: &MirStatementKind = &body.blocks[b].statements[s].kind;
-                named.visit_statement(statement);
-                match (statement) {
+                match (&body.blocks[b].statements[s].kind) {
                     MirStatementKind::StorageLive(local) => { bounded.insert(local.index as i64); }
                     _                                    => { }
                 }
             }
-            named.visit_terminator(&body.blocks[b].terminator.kind);
         }
-        mut throughout: BitSet = BitSet::empty(count);
-        for (mut i: i64 = 0; i < count; i++) { if (named.addressed.contains(i) && !bounded.contains(i)) { throughout.insert(i); } }
         const storage: StorageFlow = StorageFlow { body: body };
+        const values: ValueFlow = ValueFlow { body: body };
         return HeldSearch {
-            arena: arena, body: body, liveness: Liveness::of(body), stored: Flow::solve(body, &storage), addressed: named.addressed.copy(),
-            throughout: throughout, held: BitSet::empty(count), conflicts: BitSets::empty(count, count), suspensions: [],
+            arena: arena, body: body, liveness: Liveness::of(body), stored: Flow::solve(body, &storage), known: Flow::solve(body, &values),
+            values: values, bounded: bounded, held: BitSet::empty(count), conflicts: BitSets::empty(count, count), suspensions: [],
         };
     }
 
@@ -121,12 +179,14 @@ type struct HeldSearch {
             };
             mut stored: BitSet = BitSet::empty(count);
             if (!this.stored.start(b, &stored)) { continue; }
-            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.step_storage(&stored, b, s); }
+            mut known: BitSet = BitSet::empty(2 * count);
+            this.known.start(b, &known);
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.step(&stored, &known, b, s); }
             mut held: BitSet = BitSet::empty(count);
             this.liveness.end(b, &held);
             // Each poll gives its own.
             held.remove(context.index as i64);
-            this.add_addressed(&held, &stored);
+            this.keep_values(&held, &known, &stored);
             for (mut i: i64 = 0; i < count; i++) {
                 if (!held.contains(i)) { continue; }
                 if (this.has_value(i)) { this.held.insert(i); } else { held.remove(i); }
@@ -140,15 +200,20 @@ type struct HeldSearch {
         return kind != TypeKind::Void && kind != TypeKind::Never;
     }
 
-    private step_storage(&this, stored: mut &BitSet, block: i64, position: i64) -> void {
+    /// Change what is stored and what is known as the statement at `position`
+    /// of `block` does.
+    private step(&this, stored: mut &BitSet, known: mut &BitSet, block: i64, position: i64) -> void {
         StorageFlow { body: this.body }.statement(stored, block, position);
+        this.values.statement(known, block, position);
     }
 
-    /// Have `held` hold what something may read through an address where the
-    /// storage of `stored` is there.
-    private add_addressed(&this, held: mut &BitSet, stored: &BitSet) -> void {
+    /// Leave in `held`, the live locals, those that have a value, and have it
+    /// hold what something may read through an address where the storage of
+    /// `stored` is there.
+    private keep_values(&this, held: mut &BitSet, known: &BitSet, stored: &BitSet) -> void {
         for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
-            if (this.addressed.contains(i) && (stored.contains(i) || this.throughout.contains(i))) { held.insert(i); }
+            if (this.values.is_addressed(known, i) && (stored.contains(i) || !this.bounded.contains(i))) { held.insert(i); }
+            else if (!known.contains(i)) { held.remove(i); }
         }
     }
 
@@ -159,35 +224,42 @@ type struct HeldSearch {
         const count: i64 = this.body.locals.length();
         mut live: BitSet = BitSet::empty(count);
         mut stored: BitSet = BitSet::empty(count);
+        mut known: BitSet = BitSet::empty(2 * count);
+        mut written: BitSet = BitSet::empty(count);
         for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
             if (!this.stored.start(b, &stored)) { continue; }
-            // The storage there before each statement, and at the end.
+            this.known.start(b, &known);
+            // The storage there and what is known before each statement, and
+            // at the end.
             const statements: i64 = this.body.blocks[b].statements.length();
             mut there: BitSets = BitSets::empty(statements + 1, count);
+            mut then: BitSets = BitSets::empty(statements + 1, 2 * count);
             for (mut s: i64 = 0; s < statements; s++) {
                 there.assign(s, &stored);
-                this.step_storage(&stored, b, s);
+                then.assign(s, &known);
+                this.step(&stored, &known, b, s);
             }
             this.liveness.end(b, &live);
-            mut named: NamedLocals = NamedLocals { addressed: BitSet::empty(count), written: BitSet::empty(count) };
-            named.visit_terminator(&this.body.blocks[b].terminator.kind);
-            this.conflict(&live, &named.written, &stored);
+            written.clear();
+            WrittenLocals { found: &written }.visit_terminator(&this.body.blocks[b].terminator.kind);
+            this.conflict(&live, &written, &known, &stored);
             this.liveness.before_terminator(b, &live);
-            this.conflict(&live, &named.written, &stored);
+            this.conflict(&live, &written, &known, &stored);
             for (mut s: i64 = statements - 1; s >= 0; s--) {
+                written.clear();
+                WrittenLocals { found: &written }.visit_statement(&this.body.blocks[b].statements[s].kind);
+                this.conflict(&live, &written, &known, &stored);
                 there.copy_to(s, &stored);
-                named.written.clear();
-                named.visit_statement(&this.body.blocks[b].statements[s].kind);
-                this.conflict(&live, &named.written, &stored);
+                then.copy_to(s, &known);
                 this.liveness.before_statement(b, s, &live);
-                this.conflict(&live, &named.written, &stored);
+                this.conflict(&live, &written, &known, &stored);
             }
         }
     }
 
-    private conflict(mut &this, live: &BitSet, written: &BitSet, stored: &BitSet) -> void {
+    private conflict(mut &this, live: &BitSet, written: &BitSet, known: &BitSet, stored: &BitSet) -> void {
         mut all: BitSet = live.copy();
-        this.add_addressed(&all, stored);
+        this.keep_values(&all, known, stored);
         for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
             if (written.contains(i)) { all.insert(i); }
             if (!this.held.contains(i)) { all.remove(i); }

@@ -1,0 +1,128 @@
+/// Futures in the interpreter: polled by hand, so that nothing but the
+/// program runs, to their ends, given up at each place they wait, never
+/// polled, and where a poll of one panics.
+namespace InterpretFuturesFromHir;
+
+import std::core::panic_unwind::{ catch_unwind };
+import std::fmt::{ println };
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context, Waker };
+import std::test::pending::{ PendingThenReady };
+
+type struct Loud {
+    name: string;
+}
+
+implement trait Drop for struct Loud {
+    drop(mut &this) -> void { println(f"  release {this.name}"); }
+}
+
+/// Poll `work` to its end: what it gives, and at which poll.
+function driven<F, T>(work: F) -> (T, i64) where F: Future<T> {
+    mut held: F = work;
+    mut context: Context = Context::new(Waker::noop());
+    mut polls: i64 = 1;
+    loop {
+        match (held.poll(&context)) {
+            Poll::Ready(value) => { return (value, polls); }
+            Poll::Pending      => { polls++; }
+        }
+    }
+}
+
+async function later(value: i64) -> i64 { return await PendingThenReady::<i64>::new(1, value); }
+
+async function named(name: string) -> Loud {
+    await later(0);
+    return Loud { name: name };
+}
+
+/// Waits three times, each with one more value that owns something.
+async function three_steps(given: Loud) -> i64 {
+    const first: Loud = await named("first");
+    const second: Loud = await named("second");
+    const n: i64 = await later(5);
+    println(f"  holds {given.name}, {first.name}, {second.name}");
+    return n;
+}
+
+/// The two ways hold values of different types, never at once.
+async function either(wanted: boolean) -> i64 {
+    if (wanted) {
+        const held: (Loud, i64) = (Loud { name: "pair" }, 3);
+        return await later(4) + held.1;
+    }
+    const held: [i64; 4] = [1, 2, 3, 4];
+    return await later(10) + held[0] + held[3];
+}
+
+/// A value given away on one way is released only where it was not.
+async function given_on_one_way(value: Loud, away: boolean) -> i64 {
+    if (away) { taken(value); }
+    return await later(1);
+}
+function taken(value: Loud) -> void { println(f"  takes {value.name}"); }
+
+async function in_loops(limit: i64) -> i64 {
+    mut total: i64 = 0;
+    for (mut i: i64 = 0; i < limit; i++) {
+        const _held: Loud = Loud { name: "turn" };
+        if (i == 1) { continue; }
+        if (i == 3) { break; }
+        total += await later(i + 10);
+    }
+    return total;
+}
+
+/// What an address leads to stays where it is between polls.
+async function by_address() -> i64 {
+    mut values: [i64; 3] = [1, 2, 3];
+    const second: mut i64* = &values[1];
+    await later(0);
+    *second = 40;
+    await later(0);
+    return values[0] + values[1] + values[2];
+}
+
+async function pair_of<T>(value: T, other: T) -> (T, T) {
+    await later(0);
+    return (value, other);
+}
+
+async function failing(given: Loud, divisor: i64) -> i64 {
+    const held: Loud = await named("held");
+    return 10 / divisor + held.name.length() as i64 + given.name.length() as i64;
+}
+
+function panics() -> i64 { return driven(failing(Loud { name: "given" }, 0)).0; }
+
+/// Poll the future `count` times, then give it up.
+function give_up_after(count: i64) -> void {
+    println(f"given up after {count}");
+    mut work = three_steps(Loud { name: "given" });
+    mut context: Context = Context::new(Waker::noop());
+    for (mut i: i64 = 0; i < count; i++) {
+        match (work.poll(&context)) {
+            Poll::Ready(value) => { println(f"  ready {value}"); }
+            Poll::Pending      => { println("  pending"); }
+        }
+    }
+}
+
+function main() -> i32 {
+    for (mut count: i64 = 0; count < 5; count++) { give_up_after(count); }
+    println(f"either: {driven(either(true)).0}, {driven(either(false)).0}");
+    println(f"given away: {driven(given_on_one_way(Loud { name: "away" }, true)).0}");
+    println(f"kept: {driven(given_on_one_way(Loud { name: "kept" }, false)).0}");
+    const (total, polls) = driven(in_loops(5));
+    println(f"loops: {total} at poll {polls}");
+    println(f"address: {driven(by_address()).0}");
+    const ((left, right), _) = driven(pair_of(Loud { name: "left" }, Loud { name: "right" }));
+    println(f"generic: {left.name} {right.name}");
+    match (catch_unwind(panics)) {
+        Result::Ok(value) => { println(f"gave {value}"); }
+        Result::Err(_)    => { println("panicked"); }
+    }
+    return 0;
+}
