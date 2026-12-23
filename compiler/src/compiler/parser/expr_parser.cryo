@@ -14,7 +14,7 @@ import compiler::diag::{ ErrorCode };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::ast::{
     ArrayAnnotation, declaration, expression, FunctionAnnotation, GenericAnnotation, OptionalAnnotation,
-    ImplTraitAnnotation, InferredAnnotation, LiteralKind, MemberPin, NamedAnnotation, node, ObjectAnnotation,
+    ImplTraitAnnotation, InferredAnnotation, LiteralKind, NamedAnnotation, node, ObjectAnnotation,
     ObjectForm, pattern,
     PatternBinding, PatternElement, PatternLiteralFloat, PatternLiteralInt,
     PatternSub, PatternWildcard, PointerAnnotation, PointerMark, PrimitiveAnnotation,
@@ -24,13 +24,11 @@ import compiler::ast::{
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::resolver::{ symbol_str, qualified_name };
-import compiler::resolver::res::{ DefId, Res, ResSlot };
-import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::res::{ Res };
 import compiler::parser::cursor::{ Parser };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::suggestion::{ Suggestion };
-import compiler::types::type_ref::{ TypeRef };
 import compiler::types::generic_registry;
 import compiler::resolver::lang_item::{ LangItem };
 import std::fmt;
@@ -228,7 +226,7 @@ implement struct Parser {
         // A left-associative operator chain (`a + b + c + ...`) is parsed
         // iteratively by this loop, but the tree it builds is left-leaning:
         // its height equals the chain length.  Later recursive AST walks
-        // (name resolution / sema / codegen) descend that left spine, so an
+        // (name resolution, HIR lowering) descend that left spine, so an
         // unbounded chain overflows the native stack (SIGSEGV) even though the
         // parser itself never recurses deeply here.  Cap the chain length at
         // parse time so the pathological tree is never built.  256 is far past
@@ -575,10 +573,8 @@ implement struct Parser {
                 // (`A::B::C::Type { ... }`).  The 2-segment case is handled in
                 // `parse_identifier_or_call`; this branch covers the longer
                 // paths assembled by the `::` handling above.  Build the
-                // literal under the fully-qualified `scope::member` name so
-                // sema resolves the right type - without it the trailing
-                // `{...}` was parsed against the bare scope name, skipping
-                // field validation and miscompiling to garbage.  Mirrors the
+                // literal under the fully-qualified `scope::member` name, so
+                // the type it names is the member and not the scope.  Mirrors the
                 // bare-name path's `is_struct_literal_ahead()` guard, so it
                 // adds no new ambiguity beyond what already applies there.
                 const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
@@ -624,8 +620,8 @@ implement struct Parser {
                 // `x?[i]`, `x?.y` and `x? - y` apply to `x?`; a spaced one
                 // is when no true branch can follow it.  The operand may
                 // itself be a try (`a()?` then more postfix), so the loop
-                // continues.  Sema lowers this to the equivalent `match`
-                // once the operand's type is known.
+                // continues.  It is checked as the equivalent `match` once
+                // the operand's type is known.
                 const op: Token        = this.advance();
                 const span: SourceSpan = Parser::merge_spans(expr.span, this.span_from_token(op));
                 expr = ExpressionNode::try_expr(expr, span);
@@ -1171,9 +1167,8 @@ implement struct Parser {
             scope.push(name, this.span_from_token(tok), gen_args);
             head = this.parse_scope_member(scope, this.span_from_token(tok));
         } else {
-            // The args are attached to the identifier so the monomorphizer can
-            // instantiate the named template for them and codegen can
-            // reference the specialized symbol.  `head` is the identifier
+            // The args are attached to the identifier, whose template they
+            // instantiate.  `head` is the identifier
             // built by the caller; nothing else has consumed it yet.
             ExpressionNode::identifier_of(head).set_generic_args(gen_args);
         }
@@ -1200,9 +1195,7 @@ implement struct Parser {
         // When a scope resolution was parsed above (`Module::Type`), `expr` is
         // a ScopeResolutionExpr and `name` holds only the leading segment
         // ("Module"). A trailing struct-literal body must be built under the
-        // *qualified* `Module::Type` name - otherwise sema resolves the literal
-        // against the bare scope name, fails to find a type, skips field
-        // validation, and codegen emits garbage. This is what makes
+        // *qualified* `Module::Type` name, not the bare scope name. This is what makes
         // `ModB::Widget { ... }` work for same-leaf-name types in different
         // modules (member generic args carry through for `Module::Type<T> {}`).
         if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed() && this.is_struct_literal_ahead()) {
@@ -1254,7 +1247,7 @@ implement struct Parser {
 
     /// Parse the body of a struct literal after the name and optional generic args.
     parse_struct_literal_body(mut &this, path: WrittenPath, gen_args: [mut TypeAnnotation*], start: Token) -> mut ExpressionNode* {
-        mut lit_e: mut ExpressionNode* = ExpressionNode::written_struct_expr(path, this.span_from_token(start));
+        mut lit_e: mut ExpressionNode* = ExpressionNode::struct_expr(path, this.span_from_token(start));
         mut lit: mut StructExpr* = ExpressionNode::struct_of(lit_e);
         if (gen_args.length() > 0) {
             lit.set_generic_args(gen_args);
@@ -1291,8 +1284,6 @@ implement struct Parser {
                 field_name: field_name,
                 value:      value,
                 span:        field_span,
-                pin:         MemberPin::None,
-                pin_carried: false,
             };
             lit.add_field_init(init);
 
@@ -1696,7 +1687,7 @@ implement struct Parser {
         mut path: WrittenPath = WrittenPath::empty();
         path.push(this.intern_lexeme(type_tok), this.span_from_token(type_tok), []);
         this.append_path_segments(&path);
-        mut new_e: mut ExpressionNode* = ExpressionNode::new_expr(SymbolStr::empty(), this.span_from_token(start));
+        mut new_e: mut ExpressionNode* = ExpressionNode::new_expr(this.span_from_token(start));
         mut node: mut NewExpr* = ExpressionNode::new_of(new_e);
 
         // Optional generic args on the type: `new Type<T> { .. }`.  The
@@ -2015,7 +2006,7 @@ implement struct Parser {
         // parenthesized to match Cryo's `if`/`while`/`match` surface. A guard
         // applies to the whole arm (all OR-alternatives share it) and is
         // checked after the pattern matches; a false guard falls through to
-        // the next arm (see sema/codegen).
+        // the next arm.
         if (this.check(TokenType::KwIf)) {
             this.advance(); // consume 'if'
             const guard: mut ExpressionNode* = this.parse_paren_condition();
@@ -2268,10 +2259,8 @@ implement struct Parser {
     /// Parse an enum pattern: EnumName::Variant or EnumName::Variant(bindings)
     /// Also accepts namespace-qualified enum paths like
     /// `Protocol::JsonRpc::IncomingMessage::Request(req)`: every segment but
-    /// the last is folded into the enum name (joined with `::`), and the
-    /// final identifier becomes the variant name.  The match-arm consumer
-    /// (sema) only needs the enum's resolved type; the joined string is
-    /// purely for diagnostics.
+    /// the last is the enum's path, and the final identifier becomes the
+    /// variant name.
     parse_enum_pattern_internal(mut &this) -> mut Pattern* {
         const start: Token = this.current();
         const first_tok: Token = this.advance(); // first identifier
@@ -2294,7 +2283,7 @@ implement struct Parser {
         }
 
         mut node: mut Pattern* = Pattern::enum_variant(
-            SymbolStr::empty(), this.intern_lexeme(variant_tok), this.span_from_token(start));
+            this.intern_lexeme(variant_tok), this.span_from_token(start));
         mut pat: mut EnumPattern* = node.enum_payload();
         pat.set_segment_spans(enum_path.span(), this.span_from_token(variant_tok));
         pat.enum_path = enum_path;
@@ -2320,7 +2309,7 @@ implement struct Parser {
                     // Nested enum sub-pattern: `Some(Some(n))`,
                     // `Branch(Leaf(x), r)`. A qualified `Ident::...` element is
                     // itself a path pattern; recurse and store it as a Sub
-                    // element (sema/codegen destructure it level by level).
+                    // element.
                     const sub: mut Pattern* = this.parse_enum_pattern_internal();
                     const ps: PatternSub* = new PatternSub {
                         pattern: sub,
@@ -2337,8 +2326,8 @@ implement struct Parser {
                     const bn: SymbolStr = this.intern_lexeme(bind_tok);
                     const pb: mut PatternBinding* = new PatternBinding {
                         id: NodeNumbering::take(),
-                        name: bn, span: bs, sym_id: SymbolID::invalid(),
-                        resolved_type: TypeRef::invalid(), written_mut: bind_mut, aliases_caller: false,
+                        name: bn, span: bs,
+                        written_mut: bind_mut,
                         generated: false
                     };
                     pat.add_element(PatternElement::Binding(pb));
@@ -2414,8 +2403,8 @@ implement struct Parser {
                     this.advance();
                     tuple_pattern.add_element(PatternElement::Binding(new PatternBinding {
                         id: NodeNumbering::take(),
-                        name: this.intern_lexeme(name_tok), span: name_span, sym_id: SymbolID::invalid(),
-                        resolved_type: TypeRef::invalid(), written_mut: element_mut, aliases_caller: false,
+                        name: this.intern_lexeme(name_tok), span: name_span,
+                        written_mut: element_mut,
                         generated: false
                     }));
                 }
@@ -2448,8 +2437,8 @@ implement struct Parser {
         mut call: mut ExpressionNode* = ExpressionNode::call_expr(callee, callee.span);
 
         // If the callee is a member access whose name carried explicit type
-        // arguments (`obj.method<T>`), promote those onto the call so the
-        // sema/mono layers see a generic call rather than a bare member ref.
+        // arguments (`obj.method<T>`), promote those onto the call,
+        // which is then a generic call rather than one of a bare member.
         if (ExpressionNode::member_access_of(callee) != null) {
             const ma: MemberAccessExpr* = ExpressionNode::member_access_of(callee);
             if (ma.generic_args.length() > 0) {
@@ -2505,9 +2494,8 @@ implement struct Parser {
         this.advance(); // consume '.'
         // Tuple field access: `t.0`, `t.1`, etc. Accept a numeric constant
         // as the member name. The lexeme ("0", "1", ...) is interned as a
-        // SymbolStr exactly like a named field; sema branches on the
-        // receiver's TypeKind to interpret it as a positional index when
-        // the receiver is a TupleType.
+        // SymbolStr exactly like a named field; the type check
+        // reads it as a positional index when the receiver is a tuple.
         //
         // Chained tuple indices like `t.1.0` are tricky: the lexer eats
         // `1.0` as a single float token. When we see a NumericConstant
@@ -2952,7 +2940,6 @@ implement struct Parser {
             trait_annotation: trait_annotation,
             form:             form,
             span:             this.span_from(start),
-            refused:          false,
         };
         return this.parse_type_suffixes(new TypeAnnotation::Object(object), start);
     }
@@ -2973,10 +2960,7 @@ implement struct Parser {
         }
         const imp: mut ImplTraitAnnotation* = new ImplTraitAnnotation {
             bounds:   bounds,
-            resolved: TypeRef::invalid(),
             span:     this.span_from(start),
-            decided_by_body: false,
-            body_checked_first: false,
         };
         return new TypeAnnotation::ImplTrait(imp);
     }
@@ -3002,10 +2986,8 @@ implement struct Parser {
             new NamedAnnotation {
                 id: NodeNumbering::take(),
                 path:         WrittenPath::single(this.intern_lexeme(head_tok), this.span_from_token(head_tok)),
-                name:         SymbolStr::empty(),
                 span:         this.span_from_token(head_tok),
-                pre_resolved: TypeRef::invalid(),
-                res: ResSlot::Pending,
+                language_item: Option::None,
             }
         );
         while (this.check(TokenType::ColonColon)) {
@@ -3016,11 +2998,7 @@ implement struct Parser {
                 id: NodeNumbering::take(),
                 base:         base_ann,
                 member:       this.intern_lexeme(mem_tok),
-                rooted_at:    SymbolID::invalid(),
-                owner_trait:  DefId::invalid(),
-                resolved:     TypeRef::invalid(),
                 span:         this.span_from(head_tok),
-                refused:      false,
             };
             base_ann = new TypeAnnotation::Projection(pj);
         }
@@ -3050,8 +3028,8 @@ implement struct Parser {
             return new TypeAnnotation::Primitive(ann);
         }
 
-        // `This` placeholder: only meaningful inside trait/impl scopes;
-        // sema (Phase B.1) substitutes the implementing type. A trailing
+        // `This` placeholder: only meaningful inside trait/impl scopes, where
+        // it is the implementing type. A trailing
         // `::Member` makes it an associated-type projection `This::Item`,
         // captured as a Projection node (the base is the keyword `This`, which
         // can't be flattened into an identifier qualified-name like `I::Item`).
@@ -3068,11 +3046,7 @@ implement struct Parser {
                     id: NodeNumbering::take(),
                     base:         base_ann,
                     member:       this.ctx.intern(mem_tok.lexeme),
-                    rooted_at:    SymbolID::invalid(),
-                    owner_trait:  DefId::invalid(),
-                    resolved:     TypeRef::invalid(),
                     span:         this.span_from(tok),
-                    refused:      false,
                 };
                 base_ann = new TypeAnnotation::Projection(pj);
             }
@@ -3081,8 +3055,7 @@ implement struct Parser {
 
         // `typeof(expr)` in type position (decltype): resolves to the operand
         // expression's static type.  The operand is stored opaquely (the AST
-        // root can't name ExpressionNode); sema casts it back and derives the
-        // type, caching it in `resolved`.  Value-position `typeof` is parsed
+        // root can't name ExpressionNode); its reader casts it back.  Value-position `typeof` is parsed
         // separately as a `typeof` expression (parse_typeof_expression).
         if (tok.kind == TokenType::KwTypeof) {
             this.advance();
@@ -3091,7 +3064,6 @@ implement struct Parser {
             this.consume(TokenType::RParen, "`)`");
             const to: mut TypeofAnnotation* = new TypeofAnnotation {
                 operand:  operand,
-                resolved: TypeRef::invalid(),
                 span:     this.span_from_token(tok),
             };
             return new TypeAnnotation::Typeof(to);
@@ -3142,10 +3114,8 @@ implement struct Parser {
                     new NamedAnnotation {
                         id: NodeNumbering::take(),
                         path: path,
-                        name: SymbolStr::empty(),
                         span: path_span,
-                        pre_resolved: TypeRef::invalid(),
-                        res: ResSlot::Pending,
+                        language_item: Option::None,
                     }
                 );
 
@@ -3156,7 +3126,6 @@ implement struct Parser {
                     base: base_ann,
                     args: type_args,
                     span: this.span_from(tok),
-                    refused: false,
                 };
                 return new TypeAnnotation::Generic(gen_ann);
             }
@@ -3164,10 +3133,8 @@ implement struct Parser {
             const named_ann: mut NamedAnnotation* = new NamedAnnotation {
                 id: NodeNumbering::take(),
                 path: path,
-                name: SymbolStr::empty(),
                 span: path_span,
-                pre_resolved: TypeRef::invalid(),
-                res: ResSlot::Pending,
+                language_item: Option::None,
             };
             return new TypeAnnotation::Named(named_ann);
         }

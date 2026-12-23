@@ -1,8 +1,8 @@
 /// Declaration Index
 ///
 /// The single post-creation lookup point for resolved declarations.
-/// Populated incrementally by TypeResolution and Specialization passes;
-/// queried by Sema, codegen, and future consumers.
+/// Filled by the declaration stage, and by the stage that makes the copies
+/// of generic functions; asked by the type check and every stage after it.
 ///
 /// Type names are registered under their qualified name only
 /// (e.g. "BattleTest::Point").  All callers must qualify names before
@@ -17,7 +17,7 @@ namespace compiler::resolver::decl_index;
 
 import compiler::ast::{ Visibility };
 import compiler::ast::node_arena::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active };
-import compiler::ast::declaration::{ FunctionDecl, MethodDecl, DeclarationNode };
+import compiler::ast::declaration::{ DeclarationNode };
 import compiler::types::{ arena, compound, type_base, type_ref, TypeKind };
 import compiler::resolver::{ symbol_str, intern_table, mangled_name, qualified_name };
 import compiler::resolver::res::{ DeclVisibility, DefId, DefKey, DefKind, FamilyOwner, DefTable };
@@ -60,9 +60,8 @@ import std::alloc::allocator::{ GlobalAllocator };
 /// name; `valid` is false for a slot that does not exist.
 type struct GlobalEntry {
     valid:         boolean;
-    /// The registration slot this entry was read from: the coordinate a
-    /// node carries (`MemberPin::Global`) so codegen reads the slot back
-    /// with `global_entry_at` and asks nothing by name.  -1 when not `valid`.
+    /// The registration slot this entry was read from, which codegen keys
+    /// the global's storage by.  -1 when not `valid`.
     slot:          i64;
     leaf:          SymbolStr;
     declared_in:   ModulePath;
@@ -218,8 +217,7 @@ type struct MethodSymbolInputs {
 /// as written and as its owner's parameters read it, and what its symbol is
 /// mangled from - the receiver, the parameters after it, the trait it
 /// implements, a generic method's instance arguments - unless a directive
-/// gives it a link symbol.  `declaration` is the node it was read from,
-/// null when it was read from HIR.
+/// gives it a link symbol.
 type struct MethodRegistration {
     /// The method's own definition; invalid for one its owner does not
     /// declare, which is the method `copy_of` as the owner has it: a trait's
@@ -238,7 +236,6 @@ type struct MethodRegistration {
     link_symbol:  string;
     spec_args:    [TypeRef];
     span:         SourceSpan;
-    declaration:  DeclarationNode*;
 }
 
 /// What the method of an entry is written for.
@@ -298,8 +295,8 @@ type struct DeclarationIndex {
     declarations:   [DeclarationNode*];
 
     // (owner type << 32 | a method definition's slot in `defs`) -> the
-    // entry of the owner's copy of that method: an instance's clone of its
-    // template's method, a type's copy of a trait's default.
+    // entry of the owner's own instance of that method: an instance's of its
+    // template's method, a type's of a trait's default.
     copy_entries:   HashMap<CopyKey, OverloadId, GlobalAllocator, FnvHasher>;
 
     // A global definition's slot in `defs` -> its registration slot in the
@@ -357,7 +354,7 @@ type struct DeclarationIndex {
     // Implicit-conversion registry: Packed(arg_type_id, return_type_id) ->
     // the converter's definition.  Populated from `![implicit]`
     // single-param non-generic converters: a static method
-    // or a free function.  Sema reads it at a type-incompatible coercion
+    // or a free function.  The type check reads it at a type-incompatible coercion
     // site (call argument or typed binding) and synthesizes a call bound to
     // that definition (e.g. `string` -> `Str` via `Str::new`) instead of
     // emitting E0214/E0200.  Keyed on the resolved canonical arena ids,
@@ -379,10 +376,6 @@ type struct DeclarationIndex {
     overload_func_types:   [TypeRef]; // FunctionType TypeRef of this entry
     private overload_func_mangled: [u32];     // SymbolStr.id of the linker symbol
     overload_func_span:    [SourceSpan]; // where the entry's declaration is written
-    overload_func_decl:    [DeclarationNode*];   // the declaration the entry was first
-                                      // registered for: a method's MethodDecl,
-                                      // a function's FunctionDecl; null for
-                                      // an entry registered with no node
     private overload_func_definition: [DefId]; // the definition whose body the
                                       // entry runs: its own, or the one it is
                                       // a copy of; invalid for an entry
@@ -532,7 +525,6 @@ public:
             overload_func_definition: [],
             overload_func_trait:   [],
             overload_func_span:    [],
-            overload_func_decl:    [],
             overload_func_owner_return: [],
             overload_func_owner: [],
             overload_func_family: [],
@@ -645,7 +637,7 @@ public:
     }
 
 
-    // Registration (called by TypeResolution & Specialization passes)
+    // Registration (called by the declaration stages and where instances are made)
 
     /// Register `converter`, the definition of a function or static method,
     /// as the implicit conversion `(arg_ty) -> ret_ty`.  First-wins so a
@@ -710,13 +702,12 @@ public:
     /// again answers the existing entry; a different symbol under the same
     /// family and signature is a different definition and appends its own.
     /// The id is the declaration's identity for every later consumer: the
-    /// registrar stamps it on the node, and a call pins it.  `decl` is that
-    /// node, answered by `entry_decl`; an entry answered again keeps the
-    /// node it was first registered for.  `owner_return` is the return in
-    /// the owner's parameters (`entry_owner_return`), kept the same way.
+    /// registrar keeps it, and a call pins it.  `owner_return` is the return
+    /// in the owner's parameters (`entry_owner_return`); an entry answered
+    /// again keeps the one it was first registered with.
     register_signature(mut &this, owner: FamilyOwner, leaf: SymbolStr, func_type_ref: TypeRef,
                        owner_return: TypeRef, symbol: SymbolStr, trait_sym: DefId,
-                       span: SourceSpan, decl: DeclarationNode*) -> OverloadId {
+                       span: SourceSpan) -> OverloadId {
         const slot: FamilySlot = this.family_slot(owner, leaf);
         if (slot.is_none()) { return OverloadId::invalid(); }
         this.func_type_refs.insert(slot, func_type_ref);
@@ -733,7 +724,7 @@ public:
             }
             Option::None => { }
         }
-        const id: OverloadId = this.file_entry(owner, slot, func_type_ref, owner_return, symbol, trait_sym, span, decl);
+        const id: OverloadId = this.file_entry(owner, slot, func_type_ref, owner_return, symbol, trait_sym, span);
         const positions: mut [u32]* = this.overload_index.get_or_insert(slot, []);
         (*positions).push(this.slot_of(id) as u32);
         return id;
@@ -745,7 +736,7 @@ public:
     /// otherwise the symbol is mangled now and compared as any other.
     register_method_signature(mut &this, owner: FamilyOwner, leaf: SymbolStr, func_type_ref: TypeRef,
                               owner_return: TypeRef, inputs: MethodSymbolInputs, trait_sym: DefId,
-                              span: SourceSpan, decl: DeclarationNode*,
+                              span: SourceSpan,
                               intern: mut InternTable*, arena: TypeArena*) -> OverloadId {
         const slot: FamilySlot = this.family_slot(owner, leaf);
         if (slot.is_none()) { return OverloadId::invalid(); }
@@ -763,11 +754,11 @@ public:
         }
         if (holds_signature) {
             return this.register_signature(owner, leaf, func_type_ref, owner_return,
-                inputs.mangle(intern, arena), trait_sym, span, decl);
+                inputs.mangle(intern, arena), trait_sym, span);
         }
         this.func_type_refs.insert(slot, func_type_ref);
         const id: OverloadId = this.file_entry(owner, slot, func_type_ref, owner_return, SymbolStr::empty(),
-            trait_sym, span, decl);
+            trait_sym, span);
         const pos: u32 = this.slot_of(id) as u32;
         this.symbol_intern = intern;
         this.symbol_arena = arena;
@@ -801,14 +792,13 @@ public:
     /// under `slot` (`FamilySlot::none()` for none); the caller files it in
     /// that family.
     file_entry(mut &this, owner: FamilyOwner, slot: FamilySlot, func_type_ref: TypeRef, owner_return: TypeRef,
-               symbol: SymbolStr, trait_sym: DefId, span: SourceSpan, decl: DeclarationNode*) -> OverloadId {
+               symbol: SymbolStr, trait_sym: DefId, span: SourceSpan) -> OverloadId {
         const new_pos: u32 = this.overload_func_types.length() as u32;
         this.overload_func_types.push(func_type_ref);
         this.overload_func_mangled.push(symbol.id);
         this.overload_func_definition.push(DefId::invalid());
         this.overload_func_trait.push(trait_sym);
         this.overload_func_span.push(span);
-        this.overload_func_decl.push(decl);
         this.overload_func_owner_return.push(owner_return);
         this.overload_func_owner.push(owner);
         this.overload_func_family.push(slot);
@@ -816,19 +806,17 @@ public:
         return OverloadId::at_position(new_pos, this.overload_tag);
     }
 
-    /// Register a copy of a function - a monomorphized instance, a
-    /// closure-argument specialization - under no family.  Nothing looks a
-    /// copy up by owner and leaf: a call reaches it by the pin its minter
-    /// wrote (the entry, or the instance it is recorded under).  Its linker
+    /// Register a copy of a function, made for the types it is used at,
+    /// under no family: nothing looks a copy up by owner and leaf.  Its linker
     /// symbol is mangled from `home`'s path - the owner of what it copies -
     /// and the name it was minted with, as a declaration's is from its
     /// family's.
     register_copy_signature(mut &this, home: FamilyOwner, minted: SymbolStr,
                             return_type: TypeRef, func_type_ref: TypeRef,
                             intern: mut InternTable*, arena: TypeArena*,
-                            span: SourceSpan, decl: DeclarationNode*) -> OverloadId {
+                            span: SourceSpan) -> OverloadId {
         const symbol: SymbolStr = this.mangle_function_symbol(home, minted, return_type, func_type_ref, intern, arena);
-        return this.file_entry(home, FamilySlot::none(), func_type_ref, return_type, symbol, DefId::invalid(), span, decl);
+        return this.file_entry(home, FamilySlot::none(), func_type_ref, return_type, symbol, DefId::invalid(), span);
     }
 
     /// Every entry but the retired ones, in the order they were registered.
@@ -866,33 +854,11 @@ public:
         };
     }
 
-    /// The trait entry `id`'s declaration implements; empty for an inherent
-    /// method, a free function, or an invalid id.
+    /// The trait entry `id`'s declaration implements; invalid for an
+    /// inherent method, a free function, or an invalid id.
     entry_trait(&this, id: OverloadId) -> DefId {
         if (!id.is_valid()) { return DefId::invalid(); }
         return this.overload_func_trait[this.slot_of(id)];
-    }
-
-    /// The function entry `id` declares, a method's own among them; null for
-    /// one with no syntax.
-    entry_function(&this, id: OverloadId) -> FunctionDecl* {
-        const declaration: DeclarationNode* = this.entry_decl(id);
-        const method: MethodDecl* = DeclarationNode::method_of(declaration);
-        return DeclarationNode::fn_of(if (method == null) { declaration } else { method.func });
-    }
-
-    /// The trait the method `id` implements a method of: for a copy made for
-    /// type arguments, that of what it copies.  Invalid for one that
-    /// implements none.
-    trait_implemented_by(&this, id: OverloadId) -> DefId { return this.entry_trait(this.implementing_entry(id)); }
-
-    /// The entry that says which implementation the method `id` is of: its
-    /// own, or for a copy that is registered with no trait that of what it
-    /// copies.
-    implementing_entry(&this, id: OverloadId) -> OverloadId {
-        if (this.entry_trait(id).is_valid()) { return id; }
-        const function_: FunctionDecl* = this.entry_function(id);
-        return if (function_ != null && function_.copy_of.is_valid()) { this.entry_of_def(function_.copy_of) } else { id };
     }
 
     /// The definition whose body entry `id` runs: the one it was registered
@@ -972,14 +938,6 @@ public:
         return this.overload_func_span[this.slot_of(id)];
     }
 
-    /// The declaration entry `id` was registered for - a method's
-    /// `MethodDecl`, a function's `FunctionDecl` - or null for an
-    /// invalid id or an entry registered with no node.
-    entry_decl(&this, id: OverloadId) -> DeclarationNode* {
-        if (!id.is_valid()) { return null; }
-        return this.overload_func_decl[this.slot_of(id)];
-    }
-
     /// Record that entry `id` is a function or method marked `![inline]`
     /// whose body is `body`.
     record_inline_body(mut &this, id: OverloadId, body: InlineBody) -> void {
@@ -1048,18 +1006,8 @@ public:
     /// declared.
     static caller_location_type(arena: mut TypeArena*) -> TypeRef { return arena.get_pointer_to(arena.get_void()); }
 
-    /// Whether entry `id` declares a `![caller_location]` function.
-    /// An entry declared from HIR has no syntax to say it: what its directives
-    /// ask for is recorded.
-    caller_located(&this, id: OverloadId) -> boolean {
-        const declaration: DeclarationNode* = this.entry_decl(id);
-        return if (declaration == null) { this.takes_location(id) } else { FunctionDecl::caller_located(declaration) };
-    }
-
     /// Whether entry `id` declares a `![weak]` function.
     is_weak(&this, id: OverloadId) -> boolean {
-        const function_: FunctionDecl* = this.entry_function(id);
-        if (function_ != null) { return function_.is_weak; }
         return match (this.function_effects(this.entry_definition(id))) {
             Option::Some(asked) => { asked.weak }
             Option::None        => { false }
@@ -1076,7 +1024,7 @@ public:
     /// `call_signature` of entry `id` used at types that make its own
     /// signature `declared`.
     signature_called(&this, id: OverloadId, declared: TypeRef, arena: mut TypeArena*) -> TypeRef {
-        if (!this.caller_located(id)) { return declared; }
+        if (!this.takes_location(id)) { return declared; }
         const signature: Type* = arena.lookup(declared);
         if (signature == null || signature.kind != TypeKind::Function) { return TypeRef::invalid(); }
         const called: FunctionType* = signature.as_function();
@@ -1169,8 +1117,8 @@ public:
     }
 
     /// The entry of `owner`'s method for the method definition `d`: `d`'s
-    /// own when `d` is declared on `owner`, else the owner's copy of it - an
-    /// instance's clone of its template's method, a type's copy of a trait's
+    /// own when `d` is declared on `owner`, else the owner's own instance of it -
+    /// an instance's of its template's method, a type's of a trait's
     /// default.  Invalid when `owner` has neither.  Asked by identity, so a
     /// caller that holds a method's definition never names the method.
     method_entry_on(&this, owner: TypeRef, d: DefId) -> OverloadId {
@@ -1264,8 +1212,7 @@ public:
     /// caller cannot reach a `DefId` for something never declared.
     ///
     /// An instantiation is reduced to the template it instantiates first,
-    /// because a `Res` names a definition and never an instantiation - the
-    /// invariant that lets `ASTCloner` copy one verbatim.  Reading the name
+    /// because a `Res` names a definition and never an instantiation.  Reading the name
     /// off `Option<i32>` instead of `Option` would record a per-call-site
     /// answer for a declaration that has exactly one.
     def_of(&this, ty: TypeRef, arena: TypeArena*) -> DefId {
@@ -1396,15 +1343,12 @@ public:
         if (i >= 0) { this.module_global_extern_syms[i] = sym.id; }
     }
 
-    /// Mark the global definition `def` thread-local.  The `![thread_local]`
-    /// directive is applied AFTER TypeResolution registered the global with
-    /// the flag false, so the registration is corrected rather than made.
+    /// Mark the global definition `def` thread-local (`![thread_local]`), after
+    /// it was registered as one that is not.
     mark_global_thread_local(mut &this, def: DefId) -> void {
         const i: i64 = this.global_slot_of_def(def);
         if (i >= 0) { this.module_global_threadlocal[i] = true; }
     }
-
-
 
     /// Register one method of `owner`, registered under the name
     /// `type_sym`, in the family of its name; its entry, kept as its
@@ -1417,8 +1361,7 @@ public:
         mut registered: OverloadId = OverloadId::invalid();
         if (!method.link_symbol.eq("")) {
             registered = this.register_signature(FamilyOwner::Type(owner), method.name, method.signature,
-                method.owner_return, intern.intern(method.link_symbol), method.origin_trait, method.span,
-                method.declaration);
+                method.owner_return, intern.intern(method.link_symbol), method.origin_trait, method.span);
         } else {
             mut trait_arg_copy: [TypeRef] = [];
             trait_arg_copy.append(trait_args);
@@ -1440,7 +1383,7 @@ public:
             };
             registered = this.register_method_signature(FamilyOwner::Type(owner), method.name,
                 method.signature, method.owner_return, inputs, method.origin_trait, method.span,
-                method.declaration, intern, arena);
+                intern, arena);
         }
         const entry: OverloadId = this.keep_def_entry(method.definition, registered);
         if (entry.is_valid() && method.copy_of.is_valid()) {
@@ -1457,14 +1400,13 @@ public:
 
     /// File one method of the template `template` in its family under the
     /// template: the declaration, with its signature in the template's
-    /// parameters and no linker symbol.  `declaration` is the node it was
-    /// read from, null when it was read from HIR.
+    /// parameters and no linker symbol.
     register_template_method(mut &this, template: DefId, name: SymbolStr, signature: TypeRef, returned: TypeRef,
-                             origin_trait: DefId, span: SourceSpan, declaration: DeclarationNode*) -> void {
+                             origin_trait: DefId, span: SourceSpan) -> void {
         const slot: FamilySlot = this.family_slot(FamilyOwner::Template(template), name);
         if (slot.is_none()) { return; }
         const id: OverloadId = this.file_entry(FamilyOwner::Template(template), slot, signature, returned,
-            SymbolStr::empty(), origin_trait, span, declaration);
+            SymbolStr::empty(), origin_trait, span);
         const positions: mut [u32]* = this.overload_index.get_or_insert(slot, []);
         (*positions).push(this.slot_of(id) as u32);
     }
@@ -1476,7 +1418,7 @@ public:
     }
 
 
-    // Lookups (called by Sema and future passes)
+    // Lookups
 
     /// The function type of the definition `d`: the signature its own
     /// declaration was registered with (`entry_of_def`).  Invalid when `d`
@@ -1546,22 +1488,19 @@ public:
     /// under `symbol` when one is given (an `extern "C"` declaration's C
     /// name, a `![symbol]` link name, an intrinsic's bare name) and under
     /// the Cryo mangling of the signature otherwise.  Answers the entry,
-    /// which the caller stamps on the node, and keeps it under `def`, the
-    /// definition the signature declares, for `entry_of_def`; `def` is
-    /// invalid for a clone or a synthesized function, which declares none of
-    /// its own.
+    /// and keeps it under `def`, the definition the signature declares, for
+    /// `entry_of_def`.
     register_function_signature(mut &this, owner: FamilyOwner, leaf: SymbolStr,
                                 return_type: TypeRef, func_type_ref: TypeRef,
                                 intern: mut InternTable*, arena: TypeArena*,
-                                symbol: SymbolStr, span: SourceSpan, def: DefId,
-                                decl: DeclarationNode*) -> OverloadId {
+                                symbol: SymbolStr, span: SourceSpan, def: DefId) -> OverloadId {
         const sym: SymbolStr = if (symbol.is_valid()) {
             symbol
         } else {
             this.mangle_function_symbol(owner, leaf, return_type, func_type_ref, intern, arena)
         };
         return this.keep_def_entry(def,
-            this.register_signature(owner, leaf, func_type_ref, return_type, sym, DefId::invalid(), span, decl));
+            this.register_signature(owner, leaf, func_type_ref, return_type, sym, DefId::invalid(), span));
     }
 
     /// The Cryo mangling of a function named `leaf` under `owner`, with

@@ -6,7 +6,7 @@ namespace compiler::ast::pattern;
 
 import compiler::diag;
 import compiler::ast::{
-    LiteralKind, MemberPin, PatternBinding, PatternElement, TypeAnnotation, WrittenPath
+    LiteralKind, PatternBinding, PatternElement, TypeAnnotation, WrittenPath
 };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::ast::statement::{ Stmt };
@@ -16,9 +16,7 @@ import compiler::ast::node_arena::{ cryo_ast_arena_alloc };
 import compiler::ast::node_id::{ NodeId, NodeNumbering };
 import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::resolver::res::{ ResSlot };
-import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::types::type_ref::{ TypeRef };
+import compiler::resolver::lang_item::{ LangItem };
 import std::fmt;
 import compiler::ast::node::{ Node };
 import compiler::utils::keyword::{ Keyword };
@@ -29,14 +27,13 @@ type struct Pattern {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     span:      SourceSpan;
-    has_error: boolean;
     /// The compiler wrote this node where the source spells nothing.
     generated: boolean;
     kind:      PatternKind;
 
     /// A pattern of `kind` at `span`.
     static of(kind: PatternKind, span: SourceSpan) -> mut Pattern* {
-        return new Pattern { id: NodeNumbering::take(), span: span, has_error: false, generated: false, kind: kind };
+        return new Pattern { id: NodeNumbering::take(), span: span, generated: false, kind: kind };
     }
 
     /// `_`.
@@ -50,15 +47,15 @@ type struct Pattern {
         return Pattern::of(PatternKind::Literal(LiteralPattern::new(value, literal_kind, suffix)), span);
     }
 
-    /// A name, binding the whole subject; name resolution turns it into a
-    /// `Constant` when the name is a constant's.
+    /// A name, binding the whole subject; it is read as a constant where
+    /// name resolution finds the name is one's (`Reading::ConstantPattern`).
     static binding(name: SymbolStr, span: SourceSpan) -> mut Pattern* {
         return Pattern::of(PatternKind::Binding(BindingPattern::new(name)), span);
     }
 
     /// `Enum::Variant`, with no elements yet.
-    static enum_variant(enum_name: SymbolStr, variant_name: SymbolStr, span: SourceSpan) -> mut Pattern* {
-        return Pattern::of(PatternKind::Enum(EnumPattern::new(enum_name, variant_name, span)), span);
+    static enum_variant(variant_name: SymbolStr, span: SourceSpan) -> mut Pattern* {
+        return Pattern::of(PatternKind::Enum(EnumPattern::new(variant_name, span)), span);
     }
 
     /// The enum pattern this is, or null for another kind.
@@ -97,15 +94,6 @@ type struct Pattern {
     }
 }
 
-/// One name a pattern binds (`Pattern::bound_names`).
-type struct BoundName {
-    sym:         SymbolID;
-    name:        SymbolStr;
-    ty:          TypeRef;
-    written_mut: boolean;
-    span:        SourceSpan;
-}
-
 /// `new` of a node takes its storage from the AST arena; `delete` of one
 /// releases nothing, since the arena is reclaimed whole.
 implement trait Allocate for struct Pattern {
@@ -120,34 +108,23 @@ type enum PatternKind {
     Literal(mut LiteralPattern*);
     Range(RangePattern*);
     Binding(mut BindingPattern*);
-    Constant(ConstantPattern*);
     Enum(mut EnumPattern*);
     Tuple(mut TuplePattern*);
 }
 
 /// A literal pattern: `value` is the literal's text.  Which literal that is
 /// cannot be recovered from the text - `0` and `'0'` both intern to "0", and
-/// `true` / `false` to "true" / "false" - so `literal_kind` says it, and
-/// codegen emits the constant it names.  An integer's text is its lexeme,
+/// `true` / `false` to "true" / "false" - so `literal_kind` says it.  An integer's text is its lexeme,
 /// after a `-` for a negative one, and `suffix` is the type suffix the lexer
 /// found in that lexeme (`""` for none).
-///
-/// A string pattern against a subject that is not a `string` is tested by
-/// `equals`, set by the type check: `subject == <the literal converted to
-/// the subject's type>`, the equality the subject's type has through `Eq`,
-/// where `subject` names the local `subject` - the match's subject, bound
-/// to it where the pattern is tested.  Null for every other pattern.
 type struct LiteralPattern {
     value:        SymbolStr;
     literal_kind: LiteralKind;
     suffix:       string;
-    equals:       mut ExpressionNode*;
-    subject:      SymbolID;
 
     static new(value: SymbolStr, literal_kind: LiteralKind, suffix: string) -> mut LiteralPattern* {
         return new LiteralPattern {
             value: value, literal_kind: literal_kind, suffix: suffix,
-            equals: null, subject: SymbolID::invalid(),
         };
     }
 
@@ -193,56 +170,18 @@ type struct RangePattern {
 /// A name that binds the whole subject.
 type struct BindingPattern {
     name:         SymbolStr;
-    /// The binding the name layer declared for it, and the payload of every
-    /// `Res::Local` stamped on a use of it.  The binding is the whole
-    /// subject, so a pass that tracks ownership keys it here and links it to
-    /// the subject exactly as it does an enum payload; without it `y =>
-    /// { consume(y); }` gives the subject away with nobody seeing it, and the
-    /// subject is released again at its scope exit.
-    binding_sym:  SymbolID;
-    /// The binding's type, as sema bound it against the subject.  Invalid
-    /// until sema walks the arm.  A monomorphized copy carries it and its
-    /// substitution rewrites it; a copy the type check walks from scratch
-    /// is typed there.
-    binding_type: TypeRef;
-    /// Whether the binding is the caller's storage rather than a value in
-    /// this frame, as `PatternBinding::aliases_caller` is for a payload.
-    aliases_caller: boolean;
 
     static new(name: SymbolStr) -> mut BindingPattern* {
         return new BindingPattern {
             name:           name,
-            binding_sym:    SymbolID::invalid(),
-            binding_type:   TypeRef::invalid(),
-            aliases_caller: false,
         };
     }
 }
 
-/// A name that is a constant's: the subject is compared against the
-/// constant's value.  Name resolution makes one from a `Binding` whose name
-/// it finds bound to a constant, and from a payload-less path whose leading
-/// segments name no type.
-type struct ConstantPattern {
-    name: SymbolStr;
-    /// What the constant is, stamped by NameResolution from the scope the
-    /// pattern was written in - a module-level constant by its canonical
-    /// name, a local one as the local it is.  The leaf alone cannot say
-    /// which module's constant that is.
-    res:  ResSlot;
-    /// The path a qualified constant was written as (`codes::NOT_FOUND`),
-    /// answered by the name layer as the same path written as a value is,
-    /// and typed by sema as one - which is where reaching a constant the
-    /// writer may not see is refused.  Null for a bare name.
-    path: mut ExpressionNode*;
-}
-
 /// `Enum::Variant` or `Enum::Variant(elements)`.
 type struct EnumPattern {
-    /// The segments before the variant, as written.  Empty on a pattern
-    /// compiler-written code made.
+    /// The segments before the variant, as written.
     enum_path:    WrittenPath;
-    enum_name:    SymbolStr;
     variant_name: SymbolStr;
     elements:     [PatternElement];
     // Per-segment spans so tooling (LSP hover) can tell the cursor apart on
@@ -252,29 +191,9 @@ type struct EnumPattern {
     enum_span:    SourceSpan;
     variant_span: SourceSpan;
 
-    /// What `enum_name` names, stamped by NameResolution from the scope the
-    /// pattern was written in.  A pattern names one enum outright, so there is
-    /// no trailing segment and `TypeRelative` never appears here.
-    res:          ResSlot;
-
-    /// The variant `variant_name` names inside the enum the SUBJECT is
-    /// (`Variant(ordinal)`), as sema found it on its committed walk; codegen
-    /// reads the tag and the payload layout from it.  `None` until sema
-    /// answers - the symbolic walk over a generic body does not, since it
-    /// may check the pattern against a type that is not its own.
-    resolved_member: MemberPin;
-
-    /// Whether `resolved_member` reached this node through a substituted
-    /// clone rather than from a walk over the node itself - `MemberPin`'s
-    /// carriage rule.
-    pin_carried: boolean;
-
-    /// A payload-less pattern whose leading segments name a type
-    /// (`u32::MAX`, `Color::Red`) as the same path written as a value,
-    /// stamped by the name layer.  Whether the type declares a constant of
-    /// that name is the type layer's question; sema makes the pattern a
-    /// constant pattern when it does.  Null otherwise.
-    path: mut ExpressionNode*;
+    /// The language item a derived implementation's pattern names in place
+    /// of a path; `None` for one that is written.
+    language_item: Option<LangItem>;
 
     /// The path of a pattern with no payload, as the same path written as a
     /// value, which the name layer answers where the path names a constant
@@ -282,18 +201,14 @@ type struct EnumPattern {
     /// and for one compiler-written code made.
     written_path: mut ExpressionNode*;
 
-    static new(enum_name: SymbolStr, variant_name: SymbolStr, span: SourceSpan) -> mut EnumPattern* {
+    static new(variant_name: SymbolStr, span: SourceSpan) -> mut EnumPattern* {
         return new EnumPattern {
             enum_path:       WrittenPath::empty(),
-            enum_name:       enum_name,
             variant_name:    variant_name,
             elements:        [],
             enum_span:       span,
             variant_span:    span,
-            res:             ResSlot::Pending,
-            resolved_member: MemberPin::None,
-            pin_carried:     false,
-            path:            null,
+            language_item:   Option::None,
             written_path:    null,
         };
     }
@@ -318,8 +233,7 @@ type struct EnumPattern {
     }
 
     /// Returns the binding at element-position `i`, or null if that element
-    /// is not a binding. Sema, codegen, and the monomorphizer iterate
-    /// `elements` and call this to grab the name+span for binding registration.
+    /// is not a binding.
     binding_at(&this, i: i64) -> mut PatternBinding* {
         if (i < 0 || i >= this.elements.length()) { return null; }
         return match (this.elements[i]) {
@@ -351,12 +265,9 @@ type struct EnumPattern {
 /// element; without one the pattern matches every tuple of its arity.
 type struct TuplePattern {
     elements:      [PatternElement];
-    /// The tuple type the pattern takes apart, as sema bound it against the
-    /// value; invalid until then, or where sema refused the pattern.
-    resolved_type: TypeRef;
 
     static new() -> mut TuplePattern* {
-        return new TuplePattern { elements: [], resolved_type: TypeRef::invalid() };
+        return new TuplePattern { elements: [] };
     }
 
     add_element(mut &this, elem: PatternElement) -> void {
@@ -414,12 +325,6 @@ implement trait Allocate for struct BindingPattern {
     }
 }
 
-implement trait Allocate for struct ConstantPattern {
-    static allocate(size: u64, align: u64) -> mut void* {
-        return cryo_ast_arena_alloc(size, align);
-    }
-}
-
 implement trait Allocate for struct EnumPattern {
     static allocate(size: u64, align: u64) -> mut void* {
         return cryo_ast_arena_alloc(size, align);
@@ -431,7 +336,6 @@ type struct MatchArmNode {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     span:      SourceSpan;
-    has_error: boolean;
     /// The compiler wrote this node where the source spells nothing.
     generated: boolean;
     patterns:  [mut Pattern*];
@@ -442,16 +346,12 @@ type struct MatchArmNode {
     /// type-checked as a `boolean` in a scope where the arm's pattern
     /// bindings are visible. Null for an unguarded arm.
     guard:     mut ExpressionNode*;
-    /// Whether the arm gives away, on some path, a value its pattern bound:
-    /// the arm then takes the subject apart, and owns every element of it
-    /// the pattern reaches.  Set by the move check.
-    takes_apart: boolean;
 
     /// An arm at `span` with no patterns, guard or body yet.
     static new(span: SourceSpan) -> mut MatchArmNode* {
         return new MatchArmNode {
-            id: NodeNumbering::take(), span: span, has_error: false, generated: false,
-            patterns: [], body: null, guard: null, takes_apart: false,
+            id: NodeNumbering::take(), span: span, generated: false,
+            patterns: [], body: null, guard: null,
         };
     }
 
@@ -487,12 +387,11 @@ implement trait Allocate for struct MatchArmNode {
 /// alternation of a regular match arm). An empty `type_patterns` is the wildcard
 /// `_` (default), which must be last. `body` is a block (or a single-statement
 /// block synthesized by the parser), exactly like a regular match arm. There is
-/// no `guard` - matching is purely on type identity, resolved at monomorphization.
+/// no `guard`: matching is on type identity alone, decided for each instance.
 type struct StaticMatchArmNode {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     span:          SourceSpan;
-    has_error:     boolean;
     /// The compiler wrote this node where the source spells nothing.
     generated:     boolean;
     type_patterns: [mut TypeAnnotation*];
@@ -501,7 +400,7 @@ type struct StaticMatchArmNode {
     /// An arm at `span` with no patterns or body yet.
     static new(span: SourceSpan) -> mut StaticMatchArmNode* {
         return new StaticMatchArmNode {
-            id: NodeNumbering::take(), span: span, has_error: false, generated: false,
+            id: NodeNumbering::take(), span: span, generated: false,
             type_patterns: [], body: null,
         };
     }
@@ -625,7 +524,7 @@ type struct DirectiveArg {
     }
 
     /// Render this arg as a human-readable string for diagnostics or the
-    /// legacy `arguments: [string]` view.
+    /// `arguments: [string]` view.
     to_text(&this) -> string {
         if (this.kind == DirectiveArgKind::Ident) {
             return this.name;
@@ -662,7 +561,6 @@ type struct DirectiveNode {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     span:           SourceSpan;
-    has_error:      boolean;
     /// The compiler wrote this node where the source spells nothing.
     generated:      boolean;
     /// The directive's name, or a platform atom when this node is nested in
@@ -674,7 +572,7 @@ type struct DirectiveNode {
     /// `![directive_kind]` at `span`, with no arguments yet.
     static new(directive_kind: Keyword, span: SourceSpan) -> mut DirectiveNode* {
         return new DirectiveNode {
-            id: NodeNumbering::take(), span: span, has_error: false, generated: false,
+            id: NodeNumbering::take(), span: span, generated: false,
             directive_kind: directive_kind, args: [],
         };
     }

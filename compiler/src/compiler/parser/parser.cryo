@@ -18,12 +18,10 @@ import compiler::ast::{
 };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::resolver::{ symbol_str, qualified_name };
-import compiler::resolver::res::{ DefId, ResSlot };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::parser::{ cursor, derive, expr_parser };
 import compiler::parser::derive::{ DeriveClause };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
-import compiler::types::type_ref::{ TypeRef };
 import compiler::types::generic_registry;
 import compiler::resolver::lang_item::{ LangItem };
 import std::ffi::libc;
@@ -504,8 +502,7 @@ implement struct Parser {
         }
 
         // `async function` - an async fn is parsed as an ordinary function
-        // carrying the `is_async` flag; the async lowering in SemanticAnalysis
-        // rewrites it into a state-machine struct + `Future` impl.
+        // carrying the `is_async` flag.
         if (tok.kind == TokenType::KwAsync && this.peek_at(1).kind == TokenType::KwFunction) {
             const async_span: SourceSpan = this.span_from_token(tok);
             this.advance(); // consume 'async'
@@ -719,7 +716,7 @@ implement struct Parser {
         // `const name = (params) -> Ret { ... };` is accepted when the
         // initializer is a lambda expression - the type would otherwise
         // be the redundant `(Args) -> Ret` (already written on the RHS).
-        // Sema enforces the lambda-only rule and emits E0104 if a
+        // The type check enforces the lambda-only rule: E0104 where a
         // non-lambda initializer (or none) appears without an annotation.
         if (this.match_tok(TokenType::Colon)) {
             const type_ann: mut TypeAnnotation* = this.parse_type_annotation();
@@ -1184,8 +1181,7 @@ implement struct Parser {
             // The unit target is spelled `()`, which is not a keyword,
             // so the primitive test above cannot reach it.  A WRITTEN
             // `()` parses as the empty tuple, and the unit type has no
-            // named form - `ASTTypeSubstituter::rewrite_to_unit` states
-            // the same rule for substitution.
+            // named form.
             mut unit_elems: [mut TypeAnnotation*] = [];
             const tup_ann: TupleAnnotation* = new TupleAnnotation {
                 elements: unit_elems,
@@ -2105,9 +2101,8 @@ implement struct Parser {
             // An `async` trait method IS allowed: it desugars to an implicit
             // associated type plus a projection return (`type ReadFut;` and
             // `read(&this, n) -> This::ReadFut`), which each impl binds to its
-            // own synthesized future. `is_async` is kept on the node and
-            // `TypeResolutionPasses::desugar_async_trait_methods` performs that
-            // rewrite once the trait's signatures resolve.
+            // own synthesized future. `is_async` is kept on the node, for the
+            // declaration stages to make that type from.
             mut trait_mods: MethodModifiers = this.consume_method_modifiers(SourceSpan::none());
             const is_static: boolean = trait_mods.is_static;
 
@@ -2742,10 +2737,8 @@ implement struct Parser {
                     const arg: mut NamedAnnotation* = new NamedAnnotation {
                         id: NodeNumbering::take(),
                         path: WrittenPath::single(gp.name, gp_decl.span),
-                        name: SymbolStr::empty(),
                         span: gp_decl.span,
-                        pre_resolved: TypeRef::invalid(),
-                        res: ResSlot::Pending,
+                        language_item: Option::None,
                     };
                     inherent_args.push(new TypeAnnotation::Named(arg));
                 }
@@ -2785,8 +2778,8 @@ implement struct Parser {
 
             // Associated-type binding: `type Item = T;`. The explicit body
             // form of binding a trait's associated type in this impl (the
-            // positional header form `Iterator<T>` is desugared to the same
-            // binding later, in TypeResolution).
+            // positional header form `Iterator<T>` means the same
+            // binding).
             if (this.check(TokenType::KwType)) {
                 this.advance(); // consume 'type'
                 const an_tok: Token = this.consume(TokenType::Identifier, "associated type name");
@@ -3222,7 +3215,7 @@ implement struct Parser {
     /// `where U: Ord + Hash` means, so it comes back as that where-clause
     /// entry, with the parameter as its subject, for the declaration to put
     /// ahead of the bounds its own `where` clause writes; the two merge.  A
-    /// default (`= Type`) follows the bound and is substituted by sema when
+    /// default (`= Type`) follows the bound and stands where
     /// the argument is omitted.
     parse_generic_params(mut &this) -> GenericParameterList {
         mut list: GenericParameterList = GenericParameterList { parameters: [], bounds: [] };
@@ -3244,10 +3237,7 @@ implement struct Parser {
                     subject:      TypeAnnotation::written(name, this.span_from_token(name_tok)),
                     trait_refs:   refs,
                     span:         this.span_from(name_tok),
-                    subject_type: TypeRef::invalid(),
                     signature:      signature,
-                    signature_type: TypeRef::invalid(),
-                    admits_frame_borrow: false,
                 });
             }
 
@@ -3318,10 +3308,7 @@ implement struct Parser {
                 subject:      subject,
                 trait_refs:   refs,
                 span:         this.span_from(start_tok),
-                subject_type: TypeRef::invalid(),
                 signature:      signature,
-                signature_type: TypeRef::invalid(),
-                admits_frame_borrow: false,
             };
             bounds.push(bound);
 
@@ -3394,15 +3381,9 @@ implement struct Parser {
         return TraitRef {
             id: NodeNumbering::take(),
             trait_path: path,
-            path:      [],
             language_item: Option::<LangItem>::None,
-            // Identity needs the writing module's imports, which the parser
-            // does not have; TypeResolution stamps it.
-            resolved: DefId::invalid(),
-            refused:  false,
             type_args: type_args,
             span:      this.span_from(start),
-            argument_types: [],
         };
     }
 
@@ -4158,7 +4139,6 @@ implement struct Parser {
     parse_asm_block(mut &this, pending: [DirectiveNode*], is_module: boolean) -> Stmt* {
         const start: Token = this.advance(); // consume 'asm'
         const node: mut AsmBlockStmt* = AsmBlockStmt::new();
-        node.is_module_level = is_module;
 
         // Lift arch / dialect / clobbers out of the attached directives.
         for (mut i: i64 = 0; i < pending.length(); i++) {

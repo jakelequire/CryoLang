@@ -17,14 +17,11 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::ast::{
     expression, ImportStyle, node, pattern, statement, TraitBound, TraitRef, TypeAnnotation, Visibility
 };
-import compiler::types::type_ref::{ TypeRef };
 import std::fmt;
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
+import compiler::resolver::res::{ Res, ResBase, ResSlot };
 import compiler::resolver::lang_item::{ LangItem };
-import compiler::resolver::decl_index::{ OverloadId };
 import compiler::modules::module_graph::{ ModulePath };
-import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{ DirectiveNode };
 import compiler::ast::statement::{ Stmt };
@@ -38,7 +35,6 @@ type struct DeclarationNode {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     span:                SourceSpan;
-    has_error:           boolean;
     /// The compiler wrote this declaration where the source spells nothing
     /// (a lambda's closure struct); a reader asking what is written at a
     /// position (the editor) skips it whole.
@@ -64,7 +60,6 @@ type struct DeclarationNode {
         return new DeclarationNode {
             id:                  NodeNumbering::take(),
             span:                span,
-            has_error:           false,
             generated:           false,
             documentation:       "",
             source_file:         "",
@@ -306,10 +301,8 @@ type struct VarDecl {
     name:            SymbolStr;
     initializer:     mut ExpressionNode*;
     is_mutable:      boolean;
-    is_auto:         boolean;
     is_global:       boolean;
     type_annotation: mut TypeAnnotation*;
-    resolved_type:   TypeRef;
     /// Location of the binding's mutability keyword (`const` or `mut`).
     /// For parameters that did NOT carry a `mut` keyword, this is the
     /// zero-width point just before the parameter name - an "insert
@@ -317,25 +310,12 @@ type struct VarDecl {
     /// `SourceSpan::none()` when the parser had no keyword to record
     /// (synthesized declarations, errored input).
     kw_span:         SourceSpan;
-    /// True for synthesized non-owning aliases (today: the shadow bindings
-    /// inside a `move` lambda's `__call__` body, which alias a captured
-    /// non-Copy field of `this` so the body can keep its original name
-    /// resolution but doesn't double-drop with the closure-struct's own
-    /// drop).  Such a binding names a place and releases nothing.
-    is_capture_alias: boolean;
-    /// True for every binding by which a closure's body names one of its
-    /// captures: the compiler declares it, under the name the source wrote.
-    is_capture: boolean;
     /// When set, this global was synthesized by the C-header import engine and
     /// is reachable ONLY through its extern-module alias namespace
     /// (`cit::SOME_CONST`, via the decl_index qualified key) - never bare.
     /// Mirrors StructDecl/EnumDecl/TypeAliasDecl.binding_namespace.
     /// None for ordinary source-level declarations.
     binding_namespace: ModulePath;
-    /// `![thread_local]`: emit this global as an LLVM thread-local so each
-    /// thread gets its own instance. Only meaningful on globals; codegen
-    /// (`codegen_global_var`) and cross-module extern refs read this flag.
-    is_thread_local: boolean;
     /// True for a global DECLARED here but DEFINED in another object - the
     /// storage belongs to a C library (`extern int errno;`).  Three things
     /// follow, and none of them can be inferred from a missing initializer
@@ -349,21 +329,6 @@ type struct VarDecl {
     /// `![symbol("name")]` on an imported global: the linker symbol to bind,
     /// when it differs from the Cryo identifier.  Empty means "use the name".
     link_name:        string;
-    /// The binding this declaration introduced, stamped by NameResolution when
-    /// it declared the name.  This is what a use of the name resolves to
-    /// (`Res::Local`), so it is the one key on which a declaration and its uses
-    /// agree: the spelling does not distinguish an inner block's binding from
-    /// the outer one it shadows, and a per-binding rib keyed by the spelling
-    /// therefore gives two bindings one slot.
-    ///
-    /// Invalid on a global (which is a definition reached by canonical name,
-    /// not a binding) and on a declaration no resolver walked.
-    sym_id:           SymbolID;
-    /// The definition a GLOBAL is, stamped by NameDeclaration when it
-    /// declared the name: what a use of the global resolves to (`Res::Def`),
-    /// and the key its registration is filed under.  Invalid on a local or
-    /// a parameter.
-    def:              DefId;
     /// Whether this parameter is the enclosing method's receiver - see
     /// `ReceiverForm`.  `NotReceiver` on every local and every other parameter.
     receiver:         ReceiverForm;
@@ -383,19 +348,12 @@ type struct VarDecl {
             name:              name,
             initializer:       null,
             is_mutable:        false,
-            is_auto:           false,
             is_global:         false,
             type_annotation:   null,
-            resolved_type:     TypeRef::invalid(),
             kw_span:           SourceSpan::none(),
-            is_capture_alias:  false,
-            is_capture:        false,
             binding_namespace: ModulePath::none(),
-            is_thread_local:   false,
             is_extern_import:  false,
             link_name:         "",
-            sym_id:            SymbolID::invalid(),
-            def:               DefId::invalid(),
             receiver:          ReceiverForm::NotReceiver,
             owner:             null,
             visibility:        Visibility::Public,
@@ -443,15 +401,9 @@ type struct DestructureBinding {
     is_mutable:    boolean;       // per-field mut
     span:          SourceSpan;    // span of the whole binding entry
     name_span:     SourceSpan;    // span of just the local name
-    resolved_type: TypeRef;       // sema fills from the field's or element's type
-    /// The binding the name layer declared for `local_name`: the key a pass
-    /// keeping per-binding state takes, as `VarDecl.sym_id` is.
-    sym_id:        SymbolID;
     /// The position of the bound part in the value it is taken from: a
-    /// struct field's among the type's declared fields, which sema pins where
-    /// it checks the destructure (-1 until then, or for a binding it
-    /// refused), or a tuple element's, which the pattern writes.  The same in
-    /// every specialization of a template.
+    /// tuple element's, which the pattern writes; -1 in a struct pattern,
+    /// whose binding names its field.
     field_index:   i64;
     /// The tuple pattern this binding is an element of, as an index into
     /// `DestructureDecl.tuples`; -1 in a struct pattern.
@@ -472,8 +424,6 @@ type struct DestructureBinding {
             is_mutable:    is_mutable,
             span:          span,
             name_span:     name_span,
-            resolved_type: TypeRef::invalid(),
-            sym_id:        SymbolID::invalid(),
             field_index:   -1,
             tuple:         -1,
             discards:      false,
@@ -516,7 +466,6 @@ type struct DestructureDecl {
     tuples:          [DestructureTuple];
     type_annotation: mut TypeAnnotation*;
     initializer:     mut ExpressionNode*;
-    resolved_type:   TypeRef;       // resolved composite type
     is_mutable:      boolean;       // declaration-level (`const` vs `mut`)
 
     static new() -> mut DestructureDecl* {
@@ -525,7 +474,6 @@ type struct DestructureDecl {
             tuples:          [],
             type_annotation: null,
             initializer:     null,
-            resolved_type:   TypeRef::invalid(),
             is_mutable:      false,
         };
     }
@@ -579,175 +527,22 @@ type struct FunctionDecl {
     body:                   Stmt*;
     visibility:             Visibility;
     is_static:              boolean;
-    /// `async function` was written. The body is lowered into a state-machine
-    /// struct implementing `std::future::traits::Future`, and this declaration
-    /// is rewritten to a constructor returning that struct. Set by the parser;
-    /// consumed by the async lowering in SemanticAnalysis.
+    /// `async function` was written.  A call makes a future, which
+    /// runs the body when it is polled.
     is_async:               boolean;
-    /// `![inline]` was applied: codegen attaches LLVM `alwaysinline`.
-    is_inline:              boolean;
-    /// `![noinline]` was applied: codegen attaches LLVM `noinline`.  Kept
-    /// distinct from `!is_inline` so the unspecified default (neither flag)
-    /// emits no inlining attribute at all - the two directives are mutually
-    /// exclusive and the validator rejects applying both.
-    is_noinline:            boolean;
-    /// `![caller_location]` was applied: `location()` in the body is its
-    /// caller's, passed by every call as the address of a trailing
-    /// `Location`.
-    is_caller_located:      boolean;
-    /// For a function the compiler synthesizes from code written in another
-    /// - an async function's `poll`, a capturing lambda's `__call__` - that
-    /// function's definition; invalid for a function written as itself.  A
-    /// `Location` made in the body names it (`FunctionDecl::written_in_of`).
-    written_in:             DefId;
     is_variadic:            boolean;
-    /// `![implicit]` was applied. Permits the inference engine to recover
-    /// omitted generic type args at a call site by unifying this function's
-    /// declared return type against the call's expected type. Set by
-    /// directive_processing; consumed by the monomorphizer's call inference.
-    is_implicit:            boolean;
-    /// Set when the compiler synthesized this function's BODY after name
-    /// resolution ran — the `poll` of an `async` lowering and the synchronous
-    /// `main` that drives an `async main`. Its statements are not written where
-    /// they stand, so a check that judges a body by the bounds in scope where
-    /// it is written skips it, the unused-local and unreachable-code lints
-    /// skip it (they read the async function's `written_body`), and `?`
-    /// inside a `poll` is judged against the async function's own return type.
-    is_synthesized_body:    boolean;
-    /// The body as the source wrote it, when lowering an `async` function
-    /// replaces `body` with the construction of its future and moves the
-    /// statements, renamed and rewritten, into the future's `poll`.  A copy
-    /// taken before that rewrite, kept only for the lints that judge what the
-    /// source wrote; null on every other function.
-    written_body:           Stmt*;
-    /// Set when this function was synthesized by cloning a trait default
-    /// method into an impl block (see `synthesize_default_trait_methods`).
-    /// The monomorphizer's call-site inference uses it to know a generic
-    /// trait method on a non-generic owner needs specializing through the
-    /// trait-impl fallback - hand-written trait methods reach that point
-    /// through their own route and must not be re-specialized there.
-    is_synth_default:       boolean;
     /// `intrinsic function name<T>(..);` was written: a generic intrinsic.
-    /// It has no body and no symbol.  Registration marks its entries with
-    /// the kind its name lowers as, a specialization's too, and a call to it
-    /// is rewritten before codegen; nothing emits it.
+    /// It has no body and no symbol: its entries are registered with the
+    /// kind its name lowers as, and nothing emits it.
     is_intrinsic:           boolean;
-    /// Set on a synthesized trait-default clone whose return type mentions
-    /// `This` (e.g. the iterator combinators `map`/`filter`/`take` returning
-    /// `MapIterator<This, ...>`).  Such methods are self-referential: synthesized
-    /// into an adapter's own impl they would instantiate `Adapter<Adapter<...>>`
-    /// ad infinitum.  They must therefore be instantiated lazily (only when
-    /// actually called), like generic methods - never eagerly per impl.  The
-    /// monomorphizer skips them in `resolve_methods` and drives them through
-    /// the call-site inference path instead.
-    is_self_returning_default: boolean;
-    /// Anti-tower flag for an INHERENT method whose return (or a param) is a
-    /// strict structural superterm of its owner (e.g. `Option<T>::as_reference ->
-    /// Option<T*>`). Eagerly materializing it would instantiate
-    /// `Option<T*>` -> `Option<T**>` -> ... without bound. Like
-    /// `is_self_returning_default` it is deferred from eager mono/codegen and
-    /// driven through the call-site lazy path, BUT - unlike a trait-default
-    /// combinator - it MUST stay visible to the DeclarationIndex and sema call
-    /// resolution (an inherent method has no trait to resolve through), so it
-    /// is a SEPARATE flag checked only at the materialization/codegen sites.
-    is_lazy_self_growing:   boolean;
-    /// How many of `generic_params`, at its end, are its implementation's
-    /// rather than its own.  A parameter of an `implement` block written in
-    /// its trait's arguments and not in its target is bound by no
-    /// instantiation of the target, so it is a parameter of each method whose
-    /// signature names it, bound per call: `FromResidual<Result<(), E>> for
-    /// Result<T, F>` has an instance of `from_residual` per `E`.  The trait's
-    /// declaration of the method writes none of them.
-    inherited_params:       i64;
     /// `![symbol("name")]` linker-symbol override for an extern function.
     /// When `has_link_name` is set, codegen names the LLVM declaration
     /// `link_name` instead of the Cryo source name, so the symbol resolved
     /// at link time is the C library's, while Cryo callers still use the
-    /// declared name.  (The field keeps its long-standing name; only the
-    /// surface directive that sets it was renamed `link` -> `symbol`.)
+    /// declared name.
     link_name:              string;
     has_link_name:          boolean;
-    /// `![weak]` was applied: codegen gives the definition weak linkage
-    /// (`WeakAny`) plus a COMDAT, and no definition at all where another
-    /// module of the program defines its link name.  Used for user-overridable runtime symbols (the global
-    /// allocator, the panic handler).
-    is_weak:                boolean;
-    /// `![naked]` was applied: codegen emits no prologue/epilogue and sets
-    /// LLVM's `naked` function attribute.  The body must be a single
-    /// `asm { }` block (params are not accessible by name).  Enables a
-    /// freestanding `_start` / register-exact trampolines.
-    is_naked:               boolean;
-    /// `![section("name")]` object-file section placement for the emitted
-    /// symbol; empty string = the default section.
-    link_section:           string;
     return_type_annotation: mut TypeAnnotation*;
-    resolved_return_type:   TypeRef;
-    /// When this function is a method of an `implement trait T for U` block,
-    /// the trait's leaf name (e.g. `Eq`).  Empty for inherent methods and
-    /// free functions.  Stamped during type resolution and read by every
-    /// mangling site so a trait-impl method's symbol carries its trait
-    /// (`C$tr$<trait>$f<owner>-<method>`); without it two distinct traits
-    /// that define a same-named method for the same type mangle identically
-    /// and collide at link time.  See `MangledName::for_method_or_trait_impl`.
-    origin_trait:           DefId;
-    /// The position, among its trait's associated types, of the associated
-    /// type an `async` TRAIT method's future is bound through (`read` ->
-    /// `ReadFut`), recorded by the desugar that minted it on the trait's
-    /// declaration - the one place the name is made.  -1 on every other
-    /// function.  A reader that needs it reads it here rather than minting
-    /// the name again from the method's leaf.
-    async_fut_slot:         i64;
-    /// Concrete type arguments of a generic-METHOD specialization (`m<T>` with
-    /// `T = i64`), set by the monomorphizer's `specialize_method` on the cloned
-    /// spec.  Empty on every template / non-spec function.  They name the
-    /// method's member segment in its symbol (the specialization identifier,
-    /// `MethodSymbolInputs::mangle`), so two specs of one method whose
-    /// SIGNATURE doesn't depend on `T` (e.g. `name<T>() -> string`) get
-    /// distinct LLVM symbols instead of collapsing onto the first.
-    spec_type_args:         [TypeRef];
-    /// The declaration index entry this declaration's signature is
-    /// registered under - its key, function type and linker symbol - written
-    /// by registration, which is the one place the symbol is computed.  The
-    /// definition is emitted under the entry's symbol, a call sema or mono
-    /// binds to the declaration pins the entry; none of them mangles.  Invalid until registered (a template whose
-    /// signature cannot be resolved, a deferred combinator).
-    overload_entry:         OverloadId;
-    /// True on a function/method that the monomorphizer produced by cloning a
-    /// generic template (a MONOMORPHIZATION), false on everything hand-written.
-    /// Set once, at the single placement funnel
-    /// (`SpecializationPasses::route_specializations_to_owners`).
-    ///
-    /// Codegen gives such a definition `linkonce_odr` linkage.  A monomorph is
-    /// a pure function of (template, type-args): every module - and every
-    /// separately-compiled CONSUMER of a prebuilt library - that instantiates
-    /// the same generic with the same arguments derives the identical symbol
-    /// from the identical source, so duplicate definitions are guaranteed
-    /// equivalent and the linker may keep any one of them.  Without this,
-    /// placing a monomorph at its use site (rather than aggregating every
-    /// instantiation into the template's object) would be a multiple-definition
-    /// error the moment two modules instantiate the same generic.
-    is_specialization:      boolean;
-    /// The definition this declaration is, stamped by the name layer when it
-    /// declares the function - the same id every reference to the function
-    /// resolves to, so a declaration and its uses agree by construction.  A
-    /// reader holding the node asks by this id; it never re-derives the key
-    /// from the name and the file.  A method's is a definition of its owner
-    /// type or trait.  Invalid on a copy - a monomorphized clone, a trait
-    /// default placed in an implementation (neither is a definition) - and
-    /// on a function synthesized after the name layer ran that registered
-    /// none.
-    def:                    DefId;
-    /// The definition this declaration is a copy of: the template a
-    /// monomorphized clone was cloned from, the trait default an
-    /// implementation's copy was made from, carried through every further
-    /// copy.  Invalid on a definition itself.  It registers nothing - a copy
-    /// is still no definition - and says which definition a copy stands for,
-    /// so an owner's copy of a method is found by the method's identity.
-    copy_of:                DefId;
-    /// The instance a monomorphized copy of a generic function was made
-    /// for: the arena instantiation of the template's placeholder with the
-    /// type arguments.  Invalid on anything else.
-    instance:               TypeRef;
 
     static new(name: SymbolStr) -> mut FunctionDecl* {
         return new FunctionDecl {
@@ -760,53 +555,15 @@ type struct FunctionDecl {
             visibility:                Visibility::Private,
             is_static:                 false,
             is_async:                  false,
-            is_inline:                 false,
-            is_noinline:               false,
-            is_caller_located:         false,
-            written_in:                DefId::invalid(),
             is_variadic:               false,
-            is_implicit:               false,
-            is_synthesized_body:       false,
-            written_body:              null,
-            is_synth_default:          false,
             is_intrinsic:              false,
-            is_self_returning_default: false,
-            is_lazy_self_growing:      false,
-            inherited_params:          0,
             link_name:                 "",
             has_link_name:             false,
-            is_weak:                   false,
-            is_naked:                  false,
-            link_section:              "",
             return_type_annotation:    null,
-            resolved_return_type:      TypeRef::invalid(),
-            origin_trait:              DefId::invalid(),
-            async_fut_slot:            -1,
-            spec_type_args:            [],
-            overload_entry:            OverloadId::invalid(),
-            is_specialization:         false,
-            def:                       DefId::invalid(),
-            copy_of:                   DefId::invalid(),
-            instance:                  TypeRef::invalid(),
         };
     }
 
     has_body(&this) -> boolean                 { return this.body != null; }
-    /// Whether `decl`, a function's or a method's declaration, carries
-    /// `![caller_location]`.
-    static caller_located(decl: DeclarationNode*) -> boolean {
-        if (decl == null) { return false; }
-        if (DeclarationNode::method_of(decl) != null) {
-            const m_decl: DeclarationNode* = decl;
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            return m.func != null && DeclarationNode::fn_of(m.func).is_caller_located;
-        }
-        if (DeclarationNode::fn_of(decl) != null) {
-            return DeclarationNode::fn_of(decl).is_caller_located;
-        }
-        return false;
-    }
-
     add_parameter(mut &this, param: DeclarationNode*) -> void {
         this.parameters.push(param);
     }
@@ -847,19 +604,12 @@ type struct MethodDecl {
     func:                  DeclarationNode*;
     visibility:            Visibility;
     is_static:             boolean;
-    /// The generic method this one is a specialization of - its own type
-    /// parameters bound by the monomorphizer - or null for a method written
-    /// or copied from a trait default.  A copy of the block holding the
-    /// template does not carry it: a clone is the same method, not an
-    /// instance of it.
-    spec_of:               DeclarationNode*;
 
     static new(func: DeclarationNode*) -> mut MethodDecl* {
         return new MethodDecl {
             func:                  func,
             visibility:            Visibility::Public,
             is_static:             false,
-            spec_of:               null,
         };
     }
 
@@ -903,12 +653,8 @@ type enum DeclKind {
 /// `intrinsic name(params) -> T;`: a function the compiler supplies.
 type struct IntrinsicDecl {
     name:                   SymbolStr;
-    /// The definition this declaration is, stamped by the name layer when
-    /// it declares the intrinsic, as a function's is.
-    def:                    DefId;
     parameters:             [DeclarationNode*];
     body:                   Stmt*;
-    resolved_return_type:   TypeRef;
     return_type_annotation: TypeAnnotation*;
     is_variadic:            boolean;
     /// The zero-width point after the signature: after the return type, or
@@ -918,10 +664,8 @@ type struct IntrinsicDecl {
     static new(name: SymbolStr) -> mut IntrinsicDecl* {
         return new IntrinsicDecl {
             name:                   name,
-            def:                    DefId::invalid(),
             parameters:             [],
             body:                   null,
-            resolved_return_type:   TypeRef::invalid(),
             return_type_annotation: null,
             is_variadic:            false,
             signature_end:          SourceSpan::none(),
@@ -963,13 +707,6 @@ type struct ImportDecl {
     /// Where each entry's alias is written, parallel to `specific_aliases`;
     /// `none()` when the entry has no `as`.
     specific_alias_spans: [SourceSpan];
-    /// The definitions the entries name, as the name layer bound them where
-    /// the import is written: `specific_defs[k]` is named by the entry at
-    /// position `specific_def_entries[k]` in `specific_imports`.  One entry
-    /// can name several (a type and a function of one name, a function's
-    /// overloads), or a sub-module; an entry that names nothing has none.
-    specific_defs:        [DefId];
-    specific_def_entries: [i64];
     style:            ImportStyle;
 
     /// Per-segment metadata for `import std::collections::array;`:
@@ -986,8 +723,8 @@ type struct ImportDecl {
     /// `export` rather than `import`: the same form, granting the same names,
     /// but granting them to this module's importers as well as to this module.
     /// One node kind for both because an export form IS an import form minus
-    /// the wildcard - a second kind would duplicate the visitor, cloner,
-    /// dumper and validator arms to say the same thing twice.
+    /// the wildcard - a second kind would say the same thing twice in every
+    /// reader of the tree.
     ///
     /// The wildcard is rejected in the parser, not represented and filtered
     /// later: a glob re-export is the one form under which an importer's
@@ -1020,8 +757,6 @@ type struct ImportDecl {
             specific_aliases:       [],
             specific_spans:         [],
             specific_alias_spans:   [],
-            specific_defs:          [],
-            specific_def_entries:   [],
             style:                  style,
             path_segments:          [],
             path_segment_spans:     [],
@@ -1153,23 +888,6 @@ type struct StructDecl {
     /// Synthesized field accessors for a C-imported union/bitfield blob (set
     /// only by the bindgen engine; rendered only by the vendor serializer).
     binding_accessors: [BindingAccessor];
-    /// Layout attributes derived from `![repr(...)]` / `![align(N)]`
-    /// directives.  Populated by the DirectiveProcessing pass before
-    /// TypeResolution copies them onto the StructType so TypeLowering
-    /// and codegen can read the chosen layout.  `repr_c`, `repr_packed`,
-    /// and `repr_transparent` are mutually exclusive (enforced by
-    /// DirectiveProcessing).  `min_alignment` is 0 when no `![align]`
-    /// directive applies; otherwise a power-of-two byte count.
-    repr_c:           boolean;
-    repr_packed:      boolean;
-    repr_transparent: boolean;
-    min_alignment:    u64;
-    /// The index of the field the async lowering stores an `async` method's
-    /// receiver in, on the future struct it mints for that method; -1 on
-    /// every other declaration.  The lowering held the field when it
-    /// minted it, and this is how a reader gets it back - by the slot,
-    /// never by the spelling the lowering happened to give it.
-    async_recv_slot:  i64;
     /// `public` (the default at top level), `internal` or `private`: the
     /// modules the type can be named from.
     visibility:       Visibility;
@@ -1185,12 +903,6 @@ type struct StructDecl {
     /// Empty without a where clause.  Checked once per instantiation, where
     /// the arguments are decided.
     where_bounds:      [TraitBound];
-    /// The id this declaration registered under, stamped by the type-
-    /// declaration stage (a specialization's by its injector, a synthesized
-    /// declaration's by its synthesizer).  Invalid until then.  A reader
-    /// that holds the node asks the index by this id; it never re-derives
-    /// the key from the name and the file.
-    def:               DefId;
 
     static new(name: SymbolStr) -> mut StructDecl* {
         return new StructDecl {
@@ -1200,15 +912,9 @@ type struct StructDecl {
             methods:           [],
             constants:         [],
             binding_accessors: [],
-            repr_c:            false,
-            repr_packed:       false,
-            repr_transparent:  false,
-            min_alignment:     0,
-            async_recv_slot:   -1,
             visibility:        Visibility::Public,
             binding_namespace: ModulePath::none(),
             where_bounds:      [],
-            def:               DefId::invalid(),
         };
     }
 
@@ -1233,8 +939,7 @@ implement trait Allocate for struct StructDecl {
 /// union's size is the largest field's size, and its alignment is the largest
 /// field's alignment.  Mirrors StructDecl (same fields/methods/generics and
 /// `![repr]`/`![align]` layout attributes); the difference is purely in layout
-/// (TypeLowering) and member-access codegen (a bitcast at offset 0 instead of a
-/// struct GEP).  Reading a field other than the one last written is the
+/// and in member access (every field lies at offset 0).  Reading a field other than the one last written is the
 /// programmer's responsibility (untagged) - use `type enum` for a tagged union.
 type struct UnionDecl {
     name:           SymbolStr;
@@ -1245,11 +950,6 @@ type struct UnionDecl {
     methods:        [DeclarationNode*];
     /// The constants written in the body - see StructDecl.constants.
     constants:      [DeclarationNode*];
-    /// Layout attributes - see StructDecl for the full description.
-    repr_c:           boolean;
-    repr_packed:      boolean;
-    repr_transparent: boolean;
-    min_alignment:    u64;
     /// See StructDecl.visibility.
     visibility:       Visibility;
     /// C-import alias module - see StructDecl.binding_namespace.
@@ -1257,12 +957,6 @@ type struct UnionDecl {
     /// `where T: Bound` constraints on the declaration's own parameters;
     /// checked once per instantiation.
     where_bounds:      [TraitBound];
-    /// The id this declaration registered under, stamped by the type-
-    /// declaration stage (a specialization's by its injector, a synthesized
-    /// declaration's by its synthesizer).  Invalid until then.  A reader
-    /// that holds the node asks the index by this id; it never re-derives
-    /// the key from the name and the file.
-    def:               DefId;
 
     static new(name: SymbolStr) -> mut UnionDecl* {
         return new UnionDecl {
@@ -1271,14 +965,9 @@ type struct UnionDecl {
             fields:            [],
             methods:           [],
             constants:         [],
-            repr_c:            false,
-            repr_packed:       false,
-            repr_transparent:  false,
-            min_alignment:     0,
             visibility:        Visibility::Public,
             binding_namespace: ModulePath::none(),
             where_bounds:      [],
-            def:               DefId::invalid(),
         };
     }
 
@@ -1316,22 +1005,11 @@ type struct TraitDecl {
     generic_params: [DeclarationNode*];
     methods:        [DeclarationNode*];
     /// The supertraits written after the name (`type trait Step : Ord`),
-    /// each stamped with its identity by the name layer where it is written.
-    /// A reader asks `definition()`; the written path is never a key.
+    /// each answered by the name layer where it is written
+    /// (`Resolutions::trait_of`); the written path is never a key.
     base_traits:    [TraitRef];
     /// Associated-type members (`type Item;`). Empty for traits without any.
     assoc_types:    [mut AssocTypeDeclNode*];
-    /// The id this declaration registered under, stamped by the type-
-    /// declaration stage (a specialization's by its injector, a synthesized
-    /// declaration's by its synthesizer).  Invalid until then.  A reader
-    /// that holds the node asks the index by this id; it never re-derives
-    /// the key from the name and the file.
-    def:               DefId;
-    /// The symbol the name layer's declaration pass bound this trait to.
-    /// Name resolution runs before `def` is stamped, and it is what answers
-    /// `This` inside the trait's own body.  Invalid on a declaration no
-    /// resolver walked.
-    sym_id:            SymbolID;
     /// See StructDecl.visibility.  A trait's methods have no visibility of
     /// their own: they are reachable wherever the trait is.
     visibility:        Visibility;
@@ -1343,8 +1021,6 @@ type struct TraitDecl {
             methods:        [],
             base_traits:    [],
             assoc_types:    [],
-            def:            DefId::invalid(),
-            sym_id:         SymbolID::invalid(),
             visibility:     Visibility::Public,
         };
     }
@@ -1391,16 +1067,9 @@ type struct TypeAliasDecl {
     alias_name:        SymbolStr;
     generic_params:    [DeclarationNode*];
     target_annotation: mut TypeAnnotation*;
-    resolved_target:   TypeRef;
     /// See StructDecl.binding_namespace: set only for a C-imported typedef
     /// synthesized into an extern module's alias namespace.
     binding_namespace: ModulePath;
-    /// The id this declaration registered under, stamped by the type-
-    /// declaration stage (a specialization's by its injector, a synthesized
-    /// declaration's by its synthesizer).  Invalid until then.  A reader
-    /// that holds the node asks the index by this id; it never re-derives
-    /// the key from the name and the file.
-    def:               DefId;
     /// See StructDecl.visibility.
     visibility:        Visibility;
 
@@ -1409,9 +1078,7 @@ type struct TypeAliasDecl {
             alias_name:        alias_name,
             generic_params:    [],
             target_annotation: null,
-            resolved_target:   TypeRef::invalid(),
             binding_namespace: ModulePath::none(),
-            def:               DefId::invalid(),
             visibility:        Visibility::Public,
         };
     }
@@ -1441,13 +1108,6 @@ type struct EnumDecl {
     /// Null when omitted (the default integer width applies). Used by FFI
     /// enums that must round-trip through a specific C ABI width.
     discriminant_annotation: TypeAnnotation*;
-    /// Layout attributes derived from `![repr(...)]` / `![align(N)]`.
-    /// `repr_c` is accepted for enums (currently a no-op marker; full
-    /// C-ABI layout for ADT enums is post-1.0 work).  `repr_packed` is
-    /// rejected for enums by DirectiveProcessing.  `min_alignment` is
-    /// honoured by TypeLowering.
-    repr_c:           boolean;
-    min_alignment:    u64;
     /// See StructDecl.visibility.
     visibility:       Visibility;
     /// See StructDecl.binding_namespace: set only for a C-imported enum
@@ -1456,12 +1116,6 @@ type struct EnumDecl {
     /// `where T: Bound` constraints on the declaration's own parameters;
     /// checked once per instantiation.
     where_bounds:      [TraitBound];
-    /// The id this declaration registered under, stamped by the type-
-    /// declaration stage (a specialization's by its injector, a synthesized
-    /// declaration's by its synthesizer).  Invalid until then.  A reader
-    /// that holds the node asks the index by this id; it never re-derives
-    /// the key from the name and the file.
-    def:               DefId;
 
     static new(name: SymbolStr) -> mut EnumDecl* {
         return new EnumDecl {
@@ -1469,12 +1123,9 @@ type struct EnumDecl {
             generic_params:          [],
             variants:                [],
             discriminant_annotation: null,
-            repr_c:                  false,
-            min_alignment:           0,
             visibility:              Visibility::Public,
             binding_namespace:       ModulePath::none(),
             where_bounds:            [],
-            def:                     DefId::invalid(),
         };
     }
 
@@ -1502,15 +1153,12 @@ type struct EnumVariant {
     /// The written discriminant, a compile-time integer expression; null
     /// when the variant has none and takes the one after its predecessor's.
     discriminant:     mut ExpressionNode*;
-    /// The variant's definition, a child of its enum's.
-    def:              DefId;
 
     static new(name: SymbolStr) -> mut EnumVariant* {
         return new EnumVariant {
             name:             name,
             associated_types: [],
             discriminant:     null,
-            def:              DefId::invalid(),
         };
     }
 
@@ -1523,14 +1171,6 @@ implement trait Allocate for struct EnumVariant {
     static allocate(size: u64, align: u64) -> mut void* {
         return cryo_ast_arena_alloc(size, align);
     }
-}
-
-/// A copy of a generic implementation whose table some conversion names,
-/// with the instantiation it was copied for; the list holding it refers to
-/// the block without owning it.
-type struct ObjectTableInstance {
-    value: TypeRef;
-    block: ImplBlock*;
 }
 
 /// The keyword an `implement` head may write before its target, naming the
@@ -1564,89 +1204,19 @@ implement enum KindKeyword {
 type struct ImplBlock {
     target_type:    SymbolStr;
     /// The kind keyword the head writes before its target, and where; None
-    /// on a head that writes none, and on every copy of a block.  The type
-    /// the head names must be of that kind (E0319).
+    /// on a head that writes none.  The type the head names must be of that
+    /// kind (E0319).
     kind_keyword:      Option<KindKeyword>;
     kind_keyword_span: SourceSpan;
-    /// What `target_type` names, stamped by NameResolution from the scope the
-    /// impl head was written in.  An impl head names one type outright, so
-    /// there is no trailing segment and `TypeRelative` never appears here.
-    ///
-    /// A clone does NOT inherit it: specialization rebinds WHICH type the
-    /// head is for, so a stamp naming the template, beside a `target_type`
-    /// the monomorphizer rewrote to the instantiation, would bind the head
-    /// back to the template.  On a clone `spec_owner` carries which
-    /// specialization the head is for.
-    ///
-    /// A written primitive target IS answered, as `PrimTy`.  It names no
-    /// declaration - a primitive owns members without being declared
-    /// anywhere - so a consumer gets an answer it must match rather than a
-    /// name it can look up, and the spelling is the registration key.
-    res:            ResSlot;
-    /// The SPECIALIZATION a cloned head is for, by arena id, recorded by the
-    /// monomorphizer when it places the clone's methods under the
-    /// instantiation.  The stamp beside it is withheld on a clone (above),
-    /// so this is the carrier of which instantiation the head means - the
-    /// same fact `target_type` is rewritten to spell, without the round trip
-    /// through a name.  Invalid on every head no monomorphizer placed.
-    spec_owner:     TypeRef;
-    /// The definition of the trait this block implements, off the head's
-    /// stamp when the methods' `origin_trait` is stamped.  Invalid on an
-    /// inherent impl, and until stamped.
-    ///
-    /// This is the trait's IDENTITY, and the only sound basis for asking
-    /// whether two impls provide the same trait: two traits may share a leaf,
-    /// and one trait may be spelled two ways.  The trait registries are asked
-    /// by it.
-    trait_def: DefId;
     generic_params: [DeclarationNode*];
     /// The target type's own type arguments as written after `for`
     /// (the `<T>` in `implement<T> trait Iterator<T> for Range<T>`).
-    /// Captured so `This` in a cloned default method's signature can be
-    /// rewritten to the full Self type `Range<T>` rather than the bare
-    /// `Range`, which would drop the args and mis-resolve.  Empty for
-    /// non-generic targets and inherent impls.
+    /// Empty for a target that is not generic.
     target_args:    [mut TypeAnnotation*];
     methods:        [DeclarationNode*];
     /// The constants an inherent block declares for its type - see
     /// StructDecl.constants.  Always empty on a trait implementation.
     constants:      [DeclarationNode*];
-    /// The trait's methods as this block provides them, by position: entry
-    /// `s` is the index in `methods` of the method that answers the trait's
-    /// `s`-th declared method - written here, or the copy of its default -
-    /// and -1 where the block provides none.  Filled the first time the
-    /// block is asked (`GenericRegistry::trait_item_method`), the one place
-    /// a trait's method is matched to an implementation's by name.  Empty
-    /// until then, and on an inherent impl; a copy of the block starts
-    /// empty and fills its own.
-    trait_item_methods: [i64];
-    /// The trait's arguments as this head writes them, resolved in the
-    /// block's own parameters (`[i32]` for `implement trait Conv<i32> for
-    /// S`); a specialization's clone holds them substituted.  They are part
-    /// of each method's link symbol, so one type implementing a trait at
-    /// two arguments links two methods.  Empty for a trait that takes none,
-    /// and for an inherent block.
-    trait_arg_types: [TypeRef];
-    /// The symbol of the trait's table for the type, set when some
-    /// conversion to a trait object names this implementation
-    /// (`CompilationContext::note_object_table`): its module emits the
-    /// table, and every conversion refers to it by this spelling.  Empty
-    /// until then; a copy of the block starts empty.
-    object_table_symbol: SymbolStr;
-    /// With `object_table_symbol`, the implementation for the type of each
-    /// trait the table holds methods of, in the table's order
-    /// (`GenericRegistry::object_table_traits`): the supertraits' blocks,
-    /// then this one.  Empty until then.
-    object_table_blocks: [mut ImplBlock*];
-    /// On an implementation copied for each instantiation of a generic
-    /// type, the copies whose tables some conversion names, each with the
-    /// instantiation it was copied for (`CompilationContext::
-    /// settle_object_instances`).  A copy holds its own table; this block
-    /// holds none.  Empty on every other block.
-    object_instances: [ObjectTableInstance];
-    /// The block a monomorphizer copied this one from, for one
-    /// specialization (`spec_owner`); null on every block it did not copy.
-    template: ImplBlock*;
     /// The trait being implemented. Null = inherent impl (existing form).
     /// Non-null = `implement [<T>] trait <Path>[<args>] for <Target>` form.
     /// Holds the trait reference as a TypeAnnotation so the trait's own
@@ -1666,45 +1236,20 @@ type struct ImplBlock {
     /// Whether those references are the mutable ones, `for mut &T`.
     target_reference_mutable: boolean;
 
-    /// Concrete trait-element bindings captured at impl-specialization time
-    /// (parallel arrays: name -> resolved concrete TypeRef).  Populated by the
-    /// monomorphizer for a SPEC'd trait impl whose Self type doesn't carry the
-    /// trait's element as a struct parameter - e.g. `A` in
-    /// `implement<I, A> Iterator<A> for TakeIterator<I> where I: Iterator<A>`,
-    /// where `A` is recovered from the where-bound (`A := i32`) rather than from
-    /// a struct arg.  A self-returning default method (`map`/`filter`) cloned
-    /// into such an impl keeps that element name (`A`) bare in its signature;
-    /// when the default is lazily specialized at a chained call site
-    /// (`r.take(n).map(f)`), `specialize_method` re-seeds these bindings into its
-    /// resolution context so the element resolves concretely instead of leaving
-    /// an unresolved `Named("A")` that would reject the spec (E0636).  Empty on
-    /// template impls and on impls whose element is already a struct parameter.
-    derived_param_names: [SymbolStr];
-    /// The symbol each derived parameter was declared as, index-aligned
-    /// with the names; what a body's stamped `A` is matched by.  The name
-    /// beside it mints the arena's parameter type and nothing else.
-    derived_param_syms:  [SymbolID];
-    derived_param_types: [TypeRef];
-
     /// Associated-type bindings this impl provides for the trait, as written
     /// (parallel arrays: name -> annotation). Two sources feed these:
     ///   * the explicit body form `type Item = T;`
     ///   * positional-sugar desugaring of the impl header: for a trait with 0
     ///     generic params and 1 associated type, `implement Iterator<A> for X`
-    ///     binds `Item := A` (see the desugar in TypeResolution).
+    ///     binds `Item := A`.
     /// `TypeAnnotation::Projection(This::Item)` resolves through these.
-    /// A binding is read by its position among the trait's associated types
-    /// (`assoc_binding_slots`): a written one is placed through the
-    /// `assoc-type` door the first time the block is asked, and a writer that
-    /// already holds the position records it with no name.  -1 is unplaced.
     assoc_binding_names:       [SymbolStr];
-    assoc_binding_slots:       [i64];
     assoc_binding_annotations: [mut TypeAnnotation*];
 
     /// The standard trait a `with [...]` clause generated this block for,
     /// chosen by the spelling written in the clause; the head names the
     /// trait as written, so the type check confirms the two agree.  None on
-    /// a written block and on every copy of one.
+    /// a written block.
     derived_trait: Option<LangItem>;
     /// The struct or enum whose `with [...]` clause generated this block;
     /// null on a written block.
@@ -1728,29 +1273,16 @@ type struct ImplBlock {
             target_type:               target_type,
             kind_keyword:              Option::None,
             kind_keyword_span:         SourceSpan::none(),
-            res:                       ResSlot::Pending,
-            spec_owner:                TypeRef::invalid(),
-            trait_def:                 DefId::invalid(),
             generic_params:            [],
             target_args:               [],
             methods:                   [],
             constants:                 [],
-            trait_item_methods:        [],
-            trait_arg_types:           [],
-            object_table_symbol:       SymbolStr::empty(),
-            object_table_blocks:       [],
-            object_instances:          [],
-            template:                  null,
             trait_annotation:          null,
             where_bounds:              [],
             target_type_span:          SourceSpan::none(),
             target_reference:          false,
             target_reference_mutable:  false,
-            derived_param_names:       [],
-            derived_param_syms:        [],
-            derived_param_types:       [],
             assoc_binding_names:       [],
-            assoc_binding_slots:       [],
             assoc_binding_annotations: [],
             derived_trait:             Option::None,
             derived_for:               null,
@@ -1763,7 +1295,8 @@ type struct ImplBlock {
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
     is_trait_impl(&this) -> boolean { return this.trait_annotation != null; }
 
-    /// `self_type`, for a head answered `head`.
+    /// The type an implementation whose head the name layer answered `head`
+    /// is for; false where that names no type of its own.
     static self_type_answered(head: ResSlot, out: mut ResBase*) -> boolean {
         match (head) {
             ResSlot::Answered(Res::Def(d))    => { *out = ResBase::Def(d); return true; }
@@ -1772,12 +1305,9 @@ type struct ImplBlock {
         }
     }
 
-    /// Record an associated-type binding (`type Item = T;` or desugared from
-    /// the positional header). The annotation is stored as written; it is
-    /// resolved against the impl's generic params during type resolution.
+    /// Record an associated-type binding written `type Item = T;`.
     add_assoc_binding(mut &this, name: SymbolStr, ann: mut TypeAnnotation*) -> void {
         this.assoc_binding_names.push(name);
-        this.assoc_binding_slots.push(-1);
         this.assoc_binding_annotations.push(ann);
     }
 
@@ -1895,7 +1425,6 @@ type struct FieldDecl {
     visibility:      Visibility;
     default_value:   mut ExpressionNode*;
     type_annotation: mut TypeAnnotation*;
-    resolved_type:   TypeRef;
 
     static new(name: SymbolStr) -> mut FieldDecl* {
         return new FieldDecl {
@@ -1903,7 +1432,6 @@ type struct FieldDecl {
             visibility:      Visibility::Public,
             default_value:   null,
             type_annotation: null,
-            resolved_type:   TypeRef::invalid(),
         };
     }
 
@@ -1928,20 +1456,13 @@ implement trait Allocate for struct FieldDecl {
 /// `DeclarationNode::generic_param_of`.
 type struct GenericParamDecl {
     name:               SymbolStr;
-    /// The symbol the name layer bound this parameter to, and the payload of
-    /// every `Res::GenericParam` stamped on a reference to it.  Invalid until
-    /// the declaration is resolved; a clone carries its template's, because
-    /// the clone's syntax is the template's and a `Res` names a definition.
-    sym_id:             SymbolID;
     /// Default type annotation for `<T, A = DefaultType>`. Null when no
-    /// default is provided. Sema substitutes this when the param is omitted
-    /// at instantiation time. Lifetime parallels the rest of the AST node.
+    /// default is provided.
     default_annotation: TypeAnnotation*;
 
     static new(name: SymbolStr) -> mut GenericParamDecl* {
         return new GenericParamDecl {
             name:               name,
-            sym_id:             SymbolID::invalid(),
             default_annotation: null,
         };
     }

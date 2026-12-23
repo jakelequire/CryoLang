@@ -23,11 +23,8 @@ module {
 
 import compiler::diag;
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::types::type_ref::{ TypeRef };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::resolver::res::{ DefId, Res, ResSlot };
 import compiler::resolver::lang_item::{ LangItem };
-import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{ Pattern };
@@ -98,73 +95,6 @@ type enum LiteralKind {
 }
 
 
-/// How an expression standing in a call or constructor argument slot binds to
-/// the parameter it is passed to.  Sema records this at the one point where the
-/// callee's parameter types are in hand; the move check and THIR lowering both
-/// read their moves from it, which keeps the two from drifting apart (a move
-/// seen by one and not the other is a leak or a double free).
-type enum ArgBinding {
-    /// Sema had no signature for the callee: an unresolved call, a variadic
-    /// tail past the declared parameters, or a call synthesized after
-    /// resolution.  Read as `ByValue` by the ownership passes - over-reporting
-    /// a transfer costs a use-after-move diagnostic, while under-reporting one
-    /// silently double-frees.
-    Unclassified;
-    /// A by-value `T` parameter: the callee receives the value itself and drops
-    /// its copy, so the caller's storage is duplicated and reusing the binding
-    /// afterwards frees it twice.
-    ByValue;
-    /// A `&T` or `T*` parameter: only an address crosses the call boundary, so
-    /// the callee never takes ownership of the pointee.
-    Borrowed;
-}
-
-
-/// What a MEMBER segment resolved to, once sema has decided it: the
-/// coordinates of the member inside the owner the node's type already
-/// names, so no later stage searches the owner's member table by the
-/// spelling again.  A field is its index in the owner's field list (a
-/// struct's fields, a tuple's elements); the index is the same in a
-/// template and in every instantiation of it, so a pin written by the
-/// pre-mono walk stays right.  A variant is
-/// its ordinal in the enum's variant list; a global is the declaration
-/// index's registration slot.  `None` is a node sema never answered, which
-/// codegen reports rather than answering by the spelling: an unanswered
-/// member here is a node minted after the last sema walk, and the minter
-/// owes it the answer.
-///
-/// CARRIAGE.  A pin survives cloning and substitution, because every
-/// coordinate it holds is instantiation-invariant: a field's position in
-/// its owner, a variant's ordinal in its enum and a global's registration
-/// slot are the same in the template and in every specialization of it.
-/// The node beside it records `pin_carried` when the answer arrived that
-/// way rather than from a walk over the node itself, so "no walk ever
-/// answered this" stays distinguishable from "the post-monomorphization
-/// walk did not re-answer it"; writing a pin clears the mark.  Dropping a
-/// pin is the exception and each site that does says why - the one such
-/// site is a scope segment the substituter RETARGETS at another
-/// declaration (`T::m` with `T` bound to a concrete type), where the
-/// coordinates are the old owner's and mean nothing in the new one.
-///
-/// `RecvSlot` is the receiver slot of a future the async lowering minted
-/// for an `async` method: the field that lowering recorded as its
-/// receiver's (`StructType.async_recv_slot`) on the future and on every
-/// instantiation of it.  The lowering writes it on the access it builds to
-/// re-address an awaited sub-future's receiver, whose type may be a
-/// projection until the body is copied; the position is read off the
-/// future's own type, never found by the field's spelling.
-type enum MemberPin {
-    None;
-    Field(i64);
-    Variant(i64);
-    Global(i64);
-    RecvSlot;
-}
-
-implement enum MemberPin {
-}
-
-
 // TypeAnnotation: Unresolved type from the parser
 
 type enum TypeAnnotation {
@@ -181,23 +111,17 @@ type enum TypeAnnotation {
     /// `typeof(expr)` in type position (decltype-style): resolves to the
     /// static type of the operand expression. See TypeofAnnotation.
     Typeof(mut TypeofAnnotation*);
-    /// `This` placeholder inside trait declarations and impl blocks.
-    /// The parser captures it as a tagged sentinel; sema later resolves it
-    /// to the implementing type (Phase B.1).
+    /// `This` inside trait declarations and impl blocks: the implementing
+    /// type.
     ThisType(ThisTypeAnnotation*);
-    /// `implement Trait` in return / binding position. An OPAQUE ALIAS for a
-    /// single concrete type the compiler infers (from the function body's
-    /// `return` exprs, or from the initializer of a local binding) and
-    /// caches into `ImplTraitAnnotation.resolved`. Cryo is fully
-    /// monomorphizing with no type erasure, so this is not `dyn`/existential
-    /// - it merely lets the name be elided. See ImplTraitAnnotation.
+    /// `implement Trait` in return / binding position: one concrete type, the
+    /// one the function body's `return` expressions or the local binding's
+    /// initializer have, whose name is left out. See ImplTraitAnnotation.
     ImplTrait(mut ImplTraitAnnotation*);
     /// Associated-type projection `Base::Member` (e.g. `This::Item`,
     /// `I::Item`). `Base` is a type annotation (`This`, a generic param, or a
     /// concrete type); `Member` names an associated type declared on a trait
-    /// the base implements. Resolves to a concrete type once the base's impl
-    /// is known (during type resolution / monomorphization). See
-    /// ProjectionAnnotation.
+    /// the base implements. See ProjectionAnnotation.
     Projection(mut ProjectionAnnotation*);
     /// A trait object type: `virtual &Trait`, `virtual mut &Trait` or
     /// `virtual Trait*`.  See ObjectAnnotation.
@@ -209,35 +133,9 @@ type enum TypeAnnotation {
 }
 
 
-/// What the name layer answered about written types, for a reader of an
-/// annotation: what each written name refers to, and which written types
-/// were refused where they are written.  The name layer's table holds them
-/// (`Resolutions`).
-type trait WrittenTypeAnswers {
-    /// What the written name `n` refers to.
-    name_of(&this, n: NamedAnnotation*) -> ResSlot;
-    /// Whether the written type `id` was refused where it is written;
-    /// `flag` is what its node carries.
-    refused_at(&this, id: NodeId, flag: boolean) -> boolean;
-}
-
 implement enum TypeAnnotation {
-    /// `trait_def`, reading what the names refer to from `answers`.
-    static trait_def_in<A>(ann: TypeAnnotation*, answers: &A) -> DefId where A: WrittenTypeAnswers {
-        const head: TypeAnnotation* = TypeAnnotation::head_base(ann);
-        if (head == null) { return DefId::invalid(); }
-        return match (*head) {
-            TypeAnnotation::Named(n) => {
-                answers.name_of(n).require("TypeAnnotation::trait_def_in").def_id()
-            }
-            _ => { DefId::invalid() }
-        };
-    }
-
     /// The annotation node a head's NAME lives on, peeled through the
-    /// wrappers a written reference may carry - the node whose `res`
-    /// `trait_def_in` reads, so asking it is asking about that name and
-    /// no other.
+    /// wrappers a written reference may carry.
     static head_base(ann: TypeAnnotation*) -> TypeAnnotation* {
         if (ann == null) { return null; }
         return match (*ann) {
@@ -245,60 +143,6 @@ implement enum TypeAnnotation {
             TypeAnnotation::Reference(r) => { TypeAnnotation::head_base(r.inner) }
             TypeAnnotation::Pointer(p)   => { TypeAnnotation::head_base(p.inner) }
             _ => { ann }
-        };
-    }
-
-    /// `refused`, reading what the names refer to, and which written types
-    /// were refused, from `answers`.
-    static refused_in<A>(ann: TypeAnnotation*, answers: &A) -> boolean where A: WrittenTypeAnswers {
-        if (ann == null) { return false; }
-        return match (*ann) {
-            TypeAnnotation::Named(n) => {
-                mut hit: boolean = false;
-                if (!n.pre_resolved.is_valid()) {
-                    match (answers.name_of(n).require("TypeAnnotation::refused")) {
-                        Res::Err => { hit = true; }
-                        _        => { }
-                    }
-                }
-                hit
-            }
-            TypeAnnotation::Pointer(p)   => { TypeAnnotation::refused_in(p.inner, answers) }
-            TypeAnnotation::Reference(r) => { TypeAnnotation::refused_in(r.inner, answers) }
-            TypeAnnotation::Array(a)     => { TypeAnnotation::refused_in(a.element, answers) }
-            TypeAnnotation::Tuple(t) => {
-                mut hit: boolean = false;
-                for (mut i: i64 = 0; i < t.elements.length(); i++) {
-                    if (TypeAnnotation::refused_in(t.elements[i], answers)) { hit = true; }
-                }
-                hit
-            }
-            TypeAnnotation::Function(f) => {
-                mut hit: boolean = false;
-                for (mut i: i64 = 0; i < f.parameters.length(); i++) {
-                    if (TypeAnnotation::refused_in(f.parameters[i], answers)) { hit = true; }
-                }
-                if (TypeAnnotation::refused_in(f.return_type, answers)) { hit = true; }
-                hit
-            }
-            TypeAnnotation::Generic(g) => {
-                mut hit: boolean = answers.refused_at(g.id, g.refused) || TypeAnnotation::refused_in(g.base, answers);
-                for (mut i: i64 = 0; i < g.args.length(); i++) {
-                    if (TypeAnnotation::refused_in(g.args[i], answers)) { hit = true; }
-                }
-                hit
-            }
-            TypeAnnotation::Projection(pj) => {
-                answers.refused_at(pj.id, pj.refused) || TypeAnnotation::refused_in(pj.base, answers)
-            }
-            TypeAnnotation::Object(o)      => {
-                answers.refused_at(o.id, o.refused) || TypeAnnotation::refused_in(o.trait_annotation, answers)
-            }
-            // Only a call's or a path's own type argument may be `_`, and
-            // those lists are not judged here; one anywhere else is refused
-            // where it is written.
-            TypeAnnotation::Inferred(_)    => { true }
-            _ => { false }
         };
     }
 
@@ -340,7 +184,7 @@ implement enum TypeAnnotation {
     static spell(ann: TypeAnnotation*, intern: InternTable*) -> string {
         if (ann == null) { return ".."; }
         return match (*ann) {
-            TypeAnnotation::Named(n)      => { n.text(intern) }
+            TypeAnnotation::Named(n)      => { n.path.text(intern) }
             TypeAnnotation::Primitive(pr) => { intern.resolve(pr.name) }
             TypeAnnotation::Pointer(pt)   => {
                 fmt::format("%s*", TypeAnnotation::spell(pt.inner, intern)).into_raw()
@@ -366,7 +210,8 @@ implement enum TypeAnnotation {
         };
     }
 
-    /// Deep-copy this type annotation tree, allocating fresh nodes.
+    /// Deep-copy this type annotation tree, allocating fresh nodes: a copy
+    /// stands at a place of its own in the module's tree.
     clone(&this) -> mut TypeAnnotation* {
         return match (this) {
             TypeAnnotation::Primitive(prim) => {
@@ -375,12 +220,10 @@ implement enum TypeAnnotation {
             }
             TypeAnnotation::Named(named) => {
                 const n: mut NamedAnnotation* = new NamedAnnotation {
-                    id: NodeNumbering::copy_of(named.id),
+                    id: NodeNumbering::take(),
                     path: named.path.copy(),
-                    name: named.name,
                     span: named.span,
-                    pre_resolved: named.pre_resolved,
-                    res: named.res,
+                    language_item: named.language_item,
                 };
                 new TypeAnnotation::Named(n)
             }
@@ -402,11 +245,10 @@ implement enum TypeAnnotation {
             }
             TypeAnnotation::Object(obj) => {
                 const o: mut ObjectAnnotation* = new ObjectAnnotation {
-                    id: NodeNumbering::copy_of(obj.id),
+                    id: NodeNumbering::take(),
                     trait_annotation: TypeAnnotation::clone_ptr(obj.trait_annotation),
                     form:             obj.form,
                     span:             obj.span,
-                    refused:          obj.refused,
                 };
                 new TypeAnnotation::Object(o)
             }
@@ -414,9 +256,7 @@ implement enum TypeAnnotation {
                 const a: mut ArrayAnnotation* = new ArrayAnnotation {
                     element:   TypeAnnotation::clone_ptr(arr.element),
                     size:      arr.size,
-                    // Shared, not cloned: the size expression is read-only
-                    // input to the constant fold, and the fold result lands in
-                    // `size` on whichever copy resolves first.
+                    // Shared, not cloned: it is only read.
                     size_expr: arr.size_expr,
                     span:      arr.span,
                 };
@@ -451,17 +291,16 @@ implement enum TypeAnnotation {
                     new_args.push(TypeAnnotation::clone_ptr(gen.args[i]));
                 }
                 const g: mut GenericAnnotation* = new GenericAnnotation {
-                    id: NodeNumbering::copy_of(gen.id),
+                    id: NodeNumbering::take(),
                     base: TypeAnnotation::clone_ptr(gen.base),
                     args: new_args,
                     span: gen.span,
-                    refused: gen.refused,
                 };
                 new TypeAnnotation::Generic(g)
             }
             TypeAnnotation::Optional(opt) => {
                 const o: mut OptionalAnnotation* = new OptionalAnnotation {
-                    id:       NodeNumbering::copy_of(opt.id),
+                    id:       NodeNumbering::take(),
                     inner:    TypeAnnotation::clone_ptr(opt.inner),
                     span:     opt.span,
                     question: opt.question,
@@ -469,14 +308,9 @@ implement enum TypeAnnotation {
                 new TypeAnnotation::Optional(o)
             }
             TypeAnnotation::Typeof(to) => {
-                // Shallow-share the operand expression: cloning expression
-                // nodes isn't available from the AST root module, and a
-                // non-generic `typeof` operand resolves to a single concrete
-                // type, so sharing is safe.  Carry the cached `resolved` so a
-                // clone taken after sema keeps the already-derived type.
+                // The operand is shared, not cloned: it is only read.
                 const t: mut TypeofAnnotation* = new TypeofAnnotation {
                     operand:  to.operand,
-                    resolved: to.resolved,
                     span:     to.span,
                 };
                 new TypeAnnotation::Typeof(t)
@@ -493,38 +327,18 @@ implement enum TypeAnnotation {
                 for (mut i: i64 = 0; i < imp.bounds.length(); i++) {
                     new_bounds.push(TypeAnnotation::clone_ptr(imp.bounds[i]));
                 }
-                // Deliberately DROP the cached `resolved`: a clone is taken
-                // when specializing a generic method, and the original may
-                // have been inferred in the template context (e.g.
-                // `BufIter<T>`).  The body travels with the clone and is
-                // substituted to concrete types, so the spec re-infers a
-                // fresh, correctly-substituted `resolved` (`BufIter<i32>`).
-                // Carrying the template's value here would poison every
-                // specialization with the unsubstituted type.
                 const it: mut ImplTraitAnnotation* = new ImplTraitAnnotation {
                     bounds:   new_bounds,
-                    resolved: TypeRef::invalid(),
                     span:     imp.span,
-                    decided_by_body: false,
-                    body_checked_first: false,
                 };
                 new TypeAnnotation::ImplTrait(it)
             }
             TypeAnnotation::Projection(proj) => {
-                // Drop the cached `resolved`: like ImplTrait, a clone is taken
-                // when specializing a generic method, and the projection's base
-                // (e.g. `This`, `I`) is substituted to a concrete type on the
-                // clone, so the spec must re-resolve `Base::Member` against the
-                // substituted base rather than inherit the template's value.
                 const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
-                    id: NodeNumbering::copy_of(proj.id),
+                    id: NodeNumbering::take(),
                     base:         TypeAnnotation::clone_ptr(proj.base),
                     member:       proj.member,
-                    rooted_at:    proj.rooted_at,
-                    owner_trait:  proj.owner_trait,
-                    resolved:     TypeRef::invalid(),
                     span:         proj.span,
-                    refused:      proj.refused,
                 };
                 new TypeAnnotation::Projection(pj)
             }
@@ -551,11 +365,9 @@ implement enum TypeAnnotation {
     static written(name: SymbolStr, span: SourceSpan) -> mut TypeAnnotation* {
         return new TypeAnnotation::Named(new NamedAnnotation {
             id: NodeNumbering::take(),
-            path:         WrittenPath::single(name, span),
-            name:         SymbolStr::empty(),
-            span:         span,
-            pre_resolved: TypeRef::invalid(),
-            res:          ResSlot::Pending,
+            path: WrittenPath::single(name, span),
+            span: span,
+            language_item: Option::None,
         });
     }
 
@@ -587,40 +399,13 @@ type struct PrimitiveAnnotation {
 type struct NamedAnnotation {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
-    /// The name as written, which the name layer reads; empty on a name a
-    /// compiler pass builds, which carries its answer.  LegacyTree writes
-    /// `name` from it and empties it.
+    /// The name as written, which the name layer reads.
     path:         WrittenPath;
-    /// The name's text, written by LegacyTree for the old front end, or by
-    /// the pass that builds the name.
-    name:         SymbolStr;
     span:         SourceSpan;
-    /// Pre-resolved TypeRef set by the AST substituter when this Named
-    /// annotation was produced by replacing a generic parameter with a
-    /// concrete type argument. The TypeResolver short-circuits to this
-    /// value instead of re-deriving it from `name`, which avoids round-
-    /// tripping a long mangled spec name (e.g.
-    /// `std::collections::array::5Array$LN$L...$G$G`) through the scope
-    /// chain. Default `TypeRef::invalid()` for parser-produced annotations.
-    pre_resolved: TypeRef;
-    /// What the written name refers to, as the module that WROTE it can see.
-    ///
-    /// Distinct from `pre_resolved` in kind, not just in timing: this names a
-    /// definition and that one holds an instantiation, which is why a clone
-    /// copies this verbatim and the substituter may replace that one.
-    ///
-    /// `Pending` means no resolver claimed the name, which for an annotation
-    /// is a routing fact rather than a failure - a name that needs a receiver
-    /// type, or one written in a module whose partner in an import cycle had
-    /// not exported anything yet. It is never a licence to search.
-    res: ResSlot;
-
-    /// The name's text to show: the path while it is there, the text
-    /// written for it afterwards.
-    text(&this, intern: InternTable*) -> string {
-        if (!this.path.is_empty()) { return this.path.text(intern); }
-        return intern.resolve(this.name);
-    }
+    /// The language item compiler-written code names in place of a type a
+    /// scope answers; the name layer answers it by the identity of the
+    /// declaration claiming it.
+    language_item: Option<LangItem>;
 }
 
 type struct PointerAnnotation {
@@ -713,9 +498,6 @@ type struct ObjectAnnotation {
     trait_annotation: mut TypeAnnotation*;
     form:             ObjectForm;
     span:             SourceSpan;
-    /// Set by the name layer when it refuses the object where it is
-    /// written (E0316), so nothing after reports it again.
-    refused:          boolean;
 }
 
 type struct ArrayAnnotation {
@@ -751,9 +533,6 @@ type struct GenericAnnotation {
     base: mut TypeAnnotation*;
     args: [mut TypeAnnotation*];
     span: SourceSpan;
-    /// Set where the name layer refused the number of arguments written,
-    /// so the annotation's failure to resolve is not reported again.
-    refused: boolean;
 }
 
 /// `T?`, as written: the language's `Option` of the type before the `?`.
@@ -775,71 +554,32 @@ type struct OptionalAnnotation {
 /// `operand`.
 type struct TypeofAnnotation {
     operand:  mut ExpressionNode*;
-    /// The operand's static type, cached by sema (which alone can resolve an
-    /// expression's type, and only once the operand is in scope).  The
-    /// TypeResolver returns this directly - it has no expression resolver of
-    /// its own.  `TypeRef::invalid()` until sema fills it.
-    resolved: TypeRef;
     span:     SourceSpan;
 }
 
-/// `This` placeholder. Carries no name; the implementing type is supplied
-/// later by sema using the enclosing trait/impl context.
+/// `This`. Carries no name: the implementing type is the enclosing trait's or
+/// impl's to say.
 type struct ThisTypeAnnotation {
     span: SourceSpan;
 }
 
 /// Associated-type projection `Base::Member`. `base` is the projected-over
 /// type (a `This`, a generic parameter, or a concrete type); `member` is the
-/// associated-type name (e.g. `Item`). `resolved` caches the concrete type the
-/// projection denotes once the base's trait impl is known - filled by the
-/// TypeResolver (concrete base) or the monomorphizer (generic-param base);
-/// `TypeRef::invalid()` until then. `rooted_at` is the type parameter the
-/// projection was written on (`I::Item`) when `base` has since been
-/// substituted for it: which trait's `Item` it means is a question about
-/// that parameter's bounds, and the substituted base cannot answer it.
-/// Invalid for `This::Member` and for a projection written on a type.
-/// `owner_trait` is the trait whose member this is, where no bound has to
-/// be asked: for a written `This::Member`, the trait `This` stands for -
-/// the trait whose body holds it, or the one the enclosing `implement
-/// trait` block implements - stamped by the name layer; for a projection a
-/// pass rebuilds from a type, the trait that type's projection carried.
-/// Every clone keeps it, because a default body is specialized for an
-/// implementing type long after the trait around it is out of sight.
-/// Invalid in an inherent impl and for a projection written on a type.
-/// `refused` is set by the name layer when no trait answers the projection
-/// where it is written - it has reported it there - and every clone keeps it.
+/// associated-type name (e.g. `Item`).
 type struct ProjectionAnnotation {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     base:         mut TypeAnnotation*;
     member:       SymbolStr;
-    rooted_at:    SymbolID;
-    owner_trait:  DefId;
-    resolved:     TypeRef;
     span:         SourceSpan;
-    refused:      boolean;
 }
 
 /// `implement Trait + Trait2 + ...` in return / binding position. Each bound
 /// is itself a type annotation (typically `Generic(Named("Iterator"), [args])`
-/// or a bare `Named`), so the existing substituter/resolver machinery
-/// recurses into the bounds for free. `resolved` caches the single concrete
-/// type the opaque alias stands for - inferred from the function body's
-/// `return` exprs (return position) or from the initializer (local binding).
-/// `TypeRef::invalid()` until inference fills it; the TypeResolver returns
-/// it directly, exactly like `TypeofAnnotation.resolved`.
+/// or a bare `Named`).
 type struct ImplTraitAnnotation {
     bounds:   [mut TypeAnnotation*];
-    resolved: TypeRef;
     span:     SourceSpan;
-    /// The signature left `resolved` for the body's check to fill: the
-    /// value returned is a generic struct's literal without type
-    /// arguments, which names its instance only once its fields are typed.
-    decided_by_body: boolean;
-    /// Sema checked the body deciding `resolved` before the rest of its
-    /// module, which the module's walk then passes over.
-    body_checked_first: boolean;
 }
 
 /// One segment of a path as written: its name, where it is written, and the
@@ -957,78 +697,33 @@ type struct WrittenPath {
     }
 }
 
-/// A reference to a trait inside a where clause. `path` holds the segments
-/// of the qualified name (e.g., `["io", "Write"]` for `where W: io::Write`,
-/// or `["Eq"]` for the unqualified form). `type_args` holds optional
+/// A reference to a trait inside a where clause. `type_args` holds optional
 /// generic-argument annotations (e.g., `[&Value]` for
 /// `where T: TryFrom<&Value>`); empty for non-generic trait references.
 type struct TraitRef {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
-    /// The trait's path as written, which the name layer reads; LegacyTree
-    /// writes `path` from it and empties it.  Empty on a bound compiler
-    /// code places on a language item.
+    /// The trait's path as written, which the name layer reads.  Empty on a
+    /// bound compiler code places on a language item.
     trait_path: WrittenPath;
-    /// The path's segments, written by LegacyTree for the old front end.
-    /// Empty on a bound compiler-written code places on a language item,
-    /// `language_item`: no scope is asked for a spelling.
-    path:      [SymbolStr];
     /// The language item, a trait, a bound compiler-written code places
     /// names in place of a path; the name layer answers it by the identity
     /// of the declaration claiming it.
     language_item: Option<LangItem>;
-    /// Canonical identity of the trait `path` names, resolved once against the
-    /// module that WROTE the bound and carried from there.
-    ///
-    /// `path` is a spelling, and identity questions cannot be answered from a
-    /// spelling: one trait may be written bare here and qualified there, and
-    /// two unrelated traits in different modules may share a leaf. Recovering
-    /// the qualified form from `path[length - 1]` is a search over the whole
-    /// program, so it answers only while that leaf is unique - a second,
-    /// unrelated declaration of the same leaf anywhere makes two distinct
-    /// traits fold to one name, and impl heads that differ only in their
-    /// bounds then render identically.
-    ///
-    /// Invalid until the name layer stamps it; consumers asking WHICH trait
-    /// a bound names read it through `definition()`.
-    resolved: DefId;
-    /// The name layer reported the spelling as naming no trait, where it is
-    /// written.  Such a bound is satisfied by nothing and held by nothing;
-    /// a check that finds a type failing it would report again an error
-    /// the program already has, so the checks skip it.  False on a bound
-    /// that was not refused, and on one left unstamped without a report,
-    /// which stays a failure to report.
-    refused:  boolean;
     type_args: [mut TypeAnnotation*];
     span:      SourceSpan;
-    /// `type_args` resolved with the bound's `subject_type`, in the same
-    /// parameters; empty on a bound whose subject is a parameter or a
-    /// projection.
-    argument_types: [TypeRef];
-
 }
 
 /// A deep copy into independently-owned arrays (SymbolStr and the
 /// TypeAnnotation* handles are Copy), so a clone can be stored in a second
 /// owner without aliasing this one's buffers.
-///
-/// `resolved` IS copied: specializing an impl rewrites which types a bound is
-/// applied to, never which trait the bound names, so the template's identity
-/// is the clone's. Copying it also keeps the answer pinned to the module that
-/// wrote the bound once the clone is re-visited under a different module
-/// cursor.
 implement trait Clone for struct TraitRef {
     clone(&this) -> TraitRef {
-        mut path_c: [SymbolStr] = [];
         mut args_c: [mut TypeAnnotation*] = [];
-        mut types_c: [TypeRef] = [];
-        for (mut i: i64 = 0; i < this.path.length(); i++)      { path_c.push(this.path[i]); }
         for (mut i: i64 = 0; i < this.type_args.length(); i++) { args_c.push(this.type_args[i]); }
-        for (mut i: i64 = 0; i < this.argument_types.length(); i++) { types_c.push(this.argument_types[i]); }
-        return TraitRef { id: NodeNumbering::copy_of(this.id), trait_path: this.trait_path.copy(), path: path_c,
+        return TraitRef { id: NodeNumbering::take(), trait_path: this.trait_path.copy(),
                           language_item: this.language_item,
-                          resolved: this.resolved, refused: this.refused,
-                          type_args: args_c, span: this.span, argument_types: types_c };
+                          type_args: args_c, span: this.span };
     }
 }
 
@@ -1042,50 +737,27 @@ type struct TraitBound {
     // The type the bound constrains, as written: a type parameter
     // (`where T: Ord`), an associated-type projection (`where This::Item:
     // Ord`), or any other type (`where HighError: From<E>`, `where
-    // Array<T>: Display`).  The name layer stamps it like every annotation,
-    // and which parameter a bare subject names is read off that stamp.
+    // Array<T>: Display`).
     subject:    TypeAnnotation*;
     trait_refs: [TraitRef];
     span:       SourceSpan;
-    /// A subject that is neither a parameter nor a projection, resolved by
-    /// the type layer in the declaring declaration's own parameters
-    /// (`Wrapper<T>` with `T` that declaration's): an instantiation's
-    /// subject is this with its arguments substituted.  Invalid for a
-    /// parameter or projection subject, and until the type layer resolves
-    /// the declaration.
-    subject_type: TypeRef;
     /// A callable bound, written as a function type (`F: (T) -> U`): the
     /// subject is called with these parameters and returns this type.
     /// Null on a bound that names only traits.  A subject satisfies it when
     /// it is that function type, or a closure whose call has that
     /// signature.
     signature: TypeAnnotation*;
-    /// `signature` resolved in the declaration's own parameters, as
-    /// `subject_type` is; invalid until the type layer resolves it, and on a
-    /// bound with no signature.
-    signature_type: TypeRef;
-    /// A `Send` or `Sync` in this bound is satisfied by a closure that
-    /// borrows from the frame it was made in, when its parts are: set on
-    /// the bounds of the thread scope's methods, whose threads are all
-    /// joined before the scope's body returns to the frame they borrow.
-    admits_frame_borrow: boolean;
 }
 
 /// A deep copy: each (owning) TraitRef is cloned into an independent buffer,
-/// so the result can be stored in a second owner without a double-free.  The
-/// subject is cloned with its stamp, so a specialization re-resolves it
-/// against its substituted parameters; its resolution is the template's,
-/// in the template's parameters, which a check substitutes.
+/// so the result can be stored in a second owner without a double-free.
 implement trait Clone for struct TraitBound {
     clone(&this) -> TraitBound {
         return TraitBound {
             subject:      TypeAnnotation::clone_ptr(this.subject),
             trait_refs:   this.trait_refs.clone(),
             span:         this.span,
-            subject_type: this.subject_type,
             signature:      TypeAnnotation::clone_ptr(this.signature),
-            signature_type: this.signature_type,
-            admits_frame_borrow: this.admits_frame_borrow,
         };
     }
 }
@@ -1108,28 +780,10 @@ type struct PatternBinding {
     id: NodeId;
     name: SymbolStr;
     span: SourceSpan;
-    /// The binding the name layer declared for this payload, and the payload
-    /// of every `Res::Local` stamped on a use of it.  A pass keeping
-    /// per-binding state keys on this, not on `name`: one function may bind a
-    /// spelling in several arms or nested scopes, and each is its own value.
-    /// A pattern built after name resolution takes one from
-    /// `Resolver::alloc_synthetic_binding`.
-    sym_id: SymbolID;
-    /// The payload's type, as sema bound it against the subject.  Invalid
-    /// until sema's committed walk over this node.  A monomorphized copy
-    /// carries it and its substitution rewrites it; a copy the type check
-    /// walks from scratch starts without it and is typed there.
-    resolved_type: TypeRef;
     /// Whether the source wrote `mut` before the name.  The binding's
-    /// mutability follows the matched value's (`SemaVisitor::match_binds_writable`),
-    /// so nothing reads this but the check that an arm's alternatives
+    /// mutability follows the matched value's, so nothing reads this but the check that an arm's alternatives
     /// (`A(mut v) | B(v)`) agree.
     written_mut: boolean;
-    /// Whether the payload is the caller's storage rather than a value in
-    /// this frame: sema sets it when the subject was reached through a
-    /// reference or pointer parameter or a `&this` receiver.  A reference to
-    /// such a binding may be returned; one to any other binding dangles.
-    aliases_caller: boolean;
     /// Whether the compiler wrote the binding: nothing is written at its
     /// span, which is that of the source it stands for (a `for` loop's item
     /// under the tuple pattern that takes it apart).

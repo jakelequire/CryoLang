@@ -53,7 +53,7 @@ import compiler::ast::expression::{
 import compiler::ast::node::{ Node, ProgramNode, StaticAssertItem };
 import compiler::ast::node_id::{ NodeId };
 import compiler::ast::pattern::{
-    BindingPattern, ConstantPattern, DirectiveArgKind, DirectiveNode, EnumPattern, MatchArmNode,
+    BindingPattern, DirectiveArgKind, DirectiveNode, EnumPattern, MatchArmNode,
     Pattern, PatternKind, StaticMatchArmNode, TuplePattern
 };
 import compiler::ast::statement::{ BlockStmt, ForInStmt, ForStmt, StaticMatchStmt, Stmt, StmtKind };
@@ -331,19 +331,18 @@ type struct NameResolver {
 
     /// Whether the node `id` reaches the walk with no spelling for a scope
     /// to answer: one the table answers already, or one compiler-written
-    /// code made naming a language item (`written` is `Lang`), which is
-    /// answered here with the item by the identity of the declaration
-    /// claiming it - as the path `Item::member` where `relative`.  One whose
-    /// item no declaration claims (a build without the standard library) is
-    /// recorded as naming the item, and no scope answers it either.  A node
-    /// written in the source is `Pending`.
-    answered_before_walk(mut &this, id: NodeId, written: ResSlot, relative: boolean) -> boolean {
+    /// code made naming the language item `named`, which is answered here
+    /// with the item by the identity of the declaration claiming it - as the
+    /// path `Item::member` where `relative`.  One whose item no declaration
+    /// claims (a build without the standard library) is recorded as naming
+    /// the item, and no scope answers it either.
+    answered_before_walk(mut &this, id: NodeId, named: Option<LangItem>, relative: boolean) -> boolean {
         match (this.ctx.resolutions.name(id)) {
             ResSlot::Pending => { }
             _                => { return true; }
         }
-        return match (written) {
-            ResSlot::Lang(item) => {
+        return match (named) {
+            Option::Some(item) => {
                 const claimed: DefId = this.ctx.generic_registry.wellknown(item);
                 if (claimed.is_valid()) {
                     const answer: Res = if (relative) { Res::TypeRelative(ResBase::Def(claimed), 1) } else { Res::Def(claimed) };
@@ -353,7 +352,7 @@ type struct NameResolver {
                 }
                 true
             }
-            _                   => { false }
+            Option::None       => { false }
         };
     }
 
@@ -481,7 +480,7 @@ type struct NameResolver {
     /// program writes shares its path.
     define_implementation(&this, node: ImplBlock*, span: SourceSpan) -> DefId {
         const target: string = this.resolver.intern_table.resolve(node.target_type);
-        const trait_def: DefId = TypeAnnotation::trait_def_in(node.trait_annotation, this.ctx.resolutions);
+        const trait_def: DefId = this.ctx.resolutions.trait_named_by(node.trait_annotation);
         const head: string = if (trait_def.is_valid()) {
             this.resolver.intern_table.resolve(this.ctx.defs.leaf_of(trait_def).spelling()) + " for " + target
         } else {
@@ -1034,7 +1033,7 @@ type struct NameResolver {
                 ResSlot::Answered(r) => { this.ctx.resolutions.answer(bare.id, r); }
                 _                    => {
                     if (this.ctx.module_of_file(bare.span.file).is_valid()) {
-                        undeclared.push(bare.text(this.resolver.intern_table));
+                        undeclared.push(bare.path.text(this.resolver.intern_table));
                         this.ctx.resolutions.answer(bare.id, Res::Err);
                     }
                 }
@@ -1766,7 +1765,7 @@ type struct NameResolver {
     ///
     /// Silent when the segment names no visible module.  That is not this
     /// question failing: a segment naming a TYPE needs a receiver type, which
-    /// does not exist yet, and belongs to sema.
+    /// does not exist yet, and belongs to the type check.
     ///
     /// Reports only when the segment binds to NOTHING in scope and a module
     /// nevertheless carries the spelling - then the source has written a module
@@ -2056,7 +2055,7 @@ type struct NameResolver {
                 const tref: mut TraitRef* = &b.trait_refs[j];
                 this.stamp_trait_ref_identity(tref);
                 this.stamp_annotation_list(&tref.type_args);
-                this.resolver.record_param_bound(this.subject_param(b), this.trait_ref_def(tref), &tref.type_args);
+                this.resolver.record_param_bound(this.subject_param(b), this.ctx.resolutions.trait_of(tref), &tref.type_args);
             }
         }
     }
@@ -2089,7 +2088,6 @@ type struct NameResolver {
             }
             Option::None => { }
         }
-        if (tref.resolved.is_valid()) { return; }
         match (this.type_spelling_res(&tref.trait_path, tref.span)) {
             ResSlot::Answered(r) => {
                 match (r) {
@@ -2119,17 +2117,6 @@ type struct NameResolver {
         return match (*b.subject) {
             TypeAnnotation::Named(n) => { this.ctx.resolutions.name(n.id).generic_param_sym() }
             _                        => { SymbolID::invalid() }
-        };
-    }
-
-    /// The trait the reference `tref` names: answered on the node where a
-    /// synthesizer made it, recorded by the name layer otherwise.  Invalid
-    /// when it names no trait, or was refused.
-    trait_ref_def(&this, tref: TraitRef*) -> DefId {
-        if (tref.resolved.is_valid()) { return tref.resolved; }
-        return match (this.ctx.resolutions.name(tref.id)) {
-            ResSlot::Answered(Res::Def(q)) => { q }
-            _                              => { DefId::invalid() }
         };
     }
 
@@ -2219,10 +2206,9 @@ type struct NameResolver {
             TypeAnnotation::Array(a)       => {
                 this.stamp_annotation(a.element);
                 // `[T; N]`'s size is the one EXPRESSION hanging off an
-                // annotation.  It may name a constant or an enum variant, and
-                // the fold that reads it runs in TypeResolution, so a written
-                // qualifier has to be stamped here or there is nothing for
-                // that fold to read but the spelling.
+                // annotation.  It may name a constant or an enum variant, so a
+                // written qualifier has to be stamped here or there is nothing
+                // for the fold to read but the spelling.
                 if (a.size_expr != null) { this.walk_expr(a.size_expr); }
             }
             TypeAnnotation::Projection(pj) => {
@@ -2616,7 +2602,7 @@ type struct NameResolver {
         if (named == null || !this.trait_named(named).is_valid()) { return; }
         const at: SourceSpan = if (span.has_location()) { span } else { annotation_span(ann) };
         this.ctx.resolutions.restate(named.id, Res::Err);
-        const name: string = named.text(this.resolver.intern_table);
+        const name: string = named.path.text(this.resolver.intern_table);
         const shown: string = if (generic) { fmt::format("%s<...>", name).into_raw() } else { name };
         const written: string = before + shown + after;
         const message: string = if (written == name) {
@@ -2736,7 +2722,7 @@ type struct NameResolver {
                 this.refuse_object_argument_count(o, def);
                 return;
             }
-            if (TypeAnnotation::refused_in(o.trait_annotation, this.ctx.resolutions)) { return; }
+            if (this.ctx.resolutions.is_refused_type(o.trait_annotation)) { return; }
         }
         this.ctx.resolutions.refuse(o.id);
         const written: string = TypeAnnotation::spell(o.trait_annotation, this.resolver.intern_table);
@@ -2781,7 +2767,7 @@ type struct NameResolver {
     /// associated types are not positions of the trait's.  The bound is
     /// refused, so a call it is unmet at does not report it again.
     refuse_bound_argument_count(&this, tref: mut TraitRef*) -> void {
-        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(this.trait_ref_def(tref));
+        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(this.ctx.resolutions.trait_of(tref));
         if (decl == null) { return; }
         const most: i64 = decl.generic_params.length() + decl.assoc_types.length();
         const written: i64 = tref.type_args.length();
@@ -2812,7 +2798,7 @@ type struct NameResolver {
     /// position, which is refused where those are bound (E0310).
     refuse_impl_argument_count(&this, node: ImplBlock*) -> void {
         if (node.trait_annotation == null) { return; }
-        const trait_def: DefId = TypeAnnotation::trait_def_in(node.trait_annotation, this.ctx.resolutions);
+        const trait_def: DefId = this.ctx.resolutions.trait_named_by(node.trait_annotation);
         if (!trait_def.is_valid()) { return; }
         const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_def);
         if (decl == null) { return; }
@@ -2871,7 +2857,7 @@ type struct NameResolver {
         for (mut i: i64 = 0; i < func.parameters.length() && found == null; i++) {
             found = TypeAnnotation::object_in(DeclarationNode::var_of(func.parameters[i]).type_annotation);
         }
-        if (found == null || this.ctx.resolutions.refused_at(found.id, found.refused)) { return; }
+        if (found == null || this.ctx.resolutions.refused(found.id)) { return; }
         this.ctx.resolutions.refuse(found.id);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0316_VIRTUAL_MISUSE,
             fmt::format("`%s` is a trait object, which an `extern` function `%s` cannot take or return",
@@ -2881,18 +2867,46 @@ type struct NameResolver {
         this.ctx.emit_diagnostic(d);
     }
 
+    /// Answer the struct literal `e` with the type its path names where it is
+    /// written.
+    answer_struct_literal(mut &this, e: mut ExpressionNode*, node: mut StructExpr*) -> void {
+        // Resolve struct type name
+        const type_sym: SymbolID = this.resolver.type_binding(
+            node.type_path.spelling(this.resolver.intern_table), this.resolver.current_scope);
+        if (type_sym.is_valid()) {
+            this.resolver.note_use(type_sym);
+        }
+        // The literal names a TYPE, and its spelling may be qualified, so it
+        // is the annotation's question rather than the single-segment scope
+        // lookup a bare value name gets - `type_sym` above answers whether the
+        // leaf binds here, which is not the same thing.
+        match (this.type_spelling_res(&node.type_path, e.span)) {
+            ResSlot::Answered(r) => {
+                if (this.names_generic_alias(r)) {
+                    NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span);
+                    this.ctx.resolutions.answer(e.id, Res::Err);
+                } else {
+                    this.ctx.resolutions.answer(e.id, r);
+                }
+            }
+            _                    => {
+                if (this.refuse_unbound_type(&node.type_path, e.span)) {
+                    this.ctx.resolutions.answer(e.id, Res::Err);
+                }
+            }
+        }
+    }
+
     /// Record what one annotation's written name refers to.
     ///
     /// The annotation is one of two nodes carrying a written TYPE SPELLING;
-    /// a generic struct literal's `struct_type` is the other, and both are
+    /// a struct literal's path is the other, and both are
     /// answered by `type_spelling_res` so the two cannot come to disagree
     /// about what a spelling names.
     stamp_named_annotation(mut &this, n: mut NamedAnnotation*) -> void {
-        // A synthesizer that knows its referent answers the slot at birth
-        // (bindgen's C-import types), and its answer stands: the walk is not
-        // asked to second-guess it, and a spelling it could not place is not
-        // refused over a stamp that placed it.
-        if (this.answered_before_walk(n.id, n.res, false)) { return; }
+        // A C import's reference to a record of its own is answered where
+        // the record is declared, and that answer stands.
+        if (this.answered_before_walk(n.id, n.language_item, false)) { return; }
         match (this.type_spelling_res(&n.path, n.span)) {
             ResSlot::Answered(r) => {
                 this.ctx.resolutions.answer(n.id, r);
@@ -3113,7 +3127,7 @@ type struct NameResolver {
     /// a constant.  The path is answered exactly as the same path written in
     /// an expression is - through a module, a module's last segment or an
     /// import alias, with that lane's refusals - and is kept on the pattern
-    /// for sema to type as one.
+    /// for the type check to type as one.
     resolve_constant_path_pattern(mut &this, p: Pattern*, node: EnumPattern*) -> void {
         const path: mut ExpressionNode* = node.written_path;
         this.walk_expr(path);
@@ -3750,9 +3764,9 @@ implement trait Walk for struct NameResolver {
         // A `static_assert` condition lives in a side list, not the statement
         // stream, so the loop above never reaches it.  Its condition is an
         // ordinary expression that may name a constant or an enum variant, and
-        // the fold that reads it runs in TypeLowering - long after the only
-        // pass that can say which module a written qualifier denotes.  Without
-        // this walk the qualifier reaches that fold with no `Res` to read.
+        // the fold that reads it runs long after the only pass that can say
+        // which module a written qualifier denotes.  Without this walk the
+        // qualifier reaches that fold with no `Res` to read.
         //
         // The list is this module's own: the driver swaps `ast.root` per module
         // before the walk, so a condition is resolved in the scope of the file
@@ -4072,7 +4086,7 @@ implement trait Walk for struct NameResolver {
         this.naming_trait = false;
         this.stamp_annotation_tree(node.trait_annotation);
         const outer_trait: DefId = this.this_trait;
-        this.this_trait = TypeAnnotation::trait_def_in(node.trait_annotation, this.ctx.resolutions);
+        this.this_trait = this.ctx.resolutions.trait_named_by(node.trait_annotation);
         this.refuse_impl_argument_count(node);
         // What the head writes AFTER the target: a parameter of its own, or
         // a declaration (`Array<T, GlobalAllocator>`), and only a stamp can say
@@ -4131,8 +4145,6 @@ implement trait Walk for struct NameResolver {
             }
             const sym_id: SymbolID = this.resolver.declare_variable(node.name, d.span, node.is_mutable,
                                                           SymbolVisibility::Private);
-            // Record the declaration span so downstream passes (TypeResolution,
-            // Sema) can map the declaration's span -> SymbolID for type write-back.
             this.ctx.resolutions.bind(d.id, sym_id);
         }
 
@@ -4234,8 +4246,8 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_identifier(mut &this, e: mut ExpressionNode*, node: mut IdentifierExpr*) -> void {
-        // One a synthesizer answered where it made it keeps that answer.
-        if (this.answered_before_walk(e.id, node.res, false)) { return; }
+        // One a C import answered where it made it keeps that answer.
+        if (this.answered_before_walk(e.id, Option::None, false)) { return; }
         // A bare identifier in expression position names a VALUE, so it is
         // asked in the value namespace alone: a type spelled the same is not
         // an answer, and when a module holds both a type and a function under
@@ -4284,7 +4296,7 @@ implement trait Walk for struct NameResolver {
         // before the walk; its scope segment is not the writing module's to
         // look up, and its answer stands.  The types written beside it are,
         // as on any path.
-        if (this.answered_before_walk(e.id, node.scope_res, true)) {
+        if (this.answered_before_walk(e.id, node.language_item, true)) {
             this.stamp_path_arguments(&node.scope);
             this.stamp_type_argument_list(&node.generic_args);
             this.stamp_annotation_tree(node.impl_trait);
@@ -4313,7 +4325,7 @@ implement trait Walk for struct NameResolver {
                 this.resolver.note_use(scope_sym);
             }
             // A segment that already binds in scope names a TYPE (or a value), and
-            // what its members are is sema's question, not this one.  Passing the
+            // what its members are is the type check's question, not this one.  Passing the
             // SYMBOL through is what keeps the two refusals below from judging a
             // type that merely shares its name with some module elsewhere in the
             // program, and it is also the base a type-relative answer records - so
@@ -4330,8 +4342,7 @@ implement trait Walk for struct NameResolver {
         // The trait of an impl-qualified path, `(Beta for P)::make`, is a
         // written type name like the arguments beside it.
         this.stamp_annotation_tree(node.impl_trait);
-        // Member resolution within the type's scope is deferred to
-        // TypeResolution (needs type info to find the TypeBody scope).
+        // The member is the type check's to find: it needs the scope's type.
     }
 
     walk_call(mut &this, e: mut ExpressionNode*, node: mut CallExpr*) -> void {
@@ -4489,31 +4500,9 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_struct_literal(mut &this, e: mut ExpressionNode*, node: mut StructExpr*) -> void {
-        // Resolve struct type name
-        const type_sym: SymbolID = this.resolver.type_binding(
-            node.type_path.spelling(this.resolver.intern_table), this.resolver.current_scope);
-        if (type_sym.is_valid()) {
-            this.resolver.note_use(type_sym);
-        }
-        // The literal names a TYPE, and its spelling may be qualified, so it
-        // is the annotation's question rather than the single-segment scope
-        // lookup a bare value name gets - `type_sym` above answers whether the
-        // leaf binds here, which is not the same thing.
-        match (this.type_spelling_res(&node.type_path, e.span)) {
-            ResSlot::Answered(r) => {
-                if (this.names_generic_alias(r)) {
-                    NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span);
-                    this.ctx.resolutions.answer(e.id, Res::Err);
-                } else {
-                    this.ctx.resolutions.answer(e.id, r);
-                }
-            }
-            _                    => {
-                if (this.refuse_unbound_type(&node.type_path, e.span)) {
-                    this.ctx.resolutions.answer(e.id, Res::Err);
-                }
-            }
-        }
+        // A literal a C import wrote names a record of its own, answered
+        // where the record is declared.
+        if (!this.answered_before_walk(e.id, Option::None, false)) { this.answer_struct_literal(e, node); }
         this.stamp_type_argument_list(&node.generic_args);
 
         // Visit field initializer expressions
@@ -4728,7 +4717,7 @@ implement trait Walk for struct NameResolver {
     walk_enum_pattern(mut &this, p: mut Pattern*, node: mut EnumPattern*) -> void {
         // A desugaring's `Option::Some` names the language's enum, answered
         // before the walk; only its bindings are this scope's.
-        if (!this.answered_before_walk(p.id, node.res, false)) {
+        if (!this.answered_before_walk(p.id, node.language_item, false)) {
             const enum_sym: SymbolID = this.resolver.type_binding(
                 node.enum_path.spelling(this.resolver.intern_table), this.resolver.current_scope);
             if (enum_sym.is_valid()) {
@@ -4855,7 +4844,7 @@ type struct NameDeclarationPass {
                 kept++;
                 continue;
             }
-            ctx.resolutions.answer(r.ann.id, Res::Def(def));
+            ctx.resolutions.answer(r.node, Res::Def(def));
         }
         while (ctx.c_refs.length() > kept) {
             ctx.c_refs.pop();
