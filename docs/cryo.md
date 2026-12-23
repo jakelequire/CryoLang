@@ -7494,7 +7494,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | `cryo run`               | Build the project and run the resulting executable.                                                                 |
 | `cryo test [pattern...]` | Build and run the project's `![test]` functions, and its compile-fail files and test projects; each pattern selects what contains it. |
 | `cryo check <file>`      | Front-end + semantic analysis only; no codegen.                                                                     |
-| `cryo interpret <file>`  | Analyse the file as `check` does, then run its `main` by interpreting the typed program, checking memory and ownership as it goes (`tools/CryoSmith/INTERPRETER.md`). |
+| `cryo interpret <file>`  | Analyse the file as `check` does, then run its `main` step by step without generating code, `async` functions included, checking memory and ownership as it goes. What a build panics for, it panics for (exit 101); a program that starts threads or reads files is reported as not covered (exit 71) (`tools/CryoSmith/INTERPRETER.md`). |
 | `cryo fmt [file\|dir ...]` | Lay out the files named and the `.cryo` files below the directories named (default `.`); `--check` changes nothing, lists the files that would change, and exits 1 if any would. |
 | `cryo init [dir]`        | Scaffold a new project in `dir` (default `.`) without asking anything; `--library` for a library, `--name <name>` to name it. |
 | `cryo demangle <sym>`    | Decode a mangled symbol to its source form.                                                                         |

@@ -1,16 +1,21 @@
 ///! The corpus `make verify` checks: consecutive CryoSmith seeds at one
 ///! generator version and options, each with the hash line its program must
-///! print.  Read from and written as the pin file; pure over the text
-///! handed in.
+///! print and the releases it must make.  Read from and written as the pin
+///! file; pure over the text handed in.
 ///!
 ///! A generated program's hash is fixed by its text alone, so a compiler
 ///! that builds it into a program printing another hash miscompiles it,
-///! whether or not its two optimisation levels agree.  The file:
+///! whether or not its two optimisation levels agree.  Where each value is
+///! released is fixed by the text too, and no hash shows it: a build and the
+///! interpreter both run the releases the compiler decided, so a compiler
+///! that decides them wrongly makes both agree on the wrong order.  The
+///! releases are pinned as the interpreter's trace of them, its number of
+///! lines and a digest of the lines (`ReleaseTrace::summary`).  The file:
 ///!
 ///!     # comments
 ///!     generator 39
 ///!     options --features default
-///!     seed 1 cryosmith-hash 1234
+///!     seed 1 cryosmith-hash 1234 releases 60 0123456789abcdef0123456789abcdef
 ///!
 ///! `options` holds the generation options, and may hold none; the seeds
 ///! are consecutive from the first written, each once.
@@ -25,24 +30,32 @@ import std::core::result::{ Result };
 
 import cryogate::core::text::{ Text };
 
+/// What one pinned program must do.
+public type struct PinnedProgram {
+    /// The hash line it prints.
+    public hash: String;
+    /// What its release trace comes to (`ReleaseTrace::summary`).
+    public releases: String;
+}
+
 /// A pinned corpus: the generator version and options its programs were
-/// generated at, and each seed's hash line.
+/// generated at, and what each must do.
 public type struct PinnedCorpus {
-    /// The generator version the hashes were pinned at.
+    /// The generator version the programs were pinned at.
     public generator: i64;
     /// The generation options, each word as `cryosmith batch` takes it.
     public options: Array<String>;
     /// The first seed.
     public first_seed: u64;
-    /// The hash line of seed `first_seed + i` at index `i`.
-    public hashes: Array<String>;
+    /// The program of seed `first_seed + i` at index `i`.
+    public programs: Array<PinnedProgram>;
 
     /// The corpus the pin file's `text` holds; why it is not one otherwise.
     public static parse(text: Str) -> Result<PinnedCorpus, String> {
         mut generator: Option<i64> = Option::None;
         mut options: Option<Array<String>> = Option::None;
         mut first_seed: u64 = 0;
-        mut hashes: Array<String> = Array::<String>::new();
+        mut programs: Array<PinnedProgram> = Array::<PinnedProgram>::new();
         mut number: i64 = 0;
         for (raw in Text::lines(text).iterate_references()) {
             number++;
@@ -65,22 +78,22 @@ public type struct PinnedCorpus {
                 options = Option::Some(given);
                 continue;
             }
-            if (words[0] != "seed" || words.length() != 4 || words[2] != "cryosmith-hash") {
-                return Result::Err(f"line {number}: `{line}` is no `seed <N> cryosmith-hash <u64>` line");
+            if (words[0] != "seed" || words.length() != 7 || words[2] != "cryosmith-hash" || words[4] != "releases") {
+                return Result::Err(f"line {number}: `{line}` is no `seed <N> cryosmith-hash <u64> releases <lines> <digest>` line");
             }
             const seed: u64 = match (u64::try_from(words[1])) {
                 Result::Ok(seed) => { seed }
                 Result::Err(_)   => { return Result::Err(f"line {number}: `{words[1]}` is no seed"); }
             };
-            if (hashes.is_empty()) { first_seed = seed; }
-            const expected: u64 = first_seed.wrapping_add(hashes.length() as u64);
+            if (programs.is_empty()) { first_seed = seed; }
+            const expected: u64 = first_seed.wrapping_add(programs.length() as u64);
             if (seed != expected) { return Result::Err(f"line {number}: seed {seed} where seed {expected} comes next"); }
-            hashes.push(f"cryosmith-hash {words[3]}");
+            programs.push(PinnedProgram { hash: f"cryosmith-hash {words[3]}", releases: f"{words[5]} {words[6]}" });
         }
         if (generator.is_none()) { return Result::Err(String::from_str(Str::new("no `generator` line"))); }
         if (options.is_none()) { return Result::Err(String::from_str(Str::new("no `options` line"))); }
-        if (hashes.is_empty()) { return Result::Err(String::from_str(Str::new("no seed"))); }
-        return Result::Ok(PinnedCorpus { generator: generator.unwrap(), options: options.unwrap(), first_seed: first_seed, hashes: hashes });
+        if (programs.is_empty()) { return Result::Err(String::from_str(Str::new("no seed"))); }
+        return Result::Ok(PinnedCorpus { generator: generator.unwrap(), options: options.unwrap(), first_seed: first_seed, programs: programs });
     }
 
     /// The pin file's text for this corpus.
@@ -88,21 +101,24 @@ public type struct PinnedCorpus {
         mut text: String = String::new();
         text.append(Str::new("# CryoSmith's corpus as `make verify` checks it (`cryogate corpus-check --expect`):\n"));
         text.append(Str::new("# each seed's program, generated at this generator version with these\n"));
-        text.append(Str::new("# options, must build at -O0 and -O2 and print the hash written beside it.\n"));
+        text.append(Str::new("# options, must build at -O0 and -O2 and print the hash written beside it,\n"));
+        text.append(Str::new("# and must release its values in the order pinned after that: the number of\n"));
+        text.append(Str::new("# lines `cryo interpret --trace-releases` writes for it, and their digest.\n"));
         text.append(Str::new("# A new generator version is re-pinned with `make smith-corpus-pin`.\n"));
         text.append(f"generator {this.generator}\n".as_str());
         text.append(Str::new("options"));
         for (option in this.options.iterate_references()) { text.append(f" {option.as_str()}".as_str()); }
         text.append(Str::new("\n"));
-        for (index in 0..this.hashes.length()) {
-            text.append(f"seed {this.first_seed.wrapping_add(index as u64)} {this.hashes[index].as_str()}\n".as_str());
+        for (index in 0..this.programs.length()) {
+            const program: &PinnedProgram = &this.programs[index];
+            text.append(f"seed {this.first_seed.wrapping_add(index as u64)} {program.hash.as_str()} releases {program.releases.as_str()}\n".as_str());
         }
         return text;
     }
 
     /// The number of seeds.
     public count(&this) -> u64 {
-        return this.hashes.length() as u64;
+        return this.programs.length() as u64;
     }
 
     /// Why the generator `cryosmith version` reports as `printed` is not the
@@ -118,10 +134,29 @@ public type struct PinnedCorpus {
 
     /// Why `seed`'s hash line `printed` is not its pinned one, if it is not.
     public mismatch(&this, seed: u64, printed: Str) -> Option<String> {
-        if (seed < this.first_seed || (seed - this.first_seed) >= this.count()) { return Option::Some(f"seed {seed} is not pinned"); }
-        const index: i64 = (seed - this.first_seed) as i64;
-        if (this.hashes[index].as_str() == printed) { return Option::None; }
-        return Option::Some(f"printed `{printed}`, pinned `{this.hashes[index].as_str()}`");
+        const program: &PinnedProgram = match (this.program(seed)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::Some(f"seed {seed} is not pinned"); }
+        };
+        if (program.hash.as_str() == printed) { return Option::None; }
+        return Option::Some(f"printed `{printed}`, pinned `{program.hash.as_str()}`");
+    }
+
+    /// Why the releases of `seed`'s program, which come to `summary`, are
+    /// not the pinned ones, if they are not.
+    public release_mismatch(&this, seed: u64, summary: Str) -> Option<String> {
+        const program: &PinnedProgram = match (this.program(seed)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::Some(f"seed {seed} is not pinned"); }
+        };
+        if (program.releases.as_str() == summary) { return Option::None; }
+        return Option::Some(f"releases `{summary}`, pinned `{program.releases.as_str()}`: a value is released elsewhere than when the corpus was pinned");
+    }
+
+    /// `seed`'s program; none where it is not pinned.
+    private program(&this, seed: u64) -> Option<&PinnedProgram> {
+        if (seed < this.first_seed || (seed - this.first_seed) >= this.count()) { return Option::None; }
+        return Option::Some(&this.programs[(seed - this.first_seed) as i64]);
     }
 
     /// The generator version `cryosmith version`'s output `printed` names.
