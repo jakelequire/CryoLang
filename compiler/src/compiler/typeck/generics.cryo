@@ -14,9 +14,11 @@ namespace compiler::typeck::generics;
 import compiler::ast::{ LiteralKind };
 import compiler::declarations::{ TypeBounds };
 import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability };
 import compiler::hir::expression::{ HirArray, HirExpressionKind };
-import compiler::hir::ids::{ HirExpressionId, HirTypeId, OwnerId };
+import compiler::hir::ids::{ HirExpressionId, HirTypeId };
 import compiler::hir::item::{ HirBound, HirItemKind, HirSignature, HirTraitReference };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirOwner };
@@ -570,22 +572,24 @@ implement struct BodyChecker {
         this.ctx.emit_diagnostic(this.method_refusals().unavailable(this.ctx.intern(function_.name), parameter, unmet.subject, unmet.trait_def, span, &this.traits()));
     }
 
+    /// Refuse the use at `span` of `function_`, a method of a generic type,
+    /// that the type has only where `parameter` of its own meets `unmet`,
+    /// which no bound of the body gives.
+    refuse_lacking(&this, function_: &GenericFunction, parameter: string, unmet: &UnmetBound, span: SourceSpan) -> void {
+        const refusal: Diagnostic = this.method_refusals().unavailable(this.ctx.intern(function_.name), parameter, unmet.subject, unmet.trait_def, span, &this.traits());
+        this.ctx.emit_diagnostic(this.bound_refusals().with_fix(refusal, &this.bound_place(unmet.subject), this.ctx.type_resolver.message_display(unmet.subject),
+            unmet.trait_shown, Applicability::MachineApplicable));
+    }
+
     /// What the bound at `at` of `function_`, which is `asked` where its type
     /// arguments are what `known` says and which no bound of the body gives,
     /// leaves the use.
     private not_given(&this, function_: &GenericFunction, at: i64, asked: &HeadBound, known: &HeadUnifier) -> BoundsAnswer {
         const bound: &HeadBound = &function_.bounds[at];
         const unmet: UnmetBound = this.unmet(bound, asked, known);
-        if (this.ctx.type_arena.contains_projection(bound.subject)) { return BoundsAnswer::Undecided; }
-        // The other front end judges a bound on a lent parameter on no type
-        // over the body's.
-        for (mut i: i64 = function_.declared_count; i < function_.variables.length(); i++) {
-            if (bound.subject == function_.variables[i]) { return BoundsAnswer::Undecided; }
-        }
-        if (!function_.is_method || this.is_on_own(function_, bound)) { return BoundsAnswer::Ungiven(unmet); }
-        const is_lacking: boolean = !Str::new(function_.owned[at]).is_empty() && asked.trait_arguments.is_empty()
-            && this.ctx.type_arena.kind_of(asked.subject) == TypeKind::GenericParam && !this.is_of_implementation(function_.definition);
-        return if (is_lacking) { BoundsAnswer::Lacking(function_.owned[at], unmet) } else { BoundsAnswer::Undecided };
+        const is_lacking: boolean = function_.is_method && !this.is_on_own(function_, bound) && !Str::new(function_.owned[at]).is_empty()
+            && this.ctx.type_arena.kind_of(asked.subject) == TypeKind::GenericParam;
+        return if (is_lacking) { BoundsAnswer::Lacking(function_.owned[at], unmet) } else { BoundsAnswer::Ungiven(unmet) };
     }
 
     /// Whether `bound` of `function_` is on a type parameter of its own, or
@@ -595,19 +599,6 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < bound.trait_arguments.length(); i++) { if (this.names_own(function_, bound.trait_arguments[i])) { return true; } }
         for (mut i: i64 = 0; i < bound.associated.length(); i++) { if (this.names_own(function_, bound.associated[i])) { return true; } }
         return false;
-    }
-
-    /// Whether an `implement` block holds the method `definition`, whose
-    /// bounds are then on the block's own parameters.
-    private is_of_implementation(&this, definition: DefId) -> boolean {
-        const holder: Option<OwnerId> = match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
-            Option::Some(id) => { this.program.holder_of(id) }
-            Option::None     => { Option::None }
-        };
-        return match (holder) {
-            Option::Some(id) => { match (&this.program.owner(id).item.kind) { HirItemKind::Implementation(_) => { true } _ => { false } } }
-            Option::None     => { false }
-        };
     }
 
     /// Whether the type arguments `arguments` of `function_` meet its
@@ -872,9 +863,9 @@ implement struct BodyChecker {
         this.refuse_unmet(function_, &bound, span);
         match (this.meets_bounds(function_, &bound)) {
             BoundsAnswer::Unavailable(parameter, unmet) => { this.refuse_unavailable(function_, parameter, &unmet, span); }
-            // Of a method of a generic type, each copy of the body is asked.
-            BoundsAnswer::Ungiven(unmet) if (!function_.is_method) => { this.refuse_ungiven(function_, &unmet, span); }
-            _ => { }
+            BoundsAnswer::Lacking(parameter, unmet)     => { this.refuse_lacking(function_, parameter, &unmet, span); }
+            BoundsAnswer::Ungiven(unmet)                => { this.refuse_ungiven(function_, &unmet, span); }
+            _                                           => { }
         }
         const signature: TypeRef = this.instance_signature(function_, &bound);
         const called: FunctionType* = this.signature_rules().function(signature);
