@@ -2,8 +2,8 @@
 
 **Version:** 1.0.0
 **Status:** Normative.
-**Implementation:** `compiler/src/compiler/resolver/mangled_name.cryo` (encoder),
-`compiler/src/compiler/resolver/demangler.cryo` (decoder).
+**Implementation:** `compiler/src/compiler/types/mangled_name.cryo` (encoder),
+`compiler/src/compiler/names/demangler.cryo` (decoder).
 
 ---
 
