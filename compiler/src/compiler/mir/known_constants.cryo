@@ -7,20 +7,17 @@
 
 namespace compiler::mir::known_constants;
 
-import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::interpret::integer::{ IntegerKind };
-import compiler::interpret::layout::{ Layout };
-import compiler::interpret::machine::{ Machine };
-import compiler::interpret::memory::{ Scalar };
-import compiler::interpret::operations::{ Computed };
-import compiler::diag::source_span::{ SourceSpan };
+import compiler::thir::integer::{ IntegerKind };
+import compiler::thir::arithmetic::{ ArithmeticResult, ArithmeticValue };
+import compiler::mir::bodies::{ MirBodies };
+import compiler::typeck::compilation_context::{ CompilationContext };
 import compiler::mir::body::{ MirBlock, MirBlockId, MirBody };
 import compiler::mir::instruction::{
     MirConstant, MirConstantValue, MirInteger, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind,
     MirTerminatorKind
 };
 import compiler::mir::place_visitor::{ AddressedLocals, LocalCounts };
-import compiler::thir::conversion::{ Conversion };
+import compiler::typeck::conversion::{ Conversion };
 import compiler::thir::expression::{ BinaryOperation, UnaryOperation };
 import compiler::types::{ TypeKind };
 import compiler::types::type_ref::{ TypeRef };
@@ -37,7 +34,8 @@ type enum KnownValue {
 type struct KnownConstants {
     private ctx:        mut CompilationContext*;
     private body:       mut MirBody*;
-    private layout:     Layout;
+    /// Where the constants whose numbers are known are kept.
+    private constants:  MirBodies*;
     /// The locals given a value once, as a whole, that nothing may hold the
     /// address of: each holds that value wherever it is read.
     private settled:    BitSet;
@@ -47,10 +45,11 @@ type struct KnownConstants {
     /// Whether a block goes elsewhere.
     private redirected: boolean;
 
-    /// Work them out in `body`; whether that left a block nothing reaches.
-    static fold(ctx: mut CompilationContext*, body: mut MirBody*) -> boolean {
+    /// Work them out in `body`, the program's constants being those `known`
+    /// keeps the numbers of; whether that left a block nothing reaches.
+    static fold(ctx: mut CompilationContext*, known: MirBodies*, body: mut MirBody*) -> boolean {
         mut constants: KnownConstants = KnownConstants {
-            ctx: ctx, body: body, layout: Layout::new(ctx.type_arena), settled: KnownConstants::settled_in(body), known: [], learned: true, redirected: false,
+            ctx: ctx, body: body, constants: known, settled: KnownConstants::settled_in(body), known: [], learned: true, redirected: false,
         };
         constants.known.resize(body.locals.length(), KnownValue::Nothing);
         // Most are given before the block that reads them; one given in a
@@ -140,7 +139,7 @@ type struct KnownConstants {
                     return Option::Some(MirConstant { value: constant.value, constant_type: this.body.local(place.local).local_type });
                 }
                 return match ((place.projections[0], constant.value)) {
-                    (MirProjection::Dereference, MirConstantValue::Global(definition)) => { this.ctx.mir_bodies.constant_number(definition) }
+                    (MirProjection::Dereference, MirConstantValue::Global(definition)) => { this.constants.constant_number(definition) }
                     _                                                                 => { Option::None }
                 };
             }
@@ -196,8 +195,8 @@ type struct KnownConstants {
             MirRvalue::Use(MirOperand::Constant(constant)) => { KnownValue::One(constant) }
             MirRvalue::Unary(operation, operand)           => {
                 match (this.scalar(&operand)) {
-                    Option::Some(Scalar::Integer(bits, kind))                              => { this.one(Machine::integer_unary(operation, bits, kind).value, held) }
-                    Option::Some(Scalar::Boolean(truth)) if (operation == UnaryOperation::Not) => { this.one(Scalar::Boolean(!truth), held) }
+                    Option::Some(ArithmeticValue::Integer(bits, kind))                              => { this.one(ArithmeticResult::of_integer(operation, bits, kind).value, held) }
+                    Option::Some(ArithmeticValue::Boolean(truth)) if (operation == UnaryOperation::Not) => { this.one(ArithmeticValue::Boolean(!truth), held) }
                     _                                                                      => { KnownValue::Nothing }
                 }
             }
@@ -230,29 +229,29 @@ type struct KnownConstants {
     }
 
     /// The number or the boolean the constant `operand` is.
-    private scalar(&this, operand: &MirOperand) -> Option<Scalar> {
+    private scalar(&this, operand: &MirOperand) -> Option<ArithmeticValue> {
         const constant: MirConstant = match (operand) {
             MirOperand::Constant(found) => { found }
             _                           => { return Option::None; }
         };
         match (constant.value) {
-            MirConstantValue::Boolean(truth) => { return Option::Some(Scalar::Boolean(truth)); }
+            MirConstantValue::Boolean(truth) => { return Option::Some(ArithmeticValue::Boolean(truth)); }
             _                                => { }
         }
-        const kind: IntegerKind = this.layout.integer_kind(constant.constant_type)?;
-        return Option::Some(Scalar::Integer(kind.reduce(KnownConstants::bits(operand)?), kind));
+        const kind: IntegerKind = IntegerKind::of_type(this.ctx.type_arena, constant.constant_type)?;
+        return Option::Some(ArithmeticValue::Integer(kind.reduce(KnownConstants::bits(operand)?), kind));
     }
 
     /// `left operation right`, both constants; none for an operation that has
     /// no result, which the check before it finds.
-    private binary(&this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef) -> Option<Computed> {
+    private binary(&this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef) -> Option<ArithmeticResult> {
         return match ((this.scalar(left)?, this.scalar(right)?)) {
-            (Scalar::Integer(x, x_kind), Scalar::Integer(y, y_kind)) => {
-                Machine::integer_binary(operation, x, x_kind, y, y_kind, this.layout.integer_kind(result), SourceSpan::none()).ok()
+            (ArithmeticValue::Integer(x, x_kind), ArithmeticValue::Integer(y, y_kind)) => {
+                ArithmeticResult::of_integers(operation, x, x_kind, y, y_kind, IntegerKind::of_type(this.ctx.type_arena, result)).ok()
             }
-            (Scalar::Boolean(x), Scalar::Boolean(y))                 => {
-                match (Machine::boolean_binary(operation, x, y)) {
-                    Option::Some(holds) => { Option::Some(Computed::truth(holds)) }
+            (ArithmeticValue::Boolean(x), ArithmeticValue::Boolean(y))                 => {
+                match (ArithmeticResult::of_booleans(operation, x, y)) {
+                    Option::Some(holds) => { Option::Some(ArithmeticResult::truth(holds)) }
                     Option::None        => { Option::None }
                 }
             }
@@ -260,31 +259,31 @@ type struct KnownConstants {
         };
     }
 
-    private converted(&this, value: Scalar, conversion: Conversion, to: TypeRef) -> KnownValue {
+    private converted(&this, value: ArithmeticValue, conversion: Conversion, to: TypeRef) -> KnownValue {
         return match ((conversion, value)) {
-            (Conversion::Integer, Scalar::Integer(bits, from))       => {
-                match (this.layout.integer_kind(to)) {
-                    Option::Some(kind) => { this.one(Scalar::Integer(kind.converted(from, bits), kind), to) }
+            (Conversion::Integer, ArithmeticValue::Integer(bits, from))       => {
+                match (IntegerKind::of_type(this.ctx.type_arena, to)) {
+                    Option::Some(kind) => { this.one(ArithmeticValue::Integer(kind.converted(from, bits), kind), to) }
                     Option::None       => { KnownValue::Nothing }
                 }
             }
-            (Conversion::BooleanToInteger, Scalar::Boolean(truth))   => {
-                match (this.layout.integer_kind(to)) {
-                    Option::Some(kind) => { this.one(Scalar::Integer(truth as u128, kind), to) }
+            (Conversion::BooleanToInteger, ArithmeticValue::Boolean(truth))   => {
+                match (IntegerKind::of_type(this.ctx.type_arena, to)) {
+                    Option::Some(kind) => { this.one(ArithmeticValue::Integer(truth as u128, kind), to) }
                     Option::None       => { KnownValue::Nothing }
                 }
             }
-            (Conversion::IntegerToBoolean, Scalar::Integer(bits, _)) => { this.one(Scalar::Boolean(bits != 0), to) }
+            (Conversion::IntegerToBoolean, ArithmeticValue::Integer(bits, _)) => { this.one(ArithmeticValue::Boolean(bits != 0), to) }
             _                                                        => { KnownValue::Nothing }
         };
     }
 
     /// `value` as a constant of type `held`.
-    private one(&this, value: Scalar, held: TypeRef) -> KnownValue {
-        const made: MirConstantValue = match ((value, this.layout.kind_of(held))) {
-            (Scalar::Boolean(truth), TypeKind::Bool)   => { MirConstantValue::Boolean(truth) }
-            (Scalar::Integer(bits, _), TypeKind::Int)  => { MirConstantValue::Integer(MirInteger::of(bits)) }
-            (Scalar::Integer(bits, _), TypeKind::Char) => { MirConstantValue::Character(bits as u32) }
+    private one(&this, value: ArithmeticValue, held: TypeRef) -> KnownValue {
+        const made: MirConstantValue = match ((value, this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(held)))) {
+            (ArithmeticValue::Boolean(truth), TypeKind::Bool)   => { MirConstantValue::Boolean(truth) }
+            (ArithmeticValue::Integer(bits, _), TypeKind::Int)  => { MirConstantValue::Integer(MirInteger::of(bits)) }
+            (ArithmeticValue::Integer(bits, _), TypeKind::Char) => { MirConstantValue::Character(bits as u32) }
             _                                          => { return KnownValue::Nothing; }
         };
         return KnownValue::One(MirConstant { value: made, constant_type: held });

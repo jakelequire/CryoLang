@@ -5,9 +5,10 @@
 
 namespace compiler::interpret::mir_interpreter;
 
-import compiler::codegen::module_contents::{ ObjectTable };
+import compiler::mir::program::{ MirProgram };
+import compiler::mir::instances::{ ObjectTable, PlacedTable };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::typeck::compilation_context::{ CompilationContext };
 import compiler::thir::body::{ BodyOwner };
 import compiler::interpret::machine::{ Located, Machine, MachineArgument };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Cell, Scalar };
@@ -41,27 +42,25 @@ type struct MirArgument {
 
 type struct MirInterpreter {
     machine: Machine;
+    program: mut MirProgram*;
     /// The tables of the program's trait objects, by symbol.
     tables:  HashMap<u32, ObjectTable*>;
     /// How many calls are running.
     depth:   i64;
 
-    /// An interpreter over the program whose MIR `ctx` keeps, stopping after
-    /// `step_limit` steps.
-    static new(ctx: mut CompilationContext*, step_limit: u64) -> MirInterpreter {
-        ctx.mir_bodies.add_releases(ctx);
+    /// An interpreter over `program`, stopping after `step_limit` steps.
+    static new(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64) -> MirInterpreter {
+        program.bodies.add_releases(ctx);
         mut tables: HashMap<u32, ObjectTable*> = HashMap::<u32, ObjectTable*>::new();
-        for (mut m: i64 = 0; m < ctx.contents.length(); m++) {
-            const held: &[ObjectTable] = &ctx.contents[m].tables;
-            for (mut i: i64 = 0; i < held.length(); i++) { tables.insert(held[i].symbol.id, &held[i]); }
-        }
-        return MirInterpreter { machine: Machine::new(ctx, step_limit), tables: tables, depth: 0 };
+        const placed: &[PlacedTable] = &program.instances.tables;
+        for (mut i: i64 = 0; i < placed.length(); i++) { tables.insert(placed[i].table.symbol.id, &placed[i].table); }
+        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, depth: 0 };
     }
 
     /// Run the program's `main` to its end: its exit code, or why it
     /// stopped.
     run(mut &this) -> Result<i32, Stop> {
-        const main: MirInstance* = this.machine.ctx.mir_bodies.function_body(this.machine.ctx.decl_index.entry_of_def(this.machine.ctx.names.entry_fn));
+        const main: MirInstance* = this.program.bodies.function_body(this.machine.ctx.decl_index.entry_of_def(this.machine.ctx.names.entry_fn));
         if (main == null) { return Result::Err(Machine::not_covered("a program with no `main`", SourceSpan::none())); }
         const span: SourceSpan = main.body.source_scopes[0].span;
         const given: [MachineArgument] = this.machine.entry_arguments(span)?;
@@ -69,7 +68,7 @@ type struct MirInterpreter {
             this.publish(LangItem::SetArgs, [given[0], given[1]], span)?;
             this.publish(LangItem::SetEnv, [given[2]], span)?;
         }
-        const started: [DefId] = this.machine.started_globals();
+        const started: &[DefId] = &this.program.thir.started;
         for (mut i: i64 = 0; i < started.length(); i++) { this.global(started[i], span)?; }
         const code: i32 = match (this.call_body(main, MirInterpreter::passed(&given, main.body.argument_count), span)?) {
             MirValue::One(Scalar::Integer(bits, _)) => { bits as i32 }
@@ -102,7 +101,7 @@ type struct MirInterpreter {
     /// Call the function `entry` names: its body, or the machine's rule for
     /// one that has none.
     call_function(mut &this, entry: OverloadId, arguments: [MirArgument], result: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
-        const body: MirInstance* = this.machine.ctx.mir_bodies.function_body(entry);
+        const body: MirInstance* = this.program.bodies.function_body(entry);
         if (body != null) { return this.call_body(body, arguments, span); }
         return this.call_machine(this.machine.ctx.decl_index.entry_intrinsic_kind(entry), entry, arguments, result, span);
     }
@@ -128,7 +127,7 @@ type struct MirInterpreter {
     /// The program's own function under the runtime's name `symbol`, which
     /// replaces the runtime's as it does at the link; null for none.
     replacing(&this, symbol: string) -> MirInstance* {
-        return this.machine.ctx.mir_bodies.linked_body(this.machine.ctx.intern_table.intern(symbol));
+        return this.program.bodies.linked_body(this.machine.ctx.intern_table.intern(symbol));
     }
 
     /// Call the function value `callee`.
@@ -224,7 +223,7 @@ type struct MirInterpreter {
         }
         const held: TypeRef = this.machine.ctx.decl_index.global_entry_of_def(definition).type_ref;
         const place: Address = this.machine.add_global(definition, held);
-        const body: MirInstance* = this.machine.ctx.mir_bodies.global_body(definition);
+        const body: MirInstance* = this.program.bodies.global_body(definition);
         if (body == null) { this.machine.zero(place, held, span)?; }
         else {
             const first: MirValue = this.call_body(body, [], span)?;
@@ -238,7 +237,7 @@ type struct MirInterpreter {
     /// Release the whole value of type `t` at `place` by running the body
     /// that releases its type.
     release(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
-        const body: MirInstance* = this.machine.ctx.mir_bodies.release_body(t);
+        const body: MirInstance* = this.program.bodies.release_body(t);
         if (body == null) { return Result::Err(Machine::violation("a release of a type with nothing to release", span)); }
         if (this.machine.ctx.destructor_of(t).is_some()) { this.machine.trace_release(t, span); }
         const value: MirArgument = MirArgument {

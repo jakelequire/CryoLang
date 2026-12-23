@@ -10,10 +10,13 @@
 
 namespace compiler::driver::instance;
 
-import compiler::analysis::checked_program::{ CheckedProgram };
+import compiler::codegen::program_code::{ ProgramCode };
+import compiler::mir::program::{ MirProgram };
+import compiler::typeck::checked_program::{ CheckedProgram };
 import compiler::{ diag, codegen, lex };
 import compiler::options::{ compile_mode };
-import compiler::driver::{ compilation_context, artifacts };
+import compiler::typeck::{ compilation_context };
+import compiler::codegen::{ artifacts };
 import compiler::project::host_llvm::{ HostLlvm };
 import compiler::project::{ project_config, build_manifest };
 import compiler::modules::{ module_graph, module_loader };
@@ -76,7 +79,7 @@ import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::project::prebuilt_runtime::{ PrebuiltRuntime };
 import std::core::mem;
 import std::ffi::libc;
-import compiler::driver::artifacts::{ IROutput };
+import compiler::codegen::artifacts::{ IROutput };
 import compiler::ast::declaration::{ DeclarationNode, ImportDecl };
 import compiler::ast::dumper::{ ASTDumper };
 import compiler::ast::node::{ ProgramNode };
@@ -89,10 +92,9 @@ import compiler::codegen::test_main_codegen::{ TestMainCodegen };
 import compiler::options::build_options::{
     BuildOptions, HeapBackend, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook
 };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::typeck::compilation_context::{ CompilationContext };
 import compiler::options::compile_mode::{ CompileMode, EmittedForm };
 import compiler::mir::{ GlobalValues, MirBuilding };
-import compiler::mir::instances::{ MirInstances };
 import compiler::options::mir_options::{ MirPhase };
 import compiler::options::mir_options::{ MirPass };
 import compiler::diag::{ ErrorCode };
@@ -325,11 +327,16 @@ type struct CompilationResult {
     }
 }
 
-/// A compile's result and the context it ran in, which the caller owns;
-/// `ctx` is null when the build failed before a context was made.
+/// A compile's result and the context it ran in, which the caller owns with
+/// the program built in it; `ctx` is null when the build failed before a
+/// context was made, and `program` when it failed before one was built.
 type struct ProjectBuild {
-    result: CompilationResult;
-    ctx:    mut CompilationContext*;
+    result:  CompilationResult;
+    ctx:     mut CompilationContext*;
+    program: mut MirProgram*;
+
+    /// A build refused before a context was made.
+    static refused() -> ProjectBuild { return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null, program: null }; }
 }
 
 
@@ -530,7 +537,7 @@ type struct CompilerInstance {
         const source: string = source_text;
         if (!Path::from(source).exists()) {
             fmt::eprintln(f"error: file not found: {source}");
-            return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null };
+            return ProjectBuild::refused();
         }
 
         // The same single-file project view `compile_file` builds, so module
@@ -541,7 +548,7 @@ type struct CompilerInstance {
         const root_path: string = config.discovery_root_path();
         if (!Path::from(root_path).exists()) {
             fmt::eprintln(f"error: entry point not found: {root_path}");
-            return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null };
+            return ProjectBuild::refused();
         }
 
         return this.compile_project_to_context(config, mode, []);
@@ -864,6 +871,7 @@ type struct CompilerInstance {
         if (apply_fixes && build.ctx != null) {
             result.fixes_applied = FixApplier::apply(build.ctx.diagnostics, build.ctx.options.stdlib_root);
         }
+        if (build.program != null) { delete build.program; }
         if (build.ctx != null) {
             mem::drop(Box::<CompilationContext>::from_raw(build.ctx));
         }
@@ -896,7 +904,7 @@ type struct CompilerInstance {
         if (!config.no_std) {
             stdlib_root = this.locate_stdlib(&config);
             if (stdlib_root.length() == 0) {
-                return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null };
+                return ProjectBuild::refused();
             }
         }
 
@@ -948,14 +956,16 @@ type struct CompilerInstance {
         const _box_config: Box<ProjectConfig> = Box::<ProjectConfig>::new(config.clone());
         const _box_ctx: Box<CompilationContext> = Box::<CompilationContext>::new(
             CompilationContext::new(options, config.discovery_root_path(), _box_config.into_raw()));
-        mut ctx: mut CompilationContext* = _box_ctx.into_raw();
-        const result: CompilationResult = this.run_project(ctx, config);
-        return ProjectBuild { result: result, ctx: ctx };
+        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null };
+        build.result = this.run_project(&build, config);
+        return build;
     }
 
-    /// Drive the multi-module orchestration in `ctx`, made from `config`.
-    run_project(&this, ctx: mut CompilationContext*,
+    /// Drive the multi-module orchestration in the context of `build`, made
+    /// from `config`; `build` takes the program built.
+    run_project(&this, build: mut &ProjectBuild,
                 mut config: ProjectConfig) -> CompilationResult {
+        const ctx: mut CompilationContext* = build.ctx;
         // Drop any cached (TypeRef.id -> LLVMTypeRef) entries from a prior
         // compile in this process.  TypeArena.next_id resets to 1 every
         // compile, so without this every fresh TypeRef would alias a
@@ -1722,35 +1732,32 @@ type struct CompilerInstance {
         ctx.frontend_complete = true;
         TimeTrace::span("stage", Str::new("parse"), Str::new(config.project_name), stage_start);
         stage_start = TimeTrace::now();
-        mut program: HirProgram = HirProgram::new();
-        if (!this.run_module_resolution(ctx, &pipeline, ast_buf, &program)) {
+        if (!this.run_module_resolution(ctx, &pipeline, ast_buf, &ctx.program)) {
             return this.project_failure_release(ctx, ast_buf);
         }
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
-        mut heads: [RecordedHead] = [];
-        if (!CompilerInstance::declare_from_hir(ctx, &program, &heads)) { return this.project_failure_release(ctx, ast_buf); }
+        if (!CompilerInstance::declare_from_hir(ctx, &ctx.program, &ctx.heads)) { return this.project_failure_release(ctx, ast_buf); }
         mut bodies: [ItemBody] = [];
-        const checked: [TypeckResults] = CompilerInstance::check_from_hir(ctx, &program, &bodies);
+        const checked: [TypeckResults] = CompilerInstance::check_from_hir(ctx, &ctx.program, &bodies);
         if (ctx.diagnostics.has_errors()) {
             match (ctx.options.mode) {
-                CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx, program, checked); }
+                CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx, checked); }
                 _                => { }
             }
             return this.project_failure_release(ctx, ast_buf);
         }
-        const started: [DefId] = GlobalValues::started(ctx, &program, &checked);
-        ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
+        const started: [DefId] = GlobalValues::started(ctx, &ctx.program, &checked);
+        const program: mut MirProgram* = new MirProgram::new(ctx, new ThirProgram::new(ctx, bodies, started));
+        build.program = program;
         match (ctx.options.mode) {
             // The language server asks about the checked program, and
             // needs of its MIR what is refused as that is built.  No
             // other program calls into what it analyses.
             CompileMode::Lsp => {
-                CompilerInstance::build_from_hir(ctx, &checked, true);
-                mut asked_about: HirProgram = HirProgram::new();
-                mem::swap(&asked_about, &ctx.thir_program.program);
-                delete ctx.thir_program;
-                ctx.thir_program = null;
-                ctx.checked_program = new CheckedProgram::new(ctx, asked_about, checked);
+                CompilerInstance::build_from_hir(ctx, program, &checked, true);
+                delete program;
+                build.program = null;
+                ctx.checked_program = new CheckedProgram::new(ctx, checked);
                 if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
                 CompilerInstance::end_target(ast_buf);
                 return CompilationResult::ok(PathBuf::new());
@@ -1758,7 +1765,7 @@ type struct CompilerInstance {
             // The interpreter runs the program from its THIR, once its
             // MIR refuses nothing, or from its MIR where it is asked to.
             CompileMode::Interpret if (!ctx.options.interprets_mir()) => {
-                CompilerInstance::build_from_hir(ctx, &checked, true);
+                CompilerInstance::build_from_hir(ctx, program, &checked, true);
                 if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
                 CompilerInstance::print_diagnostics(ctx);
                 CompilerInstance::end_target(ast_buf);
@@ -1786,12 +1793,13 @@ type struct CompilerInstance {
         }
 
         stage_start = TimeTrace::now();
-        mut instances: MirInstances = CompilerInstance::build_from_hir(ctx, &checked, CompilerInstance::has_every_caller(ctx, &config));
+        CompilerInstance::build_from_hir(ctx, program, &checked, CompilerInstance::has_every_caller(ctx, &config));
         TimeTrace::span("stage", Str::new("build MIR from HIR"), Str::new(config.project_name), stage_start);
         mut phase6_failed: boolean = ctx.diagnostics.has_errors();
+        mut code: ProgramCode = ProgramCode::new(program);
         if (!phase6_failed && ctx.options.keeps_mir()) {
-            ctx.mir_bodies.link();
-            ProgramContents::fill(ctx, &checked, &instances);
+            program.bodies.link();
+            if (ctx.options.mode.codegen_enabled()) { ProgramContents::fill(ctx, &code, &checked); }
         }
         tm_mir_end = Instant::now().as_nanoseconds();
 
@@ -1908,15 +1916,6 @@ type struct CompilerInstance {
             // shared compiler state (arena, intern table, lazily-declared
             // cross-module externs) - while each module's LLVM module + context
             // is self-contained and emits independently.
-            pipeline.set_passes([
-                PassID::IRGeneration,
-            ]);
-            {
-                mut initial7: ProvisionSet = ProvisionSet::empty();
-                initial7.mark(Provision::NamesResolved);
-                pipeline.validate_with_initial(initial7);
-            }
-
             // Resolve the requested worker count: CLI `--codegen-threads=N`
             // (CompilerConfig) wins, then cryoconfig `[compiler] codegen_threads`
             // (ProjectConfig), else -1 (auto = online CPU count).  Never affects
@@ -2019,13 +2018,14 @@ type struct CompilerInstance {
                 CompilerInstance::load_module(
                     ctx, ctx.intern_table, ast_buf, order[i], n);
                 const tm_ir_start: i64 = Instant::now().as_nanoseconds();
-                const _gen_ok: boolean = pipeline.run_all(ctx);
+                CodegenPasses::run_ir_generation(ctx, &code);
                 tm_ir_generation = tm_ir_generation + (Instant::now().as_nanoseconds() - tm_ir_start);
+                TimeTrace::span("pass", Str::new("IRGeneration"), Str::new(ctx.source.source_file), tm_ir_start);
 
                 const mod_info: ModuleInfo* = &ctx.module_graph.modules[order[i]];
                 const mod_name: string = ctx.intern_table.shown(mod_info.path().decl_name());
 
-                if (!ctx.artifacts.ir.is_valid()) {
+                if (!code.artifacts.ir.is_valid()) {
                     // IR generation failed for this module.  The fresh context
                     // has no module to emit; reclaim it now.  An error this
                     // module reported already names the failure; a module that
@@ -2036,7 +2036,6 @@ type struct CompilerInstance {
                                 CompilerInstance::codegen_module_name(ctx, i)));
                     }
                     compiler::codegen::llvm_types::dispose_codegen_context();
-                    pipeline.reset();
                     continue;
                 }
 
@@ -2046,7 +2045,7 @@ type struct CompilerInstance {
                 match (env::var(Str::new("CRYO_CTX_AUDIT"))) {
                     Option::Some(_) => {
                         compiler::codegen::passes::ctx_audit_module(
-                            ctx.artifacts.ir.llvm_module, mod_name);
+                            code.artifacts.ir.llvm_module, mod_name);
                     }
                     Option::None => { }
                 }
@@ -2059,41 +2058,39 @@ type struct CompilerInstance {
                     _ => { false }
                 };
                 const keeps_object: boolean = ctx.prebuilt_stdlib == null || !is_stdlib_module
-                    || ctx.prebuilt_stdlib.strip(LModule { raw: ctx.artifacts.ir.llvm_module }, mod_name);
+                    || ctx.prebuilt_stdlib.strip(LModule { raw: code.artifacts.ir.llvm_module }, mod_name);
 
                 // Write the `.ll` text dump while the module is still on the main
                 // thread (before it is handed to a worker), when --emit-llvm is
                 // set via CLI flag or cryoconfig args.
                 if (ctx.options.emit_llvm) {
                     CompilerInstance::write_module_ir(
-                        ctx, mod_info, mod_name, ctx.artifacts.ir.llvm_module);
+                        ctx, mod_info, mod_name, code.artifacts.ir.llvm_module);
                 }
 
                 if (!keeps_object) {
                     // An object an earlier build left would be linked as this
                     // build's; the module cache records that there is none.
-                    CodegenPasses::remove_previous_output(CodegenPasses::resolve_emit_target(ctx).emit_path);
-                    mut emptied: LModule = LModule { raw: ctx.artifacts.ir.llvm_module };
+                    CodegenPasses::remove_previous_output(CodegenPasses::resolve_emit_target(ctx, code.artifacts.ir.module_name).emit_path);
+                    mut emptied: LModule = LModule { raw: code.artifacts.ir.llvm_module };
                     emptied.dispose();
-                    ctx.artifacts.ir = IROutput::empty();
+                    code.artifacts.ir = IROutput::empty();
                     compiler::codegen::llvm_types::dispose_codegen_context();
-                    pipeline.reset();
                     continue;
                 }
 
                 // Resolve WHERE/HOW to emit on the MAIN thread (needs ctx + the
                 // module graph).
-                const tgt: EmitTarget = CodegenPasses::resolve_emit_target(ctx);
+                const tgt: EmitTarget = CodegenPasses::resolve_emit_target(ctx, code.artifacts.ir.module_name);
                 if (tgt.is_ir_text || !tgt.should_register) {
                     // An IR text dump, or an explicit `-o` Asm/Object artifact
                     // for the entry module - rare, entry-only, never fanned out.
                     // Emit in-process now and reclaim this module + context.
-                    CodegenPasses::run_object_emission(ctx);
-                    mut lmod0: LModule = LModule { raw: ctx.artifacts.ir.llvm_module };
+                    CodegenPasses::run_object_emission(ctx, &code.artifacts);
+                    mut lmod0: LModule = LModule { raw: code.artifacts.ir.llvm_module };
                     lmod0.dispose();
-                    ctx.artifacts.ir = IROutput::empty();
+                    code.artifacts.ir = IROutput::empty();
                     compiler::codegen::llvm_types::dispose_codegen_context();
-                    pipeline.reset();
                     continue;
                 }
 
@@ -2102,7 +2099,7 @@ type struct CompilerInstance {
                 // from this very bitcode is this build's object are the job's
                 // (`EmitJob.verify_and_key`), so they run on a worker.
                 mut cg_job: EmitJob = EmitJob::unfilled();
-                cg_job.llvm_module = ctx.artifacts.ir.llvm_module;
+                cg_job.llvm_module = code.artifacts.ir.llvm_module;
                 cg_job.llvm_context = compiler::codegen::llvm_types::current_codegen_context();
                 cg_job.module_name = mod_name;
                 cg_job.position = i;
@@ -2110,7 +2107,7 @@ type struct CompilerInstance {
                 cg_job.emit_type = tgt.emit_type;
                 cg_job.opt_level = ctx.options.opt_level;
                 cg_job.should_register = tgt.should_register;
-                cg_job.verifiable = ctx.artifacts.ir.verifiable;
+                cg_job.verifiable = code.artifacts.ir.verifiable;
                 if (module_cache.active) {
                     cg_job.keyed = true;
                     cg_job.key_hasher = module_cache.key_hasher();
@@ -2140,8 +2137,8 @@ type struct CompilerInstance {
                 // The stdlib's own build records what each module's object
                 // defines, for the manifest beside its archive.
                 if (ctx.module_graph.builds_standard_library) {
-                    ctx.artifacts.record_archived(PrebuiltStdlib::archived_module(
-                        LModule { raw: ctx.artifacts.ir.llvm_module }, mod_name, i, tgt.emit_path));
+                    code.artifacts.record_archived(PrebuiltStdlib::archived_module(
+                        LModule { raw: code.artifacts.ir.llvm_module }, mod_name, i, tgt.emit_path));
                 }
 
                 // In-process emit (ZERO-COPY).  Hand the job the LIVE module in
@@ -2162,11 +2159,10 @@ type struct CompilerInstance {
                     Result::Err(reason) => {
                         // Reported once: the next module stops on the error.
                         CodegenPasses::report_missing_target(ctx, cg_tri, reason);
-                        mut unemitted: LModule = LModule { raw: ctx.artifacts.ir.llvm_module };
+                        mut unemitted: LModule = LModule { raw: code.artifacts.ir.llvm_module };
                         unemitted.dispose();
-                        ctx.artifacts.ir = IROutput::empty();
+                        code.artifacts.ir = IROutput::empty();
                         compiler::codegen::llvm_types::dispose_codegen_context();
-                        pipeline.reset();
                         continue;
                     }
                 };
@@ -2174,8 +2170,7 @@ type struct CompilerInstance {
                 cg_job.triple = cg_tri;
                 // Detach the module from ctx (the job owns it now); do NOT
                 // dispose the context here - the job holds it until it is done.
-                ctx.artifacts.ir = IROutput::empty();
-                pipeline.reset();
+                code.artifacts.ir = IROutput::empty();
 
                 if (!cg_threaded) {
                     codegen_emit_job(&cg_job, 0);
@@ -2232,7 +2227,7 @@ type struct CompilerInstance {
             // regardless of the order objects finished emitting.
             for (mut i: u32 = 0; i < n; i++) {
                 if (cg_obj[i as i64].length() > 0) {
-                    ctx.artifacts.register_object_file(cg_obj[i as i64]);
+                    code.artifacts.register_object_file(cg_obj[i as i64]);
                 }
             }
 
@@ -2245,7 +2240,7 @@ type struct CompilerInstance {
             // emits it to disk, and registers it with the linker artifacts.
             if (!ctx.diagnostics.has_errors() && ctx.options.mode.skip_user_main()) {
                 Log::debug(LogArea::Driver, "synthesizing the test main");
-                const test_result: PassResult = TestMainCodegen::run_test_main_codegen(ctx);
+                const test_result: PassResult = TestMainCodegen::run_test_main_codegen(ctx, &code.artifacts);
                 if (!test_result.success) {
                     fmt::eprintf("error: test-main synthesis failed\n");
                     // The synthesis pass emits a diagnostic on every failure path
@@ -2263,9 +2258,9 @@ type struct CompilerInstance {
             // Linking: link the per-module objects into the final binary.
             // Only runs when Codegen produced at least one object (executable
             // targets); library/stdlib builds short-circuit inside run_linking.
-            if (!ctx.diagnostics.has_errors() && ctx.artifacts.object_files.length() > 0) {
-                Log::debug(LogArea::Link, f"linking {ctx.artifacts.object_files.length()} objects");
-                const link_result: PassResult = CodegenPasses::run_linking(ctx);
+            if (!ctx.diagnostics.has_errors() && code.artifacts.object_files.length() > 0) {
+                Log::debug(LogArea::Link, f"linking {code.artifacts.object_files.length()} objects");
+                const link_result: PassResult = CodegenPasses::run_linking(ctx, &code.artifacts);
                 if (!link_result.success) {
                     fmt::eprintf("error: linking failed\n");
                 }
@@ -2685,16 +2680,15 @@ type struct CompilerInstance {
         return checked;
     }
 
-    /// The MIR of the program `ctx` keeps the THIR of, whose bodies' check is
-    /// `checked`, and the lints of it: the last thing refused is what a body
+    /// Build the MIR of `program`, whose bodies' check is `checked`, and lint
+    /// it: the last thing refused is what a body
     /// does with what it owns, and only a program nothing refuses is linted.
-    private static build_from_hir(ctx: mut CompilationContext*, checked: &[TypeckResults], has_every_caller: boolean) -> MirInstances {
-        const instances: MirInstances = MirBuilding::run(ctx, has_every_caller);
-        if (ctx.diagnostics.has_errors()) { return instances; }
+    private static build_from_hir(ctx: mut CompilationContext*, program: mut MirProgram*, checked: &[TypeckResults], has_every_caller: boolean) -> void {
+        MirBuilding::run(ctx, program, has_every_caller);
+        if (ctx.diagnostics.has_errors()) { return; }
         const start: i64 = TimeTrace::now();
-        UncalledFunctions::run(ctx, &ctx.thir_program.program, checked);
+        UncalledFunctions::run(ctx, &ctx.program, checked);
         TimeTrace::span("stage", Str::new("lint bodies on HIR"), Str::new(""), start);
-        return instances;
     }
 
     /// Whether an instance no function of the build reaches is left out of

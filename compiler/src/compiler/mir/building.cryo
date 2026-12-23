@@ -8,14 +8,15 @@
 
 namespace compiler::mir::building;
 
+import compiler::mir::program::{ MirProgram };
 import compiler::ast::node_arena::{ cryo_alloc_arena_set_active };
 import compiler::declarations::{ InstanceTypes };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::typeck::compilation_context::{ CompilationContext };
 import compiler::options::compile_mode::{ EmittedForm };
 import compiler::hir::{ HirModule };
-import compiler::mir::bodies::{ MirPart };
+import compiler::mir::bodies::{ MirBodies, MirPart };
 import compiler::mir::body::{ MirBody };
 import compiler::mir::builder::{ MirBuilder };
 import compiler::mir::coroutine::{ Coroutine };
@@ -35,7 +36,7 @@ import compiler::names::{ DefId };
 import compiler::types::{ OverloadId };
 import compiler::thir::{ ItemBody, ThirProgram };
 import compiler::thir::body::{ BodyOwner, ThirBody };
-import compiler::thir::names::{ ProgramNames };
+import compiler::types::program_names::{ ProgramNames };
 import compiler::types::{ TypeArena, TypeSubstitution };
 import compiler::types::futures::{ AsyncFuture };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
@@ -52,7 +53,9 @@ type struct WrittenInstance {
 
 type struct MirBuilding {
     ctx:       mut CompilationContext*;
-    instances: MirInstances;
+    thir:      ThirProgram*;
+    bodies:    mut MirBodies*;
+    instances: mut MirInstances*;
     /// The text of each module, by its position in the program, where it is
     /// written.
     texts:     [String];
@@ -65,13 +68,12 @@ type struct MirBuilding {
     /// from when it is built until it is reported.
     refused:   [[Diagnostic]];
 
-    /// Build the MIR of every body of the program whose THIR `ctx` keeps;
-    /// the instances they ask for, each of them built.
-    static run(ctx: mut CompilationContext*, has_every_caller: boolean) -> MirInstances {
-        mut building: MirBuilding = MirBuilding { ctx: ctx, instances: MirInstances::new(ctx), texts: [], built: HashMap::new(), position: 0, refused: [] };
-        const program: ThirProgram* = ctx.thir_program;
-        const modules: &[HirModule] = program.program.modules();
-        const bodies: &[ItemBody] = &program.bodies;
+    /// Build the MIR of every body of `program`, and the instances they ask
+    /// for.
+    static run(ctx: mut CompilationContext*, program: mut MirProgram*, has_every_caller: boolean) -> void {
+        mut building: MirBuilding = MirBuilding { ctx: ctx, thir: program.thir, bodies: program.bodies, instances: &program.instances, texts: [], built: HashMap::new(), position: 0, refused: [] };
+        const modules: &[HirModule] = ctx.program.modules();
+        const bodies: &[ItemBody] = &program.thir.bodies;
         // A body is let go as soon as it is written, which the arena would
         // not give back before the target ends.
         cryo_alloc_arena_set_active(false);
@@ -103,7 +105,7 @@ type struct MirBuilding {
         }
         if (Log::enabled(LogArea::Mono, LogLevel::Debug)) { Log::debug(LogArea::Mono, f"made {made} instances"); }
         building.instances.settle_names();
-        ctx.mir_bodies.end_instances();
+        program.bodies.end_instances();
         for (mut i: i64 = 0; i < modules.length(); i++) {
             match (ctx.options.emitted_form) {
                 EmittedForm::Mir => { ctx.write_module_text(modules[i].index as i64, "mir", &building.texts[i]); }
@@ -111,7 +113,6 @@ type struct MirBuilding {
             }
         }
         cryo_alloc_arena_set_active(true);
-        return building.instances;
     }
 
     /// Build the body of every `async` function of `bodies`, and with it what
@@ -130,14 +131,14 @@ type struct MirBuilding {
             const sources: [ThirBody*] = source.every_body();
             for (mut s: i64 = 0; s < sources.length(); s++) { this.held(sources[s]); }
             this.settle(&sources, i);
-            const body: mut MirBody* = this.ctx.mir_bodies.written_body(source, MirPart::Own);
+            const body: mut MirBody* = this.bodies.written_body(source, MirPart::Own);
             if (this.refused[i].is_empty() && !this.ctx.options.leaves_drops_conditional()) {
                 MirVerifier::check(this.ctx, body);
                 mut coroutine: Coroutine = Coroutine::of(this.ctx, source, body);
                 coroutine.refuse_holding_itself(future, &this.refused[i]);
                 if (this.refused[i].is_empty()) {
                     coroutine.give_fields(future);
-                    this.ctx.mir_bodies.hold_future(source, coroutine.split());
+                    this.bodies.hold_future(source, coroutine.split());
                 }
             }
         }
@@ -150,7 +151,7 @@ type struct MirBuilding {
             if (!source.is_async()) { continue; }
             this.lay_out(source);
             for (part in [MirPart::Own, MirPart::Poll, MirPart::Release]) {
-                const body: mut MirBody* = this.ctx.mir_bodies.written_body(source, part);
+                const body: mut MirBody* = this.bodies.written_body(source, part);
                 if (body == null) { continue; }
                 // A future one of its locals holds led to no type with parts
                 // when it was built.
@@ -189,9 +190,9 @@ type struct MirBuilding {
         mut written: [WrittenInstance] = [];
         if (this.is_run_as_written(source)) {
             this.instances.depth = 0;
-            const own: MirBody* = this.ctx.mir_bodies.written_body(source, MirPart::Own);
+            const own: MirBody* = this.bodies.written_body(source, MirPart::Own);
             written.push(WrittenInstance { part: MirPart::Own, instance: MirInstance::as_written(this.ctx, own) });
-            const poll: MirBody* = this.ctx.mir_bodies.written_body(source, MirPart::Poll);
+            const poll: MirBody* = this.bodies.written_body(source, MirPart::Poll);
             if (poll != null) {
                 const entry: OverloadId = this.instances.entry_of_poll(source.future);
                 written.push(WrittenInstance { part: MirPart::Poll, instance: MirInstance::of(this.ctx, poll, BodyOwner::Function(entry), &TypeSubstitution::empty()) });
@@ -202,7 +203,7 @@ type struct MirBuilding {
         const accepted: boolean = this.refused[position].is_empty();
         this.report(position);
         if (!accepted) {
-            for (mut i: i64 = 0; i < sources.length(); i++) { this.ctx.mir_bodies.drop_written(sources[i]); }
+            for (mut i: i64 = 0; i < sources.length(); i++) { this.bodies.drop_written(sources[i]); }
             return;
         }
         // A type is refused wherever a body has a local of it, so they are
@@ -212,9 +213,9 @@ type struct MirBuilding {
         }
         for (mut i: i64 = 0; i < sources.length(); i++) {
             for (part in [MirPart::Own, MirPart::Poll, MirPart::Release]) {
-                const body: mut MirBody* = this.ctx.mir_bodies.written_body(sources[i], part);
+                const body: mut MirBody* = this.bodies.written_body(sources[i], part);
                 if (body == null) { continue; }
-                MirBuilding::finish(this.ctx, body);
+                this.finish(body);
                 if (this.ctx.options.writes_built_mir()) { this.write_built(sources[i], part); }
                 else                                     { this.write(body); }
             }
@@ -235,7 +236,7 @@ type struct MirBuilding {
     /// item at `position`, leaving what it refuses to be reported.
     private settle(mut &this, sources: &[ThirBody*], position: i64) -> void {
         for (mut i: i64 = 0; i < sources.length(); i++) {
-            const body: mut MirBody* = this.ctx.mir_bodies.written_body(sources[i], MirPart::Own);
+            const body: mut MirBody* = this.bodies.written_body(sources[i], MirPart::Own);
             MirBuilding::settle_ownership(this.ctx, sources[i], body, &this.refused[position]);
         }
     }
@@ -250,7 +251,7 @@ type struct MirBuilding {
     /// The body built from `source`, held for its instances.
     private held(mut &this, source: ThirBody*) -> mut MirBody* {
         this.lay_out(source);
-        const body: mut MirBody* = this.ctx.mir_bodies.hold_written(source, MirBuilder::build(this.ctx, source));
+        const body: mut MirBody* = this.bodies.hold_written(source, MirBuilder::build(this.ctx, source));
         MirVerifier::check(this.ctx, body);
         if (this.ctx.options.writes_built_mir()) { this.built.insert(source as u64, MirPrinter::print(this.ctx, body)); }
         return body;
@@ -263,7 +264,7 @@ type struct MirBuilding {
         const made: InstanceOfWritten = match (source) {
             InstanceSource::Written(written) => { written }
             InstanceSource::OfArray(method)  => {
-                const instance: MirInstance* = this.ctx.mir_bodies.add(this.ctx, method.body(this.ctx));
+                const instance: MirInstance* = this.bodies.add(this.ctx, method.body(this.ctx));
                 MirVerifier::check(this.ctx, instance.body);
                 this.write(instance.body);
                 this.trace_placed(instance.owner);
@@ -271,7 +272,7 @@ type struct MirBuilding {
             }
         };
         const owner: BodyOwner = BodyOwner::Function(made.entry);
-        const body: MirBody* = this.ctx.mir_bodies.written_body(made.source, made.part);
+        const body: MirBody* = this.bodies.written_body(made.source, made.part);
         // One refused where it is written has none.
         if (body == null) { return; }
         mut instance: MirInstance = MirInstance::of(this.ctx, body, owner, &made.bindings);
@@ -308,12 +309,12 @@ type struct MirBuilding {
     /// is read after this.
     private keep(mut &this, source: ThirBody*, part: MirPart, instance: MirInstance) -> void {
         this.trace_placed(instance.owner);
-        if (this.ctx.options.keeps_mir()) { this.ctx.mir_bodies.add_instance(source, part, instance); }
+        if (this.ctx.options.keeps_mir()) { this.bodies.add_instance(source, part, instance); }
     }
 
     private trace_placed(&this, owner: BodyOwner) -> void {
         if (!Log::enabled(LogArea::Mono, LogLevel::Trace)) { return; }
-        const placed_in: DefId = this.ctx.thir_program.program.modules()[this.position].definition;
+        const placed_in: DefId = this.ctx.program.modules()[this.position].definition;
         const names: ProgramNames = ProgramNames { ctx: this.ctx };
         Log::trace(LogArea::Mono, f"{names.body_name(owner)} placed in {names.definition(placed_in)}");
     }
@@ -331,10 +332,10 @@ type struct MirBuilding {
 
     /// Run the passes the build asks for over `body`, whose ownership is
     /// settled, and check what it has become.
-    private static finish(ctx: mut CompilationContext*, body: mut MirBody*) -> void {
-        if (ctx.options.optimizes_mir()) { MirOptimization::run(ctx, body); }
-        ctx.mir_bodies.note_constant(body);
-        if (!ctx.options.leaves_drops_conditional()) { MirVerifier::check(ctx, body); }
+    private finish(&this, body: mut MirBody*) -> void {
+        if (this.ctx.options.optimizes_mir()) { MirOptimization::run(this.ctx, this.bodies, body); }
+        this.bodies.note_constant(body);
+        if (!this.ctx.options.leaves_drops_conditional()) { MirVerifier::check(this.ctx, body); }
     }
 
     private static report_refused(ctx: mut CompilationContext*, mut refused: [Diagnostic]) -> void {

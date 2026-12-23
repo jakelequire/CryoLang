@@ -14,14 +14,16 @@ import std::fs::path::{ Path, PathBuf };
 import std::fs::file;
 import std::process::command::{ Command, Output, Stdio };
 
+import compiler::codegen::artifacts::{ PhaseArtifacts };
+import compiler::codegen::program_code::{ ProgramCode };
 import compiler::codegen::{ context, llvm, llvm_types, type_map };
 import compiler::types::{ arena, type_base, type_ref, TypeKind, user_defined };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::typeck::compilation_context::{ CompilationContext };
 import compiler::options::build_options::{ OutputOverride };
 import compiler::project::host_llvm::{ HostLlvm };
 import compiler::project::project_config::{ ProjectConfig, TargetType };
 import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin };
-import compiler::driver::artifacts::{ IROutput, LinkedOutput };
+import compiler::codegen::artifacts::{ IROutput, LinkedOutput };
 import compiler::project::build_manifest::{ ContentHasher };
 import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::project::toolchain::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath };
@@ -724,8 +726,8 @@ type struct CodegenPasses {
     }
 
     /// IRGeneration pass.  Creates an LLVM module, walks the AST, and
-    /// produces LLVM IR.  Stores result in ctx.artifacts.ir.
-    static run_ir_generation(ctx: mut CompilationContext*) -> PassResult {
+    /// produces LLVM IR.  Stores the result in `code`.
+    static run_ir_generation(ctx: mut CompilationContext*, code: mut ProgramCode*) -> PassResult {
         // If an earlier pass (name resolution, the type check, the move check, ...) already
         // reported an error, the program is ill-typed and any IR we produce is
         // unsound - e.g. a wrong-arity call lowers to an LLVM `call` with the
@@ -756,7 +758,7 @@ type struct CodegenPasses {
         // Create per-module codegen context on the heap to avoid stack overflow.
         // CompilationContext is already large on the stack, and CodegenContext
         // adds ~400+ bytes of arrays and maps per module.
-        const _box_cg: Box<CodegenContext> = Box::<CodegenContext>::new(CodegenContext::new(ctx, module_name));
+        const _box_cg: Box<CodegenContext> = Box::<CodegenContext>::new(CodegenContext::new(ctx, code, module_name));
         const cg: mut CodegenContext* = _box_cg.into_raw();
         // Two-phase init step 2: wire back-pointers on sub-components now
         // that `cg` is at its stable heap address.  Wiring before the move
@@ -800,7 +802,7 @@ type struct CodegenPasses {
         // `emit_panic_call`), and formatting is `fmt::format`, an ordinary
         // stdlib function resolved and linked like any other.
 
-        ModuleEmitter::emit(cg, &ctx.contents[ctx.source.active_module_index]);
+        ModuleEmitter::emit(cg, &code.contents[ctx.source.active_module_index]);
 
         // Cascade-strip: a method body that fails codegen (e.g.
         // `Array<T>::partition` with a non-numeric T whose `T < T` doesn't
@@ -895,7 +897,7 @@ type struct CodegenPasses {
 
         // Store the LLVM module in artifacts.  The module is now owned by
         // artifacts; do NOT dispose it here.
-        ctx.artifacts.ir = IROutput {
+        code.artifacts.ir = IROutput {
             llvm_module: cg.llvm_module.raw,
             module_name: module_name,
             verifiable: !has_corrupt,
@@ -933,7 +935,7 @@ type struct CodegenPasses {
     /// Linking pass has a stable per-module input set.  Registration is skipped
     /// for an explicit Asm/Object/IRText artifact (a user-facing file `cc` must
     /// not re-link); Exe and the no-override case register their `.o`.
-    static resolve_emit_target(ctx: CompilationContext*) -> EmitTarget {
+    static resolve_emit_target(ctx: CompilationContext*, module_name: string) -> EmitTarget {
         mut output: OutputOverride = ctx.options.output;
         if (ctx.project_config != null && !CodegenPasses::is_entry_module_active(ctx)) {
             output = OutputOverride::Default;
@@ -956,7 +958,7 @@ type struct CodegenPasses {
             }
             _ => {
                 return EmitTarget { is_ir_text: false,
-                    emit_path: CodegenPasses::legacy_obj_path(ctx),
+                    emit_path: CodegenPasses::legacy_obj_path(ctx, module_name),
                     emit_type: LFileType::Object, should_register: true };
             }
         }
@@ -1034,21 +1036,21 @@ type struct CodegenPasses {
         }
     }
 
-    static run_object_emission(ctx: mut CompilationContext*) -> PassResult {
-        if (!ctx.artifacts.ir.is_valid()) {
+    static run_object_emission(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
+        if (!artifacts.ir.is_valid()) {
             return PassResult::ok();
         }
 
-        if (ctx.artifacts.ir.verifiable) {
-            const refused: LModule = LModule { raw: ctx.artifacts.ir.llvm_module };
+        if (artifacts.ir.verifiable) {
+            const refused: LModule = LModule { raw: artifacts.ir.llvm_module };
             const report: string = refused.verification_failure();
             if (report != null) {
-                CodegenPasses::report_verification_failure(ctx, ctx.artifacts.ir.module_name, report);
+                CodegenPasses::report_verification_failure(ctx, artifacts.ir.module_name, report);
                 return PassResult::failure(1);
             }
         }
 
-        const target: EmitTarget = CodegenPasses::resolve_emit_target(ctx);
+        const target: EmitTarget = CodegenPasses::resolve_emit_target(ctx, artifacts.ir.module_name);
 
         // Resolve the effective triple here too; the object format
         // (ELF / COFF / Mach-O) is selected by the target machine, so
@@ -1064,7 +1066,7 @@ type struct CodegenPasses {
             }
         };
 
-        const mod: LModule = LModule { raw: ctx.artifacts.ir.llvm_module };
+        const mod: LModule = LModule { raw: artifacts.ir.llvm_module };
         if (!tm.run_optimization_pipeline(mod, ctx.options.opt_level)) {
             tm.dispose();
             CodegenPasses::report_optimization_failure(ctx, target.emit_path);
@@ -1075,7 +1077,7 @@ type struct CodegenPasses {
         // what `--opt-level` and `--release` do to the code.
         if (target.is_ir_text) {
             tm.dispose();
-            return CodegenPasses::emit_ir_text(ctx, target.emit_path);
+            return CodegenPasses::emit_ir_text(ctx, artifacts, target.emit_path);
         }
         const emitted: Result<(), String> = tm.emit_to_file(mod, target.emit_path, target.emit_type);
         tm.dispose();
@@ -1089,10 +1091,10 @@ type struct CodegenPasses {
 
         // Store the object file path.
         // NOTE: Deep nested struct field assignment
-        // (`ctx.artifacts.linked.object_file_path = ...`) has historically
+        // (`artifacts.linked.object_file_path = ...`) has historically
         // been a source of codegen bugs through multi-deref chains. Assign
         // a full `LinkedOutput` replacement instead.
-        ctx.artifacts.linked = LinkedOutput { object_file_path: target.emit_path };
+        artifacts.linked = LinkedOutput { object_file_path: target.emit_path };
 
         // Accumulate every module's object path so the linker pass can
         // invoke `cc` once over all of them at the end of Phase 7.
@@ -1100,7 +1102,7 @@ type struct CodegenPasses {
         // `.push()` on a multi-deref field chain has historically landed
         // on a temp copy (push-through-pointer codegen limitation).
         if (target.should_register) {
-            ctx.artifacts.register_object_file(target.emit_path);
+            artifacts.register_object_file(target.emit_path);
         }
 
         if (Log::enabled(LogArea::Link, LogLevel::Debug)) {
@@ -1126,7 +1128,7 @@ type struct CodegenPasses {
     /// `<output_dir>/target/<profile>/<origin>/deps/<safe_module>.o`.
     /// Used when no `-o PATH` override is in effect, and for the per-module
     /// object that feeds the Exe link step in single-file mode.
-    static legacy_obj_path(ctx: CompilationContext*) -> string {
+    static legacy_obj_path(ctx: CompilationContext*, module_name: string) -> string {
         const output_dir: PathBuf = if (ctx.project_config != null) {
             ctx.project_config.deps_dir_for(CodegenPasses::current_origin_subdir(ctx).as_str())
         } else {
@@ -1141,7 +1143,7 @@ type struct CodegenPasses {
         // and the manifest's artifact prediction; they MUST agree or the
         // predicted path diverges from the emitted one and caching breaks.
         const rel: string = compiler::project::build_manifest::Manifest::path_module(
-            ctx.artifacts.ir.module_name);
+            module_name);
         const obj_path: string = output_dir.join(f"{rel}.o".as_str()).into_raw();
         // mkdir_p the object's PARENT (the namespace subdirs), which subsumes
         // `deps/` and any `--build-dir=...` prefix; a bare `mkdir` of the deep
@@ -1154,9 +1156,9 @@ type struct CodegenPasses {
     /// Dump the LLVM module, already run through the optimization
     /// pipeline, to a `.ll` text file at `path`; the only failure mode is
     /// the filesystem (permissions, missing parent).
-    static emit_ir_text(ctx: mut CompilationContext*, path_text: string) -> PassResult {
+    static emit_ir_text(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*, path_text: string) -> PassResult {
         const path: string = path_text;
-        const mod_ref: mut void* = ctx.artifacts.ir.llvm_module;
+        const mod_ref: mut void* = artifacts.ir.llvm_module;
         mut err: i8* = null;
         const rc: i32 = llvm::LLVMPrintModuleToFile(mod_ref, path, &err as mut void*);
         if (rc != 0) {
@@ -1167,7 +1169,7 @@ type struct CodegenPasses {
             return PassResult::failure(1);
         }
         if (err != null) { llvm::LLVMDisposeMessage(err as mut void*); }
-        ctx.artifacts.linked = LinkedOutput { object_file_path: path };
+        artifacts.linked = LinkedOutput { object_file_path: path };
         Log::debug(LogArea::Codegen, f"emitted ir text {path}");
         return PassResult::ok();
     }
@@ -1187,8 +1189,8 @@ type struct CodegenPasses {
     /// executable at `{output_dir}/{project_name}` (build root).  Pulls link
     /// libs/paths from the parsed cryoconfig, and tacks on the stdlib
     /// archive whenever `no_std` is not set.
-    static run_linking(ctx: mut CompilationContext*) -> PassResult {
-        if (ctx.artifacts.object_files.length() == 0) {
+    static run_linking(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
+        if (artifacts.object_files.length() == 0) {
             // Nothing to link: library/stdlib batch build, or codegen
             // was disabled (LSP mode).  Not an error.
             return PassResult::ok();
@@ -1204,7 +1206,7 @@ type struct CodegenPasses {
             // bundle the per-module .o files into a single archive that
             // executable projects can pick up via `<root>/<output>/lib<name>.a`.
             // The stdlib's own build writes `libcryo.a` and its manifest.
-            return CodegenPasses::bundle_archive(ctx);
+            return CodegenPasses::bundle_archive(ctx, artifacts);
         }
 
         const cfg: ProjectConfig* = ctx.project_config;
@@ -1222,7 +1224,7 @@ type struct CodegenPasses {
 
         if (!CodegenPasses::links(ctx)) {
             const obj_only_dir: PathBuf = cfg.profile_dir();
-            fmt::println(f"Produced {ctx.artifacts.object_files.length()} object file(s) for target '{ctx.options.target_triple}' in {obj_only_dir.as_str()}, not linked");
+            fmt::println(f"Produced {artifacts.object_files.length()} object file(s) for target '{ctx.options.target_triple}' in {obj_only_dir.as_str()}, not linked");
             if (!link_cfg.supported) {
                 fmt::println(f"  (this host cannot link for {ctx.options.target_triple}; link with a {ctx.options.target_triple}-aware toolchain, e.g.:");
                 fmt::println(f"     clang --target={ctx.options.target_triple} {obj_only_dir.as_str()}/*/deps/*.o -o <output>)");
@@ -1275,7 +1277,7 @@ type struct CodegenPasses {
         // same order, same libs => a byte-identical executable on every
         // host, so selfhost byte-identity is unaffected.
         const link_rsp_path: PathBuf = PathBuf::from(f"{exe_path.as_str()}.rsp".as_str());
-        if (!CodegenPasses::write_rsp_file(link_rsp_path.as_path(), &ctx.artifacts.object_files)) {
+        if (!CodegenPasses::write_rsp_file(link_rsp_path.as_path(), &artifacts.object_files)) {
             ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
                 f"could not open linker response file for writing: {link_rsp_path.as_str()}");
             return PassResult::failure(1);
@@ -1307,7 +1309,7 @@ type struct CodegenPasses {
                 const namespace_name: string = ctx.intern_table.shown(info.path().decl_name());
                 const at: i64 = ctx.prebuilt_stdlib.module_index(namespace_name);
                 if (at < 0 || !ctx.prebuilt_stdlib.modules[at].startup) { continue; }
-                ctx.artifacts.record_startup(namespace_name,
+                artifacts.record_startup(namespace_name,
                     PrebuiltStdlib::startup_priority(true, ctx.prebuilt_stdlib.modules[at].rank as i64));
                 cmd.append(Str::new(" "));
                 cmd.append(CodegenPasses::link_quote(Str::new(ctx.prebuilt_stdlib.modules[at].object)));
@@ -1433,8 +1435,8 @@ type struct CodegenPasses {
             cmd.append(Str::new(" -static -static-libstdc++ -static-libgcc"));
         }
 
-        Log::debug(LogArea::Link, f"linking {ctx.artifacts.object_files.length()} objects into {exe_path.as_str()}");
-        Log::debug(LogArea::Link, f"startup order: {ctx.artifacts.startup_order()}");
+        Log::debug(LogArea::Link, f"linking {artifacts.object_files.length()} objects into {exe_path.as_str()}");
+        Log::debug(LogArea::Link, f"startup order: {artifacts.startup_order()}");
         Log::debug(LogArea::Link, f"link command: {cmd}");
 
         mut link_out: string = "";
@@ -1506,7 +1508,7 @@ type struct CodegenPasses {
     /// its manifest is the archive programs link (`PrebuiltStdlib`); Library
     /// targets use `lib<project_name>.a` per the usual convention.
     /// `ar rcs` is idempotent; re-runs overwrite the archive cleanly.
-    static bundle_archive(ctx: mut CompilationContext*) -> PassResult {
+    static bundle_archive(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
         if (ctx.project_config == null) {
             return PassResult::ok();
         }
@@ -1514,14 +1516,14 @@ type struct CodegenPasses {
         // Archive lands at the build root (`<output_dir>/lib<name>.a`).
         ProjectConfig::mkdir_p(Path::from(cfg.output_dir));
         const archive_path: PathBuf = cfg.lib_archive_path(cfg.archive_name().as_str());
-        const bundled: PassResult = CodegenPasses::bundle_object_list(ctx, archive_path.as_path(), &ctx.artifacts.object_files);
+        const bundled: PassResult = CodegenPasses::bundle_object_list(ctx, archive_path.as_path(), &artifacts.object_files);
         if (!bundled.success || !ctx.module_graph.builds_standard_library) {
             return bundled;
         }
         // The stdlib's archive carries its manifest, keyed as a program's
         // build with the same options asks for it.
         const key: string = PrebuiltStdlib::key_of(cfg.project_root, &*ctx.options);
-        const failure: String = PrebuiltStdlib::write_manifest(cfg.output_dir, key, &*ctx.options, &ctx.artifacts.archived);
+        const failure: String = PrebuiltStdlib::write_manifest(cfg.output_dir, key, &*ctx.options, &artifacts.archived);
         if (failure.length() > 0) {
             ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, failure);
             return PassResult::failure(1);

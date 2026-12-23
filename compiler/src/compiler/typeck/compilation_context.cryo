@@ -1,19 +1,18 @@
-///! Compilation Context
-///!
-///! The state one compilation shares between its stages: the build's options,
-///! the module the pipeline stands in, and the stores every stage reads.
+/// Compilation Context
+///
+/// The state one compilation shares between its stages: the build's options,
+/// the module the pipeline stands in, and the stores every stage reads.
 
-namespace compiler::driver::compilation_context;
+namespace compiler::typeck::compilation_context;
 
+import compiler::declarations::{ RecordedHead };
+import compiler::hir::{ HirProgram };
 import compiler::resolver::declared::{ Declared };
 import compiler::resolver::name_context::{ NameContext };
 import compiler::modules::source_context::{ SourceContext };
-import compiler::analysis::checked_program::{ CheckedProgram };
-import compiler::thir::{ FunctionInstances, ThirProgram };
-import compiler::thir::expression::{ ThirFunctionUse };
+import compiler::typeck::checked_program::{ CheckedProgram };
 import compiler::typeck::{ ClosureForms };
 import compiler::diag;
-import compiler::driver::{ artifacts };
 import compiler::options::{ BuildOptions };
 import compiler::project::{ project_config };
 import compiler::modules::{ module_graph };
@@ -24,15 +23,12 @@ import compiler::names::{ symbol_str, intern_table, qualified_name };
 import compiler::resolver::{ resolver };
 import compiler::names::res::{ DefId, DefTable, DefKind, ResSlot };
 import compiler::types::decl_index::{ FamilyOwner };
-import compiler::codegen::module_contents::{ ModuleContents };
 import compiler::declarations::{ InstanceTypes };
 import compiler::types::compound::{ ObjectType };
-import compiler::mir::bodies::{ MirBodies };
 import compiler::ast::{ Visibility };
 import compiler::names::symbol_id::{ SymbolID };
 import compiler::types::generic::{ GenericParamType };
 import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
-import compiler::names::lang_item::{ LangItem };
 import std::core::mem;
 import std::core::hash::{ FnvHasher };
 import std::collections::hashmap::{ HashMap };
@@ -40,7 +36,6 @@ import std::alloc::allocator::{ GlobalAllocator };
 import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import std::fmt;
 import std::fmt::display::{ Display };
-import compiler::driver::artifacts::{ PhaseArtifacts };
 import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::types::const_table::{ ConstantTable };
 import compiler::resolver::resolutions::{ Resolutions };
@@ -80,8 +75,6 @@ public:
     /// module: a closure is numbered within its module.
     closure_counts:    HashMap<ModuleKey, u32, GlobalAllocator, FnvHasher>;
 
-    artifacts: mut PhaseArtifacts*;
-
     diagnostics:   mut DiagnosticSink*;
 
     module_graph: mut ModuleGraph*;
@@ -99,14 +92,16 @@ public:
     /// What the name layer answered about the program as written, by node.
     resolutions: mut Resolutions*;
 
-    /// The program in HIR and what the check of its bodies decided, kept for
+    /// The program in HIR, once every name in it is resolved, and where the
+    /// head of each implementation of a trait in it is recorded.
+    program: HirProgram;
+    heads:   [RecordedHead];
+
+    /// What the check of the program's bodies decided, kept for
     /// the language server's questions; null in any other compilation, and
     /// where the names were refused.
     checked_program: mut CheckedProgram*;
 
-    /// The program with the THIR of its bodies, kept for the interpreter;
-    /// null in any other compilation.
-    thir_program: mut ThirProgram*;
     /// The functions given closures where they declare functions, as the
     /// check of bodies on HIR finds them.
     closure_forms: ClosureForms;
@@ -114,20 +109,9 @@ public:
     /// What owning says of the types of the program's bodies.
     ownership: mut OwnershipAnswers*;
 
-    /// The MIR of those bodies, when the pipeline runs or compiles it.
-    mir_bodies: MirBodies;
-
-    /// What each module holds, by its index, filled when code generation
-    /// starts.
-    contents: [ModuleContents];
-
     /// Folded module-level integer constants, shared across modules: a fixed
     /// array size may name a constant declared in an imported module.
     const_table: mut ConstantTable*;
-
-
-
-
 
     // Every module was lexed and parsed without error, so the name layer ran
     // over the whole tree and its stamps are there to read.  The language
@@ -174,7 +158,6 @@ public:
         const intern: mut InternTable* = source.intern_table;
         const defs: mut DefTable* = source.defs;
         const graph: mut ModuleGraph* = source.module_graph;
-        const artifacts: mut PhaseArtifacts* = new PhaseArtifacts::new();
         const decls: mut DeclarationIndex* = new DeclarationIndex::new(defs);
         const names: mut NameContext* = new NameContext::new(source);
         const declared: mut Declared* = names.declared;
@@ -192,7 +175,6 @@ public:
             options:           &source.options,
             closure_counts:    HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
 
-            artifacts:     artifacts,
             diagnostics:   source.diagnostics,
             module_graph:  graph,
             intern_table:  intern,
@@ -200,12 +182,11 @@ public:
             decl_index:    decls,
             declared:      declared,
             resolutions:   names.resolutions,
+            program:         HirProgram::new(),
+            heads:           [],
             checked_program: null,
-            thir_program:    null,
             closure_forms:   ClosureForms::new(),
             ownership:     new OwnershipAnswers::new(arena, registry, intern),
-            mir_bodies:    MirBodies::new(defs, decls),
-            contents:      [],
             const_table:   consts,
             frontend_complete:    false,
             modules_discovered:   false,
@@ -298,21 +279,6 @@ public:
             QualifiedName::from_symbol(this.defs.path_of(owner).spelling())).as_string());
     }
 
-    /// Whether the function `entry` names is written in Cryo.
-    has_body(&this, entry: OverloadId) -> boolean {
-        if (this.future_polled_by(entry).is_some()) { return true; }
-        return match (this.thir_program.program.owner_of(this.defs.table_key(this.decl_index.entry_definition(entry)))) {
-            Option::Some(owner) => { this.thir_program.program.owner(owner).body.is_some() }
-            // What a closure's call runs is no item.
-            Option::None        => {
-                match (this.decl_index.entry_owner(entry)) {
-                    FamilyOwner::Type(owner) => { this.thir_program.closure_body(owner) != null }
-                    _                        => { false }
-                }
-            }
-        };
-    }
-
     /// The future whose `poll` is `entry`; none for any other function.
     future_polled_by(&this, entry: OverloadId) -> Option<TypeRef> {
         return match (this.decl_index.entry_owner(entry)) {
@@ -350,21 +316,6 @@ public:
     /// such a body.
     needs_release_given(&this, copied: &[TypeRef], t: TypeRef) -> boolean {
         return if (this.ownership.is_open(t)) { !this.is_copy_given(copied, t) } else { this.needs_release(t) };
-    }
-
-    /// The `drop` of the `Drop` implementation for `t`; none where `t` has
-    /// none.
-    destructor_of(mut &this, t: TypeRef) -> Option<ThirFunctionUse> {
-        if (this.is_copy(t)) { return Option::None; }
-        return this.method_given_to(this.generic_registry.declared.wellknown(LangItem::DropDrop), t);
-    }
-
-    /// The method `method`, of a trait with no parameters, as `t` implements
-    /// it: that of the implementation the trait checker selects for `t`.
-    /// None where no implementation is, or `method` is no definition.
-    method_given_to(mut &this, method: DefId, t: TypeRef) -> Option<ThirFunctionUse> {
-        if (!method.is_valid()) { return Option::None; }
-        return FunctionInstances::new(&this, &this.thir_program.program, &this.thir_program.heads).given_to(method, t);
     }
 
     // Namespace helpers
@@ -518,7 +469,6 @@ public:
     /// Emit an error diagnostic.
     emit_error<T>(mut &this, code: ErrorCode, message: T) -> void where T: Display { this.diagnostics.error(code, message); }
 
-
     /// Emit an error with source location.
     emit_error_at<T>(mut &this, code: ErrorCode, message: T, span: SourceSpan) -> void where T: Display { this.diagnostics.error_at(code, message, span); }
 
@@ -531,7 +481,6 @@ public:
     emit_diagnostic(mut &this, diag: Diagnostic) -> void {
         this.diagnostics.emit(diag);
     }
-
 
     /// Emit a help message (code E0000, severity Help).
     emit_help<T>(mut &this, message: T) -> void where T: Display {
@@ -574,9 +523,6 @@ public:
             Result::Err(error) => { fmt::eprintln(f"warning: failed to write {target}: {error}"); }
         }
     }
-
-
-    // Multi-module: switch active module
 }
 
 /// Releases what a compilation owns, users before what they use.  Each
@@ -596,8 +542,7 @@ implement trait Drop for struct CompilationContext {
         delete this.const_table;
         delete this.decl_index;
         if (this.checked_program != null) { delete this.checked_program; }
-        if (this.thir_program != null) { delete this.thir_program; }
-        delete this.artifacts;
+        delete this.ownership;
         if (this.project_config != null) {
             mem::drop(Box::<ProjectConfig>::from_raw(this.project_config));
         }
