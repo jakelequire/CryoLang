@@ -1757,24 +1757,35 @@ type struct CompilerInstance {
                 if (!CompilerInstance::declare_from_hir(ctx, &program, &heads)) { return this.project_failure_release(ctx, ast_buf); }
                 mut bodies: [ItemBody] = [];
                 checked = CompilerInstance::check_from_hir(ctx, &program, &bodies);
+                if (ctx.diagnostics.has_errors()) {
+                    match (ctx.options.mode) {
+                        CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx, program, checked); }
+                        _                => { }
+                    }
+                    return this.project_failure_release(ctx, ast_buf);
+                }
+                const started: [DefId] = GlobalValues::started(ctx, &program, &checked);
+                ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
                 match (ctx.options.mode) {
                     // The language server asks about the checked program, and
-                    // needs nothing after it.
+                    // needs of its MIR what is refused as that is built.  No
+                    // other program calls into what it analyses.
                     CompileMode::Lsp => {
-                        ctx.checked_program = new CheckedProgram::new(ctx, program, checked);
+                        MirBuilding::run(ctx, true);
+                        mut asked_about: HirProgram = HirProgram::new();
+                        mem::swap(&asked_about, &ctx.thir_program.program);
+                        delete ctx.thir_program;
+                        ctx.thir_program = null;
+                        ctx.checked_program = new CheckedProgram::new(ctx, asked_about, checked);
                         if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
                         CompilerInstance::end_target(ast_buf);
                         return CompilationResult::ok(PathBuf::new());
                     }
-                    _ => { }
-                }
-                if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
-                const started: [DefId] = GlobalValues::started(ctx, &program, &checked);
-                ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
-                match (ctx.options.mode) {
-                    // The interpreter runs the program from its THIR, or
-                    // from its MIR where it is asked to.
+                    // The interpreter runs the program from its THIR, once its
+                    // MIR refuses nothing, or from its MIR where it is asked to.
                     CompileMode::Interpret if (!ctx.options.interprets_mir()) => {
+                        MirBuilding::run(ctx, true);
+                        if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
                         CompilerInstance::print_diagnostics(ctx);
                         CompilerInstance::end_target(ast_buf);
                         return CompilationResult::ok(PathBuf::new());
@@ -2715,7 +2726,8 @@ type struct CompilerInstance {
         stage_start = TimeTrace::now();
         const signed: boolean = SignatureDeclarations::run(ctx, program, &waiting);
         TimeTrace::span("stage", Str::new("resolve signatures from HIR"), Str::new(""), stage_start);
-        if (!signed) { return false; }
+        const granted: boolean = CompilerInstance::check_export_grants(ctx);
+        if (!signed || !granted) { return false; }
         CompilerInstance::check_extern_signature_clashes(ctx);
         stage_start = TimeTrace::now();
         const recorded: boolean = ContentDeclarations::run(ctx, program, &waiting);
@@ -2745,6 +2757,9 @@ type struct CompilerInstance {
         mut stage_start: i64 = TimeTrace::now();
         TypeBounds::of(ctx, program).bodies();
         const checked: [TypeckResults] = BodyChecker::run(ctx, program);
+        if (Log::enabled(LogArea::Types, LogLevel::Debug)) {
+            Log::debug(LogArea::Types, f"checked {checked.length()} bodies ({ctx.type_arena.type_count()} types in the arena)");
+        }
         TimeTrace::span("stage", Str::new("check bodies on HIR"), Str::new(""), stage_start);
         match (ctx.options.emitted_form) {
             EmittedForm::Types => { TypesPrinter::write_results(ctx, program, &checked); }
