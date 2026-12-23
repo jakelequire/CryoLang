@@ -1,0 +1,292 @@
+/// Working out ahead of time what is made only of constants: a local given
+/// a number is that number wherever it is read, so is a constant of the
+/// program, an operation on two numbers is its result, and a choice by a
+/// number goes one way.  A constant of another module is one that is read
+/// from storage of that module otherwise, whose value the code generated for
+/// this one is never told.
+
+namespace compiler::mir::known_constants;
+
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::interpret::integer::{ IntegerKind };
+import compiler::interpret::layout::{ Layout };
+import compiler::interpret::machine::{ Machine };
+import compiler::interpret::memory::{ Scalar };
+import compiler::interpret::operations::{ Computed };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody };
+import compiler::mir::instruction::{
+    MirConstant, MirConstantValue, MirInteger, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind,
+    MirTerminatorKind
+};
+import compiler::mir::place_visitor::{ AddressedLocals, LocalCounts };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ BinaryOperation, UnaryOperation };
+import compiler::types::{ TypeKind };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::utils::bit_set::{ BitSet };
+
+/// What a local holds wherever it is read.
+type enum KnownValue {
+    Nothing;
+    One(MirConstant);
+    /// A checked operation's result, and whether the true one does not fit.
+    Checked(MirConstant, boolean);
+}
+
+type struct KnownConstants {
+    private ctx:        mut CompilationContext*;
+    private body:       mut MirBody*;
+    private layout:     Layout;
+    /// The locals given a value once, as a whole, that nothing may hold the
+    /// address of: each holds that value wherever it is read.
+    private settled:    BitSet;
+    private known:      [KnownValue];
+    /// Whether anything was learned of a local since the last look.
+    private learned:    boolean;
+    /// Whether a block goes elsewhere.
+    private redirected: boolean;
+
+    /// Work them out in `body`; whether that left a block nothing reaches.
+    static fold(ctx: mut CompilationContext*, body: mut MirBody*) -> boolean {
+        mut constants: KnownConstants = KnownConstants {
+            ctx: ctx, body: body, layout: Layout::new(ctx.type_arena), settled: KnownConstants::settled_in(body), known: [], learned: true, redirected: false,
+        };
+        constants.known.resize(body.locals.length(), KnownValue::Nothing);
+        // Most are given before the block that reads them; one given in a
+        // block that stands later is read on the next look.
+        while (constants.learned) {
+            constants.learned = false;
+            for (mut b: i64 = 0; b < body.blocks.length(); b++) { constants.fold_in(&body.blocks[b]); }
+        }
+        return constants.redirected;
+    }
+
+    private static settled_in(body: MirBody*) -> BitSet {
+        const counts: LocalCounts = LocalCounts::of(body);
+        const addressed: BitSet = AddressedLocals::of(body);
+        mut settled: BitSet = BitSet::empty(body.locals.length());
+        // The result and the arguments are the caller's.
+        for (mut i: i64 = body.argument_count as i64 + 1; i < body.locals.length(); i++) {
+            if (counts.given[i] == 1 && !addressed.contains(i)) { settled.insert(i); }
+        }
+        return settled;
+    }
+
+    private fold_in(mut &this, block: mut &MirBlock) -> void {
+        for (mut s: i64 = 0; s < block.statements.length(); s++) {
+            const statement: mut &MirStatementKind = &block.statements[s].kind;
+            match (statement) {
+                MirStatementKind::Assign(place, value) => {
+                    this.read_in(value.operands());
+                    match (this.computed(&value, this.body.type_of_place(this.ctx, &place))) {
+                        KnownValue::One(constant)              => {
+                            this.learn(&place, KnownValue::One(constant));
+                            value = MirRvalue::Use(MirOperand::Constant(constant));
+                        }
+                        KnownValue::Checked(result, overflows) => { this.learn(&place, KnownValue::Checked(result, overflows)); }
+                        KnownValue::Nothing                    => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        this.read_in(block.terminator.kind.operands());
+        match (this.goes_to(&block.terminator.kind)) {
+            Option::Some(next) => {
+                block.terminator.kind = MirTerminatorKind::Goto(next);
+                this.redirected = true;
+            }
+            Option::None       => { }
+        }
+    }
+
+    /// `place` is given `value`.
+    private learn(mut &this, place: &MirPlace, value: KnownValue) -> void {
+        const local: i64 = place.local.index as i64;
+        if (!place.is_local() || !this.settled.contains(local)) { return; }
+        match (this.known[local]) {
+            KnownValue::Nothing => {
+                this.known[local] = value;
+                this.learned = true;
+            }
+            _                   => { }
+        }
+    }
+
+    /// Have each of `operands` that reads a number be it.
+    private read_in(&this, operands: MirOperands) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const operand: mut MirOperand* = operands.at(i) as mut MirOperand*;
+            const read: Option<MirConstant> = match (operand) {
+                MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.held_in(&place) }
+                MirOperand::Constant(_)                                                     => { Option::None }
+            };
+            match (read) {
+                Option::Some(number) => { *operand = MirOperand::Constant(number); }
+                Option::None         => { }
+            }
+        }
+    }
+
+    /// The number `place` holds, where it is known to hold one.
+    private held_in(&this, place: &MirPlace) -> Option<MirConstant> {
+        if (place.seen_as.is_valid() || place.projections.length() > 1) { return Option::None; }
+        match (this.known[place.local.index as i64]) {
+            KnownValue::Nothing                     => { return Option::None; }
+            KnownValue::One(constant)               => {
+                if (place.is_local()) {
+                    if (!constant.is_number()) { return Option::None; }
+                    return Option::Some(MirConstant { value: constant.value, constant_type: this.body.local(place.local).local_type });
+                }
+                return match ((place.projections[0], constant.value)) {
+                    (MirProjection::Dereference, MirConstantValue::Global(definition)) => { this.ctx.mir_bodies.constant_number(definition) }
+                    _                                                                 => { Option::None }
+                };
+            }
+            KnownValue::Checked(result, overflows) => {
+                if (place.is_local()) { return Option::None; }
+                return match (place.projections[0]) {
+                    MirProjection::Field(0) => { Option::Some(result) }
+                    _                       => { Option::Some(MirConstant { value: MirConstantValue::Boolean(overflows), constant_type: this.ctx.type_arena.get_bool() }) }
+                };
+            }
+        }
+    }
+
+    /// The one block `terminator` goes to, where that is known.
+    private goes_to(&this, terminator: &MirTerminatorKind) -> Option<MirBlockId> {
+        return match (terminator) {
+            MirTerminatorKind::Switch(choice) => {
+                match (KnownConstants::bits(&choice.value)) {
+                    Option::Some(bits) => { Option::Some(choice.taken(bits)) }
+                    Option::None       => { Option::None }
+                }
+            }
+            MirTerminatorKind::Assert(made)   => {
+                match (KnownConstants::bits(&made.condition)) {
+                    Option::Some(bits) if (bits == made.expected as u128) => { Option::Some(made.target) }
+                    _                                                     => { Option::None }
+                }
+            }
+            _                                 => { Option::None }
+        };
+    }
+
+    /// The bits of the constant `operand`, which a choice is made by.
+    private static bits(operand: &MirOperand) -> Option<u128> {
+        return match (operand) {
+            MirOperand::Constant(constant) => {
+                match (constant.value) {
+                    MirConstantValue::Integer(number)  => { Option::Some(number.bits()) }
+                    MirConstantValue::Boolean(truth)   => { Option::Some(truth as u128) }
+                    MirConstantValue::Character(point) => { Option::Some(point as u128) }
+                    _                                  => { Option::None }
+                }
+            }
+            _                              => { Option::None }
+        };
+    }
+
+    // ---- Operations ----
+
+    /// What `value`, of type `held`, is.
+    private computed(&this, value: &MirRvalue, held: TypeRef) -> KnownValue {
+        return match (value) {
+            MirRvalue::Use(MirOperand::Constant(constant)) => { KnownValue::One(constant) }
+            MirRvalue::Unary(operation, operand)           => {
+                match (this.scalar(&operand)) {
+                    Option::Some(Scalar::Integer(bits, kind))                              => { this.one(Machine::integer_unary(operation, bits, kind).value, held) }
+                    Option::Some(Scalar::Boolean(truth)) if (operation == UnaryOperation::Not) => { this.one(Scalar::Boolean(!truth), held) }
+                    _                                                                      => { KnownValue::Nothing }
+                }
+            }
+            MirRvalue::Binary(operation, left, right)        => {
+                match (this.binary(operation, &left, &right, held)) {
+                    Option::Some(made) => { this.one(made.value, held) }
+                    Option::None       => { KnownValue::Nothing }
+                }
+            }
+            MirRvalue::CheckedBinary(operation, left, right) => {
+                const result: TypeRef = this.body.type_of_operand(this.ctx, &left);
+                match (this.binary(operation, &left, &right, result)) {
+                    Option::Some(made) => {
+                        match (this.one(made.value, result)) {
+                            KnownValue::One(constant) => { KnownValue::Checked(constant, made.overflow.is_some()) }
+                            _                         => { KnownValue::Nothing }
+                        }
+                    }
+                    Option::None       => { KnownValue::Nothing }
+                }
+            }
+            MirRvalue::Convert(operand, conversion)          => {
+                match (this.scalar(&operand)) {
+                    Option::Some(from) => { this.converted(from, conversion, held) }
+                    Option::None       => { KnownValue::Nothing }
+                }
+            }
+            _                                                => { KnownValue::Nothing }
+        };
+    }
+
+    /// The number or the boolean the constant `operand` is.
+    private scalar(&this, operand: &MirOperand) -> Option<Scalar> {
+        const constant: MirConstant = match (operand) {
+            MirOperand::Constant(found) => { found }
+            _                           => { return Option::None; }
+        };
+        match (constant.value) {
+            MirConstantValue::Boolean(truth) => { return Option::Some(Scalar::Boolean(truth)); }
+            _                                => { }
+        }
+        const kind: IntegerKind = this.layout.integer_kind(constant.constant_type)?;
+        return Option::Some(Scalar::Integer(kind.reduce(KnownConstants::bits(operand)?), kind));
+    }
+
+    /// `left operation right`, both constants; none for an operation that has
+    /// no result, which the check before it finds.
+    private binary(&this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef) -> Option<Computed> {
+        return match ((this.scalar(left)?, this.scalar(right)?)) {
+            (Scalar::Integer(x, x_kind), Scalar::Integer(y, y_kind)) => {
+                Machine::integer_binary(operation, x, x_kind, y, y_kind, this.layout.integer_kind(result), SourceSpan::none()).ok()
+            }
+            (Scalar::Boolean(x), Scalar::Boolean(y))                 => {
+                match (Machine::boolean_binary(operation, x, y)) {
+                    Option::Some(holds) => { Option::Some(Computed::truth(holds)) }
+                    Option::None        => { Option::None }
+                }
+            }
+            _                                                        => { Option::None }
+        };
+    }
+
+    private converted(&this, value: Scalar, conversion: Conversion, to: TypeRef) -> KnownValue {
+        return match ((conversion, value)) {
+            (Conversion::Integer, Scalar::Integer(bits, from))       => {
+                match (this.layout.integer_kind(to)) {
+                    Option::Some(kind) => { this.one(Scalar::Integer(kind.converted(from, bits), kind), to) }
+                    Option::None       => { KnownValue::Nothing }
+                }
+            }
+            (Conversion::BooleanToInteger, Scalar::Boolean(truth))   => {
+                match (this.layout.integer_kind(to)) {
+                    Option::Some(kind) => { this.one(Scalar::Integer(truth as u128, kind), to) }
+                    Option::None       => { KnownValue::Nothing }
+                }
+            }
+            (Conversion::IntegerToBoolean, Scalar::Integer(bits, _)) => { this.one(Scalar::Boolean(bits != 0), to) }
+            _                                                        => { KnownValue::Nothing }
+        };
+    }
+
+    /// `value` as a constant of type `held`.
+    private one(&this, value: Scalar, held: TypeRef) -> KnownValue {
+        const made: MirConstantValue = match ((value, this.layout.kind_of(held))) {
+            (Scalar::Boolean(truth), TypeKind::Bool)   => { MirConstantValue::Boolean(truth) }
+            (Scalar::Integer(bits, _), TypeKind::Int)  => { MirConstantValue::Integer(MirInteger::of(bits)) }
+            (Scalar::Integer(bits, _), TypeKind::Char) => { MirConstantValue::Character(bits as u32) }
+            _                                          => { return KnownValue::Nothing; }
+        };
+        return KnownValue::One(MirConstant { value: made, constant_type: held });
+    }
+}
