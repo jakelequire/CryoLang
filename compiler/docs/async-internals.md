@@ -26,12 +26,13 @@ Three consequences fall out of that choice, and they are why it was made:
 - **`async` is a compile-time transformation.** The executor is an ordinary library
   (`stdlib/future/`), not part of the language.
 
-## 2. Why futures are never pinned
+## 2. Why there is no pinning type
 
-A future that holds a pointer into its own fields dangles that pointer when it is moved. Cryo forbids
-the pattern instead of managing it: **a reference may not be held live across a suspension**
-(`E0455`). No self-references means nothing to pin in place, which means futures are ordinary
-movable structs and no address-stability contract exists anywhere in the system.
+A future that holds a pointer into its own fields dangles that pointer when it is moved. Two rules
+deal with it, and neither needs a type. **A future may be moved until its first poll and not after**
+(`E0459`): before that poll nothing in it has run and it is an ordinary movable struct, and from it on
+a sub-future polled in place may have kept its own address. **A reference may not be held live across
+a suspension** (`E0455`), since what it leads to may be gone when the future resumes.
 
 This was not a preference. A pinning type that actually enforced anything would need lifetimes, a
 borrow checker, and an `unsafe` with teeth - Cryo deliberately has none of the three, so such a type
@@ -60,7 +61,7 @@ it without breaking existing code.
 
   The alternative was making the method sugar consuming, or adopting an address-stability contract.
   Both were rejected: consuming changes the surface for every caller, and an address-stability
-  contract is exactly what §2 buys the freedom *not* to have. Two shapes cannot be re-addressed and
+  contract would bind the receiver, which is the caller's to move, and not the future (§2). Two shapes cannot be re-addressed and
   are rejected rather than silently corrupted - a receiver that names no storage (a temporary or call
   result), and awaiting a method future the awaited expression did not itself produce.
 - **Drop timing is preserved explicitly.** A carried value is released where its scope ends, and
@@ -86,7 +87,7 @@ beyond a correct `Drop`.
 
 ## 5. Invariants that bite
 
-- **A future that needs a buffer owns it.** A future moves between polls, so a `u8*` into the
+- **A future that needs a buffer owns it.** A future may outlive its caller, so a `u8*` into the
   caller's frame is written through a stale address. Async I/O futures take an `Array<u8>` by value
   and hand it back on completion. This is also what makes the TLS futures sound: OpenSSL requires a
   `WANT_READ`/`WANT_WRITE` retry to repeat the call with the *same* arguments.

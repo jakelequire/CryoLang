@@ -6193,7 +6193,7 @@ Cryo supports `async` / `await` as a first-class language feature. An `async` fu
 
 The model is **stackless**. A future is an ordinary struct with no hidden heap allocation, no separate stack, and no runtime machinery of its own - `async` is a compile-time transformation, and the executor that drives futures is an ordinary library (`std::future`), not part of the language.
 
-This section describes the surface. For how the lowering and the runtime are built - and why futures are never pinned - see [`compiler/docs/async-internals.md`](../compiler/docs/async-internals.md).
+This section describes the surface. For how the lowering and the runtime are built - and why there is no pinning type - see [`compiler/docs/async-internals.md`](../compiler/docs/async-internals.md).
 
 ### 18.1 Async Functions
 
@@ -6350,7 +6350,7 @@ Each `async` function generates one struct - the state machine - plus a `Future`
 Two consequences are worth stating because they are guarantees, not implementation details:
 
 - **No hidden allocation.** The state machine is a value type. Its size is known at compile time, and a future is only heap-allocated if you put it somewhere that allocates (spawning it as a task, for example).
-- **Futures are freely movable.** Cryo futures are never self-referential, so no pinning discipline exists and none is needed. This is guaranteed by the restrictions in [section 18.7](#187-restrictions), which reject the constructs that would create a self-reference. Moving a future between polls, including polling it by hand, is well defined.
+- **A future may be moved until it is first polled, and not after.** Before its first poll nothing in it has run, so it is built, returned, stored in a struct and handed to an executor as any value is. From its first poll on it may hold addresses of its own fields: a future it awaits is polled where it lies in it, and may keep the address of what it is polled on. Moving a future that has been polled is therefore an error, `E0459`. There is no pinning type; a driver that polls by hand keeps the future where it is until it is done with it, as `block_on` and `Executor` do.
 
 ### 18.5 Async Methods
 
@@ -6417,7 +6417,7 @@ where S: AsyncRead {
 
 ### 18.7 Restrictions
 
-The rules below exist to keep futures free of self-references, which is what makes them movable and removes the need for a pinning discipline.
+The rules below keep a future from holding, across a suspension, an address of something that may be gone when it resumes. That a future stays in place once it is polled is a rule of its own ([section 18.4](#184-how-an-async-function-is-compiled)).
 
 | Rule                                                                                                                                                                       | Diagnostic |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
@@ -6625,7 +6625,7 @@ async function echo(listener: TcpListener) -> Result<(), IoError> {
 }
 ```
 
-The methods are built on futures that **own the handle and the buffer** for the duration of the operation and hand both back on completion. That is what makes them sound rather than merely careful: a future may move between polls, so a buffer identified by a pointer into the caller's frame would be written through a stale address. The futures (`TcpConnect`, `TcpAccept`, `TcpRead`, `TcpWrite`, the UDP ones and the TLS handshake, read and write) are internal to the standard library, and so are `TlsStream::from_parts` and the connector's and acceptor's step that hands back a handshake not yet run: a program awaits the methods, and naming one of these from another package is `E0353`.
+The methods are built on futures that **own the handle and the buffer** for the duration of the operation and hand both back on completion. That is what makes them sound rather than merely careful: a future may outlive the frame that made it, so a buffer identified by a pointer into the caller's frame would be written through a stale address. The futures (`TcpConnect`, `TcpAccept`, `TcpRead`, `TcpWrite`, the UDP ones and the TLS handshake, read and write) are internal to the standard library, and so are `TlsStream::from_parts` and the connector's and acceptor's step that hands back a handshake not yet run: a program awaits the methods, and naming one of these from another package is `E0353`.
 
 A method's future can be raced or given a deadline like any other. Dropping it cancels the operation in flight: a read dropped by `Futures::timeout` releases its reactor registration, and the socket closes if the future owned it.
 

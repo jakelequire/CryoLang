@@ -1,0 +1,174 @@
+/// What an `async` body may do because it runs in one frame from its first
+/// poll to its last: keep addresses and slices of its own locals, await a
+/// method on a temporary or its future later, and await, `break` and
+/// `continue` in any block and any arm.  The stack is written over between
+/// two polls, so an address left in the frame of a poll would read that.
+
+namespace AwaitsAcceptedFromHir::Main;
+
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+import std::fmt::{ println };
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context, Waker };
+import std::test::pending::{ PendingThenReady };
+
+type struct Loud { name: string; }
+implement trait Drop for struct Loud {
+    drop(mut &this) -> void { println(f"  release {this.name}"); }
+}
+
+async function later(value: i64) -> i64 { return await PendingThenReady::<i64>::new(1, value); }
+
+/// The address of what it is given leads there until it is done.
+async function add_to(place: mut i64*, more: i64) -> i64 {
+    *place += await later(more);
+    return *place;
+}
+async function total_of(values: &Slice<i64>) -> i64 {
+    mut total: i64 = 0;
+    for (mut i: i64 = 0; i < values.length() as i64; i++) { total += await later(values[i]); }
+    return total;
+}
+
+// ---- Addresses and slices of its own locals ----
+
+async function address_of_one_of_two(first: boolean) -> i64 {
+    mut left: i64 = 1;
+    mut right: i64 = 2;
+    const chosen: mut i64* = if (first) { &left } else { &right };
+    *chosen += await later(40);
+    return left * 100 + right;
+}
+async function address_of_a_part() -> i64 {
+    const { a, b }: Pair = Pair { a: 3, b: 4 };
+    const at: const i64* = &a;
+    return await later(b) * 10 + *at;
+}
+type struct Pair { a: i64; b: i64; }
+
+async function address_given_to_another() -> i64 {
+    mut values: [i64; 3] = [1, 2, 3];
+    const given: i64 = await add_to(&values[1], 50);
+    return given * 10 + values[0] + values[2];
+}
+async function slices() -> i64 {
+    const fixed: [i64; 4] = [1, 2, 3, 4];
+    mut grown: Array<i64> = [];
+    for (mut i: i64 = 0; i < 5; i++) { grown.push(i * 10); }
+    const first: i64 = await total_of(fixed.as_slice());
+    const view: &Slice<i64> = grown.as_slice();
+    return first + await total_of(view);
+}
+
+// ---- Methods ----
+
+type struct Held {
+    by:   Loud;
+    base: i64;
+
+    async bump(&this, n: i64) -> i64 { return this.base + n + await later(10); }
+    async raise(mut &this, n: i64) -> void { this.base += await later(n); }
+    async consume(this) -> i64 {
+        const at: i64* = &this.base;
+        return await later(1) + *at;
+    }
+}
+function held(name: string, base: i64) -> Held { return Held { by: Loud { name: name }, base: base }; }
+
+async function on_a_temporary() -> i64 {
+    const n: i64 = await held("temporary", 100).bump(5);
+    println("  after the temporary");
+    return n + await held("consumed", 1000).consume();
+}
+async function stored_then_awaited() -> i64 {
+    mut kept: Held = held("stored", 7);
+    const first = kept.bump(1);
+    const n: i64 = await later(0) + await first;
+    const second = kept.raise(20);
+    await second;
+    return n * 100 + kept.base;
+}
+
+// ---- Guards ----
+
+async function holds(name: &Loud, wanted: string) -> boolean { return await PendingThenReady::<boolean>::new(1, name.name == wanted); }
+
+async function guarded(given: Option<Loud>) -> i64 {
+    return match (given) {
+        Option::Some(loud) if await PendingThenReady::<boolean>::new(1, false)     => { loud.name.length() as i64 }
+        Option::Some(loud) if await PendingThenReady::<boolean>::new(1, true) => {
+            println(f"  given {loud.name}");
+            await later(loud.name.length() as i64)
+        }
+        _                                                                          => { await later(-1) }
+    };
+}
+
+// ---- Blocks and arms ----
+
+async function in_unsafe() -> i64 {
+    mut total: i64 = 0;
+    mut at: i64 = 0;
+    loop {
+        at++;
+        unsafe {
+            const turn: Loud = Loud { name: "turn" };
+            if (at == 2) { continue; }
+            total += await later(at);
+            if (at == 3) { break; }
+        }
+        println(f"  went round {at}");
+    }
+    unsafe { return total + await later(100); }
+}
+
+async function in_static_match<T>(value: T, limit: i64) -> i64 where T: Copy {
+    mut total: i64 = 0;
+    for (mut i: i64 = 0; i < limit; i++) {
+        static match (T) {
+            i64 => {
+                total += await later(value);
+                if (i == 1) { break; }
+            }
+            i32 => {
+                if (i == 0) { continue; }
+                total += await later(i) + value as i64;
+            }
+            _   => { return await later(-5); }
+        }
+        total += 100;
+    }
+    return total;
+}
+
+/// Write over the stack a poll ran on.
+function write_over(depth: i64) -> i64 {
+    mut over: [i64; 64] = [-7777; 64];
+    over[depth] = depth;
+    return if (depth == 0) { over[1] } else { write_over(depth - 1) + over[depth] };
+}
+
+function driven<F>(mut work: F) -> i64 where F: Future<i64> {
+    mut context: Context = Context::new(Waker::noop());
+    loop {
+        match (work.poll(&context)) {
+            Poll::Ready(value) => { return value; }
+            Poll::Pending      => { write_over(20); }
+        }
+    }
+}
+
+function main() -> i32 {
+    println(f"one of two: {driven(address_of_one_of_two(true))}, {driven(address_of_one_of_two(false))}");
+    println(f"a part: {driven(address_of_a_part())}");
+    println(f"given to another: {driven(address_given_to_another())}");
+    println(f"slices: {driven(slices())}");
+    println(f"temporary: {driven(on_a_temporary())}");
+    println(f"stored: {driven(stored_then_awaited())}");
+    println(f"guard: {driven(guarded(Option::Some(Loud { name: "guarded" })))}, {driven(guarded(Option::None))}");
+    println(f"unsafe: {driven(in_unsafe())}");
+    println(f"static match: {driven(in_static_match(7 as i64, 5))}, {driven(in_static_match(3 as i32, 3))}, {driven(in_static_match(true, 3))}");
+    return 0;
+}
