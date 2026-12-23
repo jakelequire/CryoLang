@@ -5522,7 +5522,8 @@ Bounds are genuinely enforced: `Send`/`Sync` are checked at every explicit
 thread's body is a callable taking no arguments - a `move` closure, a
 non-capturing lambda or a named function - and `thread::spawn`, `try_spawn`,
 `spawn_with_attributes` and `Builder`'s `spawn` / `try_spawn` take it as
-`F: () -> T + Send` with `T: Send`; `Scope::spawn` takes `F: () -> T + Send` with `T: Send` too.
+`F: () -> T + Send` with `T: Send`; `Scope::spawn` takes `F: () -> T + Send` with `T: Send` too,
+and a task spawned on an `Executor` is a `Send` future with a `Send` output.
 A closure is `Send` when everything it owns is, so moving an `Rc<T>` or a lock
 guard into another thread is a compile error, and so is giving `thread::spawn`
 a closure written without `move`, which borrows from the spawning function;
@@ -6546,6 +6547,8 @@ function main() -> i32 {
 ```
 
 Inside a task - an `async function main`, or any future an executor drives - `Task::spawn` starts another future on the executor polling the caller, and the task awaits the handle rather than blocking a worker on `join`. Each worker records its executor for the thread, which is where `Task::spawn` finds it; on any other thread there is no executor to find, and the call panics at its own place.
+
+A spawned task runs beside whatever spawned it, and any worker may poll it, so `Executor::spawn`, `spawn_detached` and `Task::spawn` take a future that is `Send` and whose output is `Send` (**E0306**): one that is given an `Rc`, or holds one across an `await`, is refused. The root given to `block_on`, and an `async function main`, need not be: the thread that starts it waits for its end.
 
 ```cryo
 import std::future;
