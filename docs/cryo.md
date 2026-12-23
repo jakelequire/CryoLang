@@ -7024,7 +7024,19 @@ emit_llvm  = false                  # also write LLVM IR (.ll) beside the object
 no_std     = false                  # build without linking the standard library
 no_runtime = false                  # freestanding: no crt0 / libc; the runtime's own entry
 panic      = "unwind"               # unwind | abort (see Panic strategies below)
+args       = ["emit=hir"]           # command-line options with no key of their own
 ```
+
+**`args`** lists options of the command line that every `cryo build`, `cryo run`
+and `cryo test` of the project takes, one an entry, with or without the dashes:
+`"emit=hir"` is `--emit=hir`. A value goes in the same entry. The options a
+project may list are `emit`, `mir-phase`, `skip-mir-pass`, `trace-releases`,
+`Werror`, `no-incremental` and `locked`. An option that has a cryoconfig key is
+refused with the key to write (`emit-llvm` is `emit_llvm = true`), so one file
+never says two things about it, and an option about a single run
+(`apply-fixes`) is refused too. On the command line, `--emit=` and
+`--mir-phase=` replace what `args` says; `-Werror=` and `--skip-mir-pass=` add
+to it. Only the project being built is asked: a dependency's `args` are not read.
 
 **`no_std` vs `no_runtime`.** These are orthogonal knobs, each also settable
 per-build with `--no-std` / `--no-runtime` (the flag can force the option *on*,
@@ -7281,7 +7293,7 @@ static = ["/usr/lib/llvm-20/lib/libclang-20.so.1"]
 static = ["../.toolchains/libclang-static/libclang.a"]
 ```
 
-> Migrating from pre-1.0: `link_libs` -> `[link] system`, `link_paths` -> `[link] search` (or `[link] static` for a local archive). The old `[compiler] args = ["--emit-llvm"]` flag-smuggling is gone - set `emit_llvm = true`. `[compiler] include_paths` -> `[project] source_paths`. `[project] target` -> `[project] target_triple`.
+> Migrating from pre-1.0: `link_libs` -> `[link] system`, `link_paths` -> `[link] search` (or `[link] static` for a local archive). `[compiler] args = ["--emit-llvm"]` -> `emit_llvm = true`. `[compiler] include_paths` -> `[project] source_paths`. `[project] target` -> `[project] target_triple`.
 
 ### 23.4 Multi-target: `[lib]` and `[[bin]]`
 

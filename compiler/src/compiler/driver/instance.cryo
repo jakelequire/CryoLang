@@ -11,6 +11,7 @@
 namespace compiler::driver::instance;
 
 import compiler::link::{ codegen_emit_job, EmitJob, EmitTarget, Linker, ObjectOutput, ToolCommand };
+import compiler::command_line::{ ArgumentParser, ParsedArgs };
 import compiler::codegen::{
     clear_codegen_context_ptr, CodegenPasses, ctx_audit_module, current_codegen_context, dispose_codegen_context, IROutput, llvm, llvm_types, LModule,
     LTargetMachine, passes, ProgramCode, ProgramContents, set_codegen_context_new, set_codegen_context_new_keep_prior, type_map, TypeMapperCache,
@@ -193,6 +194,9 @@ type struct CompilerConfig {
     /// `--apply-fixes`: make every machine-applicable suggestion the build
     /// reports in the project's own files, then build again.
     apply_fixes:         boolean;
+    /// The options `read_options` was given: a project's `[compiler] args`
+    /// does not set one of them again.
+    given_options:       [string];
 
     static default() -> CompilerConfig {
         return CompilerConfig {
@@ -224,7 +228,144 @@ type struct CompilerConfig {
             warnings_as_errors:  false,
             promoted_warnings:   [],
             apply_fixes:         false,
+            given_options:       [],
         };
+    }
+
+    /// Take the options every command that builds shares, as `args` gives
+    /// them:
+    ///   --release           select the `release` profile (O2, no debug info)
+    ///   --dev               select the `debug` profile (O0 + DWARF)
+    ///   --profile=NAME      select an arbitrary named profile
+    ///   --overflow-checks=on|off
+    ///                       check integer arithmetic for overflow, or wrap,
+    ///                       whatever the profile's `overflow_checks`
+    ///   --no-incremental   force a full build (no up-to-date short-circuit,
+    ///                       no manifest/fingerprint write)
+    ///   --locked            verify the cryothis.lock vendor pins instead of
+    ///                       updating them; fail the build on binding drift
+    ///   --release-static    static-link libLLVM + the C++ runtime into a
+    ///                       distributable binary (Linux host only); implies
+    ///                       the release profile when none is given
+    ///   -Werror             report every warning as an error and fail the
+    ///                       build on it, the stdlib archive's build included
+    ///   -Werror=W0017,...   report the warnings named as errors, in this
+    ///                       build's own reports
+    ///   --apply-fixes       make every machine-applicable suggestion the
+    ///                       build reports in the project's files, then build
+    ///                       again
+    /// `--release` wins over `--dev` wins over `--profile=` when several are
+    /// passed. Leaving all unset keeps the cryoconfig `[profile] default`.
+    /// False, with the reason on stderr, when `-Werror=` names something
+    /// that is not a warning.
+    read_options(mut &this, args: &ParsedArgs) -> boolean {
+        args.add_names_to(&this.given_options);
+        if (args.has_flag("release")) {
+            this.profile_override = "release";
+        } else if (args.has_flag("dev")) {
+            this.profile_override = "debug";
+        } else if (args.has_arg("profile")) {
+            this.profile_override = args.get_value("profile");
+        }
+        if (args.has_arg("overflow-checks")) {
+            const written: string = args.get_value("overflow-checks");
+            if (written == "on") {
+                this.overflow_checks_override = 1;
+            } else if (written == "off") {
+                this.overflow_checks_override = 0;
+            } else {
+                fmt::eprintln(f"Error: --overflow-checks={written}: write `--overflow-checks=on` or `--overflow-checks=off`.");
+                return false;
+            }
+        }
+        if (args.has_arg("mir-phase")) {
+            const written: string = args.get_value("mir-phase");
+            this.mir_phase = match (written) {
+                "built"      => { Option::Some(MirPhase::Built) }
+                "elaborated" => { Option::Some(MirPhase::Elaborated) }
+                "optimized"  => { Option::Some(MirPhase::Optimized) }
+                _            => {
+                    fmt::eprintln(f"Error: --mir-phase={written}: write `--mir-phase=built`, `--mir-phase=elaborated` or `--mir-phase=optimized`.");
+                    return false;
+                }
+            };
+        }
+        if (args.has_arg("skip-mir-pass")) {
+            const comma: Str = Str::new(",");
+            const written: string = args.get_value("skip-mir-pass");
+            for (piece in Str::new(written).split(comma)) {
+                match (MirPass::named(piece.trim())) {
+                    Option::Some(pass) => { this.skipped_mir_passes.push(pass); }
+                    Option::None => {
+                        fmt::eprintln(f"Error: --skip-mir-pass={written}: `{piece.trim()}` names no pass; write {MirPass::names()}.");
+                        return false;
+                    }
+                }
+            }
+        }
+        if (args.has_arg("emit")) {
+            const written: string = args.get_value("emit");
+            match (EmittedForm::named(written)) {
+                Option::Some(named) => { this.emitted_form = named; }
+                Option::None => {
+                    fmt::eprintln(f"Error: --emit={written}: write `--emit=syntax`, `--emit=hir`, `--emit=declarations`, `--emit=types`, `--emit=thir` or `--emit=mir`.");
+                    return false;
+                }
+            }
+        }
+        if (args.has_flag("trace-releases")) {
+            this.trace_releases = true;
+        }
+        if (args.has_flag("no-incremental")) {
+            this.incremental = false;
+        }
+        // `--locked`: verify the cryothis.lock vendor section rather than
+        // updating it; the build fails on vendor-binding drift (CI gate).
+        if (args.has_flag("locked")) {
+            this.locked = true;
+        }
+        if (args.has_flag("Werror")) {
+            this.warnings_as_errors = true;
+        }
+        if (args.has_arg("Werror")) {
+            const comma: Str = Str::new(",");
+            const written: string = args.get_value("Werror");
+            for (piece in Str::new(written).split(comma)) {
+                const name: Str = piece.trim();
+                match (ErrorCode::warning_named(name)) {
+                    Option::Some(code) => { this.promoted_warnings.push(code.to_u32()); }
+                    Option::None => {
+                        fmt::eprintln(f"Error: -Werror={written}: `{name}` names no warning; write a warning code such as W0017.");
+                        return false;
+                    }
+                }
+            }
+        }
+        if (args.has_flag("apply-fixes")) {
+            this.apply_fixes = true;
+        }
+        // Distribution-only: link a self-contained binary (no libLLVM-20.so
+        // runtime dep).  Consumed at link time in run_linking; a static
+        // release is inherently an optimized build, so default to the release
+        // profile unless the user explicitly picked one above.
+        if (args.has_flag("release-static")) {
+            this.release_static = true;
+            if (this.profile_override == "") {
+                this.profile_override = "release";
+            }
+        }
+        return true;
+    }
+
+    /// Take the options `written` in the project's `[compiler] args`, each as
+    /// the command line would give it.  One the command line gave itself keeps
+    /// the command line's value.  False, with the reason on stderr, when one
+    /// is no option a project may set.
+    private read_project_options(mut &this, written: &[string]) -> boolean {
+        mut args: ParsedArgs = ArgumentParser::parse_options(written);
+        if (!args.validate_for_project()) { return false; }
+        args.drop_replaced(&this.given_options);
+        return this.read_options(&args);
     }
 }
 
@@ -624,6 +765,7 @@ type struct CompilerInstance {
             // a half-validated config.
             return CompilationResult::failed(config.error_count as u32, 0);
         }
+        if (!this.config.read_project_options(&config.args)) { return CompilationResult::failed(1, 0); }
         // CLI `--build-dir=PATH` overrides the cryoconfig output_dir
         // before any consumer (codegen .ll/.o paths, link bin path)
         // reads it.  Required for self-host fixed-point testing

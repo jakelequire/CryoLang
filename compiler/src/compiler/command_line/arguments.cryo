@@ -107,6 +107,29 @@ public:
         return false;
     }
 
+    /// Add the name of every option given to `names`.
+    add_names_to(&this, names: mut &[string]) -> void {
+        for (flag in this.flags.iterate_references())    { names.push(flag.first); }
+        for (argument in this.args.iterate_references()) { names.push(argument.first); }
+    }
+
+    /// Drop every option `names` holds, but one that adds to what was given
+    /// before it instead of replacing it.
+    drop_replaced(mut &this, names: &[string]) -> void {
+        this.flags = ParsedArgs::without(&this.flags, names);
+        this.args = ParsedArgs::without(&this.args, names);
+    }
+
+    private static without(options: &[pair::Pair<string, Argument>], names: &[string]) -> [pair::Pair<string, Argument>] {
+        mut kept: [pair::Pair<string, Argument>] = [];
+        for (option in options.iterate_references()) {
+            mut named: boolean = false;
+            for (name in names.iterate_references()) { named = named || *name == option.first; }
+            if (!named || ArgumentParser::accumulates(option.first)) { kept.push(*option); }
+        }
+        return kept;
+    }
+
     add_positional(mut &this, value: string) -> void {
         const arg: Argument = Argument {
             name:          value,
@@ -180,6 +203,48 @@ public:
         return true;
     }
 
+    /// Whether each option may stand in a project's `[compiler] args`; each
+    /// that may not is reported.
+    validate_for_project(&this) -> boolean {
+        mut valid: boolean = true;
+        for (flag in this.flags.iterate_references()) {
+            if (!ParsedArgs::project_may_set(flag.first)) {
+                valid = false;
+            } else if (ArgumentParser::flag_takes_value(flag.first)) {
+                fmt::eprintln(f"error: [compiler] args: `{flag.first}` needs a value");
+                fmt::eprintln(f"  write it in the same entry: \"{flag.first}=...\"");
+                valid = false;
+            }
+        }
+        for (argument in this.args.iterate_references()) {
+            if (!ParsedArgs::project_may_set(argument.first)) {
+                valid = false;
+            } else if (ArgumentParser::takes_no_value(argument.first)) {
+                fmt::eprintln(f"error: [compiler] args: `{argument.first}` takes no value");
+                valid = false;
+            }
+        }
+        return valid;
+    }
+
+    private static project_may_set(name: string) -> boolean {
+        match (ArgumentParser::project_option(name)) {
+            ProjectOption::Allowed => { return true; }
+            ProjectOption::Key(key) => {
+                fmt::eprintln(f"error: [compiler] args: `{name}` has a key of its own");
+                fmt::eprintln(f"  {key}");
+            }
+            ProjectOption::CommandLine => {
+                fmt::eprintln(f"error: [compiler] args: `{name}` can only be given on the command line");
+            }
+            ProjectOption::Unknown => {
+                fmt::eprintln(f"error: [compiler] args: `{name}` is not an option");
+                fmt::eprintln("  `cryo help build` lists the options of a build");
+            }
+        }
+        return false;
+    }
+
     /// The first flag given, with a value or without, that is not `only`.
     first_flag_besides(&this, only: string) -> Option<string> {
         for (flag in this.flags.iterate_references()) {
@@ -211,7 +276,63 @@ public:
     }
 }
 
+/// Where a project states an option of the command line.
+type enum ProjectOption {
+    /// In `[compiler] args`.
+    Allowed;
+    /// In a cryoconfig key of its own; how to write it.
+    Key(string);
+    /// Nowhere: it is about one run of a command.
+    CommandLine;
+    /// It is no option.
+    Unknown;
+}
+
 type struct ArgumentParser {
+    /// The options `written` one an entry, `name` or `name=value`, with or
+    /// without the dashes a command line needs to tell them from a file.
+    static parse_options(written: &[string]) -> ParsedArgs {
+        mut result: ParsedArgs = ParsedArgs::new();
+        for (entry in written.iterate_references()) {
+            match (Str::new(*entry).split_once("=")) {
+                Option::Some(halves) => {
+                    const name: string = ArgumentParser::normalize_flag_name(String::from_str(halves.first.trim()).into_raw());
+                    result.set_arg(name, Argument { name: name, description: "", default_value: String::from_str(halves.second.trim()).into_raw() });
+                }
+                Option::None => {
+                    result.set_flag(ArgumentParser::normalize_flag_name(String::from_str(Str::new(*entry).trim()).into_raw()), "true");
+                }
+            }
+        }
+        return result;
+    }
+
+    /// Whether the option `name` adds to what the same option gave before.
+    static accumulates(name: string) -> boolean { return name == "Werror" || name == "skip-mir-pass"; }
+
+    /// Where a project states the option `name`.  An option with a key has
+    /// that one place, so a cryoconfig never says two things about it.
+    static project_option(name: string) -> ProjectOption {
+        if (!ArgumentParser::is_known_flag(name)) { return ProjectOption::Unknown; }
+        return match (name) {
+            "emit" | "mir-phase" | "skip-mir-pass" | "trace-releases" | "Werror" | "no-incremental" | "locked" => { ProjectOption::Allowed }
+            "emit-llvm"  => { ProjectOption::Key("write `emit_llvm = true` under [compiler]") }
+            "opt-level"  => { ProjectOption::Key("write `optimize = \"O2\"` under [compiler]") }
+            "panic"      => { ProjectOption::Key("write `panic = \"abort\"` under [compiler]") }
+            "no-std"     => { ProjectOption::Key("write `no_std = true` under [compiler]") }
+            "no-runtime" => { ProjectOption::Key("write `no_runtime = true` under [compiler]") }
+            "codegen-threads" => { ProjectOption::Key("write `codegen_threads = 4` under [compiler]") }
+            "debug"      => { ProjectOption::Key("write `debug = true` under [compiler]") }
+            "target"     => { ProjectOption::Key("write `target_triple = \"...\"` under [project]") }
+            "stdlib"     => { ProjectOption::Key("write `stdlib_root = \"...\"` under [project]") }
+            "build-dir"  => { ProjectOption::Key("write `output_dir = \"...\"` under [project]") }
+            "release" | "dev" | "profile" => { ProjectOption::Key("write `default = \"release\"` under [profile]") }
+            "overflow-checks" => { ProjectOption::Key("write `overflow_checks = true` under [profile.<name>]") }
+            "format" | "color" => { ProjectOption::Key("write it under [test]") }
+            _ => { ProjectOption::CommandLine }
+        };
+    }
+
     /// Parses command-line arguments starting from the given index in argv.
     /// Flags (starting with '-') go into the flags map, `-D` prefixed args
     /// go into defines, and everything else is collected as a positional.
