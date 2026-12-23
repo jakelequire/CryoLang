@@ -66,6 +66,12 @@ and the functions of section 6. They differ only in how they walk a body,
 `interpret/mir_interpreter.cryo` by doing what each MIR instruction says, so
 where they disagree, the MIR was built wrong or the language was read wrong.
 
+The phase named is the one that runs: `built` as the body is first made,
+`elaborated` with every release decided, `optimized` after the passes a build
+that generates code runs over it. `--skip-mir-pass=<name>,...` leaves passes
+out, here and in a build: where a program runs wrongly only at `optimized`,
+the pass whose absence mends it is the one at fault.
+
 What MIR writes out it also decides: a division by zero, a shift by the
 width and an index out of range are its checks, which panic as a compiled
 program's do (exit 101), where the reference interpreter reports a
@@ -104,7 +110,7 @@ moved value itself (exit 70).
 The command line:
 
 ```
-cryo interpret <file> [--front-end=hir] [--mir-phase=built|elaborated] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret <file> [--front-end=hir] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
 ```
 
 What the program writes to standard output is written there. The exit code
@@ -542,7 +548,7 @@ program as not covered, never as agreeing.
 comparison as configurations on the runner it shares with `smith-diff`
 (CryoGate's `smith/run/programs.cryo`): each seed is built at `-O0` and
 `-O2` as before and also run with `cryo interpret` and with `cryo interpret
---mir-phase=elaborated`. The builds are judged first, exactly as without
+--mir-phase=optimized`. The builds are judged first, exactly as without
 `--interpret`; a seed whose builds pass then passes when each interpreter
 prints the same line and exits 0, and the releases agree (below).
 `smith-diff --interpret` puts the reference interpreter among its others,

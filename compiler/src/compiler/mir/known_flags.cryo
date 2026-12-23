@@ -1,0 +1,184 @@
+/// Answering ahead of time what a drop flag says.  A flag is only ever given
+/// `true`, `false` or what another flag says, so on most ways to a block that
+/// asks one the answer is already known: each such way goes straight to
+/// where the answer leads.
+
+namespace compiler::mir::known_flags;
+
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocalKind };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
+import compiler::mir::instruction::{ MirConstantValue, MirOperand, MirPlace, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind };
+import compiler::utils::bit_set::{ BitSet };
+
+/// What each flag is known to say: for every flag, whether it is known to
+/// say `false`, then whether it is known to say `true`.
+type struct FlagFlow {
+    body:    MirBody*;
+    /// The number of each local among the flags; -1 for one that is none.
+    numbers: [i64];
+    count:   i64;
+
+    static of(body: MirBody*) -> FlagFlow {
+        mut flow: FlagFlow = FlagFlow { body: body, numbers: [], count: 0 };
+        for (mut i: i64 = 0; i < body.locals.length(); i++) {
+            const is_flag: boolean = match (body.locals[i].kind) {
+                MirLocalKind::DropFlag => { true }
+                _                      => { false }
+            };
+            flow.numbers.push(if (is_flag) { flow.count } else { -1 });
+            if (is_flag) { flow.count += 1; }
+        }
+        return flow;
+    }
+
+    /// The number of the flag `place` is; -1 when it is none.
+    private flag(&this, place: &MirPlace) -> i64 { return if (place.is_local()) { this.numbers[place.local.index as i64] } else { -1 }; }
+
+    /// The number of the flag `operand` reads; -1 when it reads none.
+    private asked(&this, operand: &MirOperand) -> i64 {
+        return match (operand) {
+            MirOperand::Copy(place) => { this.flag(&place) }
+            _                       => { -1 }
+        };
+    }
+
+    /// What `held` knows the flag numbered `flag` to say.
+    private known(&this, held: &BitSet, flag: i64) -> Option<boolean> {
+        if (held.contains(flag * 2)) { return Option::Some(false); }
+        return if (held.contains(flag * 2 + 1)) { Option::Some(true) } else { Option::None };
+    }
+
+    private learn(&this, held: mut &BitSet, flag: i64, says: Option<boolean>) -> void {
+        held.remove(flag * 2);
+        held.remove(flag * 2 + 1);
+        match (says) {
+            Option::Some(answer) => { held.insert(flag * 2 + if (answer) { 1 } else { 0 }); }
+            Option::None         => { }
+        }
+    }
+
+    /// What `value` says, given to a flag.
+    private said(&this, held: &BitSet, value: &MirRvalue) -> Option<boolean> {
+        const given: &MirOperand = match (value) {
+            MirRvalue::Use(operand) => { &operand }
+            _                       => { return Option::None; }
+        };
+        match (given) {
+            MirOperand::Constant(constant) => {
+                return match (constant.value) {
+                    MirConstantValue::Boolean(answer) => { Option::Some(answer) }
+                    _                                 => { Option::None }
+                };
+            }
+            _ => { }
+        }
+        const other: i64 = this.asked(given);
+        return if (other < 0) { Option::None } else { this.known(held, other) };
+    }
+}
+
+implement trait FlowAnalysis for FlagFlow {
+    join(&this) -> FlowJoin { return FlowJoin::Every; }
+
+    entry(&this) -> BitSet { return BitSet::empty(this.count * 2); }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::Assign(place, value) => {
+                const flag: i64 = this.flag(&place);
+                if (flag >= 0) { this.learn(held, flag, this.said(held, &value)); }
+            }
+            _ => { }
+        }
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void { }
+}
+
+type struct KnownFlags {
+    private body:    mut MirBody*;
+    private flow:    FlagFlow;
+    private changed: boolean;
+
+    /// Answer them in `body`; whether any way through it changed.
+    static answer(body: mut MirBody*) -> boolean {
+        mut known: KnownFlags = KnownFlags { body: body, flow: FlagFlow::of(body), changed: false };
+        if (known.flow.count > 0) { known.answer_all(); }
+        return known.changed;
+    }
+
+    private answer_all(mut &this) -> void {
+        const flow: Flow = Flow::solve(this.body, &this.flow);
+        mut held: BitSet = this.flow.entry();
+        mut arriving: BitSet = this.flow.entry();
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            if (!flow.start(b, &held)) { continue; }
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.flow.statement(&held, b, s); }
+            match (this.answered(&this.body.blocks[b], &held)) {
+                Option::Some(next) => {
+                    this.body.blocks[b].terminator.kind = MirTerminatorKind::Goto(next);
+                    this.changed = true;
+                }
+                Option::None       => { }
+            }
+            for (mut i: i64 = 0; i < this.body.blocks[b].terminator.kind.successor_count(); i++) {
+                arriving.assign(&held);
+                this.learn_from_way(&this.body.blocks[b].terminator.kind, i, &arriving);
+                const next: MirBlockId = this.body.blocks[b].terminator.kind.successor(i);
+                const end: MirBlockId = this.led_to(next, &arriving);
+                if (end == next) { continue; }
+                this.body.blocks[b].terminator.kind.redirect(i, end);
+                this.changed = true;
+            }
+        }
+    }
+
+    /// Where `block` goes when it ends by asking a flag `held` knows.
+    private answered(&this, block: &MirBlock, held: &BitSet) -> Option<MirBlockId> {
+        const choice: &MirSwitch = match (&block.terminator.kind) {
+            MirTerminatorKind::Switch(asking) => { &asking }
+            _                                 => { return Option::None; }
+        };
+        const flag: i64 = this.flow.asked(&choice.value);
+        if (flag < 0) { return Option::None; }
+        const says: u128 = match (this.flow.known(held, flag)) {
+            Option::Some(answer) => { answer as u128 }
+            Option::None         => { return Option::None; }
+        };
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) { if (choice.targets[i].value == says) { return Option::Some(choice.targets[i].block); } }
+        return Option::Some(choice.otherwise);
+    }
+
+    /// Add to `held` what going the way at `position` out of `terminator`
+    /// says of the flag it asks.
+    private learn_from_way(&this, terminator: &MirTerminatorKind, position: i64, held: mut &BitSet) -> void {
+        match (terminator) {
+            MirTerminatorKind::Switch(choice) => {
+                const flag: i64 = this.flow.asked(&choice.value);
+                if (flag < 0) { return; }
+                if (position < choice.targets.length()) { this.flow.learn(held, flag, Option::Some(choice.targets[position].value != 0)); }
+                // One of the two answers has a target of its own.
+                else if (choice.targets.length() == 1) { this.flow.learn(held, flag, Option::Some(choice.targets[0].value == 0)); }
+            }
+            _                                 => { }
+        }
+    }
+
+    /// Where control that comes to `block` knowing `held` ends up, past every
+    /// block that does nothing but ask a flag that is known.
+    private led_to(&this, block: MirBlockId, held: &BitSet) -> MirBlockId {
+        mut end: MirBlockId = block;
+        // A ring of such blocks is a loop that does nothing for ever.
+        for (mut steps: i64 = 0; steps < this.body.blocks.length(); steps++) {
+            const asking: &MirBlock = this.body.block(end);
+            if (!asking.does_nothing()) { break; }
+            end = match (this.answered(asking, held)) {
+                Option::Some(next) => { next }
+                Option::None       => { break; }
+            };
+        }
+        return end;
+    }
+}

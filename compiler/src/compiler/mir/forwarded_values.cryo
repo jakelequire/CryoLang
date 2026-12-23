@@ -1,0 +1,183 @@
+/// Giving what a place holds straight to the one instruction that reads it,
+/// where a local only carries it there: `_2 = copy _1.0; f(copy _2)` is
+/// `f(copy _1.0)`.  The local is then named by nothing.
+
+namespace compiler::mir::forwarded_values;
+
+import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
+import compiler::mir::instruction::{
+    MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind
+};
+import compiler::mir::place_visitor::{ AddressedLocals, PlaceVisitor };
+import compiler::utils::bit_set::{ BitSet };
+
+type struct ForwardedValues {
+    private body:      mut MirBody*;
+    /// The locals given a value once, as a whole, and named once besides.
+    private carriers:  BitSet;
+    /// Those something may hold the address of.
+    private addressed: BitSet;
+
+    /// Forward every value of `body` that can be.
+    static forward(body: mut MirBody*) -> void {
+        mut values: ForwardedValues = ForwardedValues {
+            body: body, carriers: ForwardedValues::carriers_of(body), addressed: AddressedLocals::of(body),
+        };
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) { values.forward_in(&body.blocks[b]); }
+    }
+
+    private static carriers_of(body: MirBody*) -> BitSet {
+        mut counts: LocalCounts = LocalCounts { given: [], named: [] };
+        counts.given.resize(body.locals.length(), 0);
+        counts.named.resize(body.locals.length(), 0);
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) { counts.visit_statement(&body.blocks[b].statements[s].kind); }
+            counts.visit_terminator(&body.blocks[b].terminator.kind);
+        }
+        mut carriers: BitSet = BitSet::empty(body.locals.length());
+        // The result and the arguments are the caller's.
+        for (mut i: i64 = body.argument_count as i64 + 1; i < body.locals.length(); i++) {
+            if (counts.given[i] == 1 && counts.named[i] == 1) { carriers.insert(i); }
+        }
+        return carriers;
+    }
+
+    private forward_in(mut &this, block: mut &MirBlock) -> void {
+        mut forwarded: boolean = false;
+        for (mut s: i64 = 0; s < block.statements.length(); s++) {
+            const done: boolean = match (&block.statements[s].kind) {
+                MirStatementKind::Assign(place, value) if (place.is_local() && this.carriers.contains(place.local.index as i64)) => {
+                    match (&value) {
+                        MirRvalue::Use(given) => { this.forward_to_reader(block, s, place.local, &given) }
+                        _                     => { false }
+                    }
+                }
+                _ => { false }
+            };
+            if (!done) { continue; }
+            block.statements[s].kind = MirStatementKind::Nop;
+            forwarded = true;
+        }
+        if (forwarded) { block.statements.retain((statement: &MirStatement) -> boolean { return !statement.kind.is_nothing(); }); }
+    }
+
+    /// Have what reads `carrier`, which the statement at `position` of
+    /// `block` gives `value`, read that itself.  False, with nothing changed,
+    /// where it is not in the block, or the value may be another by then.
+    private forward_to_reader(&this, block: mut &MirBlock, position: i64, carrier: MirLocalId, value: &MirOperand) -> boolean {
+        const from: MirPlace = match (value.place()) {
+            Option::Some(place) => { place }
+            Option::None        => { return false; }
+        };
+        for (mut s: i64 = position + 1; s < block.statements.length(); s++) {
+            const statement: &MirStatementKind = &block.statements[s].kind;
+            match (ForwardedValues::reader(statement.operands(), carrier)) {
+                Option::Some(read) => { return this.takes(statement, &from) && ForwardedValues::replace(read, value); }
+                Option::None       => { }
+            }
+            if (this.may_change(statement, &from)) { return false; }
+        }
+        return match (ForwardedValues::reader(block.terminator.kind.operands(), carrier)) {
+            Option::Some(read) => { ForwardedValues::replace(read, value) }
+            Option::None       => { false }
+        };
+    }
+
+    /// The one of `operands` that reads `carrier`.
+    private static reader(operands: MirOperands, carrier: MirLocalId) -> Option<mut MirOperand*> {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const operand: MirOperand* = operands.at(i);
+            match (operand) {
+                MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) if (place.local == carrier && !place.seen_as.is_valid()) => {
+                    return Option::Some(operand as mut MirOperand*);
+                }
+                _ => { }
+            }
+        }
+        return Option::None;
+    }
+
+    /// Have `read`, which reads a local given `value`, or a part of one, read
+    /// the same of what `value` does.
+    private static replace(read: mut MirOperand*, value: &MirOperand) -> boolean {
+        const part: MirPlace = read.place().unwrap();
+        mut from: MirPlace = value.place().unwrap();
+        from.expression = part.expression;
+        for (mut i: i64 = 0; i < part.projections.length(); i++) { from.projections.push(part.projections[i]); }
+        *read = match (value) {
+            MirOperand::Move(_) => { MirOperand::Move(from) }
+            MirOperand::Take(_) => { MirOperand::Take(from) }
+            _                   => { MirOperand::Copy(from) }
+        };
+        return true;
+    }
+
+    /// Whether `statement` may read `from` where it reads a local of its own.
+    private takes(&this, statement: &MirStatementKind, from: &MirPlace) -> boolean {
+        return match (statement) {
+            MirStatementKind::Assign(place, value) => {
+                match (&value) {
+                    MirRvalue::Use(_) | MirRvalue::Unary(_, _) | MirRvalue::Binary(_, _, _) | MirRvalue::CheckedBinary(_, _, _)
+                    | MirRvalue::Convert(_, _) => { true }
+                    // One whose parts are where it is put would be made
+                    // aside and copied there.
+                    MirRvalue::Aggregate(_, _) => { place.local != from.local && !(this.is_exposed(&place) && this.is_exposed(from)) }
+                    // The rest write as they read.
+                    _                          => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+
+    /// Whether what `from` holds, or where it is, may be other after
+    /// `statement`.
+    private may_change(&this, statement: &MirStatementKind, from: &MirPlace) -> boolean {
+        return match (statement) {
+            MirStatementKind::Assign(place, value)   => {
+                this.may_write(&place, from) || match (&value) {
+                    MirRvalue::Intrinsic(_, _, _) => { this.is_exposed(from) }
+                    _                             => { false }
+                }
+            }
+            MirStatementKind::Displace(local, place) => { this.may_write(&MirPlace::of(local), from) || this.may_write(&place, from) }
+            MirStatementKind::StorageLive(local) | MirStatementKind::StorageDead(local) => { from.names(local) }
+            MirStatementKind::Nop                    => { false }
+            MirStatementKind::BeginArguments(_) | MirStatementKind::EndArguments(_) | MirStatementKind::Assembly(_) => { true }
+        };
+    }
+
+    private may_write(&this, written: &MirPlace, from: &MirPlace) -> boolean {
+        return (!written.is_behind_address() && from.names(written.local)) || (this.is_exposed(written) && this.is_exposed(from));
+    }
+
+    /// Whether `place` may be reached by an address.
+    private is_exposed(&this, place: &MirPlace) -> boolean { return place.is_behind_address() || this.addressed.contains(place.local.index as i64); }
+}
+
+/// How many times the instructions of a body give each local a value, as a
+/// whole, and name it otherwise.
+type struct LocalCounts {
+    given: [i64];
+    named: [i64];
+
+    private name(mut &this, place: &MirPlace) -> void {
+        this.named[place.local.index as i64] += 1;
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Index(index) => { this.named[index.index as i64] += 1; }
+                _                           => { }
+            }
+        }
+    }
+}
+
+implement trait PlaceVisitor for LocalCounts {
+    read(mut &this, place: &MirPlace) -> void { this.name(place); }
+
+    addressed(mut &this, place: &MirPlace) -> void { this.name(place); }
+
+    given(mut &this, place: &MirPlace) -> void {
+        if (place.is_local()) { this.given[place.local.index as i64] += 1; } else { this.name(place); }
+    }
+}

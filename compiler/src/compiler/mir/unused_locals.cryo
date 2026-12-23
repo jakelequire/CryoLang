@@ -1,0 +1,174 @@
+/// Removing what no way on reads: a value given to a local that is never
+/// read after, where making it does nothing else, and then every local
+/// nothing names any more, with its storage.
+
+namespace compiler::mir::unused_locals;
+
+import compiler::mir::body::{ MirBody, MirLocal, MirLocalId, MirVariable };
+import compiler::mir::instruction::{ MirOperand, MirOperands, MirPlace, MirRvalue, MirStatement, MirStatementKind, MirTerminatorKind };
+import compiler::mir::liveness::{ Liveness };
+import compiler::mir::place_visitor::{ AddressedLocals, PlaceVisitor };
+import compiler::utils::bit_set::{ BitSet };
+import std::core::mem;
+
+type struct UnusedLocals {
+    private body:    mut MirBody*;
+    /// Whether anything was taken out.
+    private changed: boolean;
+
+    /// Remove them from `body`; whether a block was left that only goes
+    /// on to another.
+    static remove(body: mut MirBody*) -> boolean {
+        mut unused: UnusedLocals = UnusedLocals { body: body, changed: false };
+        unused.remove_values();
+        unused.remove_locals();
+        return unused.changed && unused.close_up();
+    }
+
+    /// Take out the statements that do nothing; whether that left a block
+    /// that only goes on to another.
+    private close_up(mut &this) -> boolean {
+        mut emptied: boolean = false;
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            const statements: mut &[MirStatement] = &this.body.blocks[b].statements;
+            const before: i64 = statements.length();
+            statements.retain((statement: &MirStatement) -> boolean { return !statement.kind.is_nothing(); });
+            if (before == 0 || !statements.is_empty()) { continue; }
+            match (&this.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Goto(_) => { emptied = true; }
+                _                          => { }
+            }
+        }
+        return emptied;
+    }
+
+    // ---- Values nothing reads ----
+
+    private remove_values(mut &this) -> void {
+        const liveness: Liveness = Liveness::of(this.body);
+        // What is behind an address may be read by whoever has it.
+        const addressed: BitSet = AddressedLocals::of(this.body);
+        mut held: BitSet = BitSet::empty(this.body.locals.length());
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            liveness.end(b, &held);
+            liveness.before_terminator(b, &held);
+            for (mut s: i64 = this.body.blocks[b].statements.length() - 1; s >= 0; s--) {
+                const statement: mut &MirStatementKind = &this.body.blocks[b].statements[s].kind;
+                const unread: boolean = match (UnusedLocals::only_gives(statement)) {
+                    Option::Some(local) => { !addressed.contains(local.index as i64) && !held.contains(local.index as i64) }
+                    Option::None        => { false }
+                };
+                if (unread) {
+                    *statement = MirStatementKind::Nop;
+                    this.changed = true;
+                } else {
+                    liveness.before_statement(b, s, &held);
+                }
+            }
+        }
+    }
+
+    /// The local `statement` gives a value, or a part of one, where that is
+    /// all it does.
+    private static only_gives(statement: &MirStatementKind) -> Option<MirLocalId> {
+        return match (statement) {
+            MirStatementKind::Assign(place, value) if (!place.is_behind_address() && UnusedLocals::only_makes(&value)) => { Option::Some(place.local) }
+            MirStatementKind::Displace(local, place) if (!place.is_behind_address())                                   => { Option::Some(local) }
+            _                                                                                                          => { Option::None }
+        };
+    }
+
+    /// Whether making `value` does nothing else.  Reading through an address
+    /// ends the program where there is nothing at it, and an operation the
+    /// compiler writes out itself may do anything.
+    private static only_makes(value: &MirRvalue) -> boolean {
+        match (value) {
+            MirRvalue::Intrinsic(_, _, _)   => { return false; }
+            // Only the addresses on the way to the last are read.
+            MirRvalue::AddressOf(borrowed)  => { return borrowed.dereferences() <= 1; }
+            MirRvalue::Discriminant(tested) => { return !tested.is_behind_address(); }
+            _                               => { }
+        }
+        const operands: MirOperands = value.operands();
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands.at(i)) {
+                MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { if (place.is_behind_address()) { return false; } }
+                MirOperand::Constant(_)                                                     => { }
+            }
+        }
+        return true;
+    }
+
+    // ---- Locals nothing names ----
+
+    private remove_locals(mut &this) -> void {
+        mut named: BitSet = BitSet::empty(this.body.locals.length());
+        mut names: NamedLocals = NamedLocals { found: &named };
+        // The result and the arguments are the caller's.
+        for (mut i: i64 = 0; i <= this.body.argument_count as i64; i++) { named.insert(i); }
+        match (this.body.variadic) {
+            Option::Some(list) => { named.insert(list.index as i64); }
+            Option::None       => { }
+        }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { names.visit_statement(&this.body.blocks[b].statements[s].kind); }
+            names.visit_terminator(&this.body.blocks[b].terminator.kind);
+        }
+        mut numbers: [MirLocalId] = [];
+        mut kept: u32 = 0;
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            numbers.push(MirLocalId { index: kept });
+            if (named.contains(i)) { kept += 1; }
+        }
+        if (kept as i64 == this.body.locals.length()) { return; }
+        this.changed = true;
+        this.keep_only(&named, kept as i64);
+        this.end_storage(&named);
+        for (mut i: i64 = 0; i < this.body.variables.length(); i++) { this.body.variables[i].place.renumber(&numbers); }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.body.blocks[b].statements[s].kind.renumber(&numbers); }
+            this.body.blocks[b].terminator.kind.renumber(&numbers);
+        }
+        match (this.body.variadic) {
+            Option::Some(list) => { this.body.variadic = Option::Some(numbers[list.index as i64]); }
+            Option::None       => { }
+        }
+    }
+
+    /// Keep of the body's locals those `named`, `count` of them, and of the
+    /// source's names those for a place in one of them.
+    private keep_only(mut &this, named: &BitSet, count: i64) -> void {
+        mut locals: [MirLocal] = Array::with_capacity(count);
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) { if (named.contains(i)) { locals.push(this.body.locals[i]); } }
+        mem::swap(&locals, &this.body.locals);
+        this.body.variables.retain((variable: &MirVariable) -> boolean {
+            return named.contains(variable.place.local.index as i64);
+        });
+    }
+
+    /// Take out the start and the end of the storage of every local not
+    /// `named`.
+    private end_storage(mut &this, named: &BitSet) -> void {
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                const statement: mut &MirStatementKind = &this.body.blocks[b].statements[s].kind;
+                const kept: boolean = match (statement) {
+                    MirStatementKind::StorageLive(local) | MirStatementKind::StorageDead(local) => { named.contains(local.index as i64) }
+                    _                                                                           => { true }
+                };
+                if (!kept) { *statement = MirStatementKind::Nop; }
+            }
+        }
+    }
+}
+
+/// Finds the locals the instructions name.
+type struct NamedLocals { found: mut &BitSet; }
+
+implement trait PlaceVisitor for NamedLocals {
+    read(mut &this, place: &MirPlace) -> void { place.find_locals(this.found); }
+
+    given(mut &this, place: &MirPlace) -> void { place.find_locals(this.found); }
+
+    addressed(mut &this, place: &MirPlace) -> void { place.find_locals(this.found); }
+}

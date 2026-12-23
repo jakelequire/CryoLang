@@ -14,6 +14,7 @@ import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::res::{ DefId };
 import compiler::types::{ IntegerKind };
 import compiler::types::type_ref::{ TypeRef };
+import compiler::utils::bit_set::{ BitSet };
 
 // ---- Places ----
 
@@ -90,6 +91,40 @@ type struct MirPlace {
 
     /// Whether reaching it goes through an address.
     is_behind_address(&this) -> boolean { return this.dereferences() > 0; }
+
+    /// Whether it names `local`.
+    names(&this, local: MirLocalId) -> boolean {
+        if (this.local == local) { return true; }
+        for (mut i: i64 = 0; i < this.projections.length(); i++) {
+            match (this.projections[i]) {
+                MirProjection::Index(index) if (index == local) => { return true; }
+                _                                               => { }
+            }
+        }
+        return false;
+    }
+
+    /// Put in `found` every local it names.
+    find_locals(&this, found: mut &BitSet) -> void {
+        found.insert(this.local.index as i64);
+        for (mut i: i64 = 0; i < this.projections.length(); i++) {
+            match (this.projections[i]) {
+                MirProjection::Index(index) => { found.insert(index.index as i64); }
+                _                           => { }
+            }
+        }
+    }
+
+    /// Name `locals[l]` wherever it names `l`.
+    renumber(mut &this, locals: &[MirLocalId]) -> void {
+        this.local = locals[this.local.index as i64];
+        for (mut i: i64 = 0; i < this.projections.length(); i++) {
+            match (this.projections[i]) {
+                MirProjection::Index(index) => { this.projections[i] = MirProjection::Index(locals[index.index as i64]); }
+                _                           => { }
+            }
+        }
+    }
 }
 
 /// Two places are equal when they name the same storage by the same path;
@@ -147,6 +182,13 @@ implement enum MirOperand {
             MirOperand::Take(place)        => { MirOperand::Take(place.same()) }
             MirOperand::Constant(constant) => { MirOperand::Constant(constant) }
         };
+    }
+
+    private renumber(mut &this, locals: &[MirLocalId]) -> void {
+        match (&this) {
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { place.renumber(locals); }
+            MirOperand::Constant(_)                                                     => { }
+        }
     }
 }
 
@@ -317,6 +359,23 @@ implement enum MirRvalue {
             | MirRvalue::StorageSizeOf(_) => { MirOperands::none() }
         };
     }
+
+    private renumber(mut &this, locals: &[MirLocalId]) -> void {
+        match (&this) {
+            MirRvalue::Use(operand) | MirRvalue::Unary(_, operand) | MirRvalue::Convert(operand, _) | MirRvalue::Repeat(operand) => {
+                operand.renumber(locals);
+            }
+            MirRvalue::Binary(_, left, right) | MirRvalue::CheckedBinary(_, left, right) => {
+                left.renumber(locals);
+                right.renumber(locals);
+            }
+            MirRvalue::Aggregate(_, operands) | MirRvalue::Intrinsic(_, _, operands) => {
+                for (mut i: i64 = 0; i < operands.length(); i++) { operands[i].renumber(locals); }
+            }
+            MirRvalue::AddressOf(place) | MirRvalue::Discriminant(place) => { place.renumber(locals); }
+            MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_) | MirRvalue::StorageSizeOf(_) => { }
+        }
+    }
 }
 
 // ---- Statements ----
@@ -352,6 +411,31 @@ implement enum MirStatementKind {
             }
             _ => { MirOperands::none() }
         };
+    }
+
+    /// Name `locals[l]` wherever this names `l`.
+    renumber(mut &this, locals: &[MirLocalId]) -> void {
+        match (&this) {
+            MirStatementKind::Assign(place, value) => {
+                place.renumber(locals);
+                value.renumber(locals);
+            }
+            MirStatementKind::Displace(mut local, place) => {
+                local = locals[local.index as i64];
+                place.renumber(locals);
+            }
+            MirStatementKind::StorageLive(mut local) | MirStatementKind::StorageDead(mut local)
+            | MirStatementKind::BeginArguments(mut local) | MirStatementKind::EndArguments(mut local) => { local = locals[local.index as i64]; }
+            MirStatementKind::Assembly(assembly)   => {
+                for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+                    match (&assembly.operands[i].value) {
+                        MirAssemblyValue::Read(operand)                                     => { operand.renumber(locals); }
+                        MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { place.renumber(locals); }
+                    }
+                }
+            }
+            MirStatementKind::Nop                  => { }
+        }
     }
 
     is_nothing(&this) -> boolean {
@@ -534,39 +618,68 @@ implement enum MirTerminatorKind {
         };
     }
 
+    /// Name `locals[l]` wherever this names `l`.
+    renumber(mut &this, locals: &[MirLocalId]) -> void {
+        match (&this) {
+            MirTerminatorKind::Switch(choice) => { choice.value.renumber(locals); }
+            MirTerminatorKind::Call(call)     => {
+                for (mut i: i64 = 0; i < call.arguments.length(); i++) { call.arguments[i].renumber(locals); }
+                match (&call.callee) {
+                    MirCallee::Value(callee) => { callee.renumber(locals); }
+                    _                        => { }
+                }
+                match (&call.location) {
+                    Option::Some(location) => { location.renumber(locals); }
+                    Option::None           => { }
+                }
+                call.destination.renumber(locals);
+            }
+            MirTerminatorKind::Drop(drop)     => { drop.place.renumber(locals); }
+            MirTerminatorKind::Assert(made)   => {
+                made.condition.renumber(locals);
+                match (&made.check) {
+                    MirCheck::Bounds(index, length)  => {
+                        index.renumber(locals);
+                        length.renumber(locals);
+                    }
+                    MirCheck::ShiftAmount(amount, _) => { amount.renumber(locals); }
+                    _                                => { }
+                }
+            }
+            MirTerminatorKind::Suspend(left)  => { left.context.renumber(locals); }
+            _ => { }
+        }
+    }
+
     /// Go to `blocks[b]` wherever this goes to `b`.
     retarget(mut &this, blocks: &[MirBlockId]) -> void {
+        for (mut i: i64 = 0; i < this.successor_count(); i++) { this.redirect(i, blocks[this.successor(i).index as i64]); }
+    }
+
+    /// Go to `block` in place of the one at `position` of those it can go
+    /// to.
+    redirect(mut &this, position: i64, block: MirBlockId) -> void {
+        // The one it unwinds to is the last, after the one it goes on to.
+        const unwinds: boolean = position > 0 || this.completion().is_none();
         match (&this) {
-            MirTerminatorKind::Goto(mut block) => { block = blocks[block.index as i64]; }
-            MirTerminatorKind::Switch(choice)  => {
-                for (mut i: i64 = 0; i < choice.targets.length(); i++) {
-                    choice.targets[i].block = blocks[choice.targets[i].block.index as i64];
-                }
-                choice.otherwise = blocks[choice.otherwise.index as i64];
+            MirTerminatorKind::Goto(mut next)       => { next = block; }
+            MirTerminatorKind::Switch(choice)       => {
+                if (position < choice.targets.length()) { choice.targets[position].block = block; } else { choice.otherwise = block; }
             }
-            MirTerminatorKind::StaticSwitch(choice) => {
-                for (mut i: i64 = 0; i < choice.targets.length(); i++) { choice.targets[i].block = blocks[choice.targets[i].block.index as i64]; }
+            MirTerminatorKind::StaticSwitch(choice) => { choice.targets[position].block = block; }
+            MirTerminatorKind::Call(call)           => {
+                if (unwinds) { call.unwind = MirUnwind::Cleanup(block); } else { call.target = Option::Some(block); }
             }
-            MirTerminatorKind::Call(call)      => {
-                match (call.target) {
-                    Option::Some(block) => { call.target = Option::Some(blocks[block.index as i64]); }
-                    Option::None        => { }
-                }
-                call.unwind = call.unwind.retargeted(blocks);
+            MirTerminatorKind::Drop(drop)           => {
+                if (unwinds) { drop.unwind = MirUnwind::Cleanup(block); } else { drop.target = block; }
             }
-            MirTerminatorKind::Drop(drop)      => {
-                drop.target = blocks[drop.target.index as i64];
-                drop.unwind = drop.unwind.retargeted(blocks);
+            MirTerminatorKind::Assert(made)         => {
+                if (unwinds) { made.unwind = MirUnwind::Cleanup(block); } else { made.target = block; }
             }
-            MirTerminatorKind::Assert(made)    => {
-                made.target = blocks[made.target.index as i64];
-                made.unwind = made.unwind.retargeted(blocks);
+            MirTerminatorKind::Suspend(left)        => {
+                if (position == 0) { left.resume = block; } else { left.cancel = block; }
             }
-            MirTerminatorKind::Suspend(left)   => {
-                left.resume = blocks[left.resume.index as i64];
-                left.cancel = blocks[left.cancel.index as i64];
-            }
-            _ => { }
+            MirTerminatorKind::Return | MirTerminatorKind::Unreachable | MirTerminatorKind::Resume | MirTerminatorKind::Cancelled => { }
         }
     }
 }
@@ -705,15 +818,4 @@ type enum MirUnwind {
     Unreachable;
     /// A second panic, while unwinding from the first, ends the program.
     Terminate;
-}
-
-implement enum MirUnwind {
-    private retargeted(&this, blocks: &[MirBlockId]) -> MirUnwind {
-        return match (this) {
-            MirUnwind::Cleanup(block) => { MirUnwind::Cleanup(blocks[block.index as i64]) }
-            MirUnwind::Continue       => { MirUnwind::Continue }
-            MirUnwind::Unreachable    => { MirUnwind::Unreachable }
-            MirUnwind::Terminate      => { MirUnwind::Terminate }
-        };
-    }
 }
