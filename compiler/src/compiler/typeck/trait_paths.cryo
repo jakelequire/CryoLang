@@ -23,7 +23,7 @@ import compiler::typeck::{
 };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirTypeId, HirTypeKind };
 import compiler::names::{ DefId, ResBase, SymbolStr };
-import compiler::types::{ FunctionType, MethodInfo, Type, TypeKind, TypeRef };
+import compiler::types::{ FunctionType, Type, TypeKind, TypeRef };
 import std::fmt;
 
 /// The refusals of a path that names a trait's method, worded from types,
@@ -161,17 +161,13 @@ implement struct BodyChecker {
         return arguments;
     }
 
-    /// Refuse the head `written` of `path`, which names no trait; whether it
-    /// was refused.  In a generic body each copy of it refuses it.
-    refuse_head(&this, path: &HirPath, written: HirTypeId) -> boolean {
+    /// Refuse the head `written` of `path`, which names no trait.
+    refuse_head(&this, path: &HirPath, written: HirTypeId) -> void {
         match (&this.owner.type_at(written).kind) {
             // Reported where it was refused.
-            HirTypeKind::Error(_) => { return true; }
-            _                     => { }
+            HirTypeKind::Error(_) => { }
+            _                     => { this.trait_path_refusals().not_a_trait(this.ctx.source_text(this.owner.type_at(written).span), path.name_span); }
         }
-        if (this.is_open) { return false; }
-        this.trait_path_refusals().not_a_trait(this.ctx.source_text(this.owner.type_at(written).span), path.name_span);
-        return true;
     }
 
     // ---- The call ----
@@ -183,7 +179,7 @@ implement struct BodyChecker {
                    expected: TypeRef) -> TypeRef {
         const required: DefId = this.trait_of_head(written);
         if (!required.is_valid()) {
-            if (!this.refuse_head(path, written)) { return this.wait(id, "call"); }
+            this.refuse_head(path, written);
             this.arguments_for(arguments, &[]);
             return TypeRef::invalid();
         }
@@ -222,7 +218,6 @@ implement struct BodyChecker {
             return TypeRef::invalid();
         }
         if (arguments.is_empty()) {
-            if (this.is_open) { return this.wait(id, "call"); }
             this.trait_path_refusals().selects_nothing(call.name, required, this.owner.expression(id).span);
             return TypeRef::invalid();
         }
@@ -230,13 +225,8 @@ implement struct BodyChecker {
         const receiver: TypeRef = this.arguments_for(&[arguments[0]], &[])[0];
         call.receiver = Option::Some(receiver);
         if (!receiver.is_valid()) {
-            mut given: [TypeRef] = this.path_arguments(&call, &[]);
-            if (this.results.waiting.length() == waiting) { return receiver; }
-            const declared: MethodInfo* = this.recorded_method(required, call.name);
-            mut wanted: [TypeRef] = [receiver];
-            if (declared != null) { wanted.append(&this.signature_rules().function(declared.function_type).param_types); }
-            while (wanted.length() > given.length()) { wanted.pop(); }
-            return this.leave_call(&call, &given, &wanted);
+            this.path_arguments(&call, &[]);
+            return if (this.results.waiting.length() == waiting) { receiver } else { this.wait(id, "call") };
         }
         mut reached: TypeRef = receiver;
         while (this.checker.peel_indirection(reached).is_valid()) { reached = this.checker.peel_indirection(reached); }
@@ -268,15 +258,30 @@ implement struct BodyChecker {
             Option::None        => { return this.wait(call.id, "call"); }
         };
         const signature: FunctionType* = this.signature_rules().function(entry.signature);
+        const refusals: ObjectMethodRefusals = ObjectMethodRefusals { ctx: this.ctx, object: object };
+        const name: string = this.ctx.resolve_str(call.name);
         mut wanted: [TypeRef] = [object];
         wanted.append(&signature.param_types);
-        mut given: [TypeRef] = this.path_arguments(call, &wanted);
-        if (given.length() != wanted.length() || given[0] != object || entry.reason.length() > 0 || !entry.is_bound || !call.written.is_empty()
-                || (entry.writes && !this.access_within(call.arguments[0]).is_writable())) {
-            while (wanted.length() > given.length()) { wanted.pop(); }
-            return this.leave_call(call, &given, &wanted);
+        const is_callable: boolean = entry.reason.length() == 0 && entry.is_bound;
+        mut given: [TypeRef] = this.path_arguments(call, if (is_callable) { &wanted } else { &[] });
+        if (entry.reason.length() > 0) {
+            refusals.unavailable(call.name, entry.reason, call.name_span);
+            return TypeRef::invalid();
         }
-        if (this.refuse_passed(&call.arguments, &given, &wanted, f"`{this.ctx.resolve_str(call.name)}`".into_raw())) { return TypeRef::invalid(); }
+        if (!entry.is_bound) {
+            refusals.unbound(call.name, declared[0].declared_in, call.name_span);
+            return TypeRef::invalid();
+        }
+        // A method with type parameters of its own is in no table.
+        if (!call.written.is_empty()) {
+            this.type_arguments().excess(call.shown, 0, call.written.length(), this.owner.expression(call.id).span);
+            return TypeRef::invalid();
+        }
+        const taken: FunctionType* = this.signature_rules().function(this.ctx.type_arena.get_function(signature.return_type, wanted, signature.is_variadic));
+        if (this.calls().count(&this.written_call(call.id, &call.arguments), f"method `{name}`".into_raw(), taken)) { return TypeRef::invalid(); }
+        this.receive(&this.receiver_of(call.arguments[0], given[0], object), &entry.called, call.name_span);
+        given[0] = object;
+        if (this.refuse_passed(&call.arguments, &given, &wanted, f"`{name}`".into_raw())) { return TypeRef::invalid(); }
         this.give_arguments(&call.arguments, &given, &wanted);
         this.results.functions.insert(call.callee.index, entry.called);
         this.results.owners.insert(call.callee.index, object);
@@ -314,7 +319,6 @@ implement struct BodyChecker {
         if (named.given.length() > 1 || method.waits) { return this.wait(call.id, "call"); }
         const rules: SignatureRules = this.signature_rules();
         if (!SignatureRules::takes_count(rules.function(method.signature), call.arguments.length())) {
-            if (this.is_checked_in_copies(owner, call)) { return this.wait(call.id, "call"); }
             this.path_arguments(call, &[]);
             this.calls().count(&this.written_call(call.id, &call.arguments), fmt::format("method `%s`", this.ctx.resolve_str(call.name)).into_raw(),
                 rules.function(method.signature));
@@ -323,16 +327,10 @@ implement struct BodyChecker {
         return this.call_on_owner(owner, call, method, Option::None);
     }
 
-    /// Whether the arguments of `call` are checked in each copy of the body:
-    /// those of a method a trait's default calls on the type that takes it.
-    is_checked_in_copies(&this, owner: &PathOwner, call: &PathCall) -> boolean {
-        return this.is_bounded_subject(owner.value) && !this.is_declared_parameter(owner.value);
-    }
-
     /// Whether what the bounds in scope give `parameter` under `name`, by the
-    /// trait `required` where that is one, is not decided here.
+    /// trait `required` where that is one, is not decided here.  What an
+    /// implementation for every type gives is no bound's.
     waits_on_parameter(&this, parameter: TypeRef, name: SymbolStr, required: DefId) -> boolean {
-        if (this.given_to_every_type(name)) { return true; }
         if (required.is_valid()) { return !this.is_declared_parameter(parameter); }
         for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
             if (this.results.bounds[i].subject != parameter) { continue; }
@@ -391,11 +389,11 @@ implement struct BodyChecker {
         return TypeRef::invalid();
     }
 
-    /// Whether `call`, which names a trait, gives a reference only to read
-    /// where one of `wanted` writes through it.  Refused where each other
-    /// argument, of the types `given`, is taken as it is; none where one is
-    /// not, which is left.
-    refuse_shared(mut &this, call: &PathCall, given: &[TypeRef], wanted: &[TypeRef]) -> Option<boolean> {
+    /// Refuse `call`, which names a trait, where it gives a reference only to
+    /// read for one of `wanted` that writes through it, and each other
+    /// argument, of the types `given`, is taken as it is; whether it was
+    /// refused.
+    refuse_shared(&this, call: &PathCall, given: &[TypeRef], wanted: &[TypeRef]) -> boolean {
         mut first: i64 = -1;
         mut rest_fits: boolean = true;
         for (mut i: i64 = 0; i < wanted.length(); i++) {
@@ -408,11 +406,10 @@ implement struct BodyChecker {
                 if (first < 0) { first = i; }
             } else { rest_fits = false; }
         }
-        if (first < 0) { return Option::Some(false); }
-        if (!rest_fits) { return Option::None; }
+        if (first < 0 || !rest_fits) { return false; }
         this.trait_path_refusals().shared_for_exclusive(call.name, first, wanted.length(), this.name_borrowed(call.arguments[first]),
             this.owner.expression(call.arguments[first]).span);
-        return Option::Some(true);
+        return true;
     }
 
     /// The name `id` borrows, where it is `&name`; empty for any other.

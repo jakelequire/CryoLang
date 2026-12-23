@@ -414,7 +414,9 @@ type struct SignatureDeclarations {
                                 Option::Some(slot) => {
                                     mut own: [TypeRef] = [];
                                     for (mut k: i64 = 0; k < declared.generics.length(); k++) { own.push(scope.lookup_binding(declared.generics[k].symbol)); }
-                                    ctx.type_resolver.project_recorded(scope.this_type, AssociatedType { declared_in: item.definition, slot: slot }, &own)
+                                    mut within: ResolutionContext = scope.clone();
+                                    ctx.type_resolver.project_future(scope.this_type, AssociatedType { declared_in: item.definition, slot: slot }, &own,
+                                        &ctx.type_resolver.bind_written_generics(&signature.generics, &within))
                                 }
                                 Option::None => { types.result }
                             };
@@ -467,13 +469,16 @@ type struct SignatureDeclarations {
     /// the arguments the head writes; an implementation of a trait gives
     /// each the trait and its arguments.  A head for one of its own
     /// parameters is for every type, and its methods belong to none until a
-    /// type asks for them.  The trait's defaults it takes follow its own.
+    /// type asks for them: only what their futures yield is recorded.  The trait's defaults it takes follow its own.
     /// Which instances those of a head the name layer refused are for is not
     /// said, and each is marked refused under its name.
     private static implementation_methods(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
                                           declared: &HirImplementation, waiting: mut i64*) -> void {
         const read: ImplementationHead = ImplementationHead::read(ctx, program, owner, declared);
-        if (!read.owner_type.is_valid()) { return; }
+        if (!read.owner_type.is_valid()) {
+            if (read.scope.this_type.is_valid()) { SignatureDeclarations::futures_of(ctx, program, &declared.methods, &read.scope, waiting); }
+            return;
+        }
         mut defaults: [OwnerId] = [];
         SignatureDeclarations::defaults_taken(ctx, program, declared, &read, &defaults);
         if (ctx.type_resolver.written_refused(program, owner, declared.target)) {
@@ -486,6 +491,31 @@ type struct SignatureDeclarations {
         const methods: MethodOwner = SignatureDeclarations::implementation_owner(ctx, owner, declared, &read);
         SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
         SignatureDeclarations::methods_of(ctx, program, &defaults, &methods, waiting);
+    }
+
+    /// What the future of each `async` method among `members`, read in
+    /// `scope`, yields.
+    private static futures_of(ctx: mut CompilationContext*, program: &HirProgram, members: &[OwnerId], scope: &ResolutionContext,
+                              waiting: mut i64*) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            const owner: &HirOwner = program.owner(members[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) if (signature.is_async) => {
+                    if (SignatureDeclarations::waits(ctx, owner, &signature)) {
+                        *waiting = *waiting + 1;
+                        continue;
+                    }
+                    if (SignatureDeclarations::refused(ctx, program, owner, &signature)) { continue; }
+                    match (SignatureDeclarations::signature_types(ctx, program, owner, &signature, scope, scope.this_type)) {
+                        Option::Some(types) => {
+                            SignatureDeclarations::yields(ctx, program, ctx.generic_registry.futures.of(ctx.defs.table_key(owner.item.definition)), types.result);
+                        }
+                        Option::None => { }
+                    }
+                }
+                _ => { }
+            }
+        }
     }
 
     /// Where the methods of the implementation `declared`, written by

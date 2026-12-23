@@ -32,7 +32,6 @@ implement struct BodyChecker {
     method_value(mut &this, id: HirExpressionId, path: &HirPath, expected: TypeRef) -> TypeRef {
         // A trait's own path selects by the first argument of a call.
         if (this.trait_of_path(path).is_valid()) {
-            if (this.is_open) { return this.wait(id, "path"); }
             this.members().no_value(this.path_text(path), this.owner.expression(id).span);
             return TypeRef::invalid();
         }
@@ -47,7 +46,10 @@ implement struct BodyChecker {
     /// `written` names, where a value of type `expected` is expected.
     qualified_value(mut &this, id: HirExpressionId, path: &HirPath, written: HirTypeId, expected: TypeRef) -> TypeRef {
         const required: DefId = this.trait_of_head(written);
-        if (!required.is_valid()) { return if (this.refuse_head(path, written)) { TypeRef::invalid() } else { this.wait(id, "path") }; }
+        if (!required.is_valid()) {
+            this.refuse_head(path, written);
+            return TypeRef::invalid();
+        }
         return this.value_by_path(id, path, required, &this.arguments_of_head(written), expected);
     }
 
@@ -93,8 +95,7 @@ implement struct BodyChecker {
         }
 
         if (offered.length() > 1) {
-            if (NamedMethods::any_generic(&offered)) { return this.value_among(id, path, owner, shown, &offered, expected); }
-            if (owner.template != null) { return this.wait(id, "path"); }
+            if (owner.template != null || NamedMethods::any_generic(&offered)) { return this.value_among(id, path, owner, shown, &offered, expected); }
             match (this.method_expected(id, name, owner, shown, &offered, expected)) {
                 Option::Some(chosen) => { return this.method_as_value(id, owner, name, &chosen); }
                 Option::None         => { return TypeRef::invalid(); }
@@ -126,22 +127,26 @@ implement struct BodyChecker {
     }
 
     /// Check `id`, the path `path` of one of `offered`, methods of `owner`
-    /// some of which have type parameters, written as `shown`, where a value
-    /// of type `expected` is: the one whose type, at the type arguments the
-    /// path writes where it does, is that.
+    /// some of which have type parameters, or whose instance the path does
+    /// not say, written as `shown`, where a value of type `expected` is: the
+    /// one whose type, at the type arguments the path writes where it does,
+    /// is that, and the first where none's is.
     private value_among(mut &this, id: HirExpressionId, path: &HirPath, owner: &PathOwner, shown: string, offered: &[MethodCandidate],
                         expected: TypeRef) -> TypeRef {
         const arguments: &[HirTypeId] = &path.relative[0].arguments;
         const wanted: TypeRef = this.expected_function(expected);
         mut fitting: [MethodCandidate] = [];
         mut example: TypeRef = offered[0].signature;
-        if (arguments.is_empty() && !wanted.is_valid()) { fitting.append(offered); } else {
-            // What the instance of the type is, the method chosen says.
-            if (owner.template != null) { return this.wait(id, "path"); }
+        if (!wanted.is_valid() && (arguments.is_empty() || owner.template != null)) { fitting.append(offered); } else {
             for (mut i: i64 = 0; i < offered.length(); i++) {
                 mut given: Option<TypeRef> = Option::None;
-                if (offered[i].has_parameters) {
+                if (offered[i].has_parameters || owner.template != null) {
                     match (this.generic_method(&offered[i], owner.value)) {
+                        Option::Some(mut method) if (owner.template != null) => {
+                            // The type expected says the type's parameters too.
+                            this.expected_of_open(owner, &method, &[]);
+                            given = this.value_type(&method, &[], wanted);
+                        }
                         Option::Some(method) => {
                             if (!arguments.is_empty() && arguments.length() != method.variables.length()) { continue; }
                             match (this.written_arguments(&method, shown, arguments, this.owner.expression(id).span)) {
@@ -158,12 +163,12 @@ implement struct BodyChecker {
                     Option::None        => { }
                 }
             }
-            if (fitting.is_empty()) { return this.wait(id, "path"); }
+            if (fitting.is_empty()) { fitting.push(offered[0]); }
             mut own: [MethodCandidate] = [];
             for (mut i: i64 = 0; i < fitting.length(); i++) { if (!fitting[i].given_by.is_valid()) { own.push(fitting[i]); } }
             if (own.length() == 1) { fitting = own; }
             if (fitting.length() == 1) {
-                return if (fitting[0].is_generic) { this.method_instance(id, path, owner, shown, &fitting[0], expected) } else {
+                return if (fitting[0].is_generic || owner.template != null) { this.method_instance(id, path, owner, shown, &fitting[0], expected) } else {
                     this.method_as_value(id, owner, path.relative[0].name, &fitting[0])
                 };
             }

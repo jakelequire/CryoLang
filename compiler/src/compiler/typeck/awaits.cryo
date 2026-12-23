@@ -7,7 +7,7 @@ import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ BodyChecker, CompilationContext };
 import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner };
 import compiler::names::{ DefId, LangItem };
-import compiler::types::{ AssociatedType, AssocProjectionType, ResolutionContext, TypeKind, TypeRef };
+import compiler::types::{ AssociatedType, AssocProjectionType, ResolutionContext, TypeKind, TypeRef, TypeSubstitution };
 import std::fmt;
 
 /// Where an `await` stands that no `async` body holds.
@@ -17,13 +17,6 @@ type enum AwaitPlace {
     Function;
     /// In a value that belongs to no function.
     Value;
-}
-
-/// What the future of an `async` method that a trait requires yields.
-type struct RequiredOutput {
-    output:        TypeRef;
-    /// Whether the method has type parameters of its own.
-    is_of_generic: boolean;
 }
 
 /// The refusals of an `await`, worded from types and places alone.
@@ -71,13 +64,8 @@ implement struct BodyChecker {
         const future: DefId = this.ctx.declared.wellknown(LangItem::Future);
         if (!future.is_valid()) { return this.wait(id, "await"); }
         match (this.output_of_required(given)) {
-            Option::Some(required) => {
-                // Which copy of the method the future is of, its type does
-                // not say.
-                if (required.is_of_generic) { this.wait(id, "await"); }
-                return required.output;
-            }
-            Option::None => { }
+            Option::Some(output) => { return output; }
+            Option::None         => { }
         }
         const output: TypeRef = this.ctx.type_resolver.recorded_member(given, AssociatedType { declared_in: future, slot: 0 }, &[]);
         if (output.is_valid()) { return this.as_bounds_give(output); }
@@ -89,10 +77,9 @@ implement struct BodyChecker {
 
     /// What `given` yields where it is the future of a trait's `async`
     /// method on a type only bounds describe: the result the trait writes,
-    /// which every implementation's agrees with.  None for any other type,
-    /// and where that result names a type parameter of the method's own,
-    /// which its future's type does not.
-    private output_of_required(&this, given: TypeRef) -> Option<RequiredOutput> {
+    /// which every implementation's agrees with, at the type arguments the
+    /// method is called with.  None for any other type.
+    private output_of_required(&this, given: TypeRef) -> Option<TypeRef> {
         if (this.ctx.type_arena.kind_of(given) != TypeKind::AssocProjection) { return Option::None; }
         const projected: AssocProjectionType* = this.ctx.type_arena.lookup(given).as_assoc_projection();
         const declaring: DefId = this.ctx.decl_index.def_of(projected.owning_trait, this.ctx.type_arena);
@@ -109,10 +96,10 @@ implement struct BodyChecker {
                     Option::Some(id) => { this.ctx.type_resolver.resolve_written(this.program, written, id, &scope) }
                     Option::None     => { this.ctx.type_arena.get_unit() }
                 };
-                if (this.names_any(result, &own)) { return Option::None; }
-                const output: TypeRef = if (this.ctx.type_arena.kind_of(result) == TypeKind::Void) { this.ctx.type_arena.get_unit() }
-                else { this.as_bounds_give(this.heads().as_required(declaring, projected.base, &projected.trait_args).resolved(result)) };
-                return Option::Some(RequiredOutput { output: output, is_of_generic: !own.is_empty() });
+                if (this.ctx.type_arena.kind_of(result) == TypeKind::Void) { return Option::Some(this.ctx.type_arena.get_unit()); }
+                const called: TypeSubstitution = TypeSubstitution::from_params(&own, &projected.method_args);
+                const seen: TypeRef = this.heads().as_required(declaring, projected.base, &projected.trait_args).resolved(result);
+                return Option::Some(this.as_bounds_give(this.ctx.type_resolver.apply_reduced(&called, seen)));
             }
             _ => { return Option::None; }
         }
