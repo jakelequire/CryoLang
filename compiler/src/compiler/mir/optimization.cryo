@@ -3,9 +3,10 @@
 
 namespace compiler::mir::optimization;
 
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compilation_context::{ BuildOptions, CompilationContext };
 import compiler::mir::body::{ MirBody, MirPhase };
 import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::forwarded_values::{ ForwardedValues };
 import compiler::mir::known_flags::{ KnownFlags };
 import compiler::mir::unused_locals::{ UnusedLocals };
 import std::collections::str::{ Str };
@@ -13,19 +14,34 @@ import std::collections::string::{ String };
 
 type enum MirPass with [Eq, Clone] {
     KnownFlags;
+    ForwardedValues;
     UnusedLocals;
 }
 
 implement enum MirPass {
     /// Every pass, in the order they run in.
-    static every() -> [MirPass] { return [MirPass::KnownFlags, MirPass::UnusedLocals]; }
+    static every() -> [MirPass] { return [MirPass::KnownFlags, MirPass::ForwardedValues, MirPass::UnusedLocals]; }
 
     /// What `--skip-mir-pass=` calls it.
     name(&this) -> string {
         return match (this) {
-            MirPass::KnownFlags   => { "known-flags" }
-            MirPass::UnusedLocals => { "unused-locals" }
+            MirPass::KnownFlags      => { "known-flags" }
+            MirPass::ForwardedValues => { "forwarded-values" }
+            MirPass::UnusedLocals    => { "unused-locals" }
         };
+    }
+
+    /// Whether a build that is not optimized runs it too.
+    private is_tidying(&this) -> boolean {
+        return match (this) {
+            MirPass::KnownFlags | MirPass::UnusedLocals => { true }
+            MirPass::ForwardedValues                    => { false }
+        };
+    }
+
+    /// Whether `options` has it run.
+    private runs(&this, options: &BuildOptions) -> boolean {
+        return !options.skips_mir_pass(*this) && (this.is_tidying() || options.opt_level > 0 || options.interprets_mir());
     }
 
     static named(written: Str) -> Option<MirPass> {
@@ -45,8 +61,12 @@ implement enum MirPass {
     /// Run it over `body`; whether that left blocks to tidy.
     private run(&this, body: mut MirBody*) -> boolean {
         return match (this) {
-            MirPass::KnownFlags   => { KnownFlags::answer(body) }
-            MirPass::UnusedLocals => { UnusedLocals::remove(body) }
+            MirPass::KnownFlags      => { KnownFlags::answer(body) }
+            MirPass::ForwardedValues => {
+                ForwardedValues::forward(body);
+                false
+            }
+            MirPass::UnusedLocals    => { UnusedLocals::remove(body) }
         };
     }
 }
@@ -61,7 +81,7 @@ type struct MirOptimization {
         if (!body.is_open && !body.suspends()) {
             const passes: [MirPass] = MirPass::every();
             for (mut i: i64 = 0; i < passes.length(); i++) {
-                if (!ctx.options.skips_mir_pass(passes[i]) && passes[i].run(body)) { MirCleanup::run(body); }
+                if (passes[i].runs(&ctx.options) && passes[i].run(body)) { MirCleanup::run(body); }
             }
             body.phase = MirPhase::Optimized;
         }
