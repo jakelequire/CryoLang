@@ -90,13 +90,16 @@ after a link.
 ### 1.2 The command
 
 ```
-cryo interpret [file|directory] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N] [--fixed-random]
+cryo interpret [file|directory] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N] [--fixed-random] [-- ARGUMENT...]
 ```
 
 A directory, the current one where none is given, stands for the project
 whose `cryoconfig` is in it or above it, with its dependencies and the C
 libraries its `[link]` sections name; of a project with several executables
 the last runs, as under `cryo run`.
+
+What follows `--` is the program's: `env::args()` gives it after the
+program's name, and nothing of it is read as an option here.
 
 What the program writes is written as it writes it. The exit code
 is the program's own (what `main` returns) when it runs to its end; a
@@ -261,8 +264,9 @@ returns or a panic leaves the frame, whose storage then ends. Calls nested
 more than 4096 deep are a violation, so a recursion that does not end stops
 the run before it uses up the interpreter's own stack.
 
-Before `main` the library is told of the program's arguments - one, the
-program's own name - and of an empty environment, and the program's
+Before `main` the library is told of the program's arguments - its own name,
+the path of its source, and those given after `--` - and of the environment
+the interpreter was started in, and the program's
 module-level variables whose values are computed are computed: a module's
 after those of the modules it depends on, each module's as declared. One of
 the standard library's is computed when it is first reached.
@@ -304,7 +308,18 @@ on in the frame that called C. A thread C started may call the program: it
 is a thread of the program from then on, with thread-local variables of its
 own. A panic no frame of the program catches there ends the program.
 
-**What is not covered:** a function that handles a signal, `longjmp`, and
+**Signals.** On Windows the function a program gives `signal` or
+`SetConsoleCtrlHandler` is called back like any other. A POSIX host sends a
+signal in the middle of whatever a thread does, where nothing can be
+interpreted, so what it calls only notes the signal, and a thread of the
+interpreter's calls the program's function for each one noted
+(`signals.cryo`). The function is therefore on a thread of its own, between
+two instructions of the others, and has run by the time a call of C that the
+signal cut short, or that sent it, gives its result.
+
+**What is not covered:** a function that handles a fault (`SIGSEGV`,
+`SIGBUS`, `SIGFPE`, `SIGILL`) or that asks where the signal came from
+(`SA_SIGINFO`), `longjmp`, and
 the POSIX thread calls with no rule, since the interpreter's threads and
 locks are its own; a function of variable arguments called from C; and a
 program interpreted for another target than the compiler's own, which calls
@@ -340,7 +355,19 @@ started at.
 millisecond changes no order, since the thread takes its turn again; one
 that lasts lets the next in line run meanwhile. Time then passes as the
 host's does, since only the host knows when the call ends, and the order of
-the threads depends on it.
+the threads depends on it. A program whose functions the host may call at any
+time, because it handles a signal or has been called on a thread C started,
+runs on the host's time from then on: a wait of a minute takes the minute,
+since something may come before it is over.
+
+**While a thread waits for the host.** The asynchronous executor waits on a
+completion port or an `epoll`, which are the interpreter's own (section 6).
+Once something of the host's is watched there, a socket or a pipe, only the
+host knows when the wait ends: the thread waits in a queue of the host's
+beside the interpreter's (`host_queue.cryo`), the next in line has its turn
+at once, and time passes as the host's does. What another thread of the
+program posts ends that wait too. A program that watches nothing of the
+host's keeps the run's own clock and order.
 
 **The end.** The program ends when `main` returns, wherever its other
 threads stand; what they had allocated is then no leak, since they had not
@@ -380,14 +407,15 @@ the machine is exactly two kinds of declaration:
   another target, which cannot ask the host, they are a fixed stream of
   bytes; the calls that start and
   join threads, take locks and tell the time do what section 5.2 says,
-  Windows' and POSIX's each by its own documentation; and the objects the asynchronous executor waits on (a
-  completion port, an `epoll`, an `eventfd`) are the interpreter's own,
-  which no other call can be given. `fork` leaves the new process the thread
+  Windows' and POSIX's each by its own documentation; and the objects the asynchronous executor
+  waits on (a completion port, an `epoll`, an `eventfd`) are the
+  interpreter's own, which take the host's sockets, pipes and files to watch
+  (section 5.2) and which no other call can be given. `fork` leaves the new process the thread
   that called it alone.
 
 A machine rule is small and written against the C or LLVM definition of the
 operation, never against the compiler's lowering of it. A foreign function
-with no rule is called (section 5.1): files, the console and other
+with no rule is called (section 5.1): files, sockets, the console and other
 processes are the host's.
 
 **Why the library is interpreted rather than given rules.** A rule per
@@ -416,7 +444,7 @@ and exits with its code:
 | 101 | `interpret: panic: <message> at <file>:<line>:<column>` | the program panicked, as a compiled build would |
 | 70 | `interpret: violation: <what> at <file>:<line>:<column>` | the program broke a rule of section 4 or 5: undefined or spec-forbidden behaviour, a value the compiler releases or moves wrongly, or an interpreter defect |
 | 71 | `interpret: not covered: <construct> at <file>:<line>:<column>` | the program uses a construct the interpreter does not run yet |
-| 72 | `interpret: step limit reached` | the program ran more steps than `--step-limit` (default 200 000 000) |
+| 72 | `interpret: step limit reached` | the program ran more steps than `--step-limit`; without it there is no limit |
 
 A violation is a finding about the program or the compiler, not a refusal: CryoSmith promises programs that never commit one.
 
@@ -427,8 +455,8 @@ closures and unwinding included, and the standard library runs through its
 own bodies. What stops a run as not covered is what lies past the machine:
 
 - the calls of C that section 5.1 leaves out;
-- a socket the asynchronous executor waits on, and a handle or a descriptor
-  of the interpreter's own given to a call with no rule;
+- a handle or a descriptor of the interpreter's own given to a call with no
+  rule;
 - inline assembly;
 - a float operation that section 3 leaves out.
 
@@ -445,7 +473,8 @@ and also run with `cryo interpret --mir-phase=built` and with `cryo interpret
 builds are judged first, exactly as without `--interpret`; a seed whose
 builds pass then passes when each interpretation prints the same line and
 exits 0, and the releases agree (below). `smith-diff --interpret` puts the
-same two among its others, and its verdict leaves a not-covered configuration
+same two among its others, each with a step limit, since a program that does
+not end is a finding there, and its verdict leaves a not-covered configuration
 out of the comparison.
 
 **The releases.** A hash says nothing of where a value is released, so the

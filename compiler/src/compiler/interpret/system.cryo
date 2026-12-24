@@ -6,13 +6,14 @@
 namespace compiler::interpret::system;
 
 import compiler::diag::{ SourceSpan };
-import compiler::interpret::{ Address, AllocationKind, Awaited, Machine, MachineArgument, ProgramThread, Scalar, Stop, Threads };
+import compiler::interpret::{ Address, AllocationKind, Awaited, HostEvent, HostQueue, Machine, MachineArgument, ProgramThread, Scalar, Stop, Threads };
 import compiler::thir::{ IntegerKind };
 import compiler::types::{ TypeRef };
 import std::collections::string::{ String };
 import std::encoding::utf16::{ Utf16 };
 import std::ffi::libc;
 import std::sys::syscall;
+import std::time::clock::{ Instant };
 
 /// What a completion port hands on: the key, the address and the count of
 /// bytes it was given.
@@ -22,12 +23,48 @@ type struct Completion {
     bytes:      u64;
 }
 
-/// A descriptor an `epoll` watches.
+/// What the host has a part in of a poll or a port: its own queue, once
+/// there is something of the host's to wait for, and how many of the
+/// program's threads wait there.
+type struct HostPart {
+    queue:   HostQueue;
+    waiting: i64;
+
+    static none() -> HostPart { return HostPart { queue: HostQueue::none(), waiting: 0 }; }
+}
+
+type struct CompletionPort {
+    /// What has reached it.
+    reached: [Completion];
+    host:    HostPart;
+    /// How many operations the socket driver has not completed yet.
+    begun:   i64;
+    /// Whether a handle of the host's completes to it, which says nothing of
+    /// what is under way.
+    is_fed:  boolean;
+
+    static new() -> CompletionPort { return CompletionPort { reached: [], host: HostPart::none(), begun: 0, is_fed: false }; }
+}
+
+/// The socket driver, opened by itself: the host's handle of it, 0 where
+/// there is none, and the number of the port it completes to, below zero
+/// before it has one.
+type struct SocketDriver {
+    handle: u64;
+    port:   i64;
+}
+
+/// A descriptor an `epoll` watches, an object's or the host's.
 type struct Watched {
     descriptor: i64;
     events:     u32;
     /// The eight bytes given back with an event, as two halves.
     data:       [u32; 2];
+}
+
+type struct Poll {
+    watched: [Watched];
+    host:    HostPart;
 }
 
 /// What a handle or a descriptor names.
@@ -36,14 +73,12 @@ type enum SystemObject {
     Closed;
     /// The thread of this number.
     Thread(i64);
-    /// A completion port and what has reached it.
-    CompletionPort([Completion]);
-    /// The socket driver, opened by itself.
-    SocketDriver;
+    CompletionPort(CompletionPort);
+    SocketDriver(SocketDriver);
     /// An `eventfd`: its count, and whether a read of none answers at once.
     Counter(u64, boolean);
-    /// An `epoll` and what it watches.
-    Poll([Watched]);
+    /// An `epoll`.
+    Poll(Poll);
 }
 
 implement struct Machine {
@@ -116,6 +151,82 @@ implement struct Machine {
             SystemObject::Thread(number) => { Result::Ok(number) }
             _                            => { Result::Err(Machine::not_covered("this call on a handle that names no thread", span)) }
         };
+    }
+
+    /// Object `number` is closed, and what the host has of it.
+    private close_object(mut &this, number: i64) -> void {
+        match (&this.objects[number]) {
+            SystemObject::CompletionPort(port) => { port.host.queue.close(); }
+            SystemObject::SocketDriver(driver) => { close_handle(driver.handle); }
+            SystemObject::Poll(poll)           => { poll.host.queue.close(); }
+            _                                  => { }
+        }
+        this.objects[number] = SystemObject::Closed;
+    }
+
+    /// Refuse a call of the host's on `count` places from `first` on, each
+    /// `stride` bytes and beginning with the `width` bits of a handle or a
+    /// descriptor, where one is an object's.
+    private none_of_ours(&this, first: Address, count: i64, stride: i64, width: u32, span: SourceSpan) -> Result<(), Stop> {
+        for (mut i: i64 = 0; i < count; i++) {
+            if (this.names_object(this.load_number(first.advanced(i * stride), width, span)?)) {
+                return Result::Err(Machine::not_covered("a wait of the host's for a thread, a port, a poll or a counter of the program's", span));
+            }
+        }
+        return Result::Ok(());
+    }
+
+    // ---- What the host has ready ----
+
+    /// The host's part of object `number`, a poll or a port.
+    private host_part(mut &this, number: i64) -> Option<mut &HostPart> {
+        return match (&this.objects[number]) {
+            SystemObject::CompletionPort(port) => { Option::Some(&port.host) }
+            SystemObject::Poll(poll)           => { Option::Some(&poll.host) }
+            _                                  => { Option::None }
+        };
+    }
+
+    /// Something has reached object `number`: those who wait for it look
+    /// again, in the host's queue too.
+    private reaches(mut &this, number: i64) -> void {
+        this.threads.wake_all(Awaited::Object(number));
+        match (this.host_part(number)) {
+            Option::Some(part) => { part.queue.wake(part.waiting); }
+            Option::None       => { }
+        }
+    }
+
+    /// Up to `most` of what the host has for object `number`, waited for
+    /// until the time `until`: none also where something of the program's
+    /// own has reached it.  Meanwhile the next in line runs, and time passes
+    /// as the host's does.
+    private host_events(mut &this, number: i64, most: i64, until: i64, span: SourceSpan) -> Result<[HostEvent], Stop> {
+        const queue: HostQueue = match (this.host_part(number)) {
+            Option::Some(part) => { part.queue }
+            Option::None       => { return Result::Ok([]); }
+        };
+        const left: i64 = until.saturating_subtract(this.now());
+        if (left <= 0) { return Result::Ok(queue.wait(most, 0)); }
+        const milliseconds: i64 = if (until == Threads::NEVER) { -1 } else { (left - 1) / Machine::MILLISECOND + 1 };
+
+        const running: mut ProgramThread* = this.threads.current;
+        const clock: i64 = this.now();
+        const begun: Instant = Instant::now();
+        this.count_waiting(number, 1);
+        this.leave_for_host(running, true);
+        const found: [HostEvent] = queue.wait(most, milliseconds);
+        if (!this.come_from_c(running)) { return Result::Err(Stop::ended(span)); }
+        this.count_waiting(number, -1);
+        this.pass_time(begun.elapsed().as_nanoseconds() as i64 - (this.now() - clock));
+        return Result::Ok(found);
+    }
+
+    private count_waiting(mut &this, number: i64, more: i64) -> void {
+        match (this.host_part(number)) {
+            Option::Some(part) => { part.waiting += more; }
+            Option::None       => { }
+        }
     }
 
     // ---- What a call that failed says ----
@@ -196,7 +307,8 @@ implement struct Machine {
         return this.store_number(place.advanced(8), (nanoseconds % Machine::SECOND) as u64, 64, span);
     }
 
-    private const SECOND: i64 = 1000000000;
+    private const SECOND:      i64 = 1000000000;
+    private const MILLISECOND: i64 = 1000000;
 
     /// The flags of `eventfd`: a read takes one off its count, and a read of
     /// none answers at once.
@@ -210,7 +322,7 @@ implement struct Machine {
     /// does not.
     private until(&this, milliseconds: i64) -> i64 {
         if (milliseconds as u32 == syscall::INFINITE) { return Threads::NEVER; }
-        return this.after(milliseconds * 1000000);
+        return this.after(milliseconds * Machine::MILLISECOND);
     }
 
     /// Wait for the time `until` and nothing else.
@@ -277,9 +389,23 @@ implement struct Machine {
         const until: i64 = this.until(this.count_argument(values, 4, span)?);
         while (true) {
             mut taken: [Completion] = [];
+            mut asks_host: boolean = false;
             match (&this.objects[port]) {
-                SystemObject::CompletionPort(reached) => { while (!reached.is_empty() && taken.length() < most) { taken.push(reached.remove(0)); } }
+                SystemObject::CompletionPort(held) => {
+                    while (!held.reached.is_empty() && taken.length() < most) { taken.push(held.reached.remove(0)); }
+                    asks_host = held.host.queue.is_open() && (held.begun > 0 || held.is_fed);
+                }
                 _ => { return Result::Err(Machine::violation("completions taken from a handle that names no completion port", span)); }
+            }
+            if (asks_host && taken.length() < most) {
+                const found: [HostEvent] = this.host_events(port, most - taken.length(), if (taken.is_empty()) { until } else { this.now() }, span)?;
+                for (event in found.iterate_references()) {
+                    taken.push(Completion { key: Address::outside(event.key), overlapped: Address::outside(event.overlapped), bytes: event.count as u64 });
+                }
+                match (&this.objects[port]) {
+                    SystemObject::CompletionPort(held) if (!held.is_fed) => { held.begun -= found.length(); }
+                    _                                                    => { }
+                }
             }
             this.store_number(removed, taken.length() as u64, 32, span)?;
             for (mut i: i64 = 0; i < taken.length(); i++) {
@@ -290,9 +416,88 @@ implement struct Machine {
                 this.store_number(entry.advanced(24), taken[i].bytes, 32, span)?;
             }
             if (!taken.is_empty()) { return this.integer_result(1, result, span); }
-            if (!this.wait(Awaited::Object(port), until, span)?) { break; }
+            const goes_on: boolean = if (asks_host) { this.now() < until } else { this.wait(Awaited::Object(port), until, span)? };
+            if (!goes_on) { break; }
         }
         return this.failed(syscall::WAIT_TIMEOUT, result, span);
+    }
+
+    /// `CreateIoCompletionPort`: a new port where none is given, and what
+    /// the handle that is given completes reaches the port.
+    private complete_to_port(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const given: Address = this.address_argument(values, 0, span)?;
+        const key: u64 = this.count_argument(values, 2, span)? as u64;
+        const port: i64 = if (this.address_argument(values, 1, span)?.is_null()) {
+            this.add_object(SystemObject::CompletionPort(CompletionPort::new()))
+        } else { this.handle_argument(values, 1, span)? };
+        if (given.at == syscall::INVALID_HANDLE_VALUE as u64) { return Result::Ok(Option::Some(Machine::handle_of(port))); }
+
+        const is_of_host: boolean = this.is_of_host(values);
+        mut handle: u64 = given.at;
+        if (!is_of_host) {
+            match (&this.objects[this.handle_argument(values, 0, span)?]) {
+                SystemObject::SocketDriver(driver) => {
+                    driver.port = port;
+                    handle = driver.handle;
+                }
+                _ => { return Result::Err(Machine::not_covered("a port for what this handle completes", span)); }
+            }
+        }
+        if (handle != 0) {
+            match (&this.objects[port]) {
+                SystemObject::CompletionPort(held) => {
+                    const refusal: u32 = if (held.host.queue.open()) { held.host.queue.receive_from(handle, key) } else { syscall::ERROR_NOT_ENOUGH_MEMORY };
+                    if (refusal != 0) { return this.failed(refusal, result, span); }
+                    if (is_of_host) { held.is_fed = true; }
+                }
+                _ => { return Result::Err(Machine::violation("a handle given to one that names no completion port", span)); }
+            }
+            this.threads.wake_all(Awaited::Object(port));
+        }
+        return Result::Ok(Option::Some(Machine::handle_of(port)));
+    }
+
+    /// `NtCreateFile`: the socket driver opened by itself is an object, so
+    /// that only what waits for a socket waits for the host.
+    private open_native(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const is_driver: boolean = this.object_path(this.address_argument(values, 2, span)?, span)?.starts_with("\\Device\\Afd");
+        if (!is_driver) { return this.call_c("NtCreateFile", values, result, span); }
+        const place: Address = this.address_argument(values, 0, span)?;
+        mut handle: u64 = 0;
+        if (this.c.is_connected()) {
+            match (this.call_c("NtCreateFile", values, result, span)?) {
+                Option::Some(Scalar::Integer(status, kind)) if (status != 0) => { return Result::Ok(Option::Some(Scalar::Integer(status, kind))); }
+                _ => { }
+            }
+            handle = this.load_address(place, span)?.at;
+        }
+        this.store(place, Machine::handle_of(this.add_object(SystemObject::SocketDriver(SocketDriver { handle: handle, port: -1 }))), span)?;
+        return this.integer_result(syscall::STATUS_SUCCESS, result, span);
+    }
+
+    /// `NtDeviceIoControlFile` of the socket driver: the host's, which the
+    /// port hears of when it is done.
+    private ask_driver(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const driver: SocketDriver = match (&this.objects[this.handle_argument(values, 0, span)?]) {
+            SystemObject::SocketDriver(held) if (held.handle != 0) => { held }
+            _ => { return Result::Err(Machine::not_covered("this call on a handle that names no driver of the host's", span)); }
+        };
+        mut asked: [MachineArgument] = [];
+        asked.append(values);
+        asked[0].value = Scalar::Pointer(Address::outside(driver.handle));
+        const status: Option<Scalar> = this.call_c("NtDeviceIoControlFile", &asked, result, span)?;
+        const is_begun: boolean = match (status) {
+            Option::Some(Scalar::Integer(code, _)) => { code == syscall::STATUS_SUCCESS || code == syscall::STATUS_PENDING }
+            _                                      => { false }
+        };
+        if (is_begun && driver.port >= 0) {
+            match (&this.objects[driver.port]) {
+                SystemObject::CompletionPort(port) => { port.begun += 1; }
+                _                                  => { }
+            }
+            this.threads.wake_all(Awaited::Object(driver.port));
+        }
+        return Result::Ok(status);
     }
 
     /// The path in the `OBJECT_ATTRIBUTES` at `attributes`.
@@ -311,7 +516,7 @@ implement struct Machine {
     /// or none where it names nothing the machine keeps.
     private descriptor_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<Option<i64>, Stop> {
         const number: i64 = this.count_argument(values, index, span)? - Machine::descriptor_of(0);
-        if (number < 0) { return Result::Err(Machine::not_covered("this call on a standard stream", span)); }
+        if (number < 0) { return Result::Err(Machine::not_covered("this call on a descriptor of the host's", span)); }
         return Result::Ok(if (this.is_open(number)) { Option::Some(number) } else { Option::None });
     }
 
@@ -329,13 +534,13 @@ implement struct Machine {
     /// Object `number` has changed: those who wait for it, and for an
     /// `epoll` that watches it, look again.
     private changed(mut &this, number: i64) -> void {
-        this.threads.wake_all(Awaited::Object(number));
+        this.reaches(number);
         for (mut i: i64 = 0; i < this.objects.length(); i++) {
             const watches: boolean = match (&this.objects[i]) {
-                SystemObject::Poll(watched) => { Machine::position_of(&watched, Machine::descriptor_of(number)).is_some() }
-                _                           => { false }
+                SystemObject::Poll(poll) => { Machine::position_of(&poll.watched, Machine::descriptor_of(number)).is_some() }
+                _                        => { false }
             };
-            if (watches) { this.threads.wake_all(Awaited::Object(i)); }
+            if (watches) { this.reaches(i); }
         }
     }
 
@@ -353,15 +558,19 @@ implement struct Machine {
             Option::None        => { return this.refused(libc::EBADF, result, span); }
         };
         const operation: i64 = this.code_argument(values, 1, span)?;
-        const target: i64 = match (this.descriptor_argument(values, 2, span)?) {
-            Option::Some(found) => { found }
-            Option::None        => { return this.refused(libc::EBADF, result, span); }
-        };
-        match (&this.objects[target]) {
-            SystemObject::Counter(_, _) => { }
-            _                           => { return Result::Err(Machine::not_covered("`epoll` on this descriptor", span)); }
+        const descriptor: i64 = this.count_argument(values, 2, span)?;
+        const is_of_host: boolean = this.c.is_connected() && !this.names_object(descriptor as u64);
+        if (!is_of_host) {
+            match (this.descriptor_argument(values, 2, span)?) {
+                Option::Some(target) => {
+                    match (&this.objects[target]) {
+                        SystemObject::Counter(_, _) => { }
+                        _                           => { return Result::Err(Machine::not_covered("`epoll` on this descriptor", span)); }
+                    }
+                }
+                Option::None => { return this.refused(libc::EBADF, result, span); }
+            }
         }
-        const descriptor: i64 = Machine::descriptor_of(target);
         mut asked: Watched = Watched { descriptor: descriptor, events: 0, data: [0; 2] };
         if (operation != Machine::POLL_REMOVE) {
             const event: Address = this.address_argument(values, 3, span)?;
@@ -369,14 +578,20 @@ implement struct Machine {
             asked.data = [this.load_number(event.advanced(4), 32, span)? as u32, this.load_number(event.advanced(8), 32, span)? as u32];
         }
         match (&this.objects[poll]) {
-            SystemObject::Poll(watched) => {
-                const position: Option<i64> = Machine::position_of(&watched, descriptor);
+            SystemObject::Poll(held) => {
+                const position: Option<i64> = Machine::position_of(&held.watched, descriptor);
+                mut refusal: i32 = 0;
+                if (is_of_host) {
+                    refusal = if (held.host.queue.open()) { held.host.queue.watch(operation, descriptor, asked.events) } else { libc::ENOMEM };
+                } else if (operation == Machine::POLL_ADD) {
+                    if (position.is_some()) { refusal = libc::EEXIST; }
+                } else if (position.is_none()) { refusal = libc::ENOENT; }
+                if (refusal != 0) { return this.refused(refusal, result, span); }
                 match (position) {
-                    Option::Some(_) if (operation == Machine::POLL_ADD)     => { return this.refused(libc::EEXIST, result, span); }
-                    Option::Some(at) if (operation == Machine::POLL_REMOVE) => { watched.remove(at); }
-                    Option::Some(at)                                        => { watched[at] = asked; }
-                    Option::None if (operation == Machine::POLL_ADD)        => { watched.push(asked); }
-                    Option::None                                            => { return this.refused(libc::ENOENT, result, span); }
+                    Option::Some(at) if (operation == Machine::POLL_REMOVE) => { held.watched.remove(at); }
+                    Option::Some(at)                                        => { held.watched[at] = asked; }
+                    Option::None if (operation == Machine::POLL_REMOVE)     => { }
+                    Option::None                                            => { held.watched.push(asked); }
                 }
             }
             _ => { return this.refused(libc::EINVAL, result, span); }
@@ -404,24 +619,61 @@ implement struct Machine {
         const until: i64 = if (milliseconds < 0) { Threads::NEVER } else { this.until(milliseconds) };
         while (true) {
             mut found: i64 = 0;
+            mut asks_host: boolean = false;
             const watched: mut &[Watched] = match (&this.objects[number]) {
-                SystemObject::Poll(held) => { &held }
+                SystemObject::Poll(held) => { &held.watched }
                 _                        => { return this.refused(libc::EINVAL, result, span); }
             };
             for (mut i: i64 = 0; i < watched.length() && found < most; i++) {
+                if (watched[i].events == 0) { continue; }
+                if (!this.names_object(watched[i].descriptor as u64)) {
+                    asks_host = true;
+                    continue;
+                }
                 const ready: u32 = this.readiness(watched[i].descriptor) & watched[i].events;
                 if (ready == 0) { continue; }
-                const event: Address = events.advanced(found * Machine::POLL_EVENT_BYTES);
-                this.store_number(event, ready, 32, span)?;
-                this.store_number(event.advanced(4), watched[i].data[0], 32, span)?;
-                this.store_number(event.advanced(8), watched[i].data[1], 32, span)?;
-                if ((watched[i].events & libc::EPOLLONESHOT) != 0) { watched[i].events = 0; }
+                this.tell_event(events.advanced(found * Machine::POLL_EVENT_BYTES), ready, &watched[i], span)?;
                 found += 1;
             }
+            if (asks_host && found < most) {
+                const ready: [HostEvent] = this.host_events(number, most - found, if (found == 0) { until } else { this.now() }, span)?;
+                found += this.tell_host_events(number, events.advanced(found * Machine::POLL_EVENT_BYTES), &ready, span)?;
+            }
             if (found > 0) { return this.integer_result(found as u64, result, span); }
-            if (!this.wait(Awaited::Object(number), until, span)?) { break; }
+            const goes_on: boolean = if (asks_host) { this.now() < until } else { this.wait(Awaited::Object(number), until, span)? };
+            if (!goes_on) { break; }
         }
         return this.integer_result(0, result, span);
+    }
+
+    /// Put at `place` that what is `watched` is `ready`, which for one asked
+    /// for once is all it tells.
+    private tell_event(mut &this, place: Address, ready: u32, watched: mut &Watched, span: SourceSpan) -> Result<(), Stop> {
+        this.store_number(place, ready, 32, span)?;
+        this.store_number(place.advanced(4), watched.data[0], 32, span)?;
+        this.store_number(place.advanced(8), watched.data[1], 32, span)?;
+        if ((watched.events & libc::EPOLLONESHOT) != 0) { watched.events = 0; }
+        return Result::Ok(());
+    }
+
+    /// Put at `place` on what the host has `ready` for poll `number`: how
+    /// many of them it still watches, others having run since it asked.
+    private tell_host_events(mut &this, number: i64, place: Address, ready: &[HostEvent], span: SourceSpan) -> Result<i64, Stop> {
+        mut told: i64 = 0;
+        const watched: mut &[Watched] = match (&this.objects[number]) {
+            SystemObject::Poll(held) => { &held.watched }
+            _                        => { return Result::Ok(0); }
+        };
+        for (event in ready.iterate_references()) {
+            match (Machine::position_of(watched, event.key as i64)) {
+                Option::Some(at) => {
+                    this.tell_event(place.advanced(told * Machine::POLL_EVENT_BYTES), event.count, &watched[at], span)?;
+                    told += 1;
+                }
+                Option::None     => { }
+            }
+        }
+        return Result::Ok(told);
     }
 
     /// `read` of a descriptor.
@@ -506,7 +758,7 @@ implement struct Machine {
                 this.integer_result(1, result, span)
             }
             "CloseHandle" => {
-                this.objects[this.handle_argument(values, 0, span)?] = SystemObject::Closed;
+                this.close_object(this.handle_argument(values, 0, span)?);
                 this.integer_result(1, result, span)
             }
             "GetCurrentThreadId" => { this.integer_result((this.threads.current.number as u64 + 1) * 4, result, span) }
@@ -609,15 +861,7 @@ implement struct Machine {
                 Result::Ok(Option::None)
             }
             // Windows' completion ports.
-            "CreateIoCompletionPort" => {
-                // A port is made for no handle at all, and what a handle that
-                // is given one completes reaches it.
-                if (this.address_argument(values, 0, span)?.at == syscall::INVALID_HANDLE_VALUE as u64) {
-                    return Result::Ok(Option::Some(Machine::handle_of(this.add_object(SystemObject::CompletionPort([])))));
-                }
-                this.handle_argument(values, 0, span)?;
-                Result::Ok(Option::Some(Machine::handle_of(this.handle_argument(values, 1, span)?)))
-            }
+            "CreateIoCompletionPort" => { this.complete_to_port(values, result, span) }
             "GetQueuedCompletionStatusEx" => { this.take_completions(values, result, span) }
             "PostQueuedCompletionStatus" => {
                 const port: i64 = this.handle_argument(values, 0, span)?;
@@ -626,18 +870,23 @@ implement struct Machine {
                     overlapped: this.address_argument(values, 3, span)?, bytes: this.count_argument(values, 1, span)? as u64,
                 };
                 match (&this.objects[port]) {
-                    SystemObject::CompletionPort(reached) => { reached.push(made); }
+                    SystemObject::CompletionPort(held) => { held.reached.push(made); }
                     _ => { return Result::Err(Machine::violation("a completion given to a handle that names no completion port", span)); }
                 }
-                this.threads.wake_all(Awaited::Object(port));
+                this.reaches(port);
                 this.integer_result(1, result, span)
             }
-            "NtCreateFile" => {
-                if (!this.object_path(this.address_argument(values, 2, span)?, span)?.starts_with("\\Device\\Afd")) {
-                    return Result::Err(Machine::not_covered("`NtCreateFile` of a path other than the socket driver's", span));
-                }
-                this.store(this.address_argument(values, 0, span)?, Machine::handle_of(this.add_object(SystemObject::SocketDriver)), span)?;
-                this.integer_result(syscall::STATUS_SUCCESS, result, span)
+            "NtCreateFile"          => { this.open_native(values, result, span) }
+            "NtDeviceIoControlFile" if (!this.is_of_host(values)) => { this.ask_driver(values, result, span) }
+            // The host waits for what it is given in memory, where only its
+            // own may be.
+            "WaitForMultipleObjects" => {
+                this.none_of_ours(this.address_argument(values, 1, span)?, this.count_argument(values, 0, span)?, 8, 64, span)?;
+                this.call_c(symbol, values, result, span)
+            }
+            "poll" | "ppoll" => {
+                this.none_of_ours(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?, 8, 32, span)?;
+                this.call_c(symbol, values, result, span)
             }
 
             // POSIX threads.
@@ -779,7 +1028,7 @@ implement struct Machine {
                 this.integer_result(0, result, span)
             }
             // Linux descriptors.
-            "epoll_create1" => { this.integer_result(Machine::descriptor_of(this.add_object(SystemObject::Poll([]))) as u64, result, span) }
+            "epoll_create1" => { this.integer_result(Machine::descriptor_of(this.add_object(SystemObject::Poll(Poll { watched: [], host: HostPart::none() }))) as u64, result, span) }
             "eventfd" => {
                 const flags: i32 = this.count_argument(values, 1, span)? as i32;
                 if ((flags & Machine::COUNTS_DOWN) != 0) { return Result::Err(Machine::not_covered("an `eventfd` that counts down by one", span)); }
@@ -792,7 +1041,7 @@ implement struct Machine {
             "write"      => { this.write_descriptor(values, result, span) }
             "close" => {
                 match (this.descriptor_argument(values, 0, span)?) {
-                    Option::Some(number) => { this.objects[number] = SystemObject::Closed; }
+                    Option::Some(number) => { this.close_object(number); }
                     Option::None         => { return this.refused(libc::EBADF, result, span); }
                 }
                 this.integer_result(0, result, span)
@@ -807,3 +1056,10 @@ implement struct Machine {
     /// The least stack a POSIX thread may be asked for.
     private const LEAST_STACK: i64 = 16384;
 }
+
+/// Close the host's handle `handle`, unless it is 0.
+![target(windows)]
+private function close_handle(handle: u64) -> void { if (handle != 0) { syscall::CloseHandle(handle as u8*); } }
+
+![target(unix)]
+private function close_handle(handle: u64) -> void { }

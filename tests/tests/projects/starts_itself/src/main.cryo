@@ -1,0 +1,130 @@
+namespace StartsItself::Main;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::mem;
+import std::env;
+import std::ffi::libc;
+import std::fmt::{ println };
+import std::io::stdio::{ stdout };
+import std::io::traits;
+import std::process::child::{ Child, ChildStdout, ExitStatus };
+import std::process::command::{ Command, Stdio };
+import std::process::signal::{ Signal };
+import std::process::signal_handling::{ Signals };
+import std::time::clock::{ sleep };
+import std::time::duration::{ Duration };
+
+/// The program started again with `role` and a second argument of two words.
+/// What it was given itself is what starts it: nothing for a program built,
+/// and the interpreter's own arguments for one interpreted.
+function again(role: Str) -> Command {
+    const given: Array<String> = env::args();
+    mut command: Command = Command::new(env::current_executable().unwrap().as_str());
+    for (mut i: i64 = 1; i < given.length(); i++) { command.argument(given[i].as_str()); }
+    if (given.length() > 1) { command.argument("--"); }
+    command.argument(role).argument("--two words").argument("");
+    return command;
+}
+
+/// Say `line` at once, the output being a pipe.
+function say(line: Str) -> void {
+    mut out = stdout();
+    out.write(f"{line}\n".as_str().as_bytes()).unwrap();
+    out.flush().unwrap();
+}
+
+/// Say what signal arrives.
+function listens() -> i32 {
+    const signals: Signals = Signals::listen().unwrap();
+    say("ready");
+    match (signals.wait_timeout(Duration::from_seconds(60))) {
+        Option::Some(received) => {
+            say(if (received == Signal::interrupt()) { "interrupted" } else { "asked to end" });
+            return 6;
+        }
+        Option::None => { say("nothing arrived"); }
+    }
+    return 1;
+}
+
+/// Listen no longer, so that a signal ends the process.
+function listened() -> i32 {
+    const signals: Signals = Signals::listen().unwrap();
+    mem::drop(signals);
+    say("ready");
+    sleep(Duration::from_seconds(60));
+    say("still there");
+    return 1;
+}
+
+function read_line(from: mut &ChildStdout) -> String {
+    mut line: Array<u8> = Array::<u8>::new();
+    from.read_until('\n' as u8, &line).unwrap();
+    return String::from_str(Str::from_utf8(&line).unwrap().trim());
+}
+
+/// Start `role`, send it `sent` once it is ready, and say what it said and how
+/// it ended.
+function tell(role: Str, sent: Signal) -> void {
+    mut command: Command = again(role);
+    command.stdout(Stdio::Piped).group_descendants();
+    mut child: Child = command.spawn().unwrap();
+    mut output: ChildStdout = child.stdout.take().unwrap();
+    const ready: String = read_line(&output);
+    child.send_signal(sent).unwrap();
+    const said: String = read_line(&output);
+    const ended: ExitStatus = child.wait().unwrap();
+    println(f"{role}: {ready}, [{said}], ended by {ending(&ended)}");
+}
+
+![target(unix)]
+function ending(status: &ExitStatus) -> String {
+    return match (status.terminating_signal()) {
+        Option::Some(number) => {
+            String::from_str(if (number == Signal::interrupt().as_i32()) { "the signal" } else { "another signal" })
+        }
+        Option::None         => { f"itself with {status.exit_code().unwrap()}" }
+    };
+}
+![target(windows)]
+function ending(status: &ExitStatus) -> String {
+    const code: i32 = status.exit_code().unwrap();
+    return if (code == 0xC000013A as i32) { String::from_str("the signal") } else { f"itself with {code}" };
+}
+
+mut heard: i32 = 0;
+function hear(number: i32) -> void { heard += number; }
+
+/// Signals that arrive from the program itself: each is heard by the time
+/// `raise` returns, and one ignored is not.
+function to_itself() -> void {
+    const number: i32 = Signal::terminate().as_i32();
+    mut in_time: i32 = 0;
+    for (sent in 1..=200) {
+        libc::signal(number, hear as void*);
+        libc::raise(number);
+        if (heard == sent * number) { in_time += 1; }
+    }
+    println(f"to itself: {in_time} heard in time");
+    libc::signal(number, libc::SIG_IGN as void*);
+    libc::raise(number);
+    println(f"ignored: {heard == 200 * number}");
+}
+
+function main() -> i32 {
+    const given: Array<String> = env::args();
+    if (given.length() >= 4 && given[given.length() - 2].as_str() == "--two words") {
+        const role: Str = given[given.length() - 3].as_str();
+        if (role == "listens") { return listens(); }
+        if (role == "listened") { return listened(); }
+        for (mut i: i64 = 1; i < given.length(); i++) { say(f"argument {i}: [{given[i]}]".as_str()); }
+        return 5;
+    }
+    println(f"shows its arguments: {again("shows").status().unwrap().shell_status()}");
+    tell("listens", Signal::interrupt());
+    tell("listened", Signal::interrupt());
+    to_itself();
+    return 2;
+}

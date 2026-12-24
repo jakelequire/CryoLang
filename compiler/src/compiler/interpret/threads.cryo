@@ -15,7 +15,7 @@
 namespace compiler::interpret::threads;
 
 import compiler::diag::{ SourceSpan };
-import compiler::interpret::{ Address, Machine, Scalar, Stop };
+import compiler::interpret::{ Address, Machine, Scalar, Stop, hold_signals };
 import compiler::names::{ DefKey };
 import std::alloc::box::{ Box };
 import std::core::{ Pair };
@@ -41,6 +41,8 @@ type enum Awaited with [Eq] {
     End(i64);
     /// What reaches the system object of this number.
     Object(i64);
+    /// The signals sent so far to have been handled.
+    Signal;
 }
 
 type enum ThreadState {
@@ -151,8 +153,9 @@ type struct Threads {
     keeper:     Option<JoinHandle<()>>;
     noticed:    ConditionVariable;
     is_idle:    boolean;
-    /// Whether a thread of C's has called the program, and so may again.
-    called_back: boolean;
+    /// Whether a thread of C's may call the program at any time: one has,
+    /// or the host was given a function to call when something happens.
+    may_be_called: boolean;
     /// The nanoseconds gone at once while every thread waited.
     skipped: i64;
     /// The time of day the run's clock is at when it is at zero.
@@ -161,7 +164,7 @@ type struct Threads {
     static new() -> Threads {
         mut made: Threads = Threads {
             run: RUNS.fetch_add(1, MemoryOrder::Relaxed) + 1, over: ConditionVariable::new(), freed: 0, free_since: Instant::now(), keeper: Option::None,
-            noticed: ConditionVariable::new(), is_idle: false, called_back: false,
+            noticed: ConditionVariable::new(), is_idle: false, may_be_called: false,
             all: [], current: null, line: Deque::<mut ProgramThread*>::new(), waiting: [], turn: Mutex::new(()), ended: false, ending: Option::None,
             skipped: Threads::START, epoch: SystemTime::now().duration_since_epoch().as_nanoseconds() as i64 - Threads::START,
         };
@@ -190,7 +193,7 @@ type struct Threads {
         const made: mut ProgramThread* = this.add();
         made.is_of_c = true;
         made.state = ThreadState::InC;
-        this.called_back = true;
+        this.may_be_called = true;
         this.runs_here(made);
         return made;
     }
@@ -206,7 +209,7 @@ type struct Threads {
             Option::None       => { }
         }
         this.is_idle = false;
-        this.called_back = false;
+        this.may_be_called = false;
     }
 
     /// The host's thread calling this runs `thread`.
@@ -226,7 +229,7 @@ type struct Threads {
 
     /// Whether what happens in C may give the program something to do.
     private may_hear_of_c(&this) -> boolean {
-        if (this.called_back) { return true; }
+        if (this.may_be_called) { return true; }
         for (mut i: i64 = 0; i < this.all.length(); i++) {
             if (this.all[i].is_in_c()) { return true; }
         }
@@ -428,7 +431,7 @@ implement struct Machine {
             if (this.threads.is_idle) { this.threads.noticed.notify_one(); }
             return;
         }
-        if (!this.threads.called_back && !this.threads.are_several()) { return; }
+        if (!this.threads.may_be_called && !this.threads.are_several()) { return; }
         const machine: mut Machine* = &this;
         this.threads.keeper = Option::Some(thread::Builder::new().spawn(move () -> () { machine.keep_turn(); }));
     }
@@ -441,8 +444,14 @@ implement struct Machine {
         this.threads.free_since = Instant::now();
     }
 
+    /// Let the clock pass by `nanoseconds`, unless they are below zero.
+    pass_time(mut &this, nanoseconds: i64) -> void {
+        if (nanoseconds > 0) { this.threads.skipped = this.threads.skipped.saturating_add(nanoseconds); }
+    }
+
     /// Give a turn left free to the next in line, until the program ends.
     private keep_turn(mut &this) -> void {
+        hold_signals();
         const threads: mut Threads* = &this.threads;
         mut held: MutexGuard<(), GlobalAllocator> = threads.turn.lock();
         while (!threads.ended) {
@@ -475,9 +484,14 @@ implement struct Machine {
     }
 
     /// The running thread `leaving` goes into C, or back to it.
-    leave_for_c(mut &this, leaving: mut ProgramThread*) -> void {
+    leave_for_c(mut &this, leaving: mut ProgramThread*) -> void { this.leave_for_host(leaving, leaving.is_of_c); }
+
+    /// The running thread `leaving` goes where only the host knows for how
+    /// long, `gives_turn` where that is not a short call it soon goes on
+    /// from: the next in line has its turn at once.
+    leave_for_host(mut &this, leaving: mut ProgramThread*, gives_turn: boolean) -> void {
         leaving.state = ThreadState::InC;
-        const next: Option<mut ProgramThread*> = if (leaving.is_of_c) { this.threads.line.pop_front() } else { Option::None };
+        const next: Option<mut ProgramThread*> = if (gives_turn) { this.threads.line.pop_front() } else { Option::None };
         match (next) {
             Option::Some(waiting) => { this.threads.pass_to(waiting); }
             Option::None          => { this.free_turn(); }

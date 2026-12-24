@@ -1,0 +1,203 @@
+namespace ServesOverSockets::Main;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::mem;
+import std::core::pair::{ Pair };
+import std::fmt::{ println };
+import std::future;
+import std::future::combinator::{ Futures, Selected };
+import std::future::executor::{ Executor };
+import std::future::timer::{ Sleep };
+import std::io::error::{ IoError };
+import std::net::address::ip;
+import std::net::address::socket_address::{ SocketAddress };
+import std::net::address::url::{ Url };
+import std::net::http::client::{ Client };
+import std::net::http::connection;
+import std::net::http::request::{ Request };
+import std::net::http::response::{ Response };
+import std::net::http::server::{ HttpServer };
+import std::net::http::status::{ StatusCode };
+import std::net::socket::tcp::{ TcpListener, TcpStream };
+import std::net::socket::udp::{ UdpSocket };
+import std::net::ws::connection::{ accept, connect, CLOSE_NORMAL, Message, WebSocket };
+import std::process::child::{ Child };
+import std::process::command::{ Command, Output };
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
+
+/// A listener on a port the system picks.
+function bound() -> TcpListener {
+    mut listener: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    return listener;
+}
+
+function port_of(listener: &TcpListener) -> u16 { return listener.local_address().unwrap().port; }
+
+function text_of(bytes: &Array<u8>) -> String {
+    return String::from_str(Str::from_utf8(bytes).unwrap());
+}
+
+function bytes_of(text: Str) -> Array<u8> {
+    mut bytes: Array<u8> = Array::<u8>::new();
+    bytes.append(text.as_bytes());
+    return bytes;
+}
+
+async function echo(listener: TcpListener) -> i64 {
+    mut server: TcpListener = listener;
+    mut stream: TcpStream = (await server.accept()).unwrap();
+    mut echoed: i64 = 0;
+    loop {
+        const got: Array<u8> = (await stream.read_some(4096)).unwrap();
+        if (got.is_empty()) { return echoed; }
+        echoed += got.length();
+        (await stream.write_all(got)).unwrap();
+    }
+}
+
+/// Send `size` bytes and read as many back: their sum.
+async function send_and_read(port: u16, size: i64) -> i64 {
+    mut stream: TcpStream = (await TcpStream::connect(SocketAddress::localhost_v4(port))).unwrap();
+    mut sent: Array<u8> = Array::<u8>::new();
+    for (mut i: i64 = 0; i < size; i++) { sent.push((i % 251) as u8); }
+    (await stream.write_all(sent)).unwrap();
+    mut back: i64 = 0;
+    mut sum: i64 = 0;
+    while (back < size) {
+        const got: Array<u8> = (await stream.read_some(4096)).unwrap();
+        for (byte in got.iterate_references()) { sum += *byte as i64; }
+        back += got.length();
+    }
+    return sum;
+}
+
+async function echoes(listener: TcpListener) -> Pair<i64, i64> {
+    const port: u16 = port_of(&listener);
+    return await Futures::join(echo(listener), send_and_read(port, 10000));
+}
+
+async function datagrams() -> String {
+    mut server: UdpSocket = UdpSocket::bind(SocketAddress::localhost_v4(0)).unwrap();
+    mut client: UdpSocket = UdpSocket::bind(SocketAddress::localhost_v4(0)).unwrap();
+    const there: SocketAddress = server.local_address().unwrap();
+    (await client.send_to(bytes_of("ping"), there)).unwrap();
+    const asked: Pair<Array<u8>, SocketAddress> = (await server.receive_from(64)).unwrap();
+    (await server.send_to(bytes_of("pong"), asked.second)).unwrap();
+    const answered: Pair<Array<u8>, SocketAddress> = (await client.receive_from(64)).unwrap();
+    return f"{text_of(&asked.first)} {text_of(&answered.first)}";
+}
+
+/// Accept a connection and say nothing on it for `held` milliseconds.
+async function say_nothing(listener: TcpListener, held: u64) -> () {
+    mut server: TcpListener = listener;
+    const _silent: TcpStream = (await server.accept()).unwrap();
+    await Sleep::new(Duration::from_milliseconds(held));
+}
+
+async function read_owned(stream: TcpStream) -> Result<Array<u8>, IoError> {
+    mut reading: TcpStream = stream;
+    return await reading.read_some(32);
+}
+
+/// Whether a read of a peer that says nothing is given up.
+async function gives_up(port: u16) -> boolean {
+    const stream: TcpStream = (await TcpStream::connect(SocketAddress::localhost_v4(port))).unwrap();
+    return (await Futures::timeout(Duration::from_milliseconds(100), read_owned(stream))).is_err();
+}
+
+async function silence(listener: TcpListener) -> boolean {
+    const port: u16 = port_of(&listener);
+    const both: Pair<(), boolean> = await Futures::join(say_nothing(listener, 300), gives_up(port));
+    return both.second;
+}
+
+function answer(request: Request) -> Response {
+    return Response::text(StatusCode::ok(), f"you asked for {request.path}".as_str());
+}
+
+/// Ask for two pages while a connection made before them says nothing.
+async function ask_for_pages(port: u16) -> String {
+    const idle: TcpStream = (await TcpStream::connect(SocketAddress::localhost_v4(port))).unwrap();
+    const client: Client = Client::new().unwrap();
+    const one: Response = (await client.get(Url::parse(f"http://127.0.0.1:{port}/one".as_str()).unwrap())).unwrap();
+    const two: Response = (await client.get(Url::parse(f"http://127.0.0.1:{port}/two".as_str()).unwrap())).unwrap();
+    mem::drop(idle);
+    return f"{one.status.as_u16()} {text_of(&one.body)}, {text_of(&two.body)}";
+}
+
+async function pages(listener: TcpListener) -> String {
+    const port: u16 = port_of(&listener);
+    mut server: HttpServer = HttpServer::new(SocketAddress::localhost_v4(port), answer);
+    server.with_read_timeout(Duration::from_seconds(60));
+    const first: Selected<Result<(), IoError>, String> =
+        await Futures::select(server.run_concurrent_on(listener), ask_for_pages(port));
+    return match (first) {
+        Selected::First(ended) => { mem::drop(ended); String::from_str("the server ended") }
+        Selected::Second(said) => { said }
+    };
+}
+
+async function converse(listener: TcpListener) -> i64 {
+    mut server: TcpListener = listener;
+    mut socket: WebSocket<TcpStream> = (await accept((await server.accept()).unwrap())).unwrap();
+    mut said: i64 = 0;
+    loop {
+        match ((await socket.receive()).unwrap()) {
+            Message::Text(text) => {
+                said += 1;
+                (await socket.send_text(f"{said}: {text}".as_str())).unwrap();
+            }
+            _ => { return said; }
+        }
+    }
+}
+
+async function talk(port: u16) -> String {
+    const stream: TcpStream = (await TcpStream::connect(SocketAddress::localhost_v4(port))).unwrap();
+    mut socket: WebSocket<TcpStream> = (await connect(stream, "127.0.0.1", "/talk")).unwrap();
+    mut heard: String = String::new();
+    for (word in ["hello", "again"]) {
+        (await socket.send_text(word)).unwrap();
+        match ((await socket.receive()).unwrap()) {
+            Message::Text(text) => { heard.append(f"[{text}]"); }
+            _                   => { heard.append("[no text]"); }
+        }
+    }
+    (await socket.close(CLOSE_NORMAL, "")).unwrap();
+    return heard;
+}
+
+async function conversation(listener: TcpListener) -> Pair<i64, String> {
+    const port: u16 = port_of(&listener);
+    return await Futures::join(converse(listener), talk(port));
+}
+
+/// Two processes awaited at once, and one's output.
+async function processes() -> String {
+    mut first: Child = Command::shell_command("exit 3").spawn().unwrap();
+    mut second: Child = Command::shell_command("exit 4").spawn().unwrap();
+    const ended = await Futures::join(first.join(), second.join());
+    const saying: Command = Command::shell_command("echo said by a process");
+    const said: Output = (await saying.collect()).unwrap();
+    return f"{ended.first.unwrap().shell_status()} {ended.second.unwrap().shell_status()} {Str::from_utf8(said.stdout()).unwrap().trim()}";
+}
+
+function main() -> i32 {
+    mut executor: Executor = Executor::new();
+    const echoed: Pair<i64, i64> = executor.block_on(echoes(bound()));
+    println(f"echoed: {echoed.first} bytes, sum {echoed.second}");
+    println(f"datagrams: {executor.block_on(datagrams())}");
+    const started: Instant = Instant::now();
+    const gave_up: boolean = executor.block_on(silence(bound()));
+    const waited: u64 = started.elapsed().as_milliseconds();
+    println(f"gave up on a silent peer: {gave_up}, as long as it held: {waited >= 295 && waited < 20000}");
+    println(f"pages: {executor.block_on(pages(bound()))}");
+    const talked: Pair<i64, String> = executor.block_on(conversation(bound()));
+    println(f"talked: {talked.first} {talked.second}");
+    println(f"processes: {executor.block_on(processes())}");
+    return 9;
+}

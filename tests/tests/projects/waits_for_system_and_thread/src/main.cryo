@@ -1,0 +1,138 @@
+namespace WaitsForSystemAndThread::Main;
+
+import std::collections::array::{ Array };
+import std::encoding::utf16::{ Utf16 };
+import std::ffi::libc;
+import std::fmt::{ println };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::sys::syscall;
+import std::thread;
+import std::time::clock::{ Instant, sleep };
+import std::time::duration::{ Duration };
+
+const FROM_SYSTEM: u64 = 7;
+const FROM_THREAD: u64 = 9;
+
+/// A completion port, given what a file has read and what a thread posts.
+![target(windows)]
+type struct Queue {
+    port:       u8*;
+    file:       u8*;
+    overlapped: syscall::OVERLAPPED;
+    bytes:      [u8; 16];
+
+    static new() -> Queue {
+        const port: u8* = syscall::CreateIoCompletionPort(syscall::INVALID_HANDLE_VALUE as u8*, null, 0, 1);
+        return Queue { port: port, file: null, overlapped: syscall::OVERLAPPED { Internal: 0, InternalHigh: 0, Offset: 0, OffsetHigh: 0, hEvent: null }, bytes: [0; 16] };
+    }
+
+    /// Have the system read `path`, and the queue told once it has.
+    begin(mut &this, path: Path) -> void {
+        const wide: Array<u16> = Utf16::encode(path.as_str());
+        this.file = syscall::CreateFileW(wide.as_pointer(), syscall::GENERIC_READ, syscall::FILE_SHARE_READ, null,
+                                         syscall::OPEN_EXISTING, syscall::FILE_FLAG_OVERLAPPED, null);
+        syscall::CreateIoCompletionPort(this.file, this.port, FROM_SYSTEM, 0);
+        syscall::ReadFile(this.file, &this.bytes[0], 16, null, &this.overlapped);
+    }
+
+    post(&this) -> void { syscall::PostQueuedCompletionStatus(this.port, 0, FROM_THREAD, null); }
+
+    /// Who the next is from, waited for up to `milliseconds`: 0 for nobody.
+    next(&this, milliseconds: i32) -> u64 {
+        mut entry: [u64; 4] = [0; 4];
+        mut count: u32 = 0;
+        if (syscall::GetQueuedCompletionStatusEx(this.port, &entry[0] as mut u8*, 1, &count, milliseconds as u32, 0) == 0) { return 0; }
+        return entry[0];
+    }
+
+    /// The bytes the system has read.
+    text(&this) -> String { return String::from_str(Str::from_raw(&this.bytes[0], 5)); }
+
+    close(&this) -> void {
+        syscall::CloseHandle(this.file);
+        syscall::CloseHandle(this.port);
+    }
+}
+
+/// An `epoll` that watches a pipe of the system's and a counter a thread adds
+/// to.  It is told of the counter once, and of the pipe for as long as that
+/// holds something.
+![target(unix)]
+type struct Queue {
+    poll:    i32;
+    counter: i32;
+    pipe:    [i32; 2];
+
+    static new() -> Queue {
+        const made: Queue = Queue { poll: libc::epoll_create1(0), counter: libc::eventfd(0, 0), pipe: [-1, -1] };
+        made.watch(made.counter, libc::EPOLLIN | libc::EPOLLONESHOT, FROM_THREAD);
+        return made;
+    }
+
+    watch(&this, descriptor: i32, events: u32, key: u64) -> void {
+        const event: [u32; 3] = [events, key as u32, 0];
+        libc::epoll_ctl(this.poll, libc::EpollOp::EPOLL_CTL_ADD, descriptor, &event[0] as u8*);
+    }
+
+    /// Have a pipe hold what is in `path`, and the queue told of it.
+    begin(mut &this, path: Path) -> void {
+        libc::pipe2(&this.pipe[0], 0);
+        this.watch(this.pipe[0], libc::EPOLLIN, FROM_SYSTEM);
+        const text: String = File::read_text(path).unwrap();
+        libc::write(this.pipe[1], text.as_pointer(), text.length() as u64);
+    }
+
+    post(&this) -> void {
+        const one: u64 = 1;
+        libc::write(this.counter, &one as u8*, 8);
+    }
+
+    /// Who the next is from, waited for up to `milliseconds`: 0 for nobody.
+    next(&this, milliseconds: i32) -> u64 {
+        mut event: [u32; 3] = [0; 3];
+        if (libc::epoll_wait(this.poll, &event[0] as mut u8*, 1, milliseconds) != 1) { return 0; }
+        return event[1] as u64;
+    }
+
+    /// What the pipe holds.
+    text(&this) -> String {
+        mut bytes: [u8; 16] = [0; 16];
+        const count: i64 = libc::read(this.pipe[0], &bytes[0], 16);
+        return String::from_str(Str::from_raw(&bytes[0], count));
+    }
+
+    close(&this) -> void {
+        libc::close(this.pipe[0]);
+        libc::close(this.pipe[1]);
+        libc::close(this.counter);
+        libc::close(this.poll);
+    }
+}
+
+function main() -> i32 {
+    const made: TemporaryDirectory = TemporaryDirectory::create().unwrap();
+    const path = made.path().join("five.txt");
+    File::write_text(path.as_path(), "hello").unwrap();
+
+    mut queue: Queue = Queue::new();
+    println(f"at first: {queue.next(0)}");
+    queue.begin(path.as_path());
+    println(f"from the system: {queue.next(-1)} {queue.text()}");
+
+    // The queue still waits for the system, and a thread ends the wait.
+    const waited: Queue* = &queue;
+    const posting: thread::JoinHandle<()> = thread::spawn(move () -> () {
+        sleep(Duration::from_milliseconds(50));
+        waited.post();
+    });
+    println(f"from the thread: {queue.next(-1)}");
+    posting.join().unwrap();
+
+    const begun: Instant = Instant::now();
+    const nobody: u64 = queue.next(120);
+    println(f"at last: {nobody}, not before its time: {begun.elapsed().as_milliseconds() >= 115}");
+    queue.close();
+    return 6;
+}
