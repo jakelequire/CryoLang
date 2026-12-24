@@ -35,6 +35,7 @@ import std::core::default::{ Default };
 import std::core::iter::{ FromIterator, Iterator };
 import std::alloc::layout::{ Layout };
 import std::fmt::display::{ Display, format_to_string };
+import std::fmt::write::{ FormatWrite };
 import std::fmt::error::{ FormatError };
 import std::ffi::libc;
 
@@ -53,7 +54,7 @@ private const INITIAL_CAPACITY: i64 = 8;
 /// greeting.append(", world");
 /// const shouted: String = greeting.to_ascii_uppercase();   // "HELLO, WORLD"
 /// ```
-public type struct String<A = GlobalAllocator> {
+public type struct String<A = GlobalAllocator> where A: Allocator {
     private buffer: RawBuffer<u8, A>;
     private view: Str;
 
@@ -186,14 +187,19 @@ public type struct String<A = GlobalAllocator> {
         }
     }
 
-    /// Fallible `append`: returns `AllocationError` instead of panicking.  Text
-    /// is copied in directly; every other type is formatted into the string.
+    /// Fallible `append`: returns `AllocationError` instead of panicking, with
+    /// the string as it was.  Text is copied in directly; every other type is
+    /// formatted into the string.
     public try_append<T>(mut &this, item: T) -> Result<(), AllocationError>
     where T: Display {
         return static match (T) {
             String  => { this.push_view_bytes(item.as_str()) }
             Str     => { this.push_view_bytes(item) }
             string  => { this.push_view_bytes(Str::from(item)) }
+            // None of these can read this string while it is written to and
+            // its storage moves; any other type's `fmt` might.
+            i8 | i16 | i32 | i64 | i128 | isize | u8 | u16 | u32 | u64 | u128 | usize
+            | f32 | f64 | boolean | char => { this.push_scalar(item) }
             _       => { this.push_display(item) }
         };
     }
@@ -204,6 +210,10 @@ public type struct String<A = GlobalAllocator> {
     /// every other `Display` type go through `append`.  Panics on allocation
     /// failure.
     public push(mut &this, c: char) -> void {
+        if ((c as u32) < 0x80) {
+            this.push_byte(c as u8);
+            return;
+        }
         this.append(c);
     }
 
@@ -382,7 +392,9 @@ public type struct String<A = GlobalAllocator> {
     /// Room for at least `additional` more bytes of text, and the NUL
     /// after them; zero or less is a no-op.
     public reserve(mut &this, additional: i64) -> Result<(), AllocationError> {
-        if (additional <= 0) { return Result::Ok(()); }
+        if (additional <= this.buffer.capacity() - this.view.length() - 1 || additional <= 0) {
+            return Result::Ok(());
+        }
         this.buffer.reserve(this.view.length() + 1, additional, INITIAL_CAPACITY)?;
         this.view.set_bytes(this.buffer.pointer());
         this.terminate();
@@ -458,11 +470,24 @@ private:
         return Result::Ok(());
     }
 
-    /// Render `item`'s `Display` text and append it (backs every non-text
-    /// arm of `try_append`).  Formats into a temporary `String` (always
+    /// Write a scalar's `Display` text onto the end, leaving none of it
+    /// when the storage for the rest is refused.
+    push_scalar<D>(mut &this, item: D) -> Result<(), AllocationError>
+    where D: Display {
+        const length: i64 = this.view.length();
+        match (this.write(f"{item}")) {
+            Result::Ok(_) => { return Result::Ok(()); }
+            Result::Err(error) => {
+                this.truncate(length);
+                return Result::Err(String::<A>::allocation_error(error));
+            }
+        }
+    }
+
+    /// Render `item`'s `Display` text and append it (backs every other arm
+    /// of `try_append`).  Formats into a temporary `String` (always
     /// `GlobalAllocator`, so this works regardless of `A`) and copies the bytes
-    /// in.  An in-memory sink only ever fails on allocation, so a `FormatError`
-    /// is mapped back to an `AllocationError`.
+    /// in.
     push_display<D>(mut &this, item: D) -> Result<(), AllocationError>
     where D: Display {
         match (format_to_string(&item)) {
@@ -470,16 +495,19 @@ private:
                 const r: Result<(), AllocationError> = this.push_view_bytes(rendered.as_str());
                 return r;
             }
-            Result::Err(fe) => {
-                match (fe) {
-                    FormatError::Allocation(ae) => { return Result::Err(ae); }
-                    FormatError::Io(_) => {
-                        // Unreachable for an in-memory String sink (no fd), but
-                        // the match must be total; surface it as OOM.
-                        return Result::Err(AllocationError::new(
-                            AllocationErrorKind::OutOfMemory, Layout::new(1, 1)));
-                    }
-                }
+            Result::Err(error) => { return Result::Err(String::<A>::allocation_error(error)); }
+        }
+    }
+
+    /// The `AllocationError` an in-memory sink's `FormatError` stands for:
+    /// such a sink only ever fails on allocation.
+    static allocation_error(error: FormatError) -> AllocationError {
+        match (error) {
+            FormatError::Allocation(ae) => { return ae; }
+            FormatError::Io(_) => {
+                // Unreachable for an in-memory String sink (no fd), but
+                // the match must be total; surface it as OOM.
+                return AllocationError::new(AllocationErrorKind::OutOfMemory, Layout::new(1, 1));
             }
         }
     }

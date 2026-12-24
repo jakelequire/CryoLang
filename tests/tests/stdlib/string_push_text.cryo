@@ -1,9 +1,13 @@
 ///! String.append of any Display, String.push of one char, push_repeated,
-///! and the one UTF-8 encoder every char is written through.
+///! and the one UTF-8 encoder every char is written through.  An append that
+///! cannot be finished leaves the string as it was.
 
 ![config(testing)]
 namespace CryoTests::Tests::Stdlib::StringPushText;
 
+import std::alloc::allocator::{ AllocationError, AllocationErrorKind, Allocator, GlobalAllocator };
+import std::alloc::layout::{ Layout };
+import std::core::pointer::{ NonNull };
 import std::core::result::{ Result };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -105,5 +109,97 @@ function push_repeated_appends_count_copies() -> Result<(), TestError> {
     expect_equal(s.as_str().byte_at(3).unwrap_or(0), 0xC3 as u8)?;
     expect_equal(s.as_str().byte_at(5).unwrap_or(0), 0xC3 as u8)?;
     expect_equal(s.as_str().byte_at(7).unwrap_or(0), 0x2E as u8)?;
+    return Result::Ok(());
+}
+
+/// Hands out blocks of up to 32 bytes and refuses larger ones.
+type struct SmallBlocks {
+    inner: GlobalAllocator;
+}
+
+implement trait Allocator for struct SmallBlocks {
+    allocate(mut &this, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
+        if (layout.size() > 32) {
+            return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, layout));
+        }
+        return this.inner.allocate(layout);
+    }
+    deallocate(mut &this, ptr: NonNull<u8>, layout: Layout) -> void {
+        this.inner.deallocate(ptr, layout);
+    }
+}
+
+/// Writes `count` numbers, each with a space after it.
+type struct Counted {
+    count: i64;
+}
+
+implement trait Display for struct Counted {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        for (mut index: i64 = 0; index < this.count; index++) {
+            (Display for i64)::fmt(&index, f)?;
+            f.write_char(' ')?;
+        }
+        return Result::Ok(());
+    }
+}
+
+![test]
+function a_string_of_any_allocator_formats_in_place() -> Result<(), TestError> {
+    mut s: String<SmallBlocks> = String::<SmallBlocks>::new_in(SmallBlocks { inner: GlobalAllocator::new() });
+    s.append(-12).append(' ').append(Counted { count: 4 });
+    s.push('!');
+    s.push(0xE9 as char);
+    expect_equal(s.as_str(), Str::new("-12 0 1 2 3 !\u{e9}"))?;
+    return Result::Ok(());
+}
+
+![test]
+function an_append_cut_short_leaves_the_string_as_it_was() -> Result<(), TestError> {
+    mut s: String<SmallBlocks> = String::<SmallBlocks>::new_in(SmallBlocks { inner: GlobalAllocator::new() });
+    s.append("kept");
+    // The first numbers fit; the storage for the rest is refused.
+    expect_equal(s.try_append(Counted { count: 50 }).is_err(), true)?;
+    expect_equal(s.as_str(), Str::new("kept"))?;
+    expect_equal(Str::from(s.as_c_string() as string), Str::new("kept"))?;
+    s.append(5);
+    expect_equal(s.as_str(), Str::new("kept5"))?;
+    return Result::Ok(());
+}
+
+/// Writes the text it views twice.
+type struct Twice {
+    text: Str;
+}
+
+implement trait Display for struct Twice {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(this.text)?;
+        return f.write_str(this.text);
+    }
+}
+
+![test]
+function a_value_that_reads_the_string_is_appended_whole() -> Result<(), TestError> {
+    // Each append moves the storage the value is reading.
+    mut s: String = String::from("abcdefgh");
+    mut expected: i64 = 8;
+    for (mut round: i64 = 0; round < 8; round++) {
+        s.append(Twice { text: s.as_str() });
+        expected *= 3;
+    }
+    expect_equal(s.length(), expected)?;
+    for (mut index: i64 = 0; index < s.length(); index++) {
+        expect_equal(s.as_str().byte_at(index).unwrap_or(0) as i64, 97 + index % 8)?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_refused_scalar_leaves_none_of_its_digits() -> Result<(), TestError> {
+    mut s: String<SmallBlocks> = String::<SmallBlocks>::new_in(SmallBlocks { inner: GlobalAllocator::new() });
+    s.append("twenty-five bytes of text");
+    expect_equal(s.try_append(-1234567).is_err(), true)?;
+    expect_equal(s.as_str(), Str::new("twenty-five bytes of text"))?;
     return Result::Ok(());
 }

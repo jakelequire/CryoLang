@@ -519,22 +519,40 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
 
     /// Sort the array in place, ascending by `T`'s `Ord`. The sort is
     /// stable: equal elements keep the order they had. It takes
-    /// O(n log n) comparisons on every input and allocates a buffer as
+    /// O(n log n) comparisons on every input and may allocate a buffer as
     /// long as the array; `sort_unstable` allocates nothing.
     public sort(mut &this) -> void where T: Ord {
-        this.sort_by(T::compare);
+        static match (T) {
+            // Equal ones are the same value, so their order cannot be told
+            // and the quicker sort may serve. Merging is quicker yet when
+            // the elements come in a few long ascending runs.
+            i8 | i16 | i32 | i64 | i128 | isize | u8 | u16 | u32 | u64 | u128 | usize | char => {
+                mut runs: i64 = 1;
+                for (mut index: i64 = 1; index < this.length; index++) {
+                    runs += (this.ptr[index] < this.ptr[index - 1]) as i64;
+                }
+                if (runs <= 1 + this.length / 1024) {
+                    merge_sort::<T, NaturalOrder>(this.ptr, this.length, NaturalOrder { });
+                } else {
+                    introsort::<T, NaturalOrder>(this.ptr, this.length, NaturalOrder { });
+                }
+            }
+            _ => { merge_sort::<T, NaturalOrder>(this.ptr, this.length, NaturalOrder { }); }
+        }
     }
 
     /// Sort the array in place by `compare`, which says how its first
     /// argument orders against its second. Stable, as `sort` is. When
     /// `compare` is not a total order the elements end up in some order,
     /// each exactly once.
+    ![inline]
     public sort_by<F>(mut &this, compare: F) -> void where F: (&T, &T) -> Ordering {
-        merge_sort::<T, F>(this.ptr, this.length, compare);
+        merge_sort::<T, OrderBy<F>>(this.ptr, this.length, OrderBy::<F> { compare: compare });
     }
 
     /// Sort the array in place, ascending by the key `key` gives each
     /// element. Stable, as `sort` is; `key` is called twice per comparison.
+    ![inline]
     public sort_by_key<K, F>(mut &this, key: F) -> void where F: (&T) -> K, K: Ord {
         this.sort_by((a: &T, b: &T) -> Ordering { return key(a).compare(&key(b)); });
     }
@@ -544,12 +562,13 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
     /// O(n log n) comparisons on every input: a quicksort that turns to a
     /// heapsort for any range it has split too often.
     public sort_unstable(mut &this) -> void where T: Ord {
-        this.sort_unstable_by(T::compare);
+        introsort::<T, NaturalOrder>(this.ptr, this.length, NaturalOrder { });
     }
 
     /// Sort the array in place by `compare`, as `sort_unstable` does.
+    ![inline]
     public sort_unstable_by<F>(mut &this, compare: F) -> void where F: (&T, &T) -> Ordering {
-        introsort::<T, F>(this.ptr, this.length, compare);
+        introsort::<T, OrderBy<F>>(this.ptr, this.length, OrderBy::<F> { compare: compare });
     }
 
     /// Find `value` in an array sorted ascending, as `Slice::binary_search`
@@ -836,31 +855,87 @@ implement<T> trait FromIterator<T> for struct Array<T, GlobalAllocator> {
 
 // Sorting ---------------------------------------------------------------------
 //
-// Both sorts work on `length` elements from `items` and take the comparison
-// by value, calling it only in their own body: a capturing closure handed on
-// to a second function would be moved there.
+// Both sorts work on `length` elements from `items`, in the order a
+// `SortOrder` gives them.
+
+/// The order a sort puts elements in. A type of its own for the elements'
+/// own order, not a function value, so that a sort by it calls each `compare`
+/// directly and the call can be inlined.
+private type trait SortOrder<T> {
+    /// Where `a` sorts against `b`.
+    order(&this, a: &T, b: &T) -> Ordering;
+}
+
+/// Ascending by the elements' `Ord`.
+private type struct NaturalOrder { }
+
+implement<T> trait SortOrder<T> for struct NaturalOrder where T: Ord {
+    ![inline]
+    order(&this, a: &T, b: &T) -> Ordering { return a.compare(b); }
+}
+
+/// As the function `compare` says.
+private type struct OrderBy<F> {
+    compare: F;
+}
+
+implement<T, F> trait SortOrder<T> for struct OrderBy<F> where F: (&T, &T) -> Ordering {
+    ![inline]
+    order(&this, a: &T, b: &T) -> Ordering { return this.compare(a, b); }
+}
 
 /// Below this many elements a range is put in order by insertion, which is
 /// faster there than splitting it further.
 private const SORT_INSERTION_CUTOFF: i64 = 16;
+
+/// Move the element at `from` back to `to`, and those from `to` up to it one
+/// place on.
+private function move_back<T>(items: mut T*, from: i64, to: i64) -> void {
+    if (from == to) { return; }
+    // Sound because the value read is written back over the place the shift
+    // has just emptied, so no element is owned twice.
+    unsafe {
+        const moving: T = pointer::read(mem::offset(items, from));
+        mem::copy_overlapping::<T>(mem::offset(items, to + 1), mem::offset(items, to), (from - to) as u64);
+        pointer::write(mem::offset(items, to), moving);
+    }
+}
+
+/// The part of a merge's left run still in the buffer, and where in the
+/// array it belongs next: `out` has room for exactly `remaining` elements
+/// before what is left of the right run. Dropping it puts them there, at the
+/// end of a merge and when a comparison panics alike, so the array holds
+/// each of its elements once either way.
+private type struct MergeGap<T> {
+    left: mut T*;
+    remaining: i64;
+    out: mut T*;
+}
+
+implement<T> trait Drop for struct MergeGap<T> {
+    drop(mut &this) -> void {
+        mem::copy::<T>(this.out, this.left, this.remaining as u64);
+    }
+}
 
 /// A stable bottom-up merge sort. Runs of `SORT_INSERTION_CUTOFF` elements
 /// are put in order by insertion, then neighbouring runs are merged at
 /// doubling widths. A merge moves its left run into a buffer and moves
 /// elements back one at a time, taking the left run's element on a tie,
 /// which is what keeps equal elements in order. Every move is a bitwise
-/// one, so each element is owned exactly once throughout.
-private function merge_sort<T, F>(items: mut T*, length: i64, compare: F) -> void where F: (&T, &T) -> Ordering {
+/// one, and none is under way while `by` is asked. Which run an element
+/// comes from is as good as random, so it selects a pointer and decides no
+/// branch.
+![inline]
+private function merge_sort<T, O>(items: mut T*, length: i64, by: O) -> void where O: SortOrder<T> {
     if (length < 2) { return; }
     for (mut start: i64 = 0; start < length; start += SORT_INSERTION_CUTOFF) {
         mut end: i64 = start + SORT_INSERTION_CUTOFF;
         if (end > length) { end = length; }
         for (mut index: i64 = start + 1; index < end; index++) {
             mut at: i64 = index;
-            while (at > start && compare(&items[at - 1], &items[at]).is_greater()) {
-                mem::swap::<T>(mem::offset(items, at - 1), mem::offset(items, at));
-                at -= 1;
-            }
+            while (at > start && by.order(&items[at - 1], &items[index]).is_greater()) { at -= 1; }
+            move_back::<T>(items, index, at);
         }
     }
     if (length <= SORT_INSERTION_CUTOFF) { return; }
@@ -876,46 +951,41 @@ private function merge_sort<T, F>(items: mut T*, length: i64, compare: F) -> voi
             mut high: i64 = middle + width;
             if (high > length) { high = length; }
             // Two runs already in order need no merge.
-            if (!compare(&items[middle - 1], &items[middle]).is_greater()) { continue; }
+            if (!by.order(&items[middle - 1], &items[middle]).is_greater()) { continue; }
             const left_length: i64 = middle - low;
-            for (mut index: i64 = 0; index < left_length; index++) {
-                mem::copy::<T>(mem::offset(spare, index), mem::offset(items, low + index), 1);
-            }
-            // While the left run is not used up, `out` stays below `right`:
-            // the gap between them is the count of left elements still in
-            // the buffer.
-            mut left: i64 = 0;
-            mut right: i64 = middle;
-            mut out: i64 = low;
-            while (left < left_length && right < high) {
-                if (compare(&items[right], &spare[left]).is_less()) {
-                    mem::copy::<T>(mem::offset(items, out), mem::offset(items, right), 1);
-                    right += 1;
-                } else {
-                    mem::copy::<T>(mem::offset(items, out), mem::offset(spare, left), 1);
-                    left += 1;
-                }
-                out += 1;
-            }
+            mem::copy::<T>(spare, mem::offset(items, low), left_length as u64);
+            mut gap: MergeGap<T> = MergeGap::<T> {
+                left: spare, remaining: left_length, out: mem::offset(items, low)
+            };
             // What is left of the right run is already in place.
-            while (left < left_length) {
-                mem::copy::<T>(mem::offset(items, out), mem::offset(spare, left), 1);
-                left += 1;
-                out += 1;
+            mut right: i64 = middle;
+            while (gap.remaining > 0 && right < high) {
+                const next: [T*; 2] = [gap.left, mem::offset(items, right)];
+                const taken: i64 = by.order(next[1], next[0]).is_less() as i64;
+                mem::copy::<T>(gap.out, next[taken], 1);
+                right += taken;
+                gap.left = mem::offset(gap.left, 1 - taken);
+                gap.remaining -= 1 - taken;
+                gap.out = mem::offset(gap.out, 1);
             }
         }
     }
 }
 
-/// An in-place quicksort that cannot go quadratic. A range is split around
-/// the median of its first, middle and last elements; a range of
+/// An in-place quicksort that cannot go quadratic. Elements already in order
+/// are seen to be in one pass. A range is split around the median of the
+/// elements a quarter, half and three quarters into it; a range of
 /// `SORT_INSERTION_CUTOFF` or fewer is put in order by insertion, and a
 /// range that has been split twice log2(length) times without getting that
 /// small is heapsorted instead. The smaller side of every split is sorted
 /// first and the larger one waits in `pending`, so at most log2(length)
 /// ranges wait at once: 63 for any `i64` length, three slots each.
-private function introsort<T, F>(items: mut T*, length: i64, compare: F) -> void where F: (&T, &T) -> Ordering {
+![inline]
+private function introsort<T, O>(items: mut T*, length: i64, by: O) -> void where O: SortOrder<T> {
     if (length < 2) { return; }
+    mut ordered: i64 = 1;
+    while (ordered < length && !by.order(&items[ordered - 1], &items[ordered]).is_greater()) { ordered += 1; }
+    if (ordered == length) { return; }
     mut depth_limit: i64 = 0;
     for (mut remaining: i64 = length; remaining > 1; remaining /= 2) {
         depth_limit += 2;
@@ -929,10 +999,8 @@ private function introsort<T, F>(items: mut T*, length: i64, compare: F) -> void
         if (high - low <= SORT_INSERTION_CUTOFF) {
             for (mut index: i64 = low + 1; index < high; index++) {
                 mut at: i64 = index;
-                while (at > low && compare(&items[at - 1], &items[at]).is_greater()) {
-                    mem::swap::<T>(mem::offset(items, at - 1), mem::offset(items, at));
-                    at -= 1;
-                }
+                while (at > low && by.order(&items[at - 1], &items[index]).is_greater()) { at -= 1; }
+                move_back::<T>(items, index, at);
             }
         } else if (depth == 0) {
             // A max-heap over [low, high): first built by sifting down
@@ -955,36 +1023,54 @@ private function introsort<T, F>(items: mut T*, length: i64, compare: F) -> void
                 loop {
                     mut child: i64 = 2 * root + 1;
                     if (child >= heap_end) { break; }
-                    if (child + 1 < heap_end && compare(&items[low + child], &items[low + child + 1]).is_less()) {
+                    if (child + 1 < heap_end && by.order(&items[low + child], &items[low + child + 1]).is_less()) {
                         child += 1;
                     }
-                    if (!compare(&items[low + root], &items[low + child]).is_less()) { break; }
+                    if (!by.order(&items[low + root], &items[low + child]).is_less()) { break; }
                     mem::swap::<T>(mem::offset(items, low + root), mem::offset(items, low + child));
                     root = child;
                 }
             }
         } else {
             depth -= 1;
-            // Order the first, middle and last elements, then park the
-            // median at `high - 1` as the pivot and partition the rest
+            // Order three elements a quarter of the range apart, then park
+            // the median at `high - 1` as the pivot and partition the rest
             // around it.
-            const middle: i64 = low + (high - low) / 2;
-            if (compare(&items[middle], &items[low]).is_less()) {
-                mem::swap::<T>(mem::offset(items, middle), mem::offset(items, low));
+            const quarter: i64 = (high - low) / 4;
+            const first: i64 = low + quarter;
+            const middle: i64 = first + quarter;
+            const last: i64 = middle + quarter;
+            if (by.order(&items[middle], &items[first]).is_less()) {
+                mem::swap::<T>(mem::offset(items, middle), mem::offset(items, first));
             }
-            if (compare(&items[high - 1], &items[low]).is_less()) {
-                mem::swap::<T>(mem::offset(items, high - 1), mem::offset(items, low));
+            if (by.order(&items[last], &items[first]).is_less()) {
+                mem::swap::<T>(mem::offset(items, last), mem::offset(items, first));
             }
-            if (compare(&items[high - 1], &items[middle]).is_less()) {
-                mem::swap::<T>(mem::offset(items, high - 1), mem::offset(items, middle));
+            if (by.order(&items[last], &items[middle]).is_less()) {
+                mem::swap::<T>(mem::offset(items, last), mem::offset(items, middle));
             }
             mem::swap::<T>(mem::offset(items, middle), mem::offset(items, high - 1));
+            // Every element is swapped to `store`, and only one that belongs
+            // before the pivot moves `store` past it: which side an element
+            // falls on is as good as random, so it decides no branch.
             mut store: i64 = low;
-            for (mut index: i64 = low; index < high - 1; index++) {
-                if (compare(&items[index], &items[high - 1]).is_less()) {
+            // What stands before `low` is in its place, and no element here
+            // sorts before it. A pivot equal to it is therefore the least
+            // value here: gather its equals, which are then in place too.
+            if (low > 0 && !by.order(&items[low - 1], &items[high - 1]).is_less()) {
+                for (mut index: i64 = low; index < high - 1; index++) {
+                    const equal: boolean = !by.order(&items[high - 1], &items[index]).is_less();
                     mem::swap::<T>(mem::offset(items, store), mem::offset(items, index));
-                    store += 1;
+                    store += equal as i64;
                 }
+                mem::swap::<T>(mem::offset(items, store), mem::offset(items, high - 1));
+                low = store + 1;
+                continue;
+            }
+            for (mut index: i64 = low; index < high - 1; index++) {
+                const below: boolean = by.order(&items[index], &items[high - 1]).is_less();
+                mem::swap::<T>(mem::offset(items, store), mem::offset(items, index));
+                store += below as i64;
             }
             mem::swap::<T>(mem::offset(items, store), mem::offset(items, high - 1));
             if (store - low < high - store - 1) {

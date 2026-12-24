@@ -3,6 +3,7 @@
 ///! within O(n log n) comparisons where a plain quicksort goes quadratic,
 ///! owning elements survive both sorts, `binary_search` answers found and
 ///! insertion points, and `retain` and `deduplicate` release what they remove.
+///! A comparison that panics leaves each element in the array once.
 
 ![config(testing)]
 namespace CryoTests::Tests::Stdlib::ArraySort;
@@ -11,6 +12,7 @@ import std::core::result::{ Result };
 import std::core::option::{ Option };
 import std::core::cmp::{ Ord, Ordering };
 import std::core::drop::{ Drop };
+import std::core::panic_unwind::{ catch_unwind, PanicInfo };
 import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -264,5 +266,107 @@ function deduplicate_keeps_the_first_of_each_run() -> Result<(), TestError> {
     runs.deduplicate();
     expect_equal(runs.length(), 3)?;
     expect_equal(runs[2], 1)?;
+    return Result::Ok(());
+}
+
+/// Element `index` of `count` in an input of the given shape: ascending
+/// then descending, ascending but for the last ten, few values, ascending
+/// runs of 700, and two values taking turns.
+function shaped(shape: i64, index: i64, count: i64, number: i64) -> i64 {
+    if (shape == 0) { return if (index < count / 2) { index } else { count - index }; }
+    if (shape == 1) { return if (index < count - 10) { index } else { number }; }
+    if (shape == 2) { return number % 5; }
+    if (shape == 3) { return index % 700; }
+    return index % 2;
+}
+
+![test]
+function both_sorts_order_inputs_with_a_pattern() -> Result<(), TestError> {
+    const count: i64 = 5000;
+    const numbers: Array<i64> = scrambled(count, 1000000);
+    for (mut shape: i64 = 0; shape < 5; shape++) {
+        mut stable: Array<i64> = Array::new();
+        mut unstable: Array<i64> = Array::new();
+        mut tagged: Array<Tagged> = Array::new();
+        for (mut index: i64 = 0; index < count; index++) {
+            const value: i64 = shaped(shape, index, count, numbers[index]);
+            stable.push(value);
+            unstable.push(value);
+            tagged.push(Tagged { key: value, position: index });
+        }
+        const before: i64 = total(&stable);
+        stable.sort();
+        unstable.sort_unstable();
+        tagged.sort_by((a: &Tagged, b: &Tagged) -> Ordering { return a.key.compare(&b.key); });
+        expect(is_ascending(&stable), Str::new("sort ascends"))?;
+        expect_equal(total(&stable), before)?;
+        for (mut index: i64 = 0; index < count; index++) {
+            expect_equal(unstable[index], stable[index])?;
+            expect_equal(tagged[index].key, stable[index])?;
+            if (index > 0 && tagged[index - 1].key == tagged[index].key) {
+                expect(tagged[index - 1].position < tagged[index].position, Str::new("ties keep their order"))?;
+            }
+        }
+    }
+    return Result::Ok(());
+}
+
+![test]
+function sort_unstable_gathers_equal_elements_in_one_pass() -> Result<(), TestError> {
+    // Ten values among 4096 elements: each costs about a pass over what is
+    // left, where splitting around one of many equals gains nothing and
+    // ends in a heapsort of about 2 * n * log2(n) comparisons, 98304 here.
+    mut items: Array<i64> = scrambled(4096, 10);
+    comparisons = 0;
+    items.sort_unstable_by(counted_compare);
+    expect(is_ascending(&items), Str::new("ascends"))?;
+    expect(comparisons < 50000, Str::new("equal elements are not split again"))?;
+    return Result::Ok(());
+}
+
+/// Counts down to the comparison that panics.
+mut comparisons_left: i64 = 0;
+
+function failing_compare(a: &Counted, b: &Counted) -> Ordering {
+    comparisons_left -= 1;
+    if (comparisons_left == 0) { unreachable(); }
+    return a.value.compare(&b.value);
+}
+
+/// Sort 200 elements with a comparison that panics at its `at`th call;
+/// how many of them the array still holds, each seen once.
+function held_after_a_panic(at: i64, is_stable: boolean) -> i64 {
+    mut items: Array<Counted> = Array::new();
+    const numbers: Array<i64> = scrambled(200, 1000);
+    // The low digits tell the elements apart.
+    for (mut index: i64 = 0; index < 200; index++) {
+        items.push(Counted { value: numbers[index] * 1000 + index });
+    }
+    comparisons_left = at;
+    const sorted: mut Array<Counted>* = &items;
+    const outcome: Result<i64, PanicInfo> = catch_unwind(() -> i64 {
+        if (is_stable) { sorted.sort_by(failing_compare); } else { sorted.sort_unstable_by(failing_compare); }
+        return 0;
+    });
+    if (outcome.is_ok()) { return -1; }
+    mut seen: [boolean; 200] = [false; 200];
+    mut held: i64 = 0;
+    for (mut index: i64 = 0; index < items.length(); index++) {
+        const mark: i64 = items[index].value % 1000;
+        if (!seen[mark]) { held += 1; }
+        seen[mark] = true;
+    }
+    return held;
+}
+
+![test]
+function a_comparison_that_panics_leaves_every_element_once() -> Result<(), TestError> {
+    // Early in the insertion runs, and at many places of the merges and splits.
+    for (mut at: i64 = 1; at < 1200; at += 37) {
+        released = 0;
+        expect_equal(held_after_a_panic(at, true), 200)?;
+        expect_equal(held_after_a_panic(at, false), 200)?;
+        expect_equal(released, 400)?;
+    }
     return Result::Ok(());
 }
