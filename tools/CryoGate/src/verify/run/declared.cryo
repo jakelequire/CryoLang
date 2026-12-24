@@ -10,9 +10,12 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
+import std::encoding::json;
 import std::fmt;
 import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
+import std::time::duration::{ Duration };
 
 import cryogate::baseline::keys::{ ProgramStdlib };
 import cryogate::core::child::{ Completion, Job, Outcome };
@@ -26,6 +29,32 @@ import cryogate::verify::run::compiler::{ BaselineCompiler };
 
 /// The direct builds of the declared projects.
 public type struct DeclaredBuilds {
+    /// The memory a build may hold, the cap `cryo test` gives each command
+    /// it runs.
+    const MEMORY_CAP_BYTES: u64 = 8589934592;
+
+    /// The seconds a build may take where its project sets no `time_limit`,
+    /// as `cryo test` has it.
+    const TIME_LIMIT_SECONDS: u64 = 300;
+
+    /// How long a build of the test project at `project` may take: the
+    /// `time_limit` of its test.json, or `TIME_LIMIT_SECONDS`.
+    public static time_limit(project: Path) -> Duration {
+        const text: String = File::read_text(project.join(Str::new("test.json")).as_path()).unwrap_or(String::new());
+        match (json::Json::parse(text.as_str())) {
+            Result::Ok(specification) => {
+                match (specification.get(Str::new("time_limit"))) {
+                    Option::Some(written) => {
+                        return Duration::from_seconds(written.as::<i64>().unwrap_or(DeclaredBuilds::TIME_LIMIT_SECONDS as i64) as u64);
+                    }
+                    Option::None => { }
+                }
+            }
+            Result::Err(_) => { }
+        }
+        return Duration::from_seconds(DeclaredBuilds::TIME_LIMIT_SECONDS);
+    }
+
     /// Whether the line `name` of tests/started-passing (when `fixed`) or
     /// tests/started-compiling names a program of its kind in the checkout
     /// `repository`: the problem when it does not; `true` when the project
@@ -178,8 +207,10 @@ public type struct DeclaredBuilds {
     /// `cryo build --stdlib=<stdlib>` over a fresh copy of the test project
     /// `name` at `copy`, with `runtime` and `libraries_beside` as
     /// `VerifyChild::job` takes them, leaving out its build directory, logged to
-    /// `<copy>.log`: the exit and the output.  An exit that is no exit (a
-    /// signal, a timeout, a compiler that would not start) reads as -1.
+    /// `<copy>.log`: the exit and the output.  It is stopped past the
+    /// project's time limit or holding more than `MEMORY_CAP_BYTES`, as the
+    /// census stops it.  An exit that is no exit (a signal, a build stopped,
+    /// a compiler that would not start) reads as -1.
     private static build(repository: Path, cryo: Str, runtime: Str, stdlib: &ProgramStdlib, libraries_beside: boolean, name: Str,
                          copy: Path) -> Pair<i32, String> {
         if (copy.exists()) {
@@ -200,6 +231,8 @@ public type struct DeclaredBuilds {
         job.argument(Str::new("build"));
         job.argument(f"--stdlib={stdlib.spelling().as_str()}".as_str());
         job.directory(copy.as_str());
+        job.limit(DeclaredBuilds::time_limit(copy));
+        job.cap(DeclaredBuilds::MEMORY_CAP_BYTES);
         job.log_to(f"{copy.as_str()}.log".as_str());
         const done: Completion = job.run();
         const exit: i32 = match (&done.outcome) {

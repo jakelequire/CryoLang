@@ -144,7 +144,7 @@ else
     mkdir -p "${PREFIX}/lib" "${PREFIX}/bin"
 
     echo "[fetch-windows-llvm] downloading ${ASSET} (~896 MB)…"
-    curl -L --fail --progress-bar -o "${work}/llvm.tar.xz" "$URL"
+    curl -L --fail --retry 5 --retry-all-errors --progress-bar -o "${work}/llvm.tar.xz" "$URL"
     verify_sha256 "${work}/llvm.tar.xz" "${LLVM_WIN_SHA256:-}" "${ASSET}"
 
     echo "[fetch-windows-llvm] extracting LLVM-C.dll + libclang.dll…"
@@ -209,7 +209,7 @@ else
     trap 'rm -rf "${work:-}" "$mwork"' EXIT
 
     echo "[fetch-windows-llvm] downloading ${MINGW_ASSET} (~180 MB)…"
-    curl -L --fail --progress-bar -o "${mwork}/llvm-mingw.zip" "$MINGW_URL"
+    curl -L --fail --retry 5 --retry-all-errors --progress-bar -o "${mwork}/llvm-mingw.zip" "$MINGW_URL"
     verify_sha256 "${mwork}/llvm-mingw.zip" "${LLVM_MINGW_SHA256:-}" "${MINGW_ASSET}"
 
     echo "[fetch-windows-llvm] extracting llvm-mingw toolchain…"
@@ -241,7 +241,7 @@ else
     trap 'rm -rf "${work:-}" "${mwork:-}" "$owork"' EXIT
 
     echo "[fetch-windows-llvm] downloading ${OPENSSL_ASSET} (~12 MB)…"
-    curl -L --fail --progress-bar -o "${owork}/openssl.tar.zst" "$OPENSSL_URL"
+    curl -L --fail --retry 5 --retry-all-errors --progress-bar -o "${owork}/openssl.tar.zst" "$OPENSSL_URL"
     verify_sha256 "${owork}/openssl.tar.zst" "${OPENSSL_WIN_SHA256:-}" "${OPENSSL_ASSET}"
 
     zstd -dc "${owork}/openssl.tar.zst" | tar xf - -C "$owork" \

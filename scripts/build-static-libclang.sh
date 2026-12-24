@@ -72,7 +72,7 @@ trap 'rm -rf "$WORK"' EXIT
 ASSET="clang-${CLANG_SOURCE_VERSION}.src.tar.xz"
 URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${CLANG_SOURCE_VERSION}/${ASSET}"
 echo "[libclang-static] fetching ${ASSET}"
-curl -fsSL -o "${WORK}/${ASSET}" "$URL"
+curl -fsSL --retry 5 --retry-all-errors -o "${WORK}/${ASSET}" "$URL"
 echo "${CLANG_SOURCE_SHA256}  ${WORK}/${ASSET}" | sha256sum -c --quiet - \
     || { echo "error: ${ASSET} does not match CLANG_SOURCE_SHA256" >&2; exit 1; }
 SRC="${WORK}/clang-${CLANG_SOURCE_VERSION}.src"
