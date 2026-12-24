@@ -30,9 +30,10 @@
 namespace cryosmith::typing::environment;
 
 import std::collections::array::{ Array };
+import std::core::pair::{ Pair };
 import std::core::option::{ Option };
 
-import cryosmith::model::{ Program, ValueType, Variable, VariableRole };
+import cryosmith::model::{ GroupShape, OwnedGroup, Program, ValueType, Variable, VariableRole };
 
 /// The names in scope, and the numbering of the names still to come.
 public type struct Environment {
@@ -57,6 +58,9 @@ public type struct Environment {
     /// The `const` locals holding an option or a result that certainly
     /// holds a value: each was declared with one built holding it.
     private present: Array<i64>;
+    /// The parts moved out of a group a variable holds, the variable and the
+    /// field of each.
+    private moved_parts: Array<Pair<i64, i64>>;
     /// The dynamic array locals declared in the function, in declaration
     /// order.
     private sized: Array<i64>;
@@ -68,7 +72,7 @@ public type struct Environment {
     public static new() -> Environment {
         return Environment {
             names: Array::<i64>::new(), floor: 0, locals: 0, counters: 0, bindings: 0, closure_parameters: 0,
-            moved: Array::<i64>::new(), loop_floors: Array::<i64>::new(), kept: Array::<i64>::new(),
+            moved: Array::<i64>::new(), moved_parts: Array::<Pair<i64, i64>>::new(), loop_floors: Array::<i64>::new(), kept: Array::<i64>::new(),
             shared_loans: Array::<i64>::new(), exclusive_loans: Array::<i64>::new(), present: Array::<i64>::new(),
             sized: Array::<i64>::new(), fewest: Array::<i64>::new(),
         };
@@ -80,6 +84,7 @@ public type struct Environment {
         this.names.clear();
         this.names.push(Program::observed());
         this.moved.clear();
+        this.moved_parts.clear();
         this.loop_floors.clear();
         this.kept.clear();
         this.present.clear();
@@ -192,6 +197,19 @@ public type struct Environment {
 
     /// Whether `variable`'s value was moved out.
     public is_moved(&this, variable: i64) -> boolean { return this.moved.contains(&variable); }
+
+    /// Record that part `field` of the group `variable` holds was moved out:
+    /// the variable holds its other parts from here on, and moves or is
+    /// assigned whole no more.
+    public move_part_out(mut &this, variable: i64, field: i64) -> void { this.moved_parts.push(Pair::new(variable, field)); }
+
+    /// Whether part `field` of the group `variable` holds was moved out.
+    public is_part_moved(&this, variable: i64, field: i64) -> boolean { return this.moved_parts.contains(&Pair::new(variable, field)); }
+
+    /// Whether `variable` holds every part of its value.
+    private is_whole(&this, variable: i64) -> boolean {
+        return !this.moved_parts.iter().any((part: Pair<i64, i64>) -> boolean { return part.first == variable; });
+    }
 
     /// Enter a loop's body: what it declares from here on may be moved in
     /// it.
@@ -329,6 +347,38 @@ public type struct Environment {
     /// generated.
     public movable(&this, program: &Program, wanted: ValueType) -> Array<i64> {
         mut found: Array<i64> = Array::<i64>::new();
+        for (variable in this.releasable_since_loop(program).iter()) {
+            if (program.variable_at(variable).value_type == wanted && this.is_whole(variable)) { found.push(variable); }
+        }
+        return found;
+    }
+
+    /// The parts a statement may move out of a struct group, by the rules a
+    /// whole value is moved by and one more: the variable was declared since
+    /// `block`, the start of the block the statement stands in, so the part
+    /// is moved on every path to the variable's release (docs/cryo.md, a
+    /// field moved out on some paths only).  A group of more than two gives
+    /// one part and keeps the others.  The variable and the field of each.
+    public movable_parts(&this, program: &Program, block: i64) -> Array<Pair<i64, i64>> {
+        mut found: Array<Pair<i64, i64>> = Array::<Pair<i64, i64>>::new();
+        const declared: Array<i64> = this.holding_since(block);
+        for (variable in this.releasable_since_loop(program).iter()) {
+            const held: ValueType = program.variable_at(variable).value_type;
+            if (!held.is_group() || !declared.contains(&variable)) { continue; }
+            const group: OwnedGroup = program.group_at(held.group());
+            if (group.shape != GroupShape::Structure) { continue; }
+            if (group.field_count > 2 && !this.is_whole(variable)) { continue; }
+            for (field in group.first_field..group.first_field + group.field_count) {
+                if (!this.is_part_moved(variable, field)) { found.push(Pair::new(variable, field)); }
+            }
+        }
+        return found;
+    }
+
+    /// The parameters and locals in scope something may be moved out of
+    /// here.
+    private releasable_since_loop(&this, program: &Program) -> Array<i64> {
+        mut found: Array<i64> = Array::<i64>::new();
         for (variable in this.holding_since(this.loop_start()).iter()) {
             const declared: Variable = program.variable_at(variable);
             const named: boolean = match (declared.role) {
@@ -336,7 +386,7 @@ public type struct Environment {
                 VariableRole::Local     => { true }
                 _                       => { false }
             };
-            if (named && declared.value_type == wanted && !this.is_lent(variable) && !this.kept.contains(&variable)) { found.push(variable); }
+            if (named && !this.is_lent(variable) && !this.kept.contains(&variable)) { found.push(variable); }
         }
         return found;
     }
@@ -436,7 +486,7 @@ public type struct Environment {
         for (variable in this.in_scope().iter()) {
             const declared: Variable = program.variable_at(variable);
             match (declared.role) {
-                VariableRole::Local => { if (declared.mutable) { found.push(variable); } }
+                VariableRole::Local => { if (declared.mutable && this.is_whole(variable)) { found.push(variable); } }
                 _                   => { }
             }
         }

@@ -1,0 +1,136 @@
+///! Groups of owned values (stage 7): types holding two or three of them
+///! with no destructor of their own - a tuple `(D0, D1)`, a struct
+///! `P<N> { f0: D0; f1: D1; }`, an enum `Q<N> { Held(D0, D1); Empty; }` -
+///! so that what releases the parts, and in which order, is the compiler's
+///! work and reaches the hash through each part's `drop`.
+///!
+///! With `owning-parts` (and `moves`), one to three are declared after the
+///! owned structs.  A group's value is a literal, a variable moved out of, a
+///! call returning one, or an `if` expression choosing one, and is held,
+///! passed, returned and released as an owned value is.  One part of a
+///! struct is also moved out alone, into a local declared in the block the
+///! variable was (`part_declaration`): the variable then holds the others,
+///! which are observed and released with it, and is never moved or assigned
+///! whole again.  Of a struct of three only one part is moved, so two are
+///! left, whose order of release shows.  A tuple's and an enum's parts go
+///! with the whole value only.
+
+namespace cryosmith::generate::groups;
+
+import std::collections::array::{ Array };
+
+import cryosmith::configuration::{ Feature, WeightSite };
+import cryosmith::generate::generator::{ Generator };
+import cryosmith::model::{ ExpressionKind, Field, GroupShape, OwnedGroup, ValueType };
+
+/// The most groups a program declares.
+const MOST_GROUPS: i64 = 3;
+
+/// The most parts a group has; the fewest is two.
+const MOST_PARTS: i64 = 3;
+
+/// How often, in a hundred, a struct group has three parts.
+const THREE_PARTS_CHANCE: i64 = 80;
+
+/// How often, in a hundred, an enum group's literal is the empty variant.
+const EMPTY_CHANCE: i64 = 25;
+
+implement struct Generator {
+    /// Whether groups are generated: `owning-parts` is on, and the program
+    /// has owned structs.
+    internal makes_groups(&this) -> boolean {
+        return this.options.features.has(Feature::OwningParts) && this.makes_owned();
+    }
+
+    /// Declare the groups, from the owned structs' stream.
+    internal declare_groups(mut &this) -> void {
+        const count: i64 = 1 + this.random.below(MOST_GROUPS);
+        const enums: boolean = this.options.features.has(Feature::Enums) && this.options.features.has(Feature::EnumPayloads);
+        const last: GroupShape = if (enums) { GroupShape::Enumeration } else { GroupShape::Structure };
+        while (this.program.groups.length() < count) {
+            const shape: GroupShape = match (this.random.below(4)) {
+                0 => { GroupShape::Tuple }
+                1 => { last }
+                _ => { GroupShape::Structure }
+            };
+            const first_field: i64 = this.program.fields.length();
+            const field_count: i64 = if (shape != GroupShape::Structure) { 2 + this.random.below(MOST_PARTS - 1) } else { if (this.random.chance(THREE_PARTS_CHANCE)) { MOST_PARTS } else { 2 } };
+            for (number in 0..field_count) {
+                const held: ValueType = ValueType::Owned(this.random.below(this.program.owned_structures.length()));
+                this.program.fields.push(Field { number: number, value_type: held, default_value: -1 });
+            }
+            const group: OwnedGroup = OwnedGroup { number: this.program.groups.length(), shape: shape, first_field: first_field, field_count: field_count };
+            // Two tuples of the same parts are one type.
+            if (shape != GroupShape::Tuple || !this.has_tuple_of(&group)) { this.program.groups.push(group); }
+        }
+    }
+
+    /// Whether the program has a tuple of the parts of `group`.
+    private has_tuple_of(&this, group: &OwnedGroup) -> boolean {
+        for (other in this.program.groups.iter()) {
+            if (other.shape == GroupShape::Tuple && this.program.part_types(&other) == this.program.part_types(group)) { return true; }
+        }
+        return false;
+    }
+
+    /// A value of the group type `wanted`, moved to where it stands.
+    internal group_expression(mut &this, wanted: ValueType, depth: i64) -> i64 {
+        const deeper: boolean = depth > 0;
+        const next: i64 = if (deeper) { depth - 1 } else { 0 };
+        const movable: Array<i64> = this.environment.movable(&this.program, wanted);
+        const callees: Array<i64> = this.callees(wanted);
+        mut weights: Array<i64> = Array::<i64>::new();
+        weights.push(8);
+        weights.push(if (movable.length() > 0) { 8 } else { 0 });
+        weights.push(if (callees.length() > 0 && deeper) { 5 } else { 0 });
+        weights.push(if (this.options.features.has(Feature::IfExpressions) && deeper) { 2 } else { 0 });
+        const form: i64 = this.pick(WeightSite::Group, &weights);
+        if (form == 0) { return this.group_literal(wanted, next); }
+        if (form == 1) {
+            const variable: i64 = movable.get(this.random.below(movable.length())).unwrap();
+            this.environment.move_out(variable);
+            return this.node(ExpressionKind::Move(variable), wanted);
+        }
+        if (form == 2) { return this.call(callees.get(this.random.below(callees.length())).unwrap(), next); }
+        const condition: i64 = this.condition(next);
+        const then_value: i64 = this.group_expression(wanted, next);
+        const else_value: i64 = this.group_expression(wanted, next);
+        return this.node(ExpressionKind::Conditional(condition, then_value, else_value), wanted);
+    }
+
+    /// A group written out: each part a value moved in, a struct's in a
+    /// drawn order; an enum sometimes its empty variant.
+    private group_literal(mut &this, wanted: ValueType, depth: i64) -> i64 {
+        const group: OwnedGroup = this.program.group_at(wanted.group());
+        if (group.shape == GroupShape::Enumeration && this.random.chance(EMPTY_CHANCE)) {
+            return this.node(ExpressionKind::GroupLiteral(group.number, this.program.lists.length(), 0), wanted);
+        }
+        mut order: Array<i64> = Array::<i64>::new();
+        for (field in group.first_field..group.first_field + group.field_count) { order.push(field); }
+        if (group.shape == GroupShape::Structure) { this.shuffle(&order); }
+        mut entries: Array<i64> = Array::<i64>::new();
+        for (field in order.iter()) {
+            entries.push(field);
+            entries.push(this.owned_expression(this.program.field_at(field).value_type, depth));
+        }
+        return this.node(ExpressionKind::GroupLiteral(group.number, this.program.list_run(&entries), group.field_count), wanted);
+    }
+
+    /// Observe the group the variable at `place` holds: each part of a tuple
+    /// or a struct that was not moved out, or which variant an enum is.
+    internal observe_group(mut &this, place: i64, statements: mut &Array<i64>) -> void {
+        const variable: i64 = match (this.program.expression_at(place).kind) {
+            ExpressionKind::Variable(named) => { named }
+            _                               => { return; }
+        };
+        const group: OwnedGroup = this.program.group_at(this.program.variable_at(variable).value_type.group());
+        if (group.shape == GroupShape::Enumeration) {
+            statements.push(this.observation(this.node(ExpressionKind::Occupancy(variable), ValueType::U64)));
+            return;
+        }
+        for (field in group.first_field..group.first_field + group.field_count) {
+            if (this.environment.is_part_moved(variable, field)) { continue; }
+            this.observe_place(this.node(ExpressionKind::Field(place, field), this.program.field_at(field).value_type), statements);
+        }
+    }
+}
