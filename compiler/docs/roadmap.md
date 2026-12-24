@@ -186,9 +186,7 @@ A forced unwind will also release what the frame that catches it owns.
 
 ## Platforms and packaging
 
-- **Linux builds.** The Linux release links glibc statically, and each
-  release also ships the files needed to relink `cryo` against another
-  glibc. A musl build, or one linked dynamically against the system glibc,
+- **Linux builds.** The Linux release needs glibc 2.34 or newer. A musl build
   is planned.
 - **macOS and ARM64.**
 - Two major versions of one library in one build.

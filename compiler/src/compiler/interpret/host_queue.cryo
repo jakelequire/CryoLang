@@ -1,0 +1,170 @@
+/// The host's own queue of what its sockets, pipes and files have ready: an
+/// `epoll` on Linux, a completion port on Windows.  A poll or a port of the
+/// program's has one from the moment it watches something of the host's, and
+/// waits there for it.
+///
+/// It is a number or two, so a thread waits on a copy while the others go on.
+
+namespace compiler::interpret::host_queue;
+
+import std::ffi::libc;
+import std::ffi::libc::{ EpollOp };
+import std::sys::syscall;
+
+/// What a queue tells.
+type struct HostEvent {
+    /// The descriptor that is ready, or the key the handle was given.
+    key:        u64;
+    /// What it is ready for, or how many bytes it has done.
+    count:      u32;
+    /// The address the operation was begun with; 0 on Linux.
+    overlapped: u64;
+}
+
+type struct HostQueue {
+    /// The queue, 0 before it is there.
+    private queue:  u64;
+    /// The `eventfd` that ends a wait; a port is told by itself.
+    private waking: u64;
+
+    static none() -> HostQueue { return HostQueue { queue: 0, waking: 0 }; }
+
+    is_open(&this) -> boolean { return this.queue != 0; }
+
+    /// Make the queue, unless it is there: whether it is.
+    open(mut &this) -> boolean {
+        if (!this.is_open()) { open_queue(&this); }
+        return this.is_open();
+    }
+
+    close(mut &this) -> void {
+        if (this.is_open()) { close_queue(&this); }
+        this.queue = 0;
+        this.waking = 0;
+    }
+
+    /// Wait up to `milliseconds`, for as long as it takes where they are
+    /// below zero, for up to `most` events: those there are, none where a
+    /// wait ended for another reason.
+    wait(&this, most: i64, milliseconds: i64) -> [HostEvent] {
+        const count: i64 = if (most < HostQueue::MOST) { most } else { HostQueue::MOST };
+        const longest: i64 = i32::MAX as i64;
+        return wait_for_events(&this, count, if (milliseconds > longest) { longest } else { milliseconds } as i32);
+    }
+
+    /// End the wait of `count` threads, or the next ones to begin.
+    wake(&this, count: i64) -> void { if (count > 0) { wake_waiting(&this, count); } }
+
+    /// Watch `descriptor` for `events`, as `epoll_ctl` does for `operation`:
+    /// 0, or the `errno` that says why not.
+    watch(&this, operation: i64, descriptor: i64, events: u32) -> i32 { return watch_descriptor(&this, operation, descriptor, events); }
+
+    /// Have what `handle` completes reach the queue, with `key`: 0, or the
+    /// system's number for why not.
+    receive_from(&this, handle: u64, key: u64) -> u32 { return associate(&this, handle, key); }
+
+    /// The most events taken at once.
+    private const MOST: i64 = 64;
+}
+
+// ---- Linux ----
+
+![target(unix)]
+private function open_queue(made: mut &HostQueue) -> void {
+    const queue: i32 = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+    if (queue < 0) { return; }
+    const waking: i32 = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE);
+    if (waking >= 0) {
+        made.queue = queue as u64;
+        made.waking = waking as u64;
+        if (watch_descriptor(made, libc::EpollOp::EPOLL_CTL_ADD as i64, waking as i64, libc::EPOLLIN) == 0) { return; }
+        libc::close(waking);
+    }
+    libc::close(queue);
+    made.queue = 0;
+    made.waking = 0;
+}
+
+![target(unix)]
+private function close_queue(held: &HostQueue) -> void {
+    libc::close(held.waking as i32);
+    libc::close(held.queue as i32);
+}
+
+/// An event is 12 bytes: what for, then the descriptor in eight bytes that
+/// come back as they are given.
+![target(unix)]
+private function watch_descriptor(held: &HostQueue, operation: i64, descriptor: i64, events: u32) -> i32 {
+    mut event: [u32; 3] = [events, descriptor as u32, 0];
+    const asked: EpollOp = match (operation) {
+        1 => { libc::EpollOp::EPOLL_CTL_ADD }
+        2 => { libc::EpollOp::EPOLL_CTL_DEL }
+        _ => { libc::EpollOp::EPOLL_CTL_MOD }
+    };
+    return if (libc::epoll_ctl(held.queue as i32, asked, descriptor as i32, &event as u8*) == 0) { 0 } else { libc::errno() };
+}
+
+![target(unix)]
+private function wait_for_events(held: &HostQueue, most: i64, milliseconds: i32) -> [HostEvent] {
+    mut found: [u32; 192] = [0; 192];
+    const count: i32 = libc::epoll_wait(held.queue as i32, &found as mut u8*, most as i32, milliseconds);
+    mut events: [HostEvent] = [];
+    for (mut i: i64 = 0; i < count as i64; i++) {
+        const descriptor: u64 = found[i * 3 + 1] as u64;
+        if (descriptor == held.waking) {
+            mut taken: u64 = 0;
+            libc::read(held.waking as i32, &taken as mut u8*, 8);
+        } else {
+            events.push(HostEvent { key: descriptor, count: found[i * 3], overlapped: 0 });
+        }
+    }
+    return events;
+}
+
+![target(unix)]
+private function wake_waiting(held: &HostQueue, count: i64) -> void {
+    const more: u64 = count as u64;
+    libc::write(held.waking as i32, &more as u8*, 8);
+}
+
+![target(unix)]
+private function associate(held: &HostQueue, handle: u64, key: u64) -> u32 { return syscall::ERROR_NOT_SUPPORTED; }
+
+// ---- Windows ----
+
+![target(windows)]
+private function open_queue(made: mut &HostQueue) -> void {
+    made.queue = syscall::CreateIoCompletionPort(syscall::INVALID_HANDLE_VALUE as u8*, null, 0, 0) as u64;
+}
+
+![target(windows)]
+private function close_queue(held: &HostQueue) -> void { syscall::CloseHandle(held.queue as u8*); }
+
+/// An entry is 32 bytes: the key, the address the operation was begun with,
+/// a word of the system's own, and the count of bytes.
+![target(windows)]
+private function wait_for_events(held: &HostQueue, most: i64, milliseconds: i32) -> [HostEvent] {
+    mut found: [u64; 256] = [0; 256];
+    mut count: u32 = 0;
+    const until: u32 = if (milliseconds < 0) { syscall::INFINITE } else { milliseconds as u32 };
+    if (syscall::GetQueuedCompletionStatusEx(held.queue as u8*, &found as mut u8*, most as u32, &count, until, 0) == 0) { return []; }
+    mut events: [HostEvent] = [];
+    for (mut i: i64 = 0; i < count as i64; i++) {
+        // What the host completes was begun with an address: the rest are wakes.
+        if (found[i * 4 + 1] != 0) { events.push(HostEvent { key: found[i * 4], count: found[i * 4 + 3] as u32, overlapped: found[i * 4 + 1] }); }
+    }
+    return events;
+}
+
+![target(windows)]
+private function wake_waiting(held: &HostQueue, count: i64) -> void {
+    for (mut i: i64 = 0; i < count; i++) { syscall::PostQueuedCompletionStatus(held.queue as u8*, 0, 0, null); }
+}
+
+![target(windows)]
+private function associate(held: &HostQueue, handle: u64, key: u64) -> u32 {
+    return if (syscall::CreateIoCompletionPort(handle as u8*, held.queue as u8*, key, 0) != null) { 0 } else { syscall::GetLastError() };
+}
+
+![target(windows)]
+private function watch_descriptor(held: &HostQueue, operation: i64, descriptor: i64, events: u32) -> i32 { return libc::ENOSYS; }

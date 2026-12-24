@@ -1,0 +1,279 @@
+/// Native code made while the compiler runs, for the interpreter: what calls
+/// a C function with arguments that lie in memory, and what C calls to reach
+/// a function of the interpreted program.  Both pass each value as the code
+/// of a compiled program does, by the plan `AbiClassifier` makes of the
+/// signature.
+
+namespace compiler::codegen::host_code;
+
+import compiler::codegen::{ AbiClassifier, ArgClass, LBasicBlock, LBuilder, LContext, LIntPredicate, llvm, LModule, LTargetMachine, LType, LValue, ParamPlan, SignaturePlan, TypeMapper };
+import compiler::host_llvm::{ HostLlvm };
+import compiler::interpret::{ NativeCode };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ MangledName, TypeArena, TypeRef };
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::drop::{ Drop };
+
+type struct HostCode {
+    private arena:       TypeArena*;
+    private type_mapper: TypeMapper;
+    private abi:         AbiClassifier;
+    private triple:      string;
+    private data_layout: string;
+    /// The module being filled, and what fills it.
+    private filled:      LModule;
+    private builder:     LBuilder;
+    /// Holds every module made so far; null before the first.
+    private engine:      mut void*;
+    /// The address of the code for each signature, by the name it has.
+    private made:        HashMap<String, u64>;
+
+    /// Code for the machine the compiler runs on, for the types of `ctx`; or
+    /// LLVM's reason that it makes none.  It stays where it is, since its
+    /// parts point at each other.
+    static make(ctx: mut CompilationContext*) -> Result<Box<HostCode>, String> {
+        const triple: string = HostLlvm::default_triple();
+        mut machine: LTargetMachine = LTargetMachine::create_target_machine_for_triple(triple)?;
+        const data_layout: string = machine.get_data_layout_string();
+        machine.dispose();
+        llvm::LLVMLinkInMCJIT();
+        mut code: Box<HostCode> = Box::new(HostCode {
+            arena: ctx.type_arena, type_mapper: TypeMapper::new(ctx.type_arena, ctx.intern_table, ctx.diagnostics), abi: AbiClassifier::for_triple(triple),
+            triple: triple, data_layout: data_layout, filled: LModule { raw: null }, builder: LBuilder::create(), engine: null, made: HashMap::<String, u64>::new(),
+        });
+        code.get_mutable().wire();
+        return Result::Ok(code);
+    }
+
+    private wire(mut &this) -> void {
+        this.type_mapper.wire(&this.filled);
+        this.abi.wire(&this.type_mapper);
+    }
+
+    /// The name of the code of the kind `kind` for a signature: equal for
+    /// two signatures of the same types.
+    private name_for(&this, kind: string, parameters: &[TypeRef], result: TypeRef) -> String {
+        mut name: String = f"{kind}.{this.arena.concrete(result).key()}";
+        for (mut i: i64 = 0; i < parameters.length(); i++) { name.append(f".{this.arena.concrete(parameters[i]).key()}".as_str()); }
+        return name;
+    }
+
+    // ---- Modules ----
+
+    /// Begin the module `name`.
+    private begin(mut &this, name: &String) -> void {
+        this.filled = LModule::create(name.clone().into_raw());
+        this.filled.set_target_triple(this.triple);
+        this.filled.set_data_layout(this.data_layout);
+    }
+
+    /// Make the module's code runnable: the address of its function `name`.
+    private finish(mut &this, name: String) -> Result<u64, String> {
+        const refused: string = this.filled.verification_failure();
+        if (refused != null) { return Result::Err(LTargetMachine::take_message(refused as i8*)); }
+        if (this.engine == null) {
+            mut message: i8* = null;
+            if (llvm::LLVMCreateMCJITCompilerForModule(&this.engine as mut void*, this.filled.raw, null, 0, &message as mut void*) != 0) {
+                return Result::Err(LTargetMachine::take_message(message));
+            }
+        } else {
+            llvm::LLVMAddModule(this.engine, this.filled.raw);
+        }
+        const symbol: string = name.clone().into_raw();
+        const address: u64 = llvm::LLVMGetFunctionAddress(this.engine, symbol);
+        if (address == 0) { return Result::Err(String::from("LLVM made no code for the call")); }
+        this.made.insert(name, address);
+        return Result::Ok(address);
+    }
+
+    // ---- What both are built of ----
+
+    /// The function `name` of the module, and the builder in its first block.
+    private open(mut &this, name: &String, function_type: LType) -> LValue {
+        const function_: LValue = this.filled.add_function(MangledName::new(name.clone().into_raw()), function_type);
+        this.builder.position_at_end(LBasicBlock::append(function_, "entry"));
+        return function_;
+    }
+
+    private static word() -> LType { return LType::pointer_to(LType::i8()); }
+
+    /// The address `bytes` bytes past `place`.
+    private past(&this, place: LValue, bytes: u64) -> LValue {
+        const by: [LValue] = [LType::const_int(LType::i64(), bytes, false)];
+        return this.builder.build_gep(LType::i8(), place, by.as_pointer() as mut void*, 1, "at");
+    }
+
+    private load(&this, held: LType, place: LValue) -> LValue {
+        const read: LValue = this.builder.build_load(held, place, "read");
+        read.set_alignment(1);
+        return read;
+    }
+
+    private store(&this, value: LValue, place: LValue) -> void { this.builder.build_store(value, place).set_alignment(1); }
+
+    private call(&this, called: LType, function_: LValue, given: &[LValue], name: string) -> LValue {
+        return this.builder.build_call(called, function_, given.as_pointer() as mut void*, given.length() as u32, name);
+    }
+
+    /// Call LLVM's intrinsic `name`.
+    private intrinsic(&this, name: string, returned: LType, taken: &[LType], given: &[LValue]) -> LValue {
+        const called: LType = LType::function_type(returned, taken.as_pointer() as mut void*, taken.length() as u32, false);
+        return this.call(called, this.filled.add_function(MangledName::new(name), called), given, "");
+    }
+
+    /// What the frame pointer holds.
+    private frame_pointer(&this) -> LValue {
+        const read: LType = LType::function_type(HostCode::word(), null, 0, false);
+        return this.call(read, LValue::inline_asm(read, "movq %rbp, $0", "=r", true, false, 0, false), &[], "frame");
+    }
+
+    /// The values passed for what lies at `place`, by `plan`.
+    private passed(&this, plan: &ParamPlan, place: LValue, given: mut &[LValue]) -> void {
+        if (plan.cls == ArgClass::Indirect) {
+            given.push(place);
+            return;
+        }
+        for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) { given.push(this.load(plan.llvm_slots[i], this.past(place, i as u64 * 8))); }
+    }
+
+    /// Whether `plan` gives back a value in registers.
+    private static in_registers(plan: &ParamPlan) -> boolean { return plan.cls == ArgClass::Direct || plan.cls == ArgClass::DirectPair; }
+}
+
+implement trait NativeCode for struct HostCode {
+    /// Of the C signature
+    /// `int32_t caller(void *function, void **arguments, void *result, void **landing)`.
+    caller(mut &this, parameters: &[TypeRef], result: TypeRef) -> Result<u64, String> {
+        const name: String = this.name_for("call", parameters, result);
+        match (this.made.get(&name)) {
+            Option::Some(address) => { return Result::Ok(address); }
+            Option::None          => { }
+        }
+        this.begin(&name);
+        // Called as a function of variable arguments, each function finds
+        // what it reads: such a call also says how many vector registers
+        // hold arguments and, on Windows, passes each float where an
+        // integer would be.
+        const plan: SignaturePlan = this.abi.classify_signature(parameters, result, true);
+        if (!plan.llvm_fn_type.is_valid()) { return Result::Err(String::from("a type no C function takes or returns")); }
+        const word: LType = HostCode::word();
+        const taken: [LType] = [word, word, word, word];
+        const made: LValue = this.open(&name, LType::function_type(LType::i32(), taken.as_pointer() as mut void*, 4, false));
+        const function_: LValue = made.get_param(0);
+        const arguments: LValue = made.get_param(1);
+        const returned: LValue = made.get_param(2);
+        const landing: LValue = made.get_param(3);
+
+        // A place to land on, as clang writes `__builtin_setjmp`: the frame
+        // pointer, the address the intrinsic fills in, and the stack.  The
+        // register itself is read, since what `llvm.frameaddress` answers on
+        // Windows is where the frame begins and not what the register holds.
+        this.abi.apply_frame_pointer_attribute(made);
+        const place: LValue = this.builder.build_alloca(LType::array_of(word, 5), "landing");
+        place.set_alignment(16);
+        const before: LValue = this.load(word, landing);
+        this.builder.build_store(this.frame_pointer(), place);
+        this.builder.build_store(this.intrinsic("llvm.stacksave.p0", word, &[], &[]), this.past(place, 16));
+        this.builder.build_store(place, landing);
+        const landed: LValue = this.intrinsic("llvm.eh.sjlj.setjmp", LType::i32(), &[word], &[place]);
+        const calls: LBasicBlock = LBasicBlock::append(made, "call");
+        const leaves: LBasicBlock = LBasicBlock::append(made, "left");
+        this.builder.build_cond_br(this.builder.build_icmp(LIntPredicate::EQ, landed, LType::const_int(LType::i32(), 0, false), "first"), calls, leaves);
+
+        this.builder.position_at_end(calls);
+        mut given: [LValue] = [];
+        if (plan.sret_slot) { given.push(returned); }
+        for (mut i: i64 = 0; i < plan.param_plans.length(); i++) {
+            this.passed(&plan.param_plans[i], this.load(word, this.past(arguments, i as u64 * 8)), &given);
+        }
+        const answered: LValue = this.call(plan.llvm_fn_type, function_, &given, "");
+        this.abi.apply_call_site_attrs_from_plan(answered, &plan);
+        if (plan.return_plan.cls == ArgClass::DirectPair) {
+            this.store(this.builder.build_extract_value(answered, 0, "low"), returned);
+            this.store(this.builder.build_extract_value(answered, 1, "high"), this.past(returned, 8));
+        } else if (plan.return_plan.cls == ArgClass::Direct) {
+            this.store(answered, returned);
+        }
+        this.builder.build_store(before, landing);
+        this.builder.build_ret(LType::const_int(LType::i32(), 0, false));
+
+        this.builder.position_at_end(leaves);
+        this.builder.build_store(before, landing);
+        this.builder.build_ret(LType::const_int(LType::i32(), 1, false));
+        return this.finish(name);
+    }
+
+    entry(mut &this, parameters: &[TypeRef], result: TypeRef, answers: u64) -> Result<u64, String> {
+        const name: String = this.name_for("entry", parameters, result);
+        match (this.made.get(&name)) {
+            Option::Some(address) => { return Result::Ok(address); }
+            Option::None          => { }
+        }
+        this.begin(&name);
+        const plan: SignaturePlan = this.abi.classify_signature(parameters, result, false);
+        if (!plan.llvm_fn_type.is_valid()) { return Result::Err(String::from("a type no C function takes or returns")); }
+        const word: LType = HostCode::word();
+        // The place called comes last, in the register `nest` names, which
+        // takes no other argument's.
+        const count: u32 = llvm::LLVMCountParamTypes(plan.llvm_fn_type.raw);
+        mut taken: [mut void*] = [];
+        taken.resize(count as i64, null);
+        llvm::LLVMGetParamTypes(plan.llvm_fn_type.raw, taken.as_mutable_pointer() as mut void*);
+        taken.push(word.raw);
+        const returned: LType = LType { raw: llvm::LLVMGetReturnType(plan.llvm_fn_type.raw) };
+        const made: LValue = this.open(&name, LType::function_type(returned, taken.as_mutable_pointer() as mut void*, count + 1, false));
+        this.abi.apply_signature_attributes(made, if (plan.sret_slot) { plan.return_plan.pointee_ty } else { LType::null() }, &plan.param_plans);
+        const nest: u32 = llvm::LLVMGetEnumAttributeKindForName("nest", 4);
+        llvm::LLVMAddAttributeAtIndex(made.raw, count + 1, llvm::LLVMCreateEnumAttribute(LContext::current().raw, nest, 0));
+
+        const arguments: LValue = this.builder.build_alloca(LType::array_of(word, plan.param_plans.length() as u32 + 1), "arguments");
+        const answer: LValue = if (plan.sret_slot) { made.get_param(0) } else { this.builder.build_alloca(LType::array_of(LType::i64(), 2), "answer") };
+        if (!plan.sret_slot) { answer.set_alignment(16); }
+        mut slot: u32 = if (plan.sret_slot) { 1 } else { 0 };
+        for (mut i: i64 = 0; i < plan.param_plans.length(); i++) {
+            const passed: &ParamPlan = &plan.param_plans[i];
+            mut place: LValue = made.get_param(slot);
+            if (HostCode::in_registers(passed)) {
+                place = this.builder.build_alloca(LType::array_of(LType::i64(), 2), "argument");
+                place.set_alignment(16);
+                for (mut part: i64 = 0; part < passed.llvm_slots.length(); part++) { this.store(made.get_param(slot + part as u32), this.past(place, part as u64 * 8)); }
+            }
+            this.builder.build_store(place, this.past(arguments, i as u64 * 8));
+            slot += passed.llvm_slots.length() as u32;
+        }
+        const handed: [LType] = [word, word, word];
+        const answering: LType = LType::function_type(word, handed.as_pointer() as mut void*, 3, false);
+        const answerer: LValue = this.builder.build_int_to_ptr(LType::const_int(LType::i64(), answers, false), word, "answers");
+        const left_to: LValue = this.call(answering, answerer, &[made.get_param(count), arguments, answer], "left");
+        const goes_on: LBasicBlock = LBasicBlock::append(made, "return");
+        const leaves: LBasicBlock = LBasicBlock::append(made, "leave");
+        this.builder.build_cond_br(this.builder.build_icmp(LIntPredicate::EQ, left_to, LType::const_pointer_null(word), "answered"), goes_on, leaves);
+
+        this.builder.position_at_end(leaves);
+        this.intrinsic("llvm.eh.sjlj.longjmp", LType::void_type(), &[word], &[left_to]);
+        this.builder.build_unreachable();
+
+        this.builder.position_at_end(goes_on);
+        if (plan.return_plan.cls == ArgClass::DirectPair) {
+            const low: LValue = this.load(plan.return_plan.llvm_slots[0], answer);
+            const high: LValue = this.load(plan.return_plan.llvm_slots[1], this.past(answer, 8));
+            const first: LValue = this.builder.build_insert_value(LType::const_null(returned), low, 0, "low");
+            this.builder.build_ret(this.builder.build_insert_value(first, high, 1, "both"));
+        } else if (plan.return_plan.cls == ArgClass::Direct) {
+            this.builder.build_ret(this.load(returned, answer));
+        } else {
+            this.builder.build_ret_void();
+        }
+        return this.finish(name);
+    }
+}
+
+implement trait Drop for struct HostCode {
+    drop(mut &this) -> void {
+        this.builder.dispose();
+        if (this.engine != null) { llvm::LLVMDisposeExecutionEngine(this.engine); }
+    }
+}

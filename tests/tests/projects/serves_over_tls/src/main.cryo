@@ -1,0 +1,73 @@
+namespace ServesOverTls::Main;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::pair::{ Pair };
+import std::fmt::{ println };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::future;
+import std::future::combinator::{ Futures };
+import std::future::executor::{ Executor };
+import std::io::buffered::{ BufferedStream };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits;
+import std::net::address::socket_address::{ SocketAddress };
+import std::net::address::url::{ Url };
+import std::net::http::client::{ Client };
+import std::net::http::connection;
+import std::net::http::request::{ Request };
+import std::net::http::response::{ Response };
+import std::net::http::status::{ StatusCode };
+import std::net::socket::tcp::{ TcpListener, TcpStream };
+import std::net::tls::context::{ TlsAcceptor };
+import std::net::tls::stream::{ TlsStream };
+
+const CERTIFICATE: string = "../../../fixtures/tls/cert.pem";
+const KEY: string = "../../../fixtures/tls/key.pem";
+
+/// Answer one request over TLS.
+async function serve(listener: TcpListener, acceptor: TlsAcceptor) -> Result<(), IoError> {
+    mut server: TcpListener = listener;
+    const accepted: TcpStream = (await server.accept())?;
+    const secured: TlsStream = (await acceptor.accept(accepted))?;
+    mut connection: BufferedStream<TlsStream> = BufferedStream::<TlsStream>::of(secured);
+    const request: Request = (await connection.read_request())?;
+    mut response: Response = Response::text(StatusCode::ok(), f"{request.path} over TLS".as_str());
+    response.encode_into(connection.pending())?;
+    (await connection.flush())?;
+    return Result::Ok(());
+}
+
+async function fetch(client: Client, port: u16) -> Result<String, IoError> {
+    const got: Response = (await client.get(Url::parse(f"https://localhost:{port}/page".as_str()).unwrap()))?;
+    return Result::Ok(String::from_str(Str::from_utf8(&got.body).unwrap()));
+}
+
+async function exchange(client: Client, port: u16, listener: TcpListener, acceptor: TlsAcceptor) -> Pair<Result<(), IoError>, Result<String, IoError>> {
+    return await Futures::join(serve(listener, acceptor), fetch(client, port));
+}
+
+/// What `client` gets from a server with the fixture's certificate.
+function get_with(client: Client) -> String {
+    const acceptor: TlsAcceptor = TlsAcceptor::new(CERTIFICATE, KEY).unwrap();
+    mut listener: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    const port: u16 = listener.local_address().unwrap().port;
+    mut executor: Executor = Executor::new();
+    const both = executor.block_on(exchange(client, port, listener, acceptor));
+    return match (both.second) {
+        Result::Ok(text)   => { f"{text}, served: {both.first.is_ok()}" }
+        Result::Err(error) => { f"refused, the certificate at fault: {error.kind == IoErrorKind::InvalidData}, served: {both.first.is_ok()}" }
+    };
+}
+
+function main() -> i32 {
+    mut trusting: Client = Client::new().unwrap();
+    const root: Array<u8> = File::read_bytes(Path::new(CERTIFICATE)).unwrap();
+    trusting.add_root_certificate(root.as_slice()).unwrap();
+    println(f"trusted: {get_with(trusting)}");
+    println(f"not trusted: {get_with(Client::new().unwrap())}");
+    return 4;
+}

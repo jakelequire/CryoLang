@@ -2,8 +2,7 @@
 #
 # build-release - build + package one platform's distributable Cryo toolchain.
 #
-#   scripts/build-release.sh linux     # cryo, static cryoc + stdlib -> dist/cryo-<ver>-linux-x86_64.tar.gz
-#                                      # and its glibc relink kit -> dist/cryo-<ver>-linux-x86_64-relink.tar.gz
+#   scripts/build-release.sh linux     # cryo, cryoc + stdlib   -> dist/cryo-<ver>-linux-x86_64.tar.gz
 #   scripts/build-release.sh windows   # cross cryo.exe, cryoc.exe + DLLs -> dist/cryo-<ver>-windows-x86_64.zip
 #   scripts/build-release.sh extension # VS Code extension      -> dist/cryo-analyzer-<ver>.vsix
 #   scripts/build-release.sh version   # prints <ver>, the version every artifact is named by
@@ -16,19 +15,16 @@
 # user runs (tools/CryoTool), `cryoc`, the compiler it runs, and `cryolsp`,
 # the language server.
 #
-# LINUX: builds the compiler and the language server with `--release-static`,
-# i.e. statically linked; they hold libLLVM, libclang and the C++ runtime, so
-# neither has a libLLVM-20.so or libclang runtime dependency.  The `cryo` tool
-# talks to the package registry over TLS and takes OpenSSL from the system it
-# runs on, whose updates and certificates are then the ones it uses: it is
-# linked dynamically, against libssl.so.3, libcrypto.so.3, libgcc_s.so.1, which
-# comes with any C compiler, and a glibc no newer than TOOL_GLIBC, and nothing
-# else (check_tool_libraries).  Honors the static-link env knobs, which
-# is how the same script produces a fully-static MUSL compiler when run inside
-# an Alpine container (set before invoking):
-#     CRYO_LLVM_CONFIG=llvm-config   # Alpine's musl-built llvm-config
-#     CRYO_CC=clang                  # Alpine's musl clang as the link driver
-# On a glibc host with neither set it produces a fully-static glibc binary.
+# LINUX: builds the compiler and the language server with `--release-static`:
+# they hold libLLVM, libclang and the C++ runtime, so neither has a
+# libLLVM-20.so or libclang runtime dependency.  All three programs load the
+# C library of the system they run on, a glibc no older than OLDEST_GLIBC, and
+# libgcc_s.so.1, which comes with any C compiler: `cryoc interpret` loads the C
+# libraries of the program it runs, which only a process with the system's own
+# C library can.  The `cryo` tool talks to the package registry over TLS and
+# takes OpenSSL from the system too (libssl.so.3, libcrypto.so.3), whose
+# updates and certificates are then the ones it uses.  No program loads
+# anything else (check_system_libraries).
 #
 # Host prerequisites:
 #   linux:   llvm-20-dev + libpolly-20-dev (the static Polly libs llvm-config
@@ -38,9 +34,6 @@
 #            libxml2-dev), libssl-dev for the tool, a C toolchain with static libstdc++ (gcc, g++),
 #            curl, make, tar, and dpkg: the notices of the archives the static
 #            link takes are their packages' copyright files.
-#            (Alpine/musl: llvm20-static llvm20-dev clang lld musl-dev
-#             libstdc++-dev + the static C++ runtime; gcompat to run the pin;
-#             and the notices read from apk's database instead of dpkg's.)
 #   windows: x86_64-w64-mingw32-gcc + binutils, the fetched .toolchains (run
 #            scripts/fetch-windows-llvm.sh first; llvm-mingw's clang.exe
 #            drives the smoke link under wine and its llvm-ar.exe bundles
@@ -69,9 +62,8 @@ ALLOW_UNSMOKED=0
 # release ever ships it; `make install-check` builds one to test the
 # installers with.
 DYNAMIC=0
-# The environment the shipped binaries are linked in: the relink capture's for
-# the static programs of the Linux build, the tool's own link driver for its
-# `cryo` (build_linux), and nothing otherwise.
+# The environment the shipped binaries are linked in: the link driver of the
+# Linux build (build_linux), and nothing otherwise.
 LINK_ENV=()
 shift || true
 for arg in "$@"; do
@@ -336,16 +328,17 @@ stage_third_party_licenses() {
     cp "${ROOT}/tools/CryoTool/ZSTD-LICENSE.txt" "${stage}/THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt"
 }
 
-# The oldest glibc the shipped `cryo` runs on: the one the oldest systems
-# with OpenSSL 3 have (Ubuntu 22.04, Debian 12 and RHEL 9 have it or newer).
-TOOL_GLIBC=2.34
+# The oldest glibc the shipped Linux programs run on: the one the oldest
+# systems with OpenSSL 3 have (Ubuntu 22.04, Debian 12 and RHEL 9 have it or
+# newer).
+OLDEST_GLIBC=2.34
 
-tool_link_driver() {
-    # $1 = a directory to write to.  Prints the C driver the `cryo` tool is
-    # linked through.  A program linked dynamically asks for the newest
+system_link_driver() {
+    # $1 = a directory to write to.  Prints the C driver the shipped programs
+    # are linked through.  A program linked dynamically asks for the newest
     # version of each glibc function the build machine has, so one built here
     # would not start on an older system: glibc gave some of libm's functions
-    # a new version after TOOL_GLIBC.  The link reads a stand-in for libm
+    # a new version after OLDEST_GLIBC.  The link reads a stand-in for libm
     # instead, with the same functions, each only at its first version, which
     # every later glibc still has; the linker takes the two for one library,
     # so the real one is not read.  The stand-in never ships.
@@ -365,41 +358,55 @@ tool_link_driver() {
     echo "${driver} -Wl,--push-state,--no-as-needed ${directory}/libm.so.6 -Wl,--pop-state"
 }
 
-check_tool_libraries() {
-    # $1 = the staged `cryo`.  The shared libraries it loads, and the glibc it
-    # asks for, are what a user's system must have before any command runs, so
-    # a new library or a newer glibc is refused here.
-    local needed library newest
-    newest="$(readelf -V "$1" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
-    if [ "$(printf '%s\n' "$newest" "$TOOL_GLIBC" | sort -V | tail -1)" != "$TOOL_GLIBC" ]; then
-        echo "error: the shipped cryo needs glibc ${newest}, newer than ${TOOL_GLIBC}; what asks for it (see tool_link_driver):" >&2
-        readelf -W --dyn-syms "$1" | grep -F "@GLIBC_${newest}" >&2
+llvm_link_driver() {
+    # $1 = a directory to write to, $2 = the driver system_link_driver
+    # printed.  Prints the driver of the programs that hold LLVM, whose
+    # archives call functions younger than OLDEST_GLIBC: the link takes those
+    # from scripts/newer-glibc.c.
+    local directory="$1" driver="$2"
+    ${CRYO_CC:-cc} -std=c11 -O2 -Wall -Werror -fPIC -c -o "${directory}/newer-glibc.o" "${ROOT}/scripts/newer-glibc.c"
+    echo "${driver} ${directory}/newer-glibc.o"
+}
+
+check_system_libraries() {
+    # $1 = a staged program, then the libraries it may load besides the C
+    # library and libgcc, each of which it must.  What a program loads, and
+    # the glibc it asks for, are what a user's system must have before any
+    # command runs, so a new library or a newer glibc is refused here.
+    local program="$1" name needed library newest
+    shift
+    name="$(basename "$program")"
+    newest="$(readelf -V "$program" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+    [ -n "$newest" ] || { echo "error: the shipped ${name} does not load the system's C library" >&2; exit 1; }
+    if [ "$(printf '%s\n' "$newest" "$OLDEST_GLIBC" | sort -V | tail -1)" != "$OLDEST_GLIBC" ]; then
+        echo "error: the shipped ${name} needs glibc ${newest}, newer than ${OLDEST_GLIBC}; what asks for it (see system_link_driver):" >&2
+        readelf -W --dyn-syms "$program" | grep -F "@GLIBC_${newest}" >&2
         exit 1
     fi
-    needed="$(readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
+    needed="$(readelf -d "$program" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
     for library in $needed; do
-        case "$library" in
-            libssl.so.3|libcrypto.so.3|libgcc_s.so.1|libc.so.6|libm.so.6|ld-linux-x86-64.so.2) ;;
-            *) echo "error: the shipped cryo loads ${library}, which no install promises" >&2; exit 1 ;;
+        case " libgcc_s.so.1 libc.so.6 libm.so.6 ld-linux-x86-64.so.2 $* " in
+            *" ${library} "*) ;;
+            *) echo "error: the shipped ${name} loads ${library}, which no install promises" >&2; exit 1 ;;
         esac
     done
-    case "$needed" in
-        *libssl.so.3*) ;;
-        *) echo "error: the shipped cryo does not load the system's OpenSSL" >&2; exit 1 ;;
-    esac
+    for library in "$@"; do
+        printf '%s\n' "$needed" | grep -qxF "$library" \
+            || { echo "error: the shipped ${name} does not load the system's ${library}" >&2; exit 1; }
+    done
 }
 
 stage_static_library_notices() {
-    # $1 = staging dir.  The static Linux cryoc and cryolsp carry, besides
-    # LLVM, the C library, the C++ runtime and the system libraries LLVM
-    # uses (`llvm-config --system-libs --link-static`), each from an archive
+    # $1 = staging dir.  The Linux cryoc and cryolsp carry, besides LLVM,
+    # the C++ runtime and the system libraries LLVM uses
+    # (`llvm-config --system-libs --link-static`), each from an archive
     # the build host's package manager installed.  The copyright file of
     # each archive's package ships beside LLVM's licence, so the notices
     # are those of the very archives linked.
     local stage="$1" archive path package
     command -v dpkg >/dev/null 2>&1 \
         || { echo "error: dpkg is needed to find the packages of the archives the static link takes" >&2; exit 1; }
-    for archive in libc.a libstdc++.a libgcc.a libgcc_eh.a libz.a libzstd.a libxml2.a; do
+    for archive in libstdc++.a libgcc.a libz.a libzstd.a libxml2.a; do
         path="$("${CRYO_CC:-gcc}" -print-file-name="$archive")"
         [ -f "$path" ] || { echo "error: the static link's ${archive} is not installed" >&2; exit 1; }
         package="$(dpkg -S "$(readlink -f "$path")" | head -1 | cut -d: -f1)"
@@ -407,67 +414,6 @@ stage_static_library_notices() {
             || { echo "error: ${package}, which installed ${archive}, has no /usr/share/doc/${package}/copyright" >&2; exit 1; }
         cp -L "/usr/share/doc/${package}/copyright" "${stage}/THIRD_PARTY_LICENSES/${package}.txt"
     done
-    cat > "${stage}/THIRD_PARTY_LICENSES/RELINKING.txt" <<EOF
-bin/cryoc and bin/cryolsp are linked statically against the GNU C Library
-(glibc), which is licensed under the GNU Lesser General Public License,
-version 2.1 (libc6-dev.txt).  To let you link them against a different or
-modified glibc, every Linux release also publishes
-cryo-${VER}-linux-x86_64-relink.tar.gz: the programs linked with everything
-but the C library, as relocatable objects, and the script holding the link
-line that finishes them.  Its README says how to use it.
-EOF
-}
-
-stage_relink_kit() {
-    # $1 = staging dir, $2 = the capture relink-capture.sh wrote while the
-    # static programs were linked.  glibc is LGPL-2.1, and each of them
-    # holds it: whoever receives them may link them against another
-    # glibc.  The kit ships beside the tarball with what that takes - each
-    # program's link without the C library (`<name>.o`, debug information
-    # stripped), and `relink.sh`, the link line that finishes it - and is
-    # proven here: the programs it links must pass the release smoke.
-    local stage="$1" capture="$2" name libraries
-    local kit="${DIST}/cryo-${VER}-linux-x86_64-relink"
-    rm -rf "$kit"; mkdir -p "$kit"
-    {
-        echo '#!/bin/sh'
-        echo '# Link cryoc and cryolsp from the objects beside this script, into the'
-        echo '# directory named (default: the current one).  CC names the C driver'
-        echo '# (default: cc); LDFLAGS reaches it ahead of the objects, to point it at'
-        echo '# another glibc.  See README.'
-        echo 'set -eu'
-        echo 'here="$(cd "$(dirname "$0")" && pwd)"'
-        echo 'out="${1:-.}"'
-        echo 'mkdir -p "$out"'
-    } > "${kit}/relink.sh"
-    for name in cryoc cryolsp; do
-        [ -f "${capture}/${name}.o" ] && [ -f "${capture}/${name}.libs" ] \
-            || { echo "error: the link of ${name} was not captured in ${capture}" >&2; exit 1; }
-        cp "${capture}/${name}.o" "${kit}/${name}.o"
-        strip --strip-debug "${kit}/${name}.o"
-        libraries="$(cat "${capture}/${name}.libs")"
-        echo "\"\${CC:-cc}\" \${LDFLAGS:-} -static -o \"\$out/${name}\" \"\$here/${name}.o\" ${libraries}" >> "${kit}/relink.sh"
-    done
-    chmod +x "${kit}/relink.sh"
-    cp "${ROOT}/scripts/relink-README.md" "${kit}/README.md"
-    sed -i "s/@VERSION@/${VER}/g" "${kit}/README.md"
-    cp "${stage}/LICENSE" "${kit}/LICENSE"
-    cp -R "${stage}/THIRD_PARTY_LICENSES" "${kit}/THIRD_PARTY_LICENSES"
-
-    echo "[build-release] checking that the relink kit links a working cryo"
-    local relinked="${stage}.relinked" home="${stage}.relinked-home"
-    rm -rf "$relinked" "$home"
-    cp -R "$stage" "$relinked"
-    mkdir -p "$home"
-    "${kit}/relink.sh" "${relinked}/bin"
-    CRYO_HOME="$home" "${ROOT}/tools/CryoGate/build/cryogate" release-smoke "$relinked" cryo
-    rm -rf "$relinked" "$home"
-
-    local archive="${kit}.tar.gz"
-    ( cd "$DIST" && tar -czf "$archive" "$(basename "$kit")" )
-    ( cd "$DIST" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256" )
-    rm -rf "$kit"
-    echo "[build-release] wrote ${archive#$ROOT/}"
 }
 
 build_linux() {
@@ -479,16 +425,14 @@ build_linux() {
     make -C "$ROOT" cryo >/dev/null
 
     local link=(--release-static) name="cryo-${VER}-linux-x86_64"
-    local capture="${DIST}/relink-capture"
+    local tool_driver
+    tool_driver="$(system_link_driver "${DIST}/link")"
     if [ "$DYNAMIC" = 1 ]; then
         link=(--profile=release); name="${name}-dynamic"
     else
         # The static libclang `[link.release-static]` names.
         "${ROOT}/scripts/build-static-libclang.sh"
-        rm -rf "$capture"
-        LINK_ENV=("CRYO_CC=${ROOT}/scripts/relink-capture.sh"
-                  "CRYO_RELINK_DRIVER=${CRYO_CC:-cc}"
-                  "CRYO_RELINK_KIT=${capture}")
+        LINK_ENV=("CRYO_CC=$(llvm_link_driver "${DIST}/link" "$tool_driver")")
     fi
     echo "[build-release] linking cryoc (${link[*]})"
     rm -rf "${ROOT}/compiler/build/release-static"
@@ -497,38 +441,24 @@ build_linux() {
         --build-dir=build/release-static )
 
     local out="${ROOT}/compiler/build/release-static/cryoc"
-    [ -x "$out" ] || { echo "error: static cryoc not produced at $out" >&2; exit 1; }
+    [ -x "$out" ] || { echo "error: cryoc not produced at $out" >&2; exit 1; }
     cp "$out" "${stage}/bin/cryoc"
 
     stage_program "$stage" "${ROOT}/compiler/build/cryoc" tools/CryoLSP cryolsp "${link[@]}"
-    # The relink capture is of the static links, which the tool's is not.
-    local tool_driver
-    tool_driver="$(tool_link_driver "${DIST}/tool-link")"
+    # The tool holds no LLVM, and loads OpenSSL.
     LINK_ENV=("CRYO_CC=${tool_driver}")
     stage_program "$stage" "${ROOT}/compiler/build/cryoc" tools/CryoTool cryo --profile=release
-    rm -rf "${DIST}/tool-link"
-    check_tool_libraries "${stage}/bin/cryo"
+    rm -rf "${DIST}/link"
     local binary
     for binary in cryo cryoc cryolsp; do
         strip "${stage}/bin/${binary}" 2>/dev/null || true
         stamp_binary "${stage}/bin/${binary}"
     done
 
-    # Confirm the compiler and the server really are fully static: no libLLVM runtime dep, and no
-    # dynamic loader at all (glibc ldd: "not a dynamic executable";
-    # musl ldd: "not a valid dynamic program").
-    if [ "$DYNAMIC" = 0 ] && command -v ldd >/dev/null 2>&1; then
-        local ldd_out
-        for binary in cryoc cryolsp; do
-            ldd_out="$(ldd "${stage}/bin/${binary}" 2>&1 || true)"
-            if echo "$ldd_out" | grep -qiE 'LLVM|clang'; then
-                echo "error: shipped ${binary} still links libLLVM or libclang dynamically" >&2; exit 1
-            fi
-            if ! echo "$ldd_out" | grep -qiE 'not a dynamic executable|not a valid dynamic program|statically linked'; then
-                echo "error: shipped ${binary} is not fully static; ldd reports:" >&2
-                echo "$ldd_out" >&2; exit 1
-            fi
-        done
+    check_system_libraries "${stage}/bin/cryo" libssl.so.3 libcrypto.so.3
+    if [ "$DYNAMIC" = 0 ]; then
+        check_system_libraries "${stage}/bin/cryoc"
+        check_system_libraries "${stage}/bin/cryolsp"
     fi
 
     stage_common "$stage"
@@ -539,8 +469,6 @@ build_linux() {
     chmod +x "${stage}/install-dependencies.sh"
 
     if host_is linux; then smoke_stage "$stage" "cryo" 0; else smoke_stage "$stage" "cryo" 1; fi
-
-    if [ "$DYNAMIC" = 0 ]; then stage_relink_kit "$stage" "$capture"; rm -rf "$capture"; fi
 
     local archive="${DIST}/${name}.tar.gz"
     ( cd "$DIST" && tar -czf "$archive" "cryo-${VER}-linux-x86_64" )

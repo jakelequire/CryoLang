@@ -1,0 +1,98 @@
+/// The memory of the process the interpreter runs in that is not the
+/// program's storage: C's, which the program reaches through the addresses
+/// C gives it.  Nothing is known of it but what the host says: whether it is
+/// there to be read, and to be written.
+
+namespace compiler::interpret::host_memory;
+
+import std::core::drop::{ Drop };
+import std::ffi::libc;
+import std::sys::syscall;
+
+type struct HostMemory {
+    /// Whether the program has called C.  Before, it has no address from
+    /// there, and one outside its storage is one it made up.
+    is_seen: boolean;
+    /// The two ends of the pipe a byte is put through to learn whether it is
+    /// there, where the host has no other way to say.
+    private ends: [i32; 2];
+
+    static unseen() -> HostMemory { return HostMemory { is_seen: false, ends: [-1, -1] }; }
+
+    /// The program calls C.
+    see(mut &this) -> void {
+        if (this.is_seen) { return; }
+        this.is_seen = true;
+        open_probe(&this.ends);
+    }
+
+    /// Whether the host has the `count` bytes from `at`, to be written where
+    /// they are `for_writing`.
+    reaches(&this, at: u64, count: u64, for_writing: boolean) -> boolean { return is_reached(at, count, for_writing, &this.ends); }
+
+    /// The least a page is.
+    const PAGE: u64 = 4096;
+}
+
+implement trait Drop for struct HostMemory {
+    drop(mut &this) -> void { close_probe(&this.ends); }
+}
+
+![target(windows)]
+private function open_probe(ends: mut &[i32; 2]) -> void { }
+
+![target(windows)]
+private function close_probe(ends: &[i32; 2]) -> void { }
+
+/// `MEMORY_BASIC_INFORMATION`: the state is at byte 32 and the protection at
+/// byte 36, the size of the pages alike from the one asked for at byte 24.
+![target(windows)]
+private function is_reached(at: u64, count: u64, for_writing: boolean, ends: &[i32; 2]) -> boolean {
+    const written: u32 = syscall::PAGE_READWRITE | syscall::PAGE_WRITECOPY | syscall::PAGE_EXECUTE_READWRITE | syscall::PAGE_EXECUTE_WRITECOPY;
+    const allowed: u32 = if (for_writing) { written } else { written | syscall::PAGE_READONLY | syscall::PAGE_EXECUTE_READ };
+    mut next: u64 = at;
+    while (next < at + count || next == at) {
+        mut found: [u64; 6] = [0; 6];
+        if (syscall::VirtualQuery(next as u8*, &found as mut u8*, 48) != 48) { return false; }
+        const protection: u32 = (found[4] >> 32) as u32;
+        if (found[4] as u32 != syscall::MEM_COMMIT || (protection & allowed) == 0 || (protection & syscall::PAGE_GUARD) != 0) { return false; }
+        next = found[0] + found[3];
+    }
+    return true;
+}
+
+![target(unix)]
+private function open_probe(ends: mut &[i32; 2]) -> void {
+    mut made: [i32; 2] = [-1, -1];
+    if (libc::pipe2(&made as mut i32*, libc::O_CLOEXEC) == 0) {
+        ends[0] = made[0];
+        ends[1] = made[1];
+    }
+}
+
+![target(unix)]
+private function close_probe(ends: &[i32; 2]) -> void {
+    if (ends[0] < 0) { return; }
+    libc::close(ends[0]);
+    libc::close(ends[1]);
+}
+
+/// The kernel refuses to read or write a byte that is not there, where the
+/// process would fault: one of each page goes into the pipe, and comes back
+/// to where it was for a page to be written, else elsewhere.
+![target(unix)]
+private function is_reached(at: u64, count: u64, for_writing: boolean, ends: &[i32; 2]) -> boolean {
+    mut next: u64 = at;
+    mut elsewhere: u8 = 0;
+    while (next < at + count || next == at) {
+        if (libc::write(ends[1], next as u8*, 1) != 1) { return false; }
+        if (for_writing && libc::read(ends[0], next as mut u8*, 1) == 1) {
+            next = (next / HostMemory::PAGE + 1) * HostMemory::PAGE;
+            continue;
+        }
+        libc::read(ends[0], &elsewhere, 1);
+        if (for_writing) { return false; }
+        next = (next / HostMemory::PAGE + 1) * HostMemory::PAGE;
+    }
+    return true;
+}

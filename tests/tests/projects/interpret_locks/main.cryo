@@ -1,0 +1,98 @@
+// `cryo interpret` keeps a program's locks, conditions, barriers and
+// channels: a thread waits for one until another lets go of it or tells of it.
+
+namespace Main;
+
+import std::alloc::arc::{ Arc };
+import std::core::{ Pair };
+import std::fmt;
+import std::sync::barrier::{ Barrier };
+import std::sync::channel::{ Channel, Receiver, Sender };
+import std::sync::condition_variable::{ ConditionVariable };
+import std::sync::mutex::{ Mutex };
+import std::sync::once::{ Once };
+import std::sync::read_write_lock::{ ReadWriteLock };
+import std::thread;
+import std::time::duration::{ Duration };
+
+mut begun: i32 = 0;
+
+function begin() -> void { begun += 1; }
+
+function main() -> i32 {
+    // Each adds in two steps, giving way between them with the lock held.
+    const sum: Mutex<i64> = Mutex::<i64>::new(0);
+    const once: Once = Once::new();
+    const gate: Barrier = Barrier::new(4);
+    const leaders: Mutex<i64> = Mutex::<i64>::new(0);
+    thread::scope((scope: mut &thread::Scope) -> void {
+        for (mut t: i64 = 0; t < 4; t++) {
+            scope.spawn(() -> void {
+                once.call_once(begin);
+                for (mut i: i64 = 0; i < 50; i++) {
+                    mut held = sum.lock();
+                    const before: i64 = *held.as_pointer();
+                    thread::yield_now();
+                    *held.as_mutable_pointer() = before + 1;
+                }
+                if (gate.wait().is_leader()) {
+                    mut held = leaders.lock();
+                    *held.as_mutable_pointer() += 1;
+                }
+            });
+        }
+    });
+    fmt::println(f"sum {*sum.lock().as_pointer()}, begun {begun}, leaders {*leaders.lock().as_pointer()}");
+
+    {
+        const held = sum.lock();
+        fmt::println(f"free while held: {sum.try_lock().is_some()}");
+    }
+    fmt::println(f"free after: {sum.try_lock().is_some()}");
+
+    const shared: ReadWriteLock<i64> = ReadWriteLock::<i64>::new(3);
+    {
+        const one = shared.read();
+        const two = shared.read();
+        fmt::println(f"read twice {*one.as_pointer() + *two.as_pointer()}, written then: {shared.try_write().is_some()}");
+    }
+    {
+        mut alone = shared.write();
+        *alone.as_mutable_pointer() = 8;
+        fmt::println(f"read then: {shared.try_read().is_some()}");
+    }
+
+    const queue: Mutex<i64> = Mutex::<i64>::new(0);
+    const filled: ConditionVariable = ConditionVariable::new();
+    thread::scope((scope: mut &thread::Scope) -> void {
+        scope.spawn(() -> void {
+            mut held = queue.lock();
+            while (*held.as_pointer() == 0) { filled.wait(&queue, &held); }
+            *held.as_mutable_pointer() += 100;
+        });
+        scope.spawn(() -> void {
+            mut held = queue.lock();
+            *held.as_mutable_pointer() = 5;
+            filled.notify_one();
+        });
+    });
+    mut held = queue.lock();
+    fmt::println(f"told of {*held.as_pointer()}, late: {filled.wait_timeout(&queue, &held, Duration::from_milliseconds(20))}");
+
+    mut both: Pair<Sender<i64>, Receiver<i64>> = Channel::bounded::<i64>(2);
+    const sender: Sender<i64> = both.first;
+    const receiver: Receiver<i64> = both.second;
+    const producer: thread::JoinHandle<i64> = thread::spawn(move () -> i64 {
+        for (mut i: i64 = 1; i <= 6; i++) { sender.send(i * i).unwrap(); }
+        return 6;
+    });
+    mut received: i64 = 0;
+    loop {
+        match (receiver.receive()) {
+            Result::Ok(value) => { received += value; }
+            Result::Err(_)    => { break; }
+        }
+    }
+    fmt::println(f"sent {producer.join().unwrap()}, received {received}");
+    return 0;
+}

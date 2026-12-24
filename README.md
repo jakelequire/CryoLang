@@ -93,10 +93,10 @@ MSI or a downloaded `cryo.exe` with "Windows protected your PC". To run it
 anyway, choose **More info**, then **Run anyway**. A browser may also flag
 the download as uncommon; keep it from the browser's download list.
 
-The `cryo` command reaches the package registry through OpenSSL. Windows
-installs carry OpenSSL 4.1. On Linux it is the system's, so `cryo` runs on a
-system with OpenSSL 3 and glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12,
-Fedora or RHEL 9.
+On Linux, Cryo runs on a system with glibc 2.34 or newer and OpenSSL 3, such as
+Ubuntu 22.04, Debian 12, Fedora or RHEL 9. LLVM is built into the compiler. The
+`cryo` command reaches the package registry through OpenSSL, which is the
+system's on Linux; Windows installs carry OpenSSL 4.1.
 
 A compiled program is linked by a C toolchain. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to
@@ -204,7 +204,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo pkg publish` | Put a library on the registry, once signed in with `cryo pkg login`; `cryo help pkg` lists what its owners can do there. |
 | `cryo vendor` | Register a C library for `import vendor::Name`. |
 | `cryo upgrade` | Replace this install with the newest release of Cryo (`--check`: only say whether there is one). |
-| `cryo interpret <file>` | Run a file without compiling it, `async` functions included, checking memory as it goes (experimental; it stops at what it does not cover, such as threads). |
+| `cryo interpret [file\|directory]` | Run a file or a project without compiling it, calling C where it does, checking memory as it goes (experimental; it stops at what it does not cover, such as inline assembly). |
 | `cryo demangle <symbol>` | Decode a mangled Cryo symbol. |
 | `cryo version` | Print the version (`--verbose`: the binary, the standard library, LLVM, the target). |
 
@@ -315,7 +315,7 @@ The pinned compiler, `bin/cryo`, is a Linux binary linked dynamically
 against LLVM 20 (`libLLVM.so.20.1`, `libclang-20.so.20`) and glibc 2.38 or
 newer. On Debian or Ubuntu, `llvm-20`, `clang-20` and `libclang-20-dev` run it;
 rebuilding the compiler also needs `llvm-20-dev`, and a release build
-(`make release`, with a static compiler) needs `libpolly-20-dev` and
+(`make release`, whose compiler holds LLVM) needs `libpolly-20-dev` and
 `libzstd-dev` too. The `cryo` tool links OpenSSL (`libssl-dev`), and building it
 the first time downloads the two packages it uses. `make` and a C toolchain are
 needed in every case. On Windows,
@@ -326,7 +326,7 @@ mingw `gcc` for the link, with OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
 [`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details. To report a security issue, see
 [`SECURITY.md`](./SECURITY.md).
 
-`make release` builds the release archives into `dist/`: the static Linux
+`make release` builds the release archives into `dist/`: the Linux
 tarball on Linux, the Windows zip on Windows; `make release-extension` packages
 the VS Code extension. Pushing a tag `v<version>`, where the version is what
 `scripts/build-release.sh version` prints, runs

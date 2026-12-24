@@ -1,11 +1,11 @@
 # The interpreter
 
-`cryo interpret <file>` runs a Cryo program without generating code. It runs
-the program's **MIR**, the graph of basic blocks the compiler builds of every
-body and generates code from, on a machine with an explicit memory model. It
-is a configuration of CryoSmith's corpus check (DESIGN.md section 9, item
-12): a program it runs and a compiled build print the same `cryosmith-hash`
-line, or something between MIR and the executable is wrong.
+`cryo interpret [file|directory]` runs a Cryo program without generating
+code. It runs the program's **MIR**, the graph of basic blocks the compiler
+builds of every body and generates code from, on a machine with an explicit
+memory model. It is a configuration of CryoSmith's corpus check (DESIGN.md
+section 9, item 12): a program it runs and a compiled build print the same
+`cryosmith-hash` line, or something between MIR and the executable is wrong.
 
 Comparing `-O0` with `-O2` cannot see a mistake both levels make. The
 interpreter sees three classes of them:
@@ -51,7 +51,9 @@ parse -> resolve names -> lower to HIR -> declare -> type-check bodies
 ```
 
 `interpret/machine.cryo` is the **machine**: the memory of section 4, the
-operators, the casts and the functions of section 6. `mir_interpreter.cryo`
+operators, the casts and the functions of section 6. `threads.cryo` runs the
+program's threads by turns and keeps its clock, `locks.cryo` its locks, and
+`system.cryo` is the operating system it calls. `mir_interpreter.cryo`
 finds the body a call runs, a global's first value and a release's
 destructor, and `mir_frame.cryo` does what each MIR instruction says.
 
@@ -88,10 +90,18 @@ after a link.
 ### 1.2 The command
 
 ```
-cryo interpret <file> [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret [file|directory] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N] [--fixed-random] [-- ARGUMENT...]
 ```
 
-What the program writes to standard output is written there. The exit code
+A directory, the current one where none is given, stands for the project
+whose `cryoconfig` is in it or above it, with its dependencies and the C
+libraries its `[link]` sections name; of a project with several executables
+the last runs, as under `cryo run`.
+
+What follows `--` is the program's: `env::args()` gives it after the
+program's name, and nothing of it is read as an option here.
+
+What the program writes is written as it writes it. The exit code
 is the program's own (what `main` returns) when it runs to its end; a
 refusal by the front end exits 1, as `cryo check` does; anything the
 interpreter itself reports exits with a code of its own (section 7).
@@ -123,37 +133,32 @@ A value is one of:
 - **an integer** - its bits and its type (width 8 to 128, signed or not);
   every arithmetic result is reduced to its type's width at the operation
   that produced it, never later;
-- **an integer made from an address** - its allocation, its byte offset
-  there and its type, in place of bits (section 4.1);
 - **a float** - an `f32` or `f64` value by IEEE 754, each literal, cast and
   `+ - * /` rounded once, to nearest with ties to even, at its own type (an
   `f32` held widened to `f64`, which holds it exactly, and narrowed back to
   compute); comparisons by IEEE order, where no number equals anything; a
   cast to an integer truncates toward zero, and one whose truncated value
   lies outside the integer type, or of no number, is not covered, as is a
-  float's `%` and a cast to a float of an integer wider than 64 bits; a
-  byte copy between a float and an integer of its width reads the bytes
-  again as the other, and a float read one byte at a time is not covered;
+  float's `%` and a cast to a float of an integer wider than 64 bits;
 - **a boolean**;
 - **unit**;
-- **an aggregate** - a struct's, tuple's or fixed array's members, in
-  declaration order, each a value;
-- **a variant** - an enum's variant number and its payload's values;
-- **an address** - an allocation, a path into it, and the type it points
-  at (section 4); references and raw pointers are both addresses, and a
+- **an aggregate** - a struct's, tuple's, fixed array's, union's or enum's
+  bytes, laid out as in memory (section 4), what is known of each byte
+  beside it;
+- **an address** - a number, and the allocation it was made from (section
+  4); references and raw pointers are both addresses, and a
   reference's validity is checked where it is read - except a reference
   to the slice item (`&Slice<T>`), which holds the slice's own two words,
   its first element's address and its length (docs/cryo.md section 2.3):
   it is laid out and read as the slice itself, `&` of a slice gives those
   two words where they lie, and a slice method's receiver is them;
-- **a function** - a declaration-index entry, for a named function used as
-  a value;
-- **a closure that captures nothing** - its body, a function value a call
-  runs; a closure that captures is an aggregate, the
+- **a function** and **a closure that captures nothing** - an address that
+  stands for the declaration-index entry or the body a call through it
+  runs, and holds no bytes; a closure that captures is an aggregate, the
   struct the type checker made for it, holding each capture by copy or, for
   a capture by reference, its address;
-- **a trait object** - an address and the type of the value there, whose table
-  it is.
+- **a trait object** - an address, and one that stands for the table of the
+  type of the value there.
 
 The width of `usize` and `isize` is the target's, read from the target the
 build was given.
@@ -171,30 +176,29 @@ Every value lives in a tracked **place**. A place is a slot in an
   byte;
 - each block a program obtains from the allocator machine rule (section 6)
   is a heap allocation of the size it asked for, ended by `free`; for more
-  bytes than a 64-bit host can address, `malloc` answers null.
+  bytes than the host has memory for, `malloc` answers null.
 
-An allocation holds a tree of cells shaped like its type: a scalar cell, or
-one cell per member. Each cell is **uninitialised**, **holds a value**, or
-**moved-from**. An address names an allocation, the path of member indices
-to a cell, and for an address into an array or a heap block an element
-index that pointer arithmetic moves. A heap block is typed by its first
-store: a block written as `T*` holds elements of `T`, as many as its byte
-size holds at the size the interpreter computes for `T` from the layout
-rules (compiler/docs/abi.md); a later access as another type is refused rather than
-reinterpreted, except for reading any element as bytes when the element
-type is `u8`.
+An allocation is **bytes**, laid out as code generation lays them out: how
+many a value takes, where each member of a struct, a tuple or a variant's
+payload lies, and what an enum's tag is are type lowering's answers
+(compiler/docs/abi.md), the ones code is generated from. So a pointer cast
+to another type reads and writes the bytes a compiled program would, whole
+or in part, aligned or not.
 
-How many bytes a value takes, and where each member of a struct or tuple
-lies in it, are type lowering's answers, the ones code is generated from.
+Beside its value each byte has a **mark**: it is **uninitialised**, it
+**holds a value**, or it is **moved-from**; and a byte of an address says
+which byte of it it is. Copying bytes copies their marks, so the space
+between a struct's members, which holds nothing, is copied without
+complaint and refused where something reads it as a value.
 
 Every read and write checks, and reports a violation (section 7) on:
 
 - an access to an ended allocation (a dangling reference or pointer, a
   use after `free`);
-- an element index outside the allocation;
-- a read of an uninitialised cell;
-- a read of a moved-from cell;
-- a write through a reference or pointer that is not `mut`;
+- an address outside its allocation, or in none;
+- a read of an uninitialised byte;
+- a read of a moved-from byte;
+- a write to a string literal's bytes;
 - `free` of an address that is not the start of a live heap block, or of
   one already freed.
 
@@ -202,89 +206,52 @@ At exit every heap block must have been freed. A block still live is a
 **leak** and a violation: this is how the interpreter judges the standard
 library's reference counting without trusting it (section 6).
 
-### 4.1 An address as an integer
+### 4.1 Memory of C's
 
-A compiled program's addresses are wherever its allocator and stack put
-them: they differ between `-O0` and `-O2`, between hosts and between runs.
-So a program whose output depends on an address's numeric value is not one
-two configurations can agree on, and the interpreter must not invent an
-answer for it. What a program can rely on is what holds of every placement:
-two addresses in one allocation are a fixed distance apart, an address is
-as aligned as its allocation's type guarantees and no more, two live
-allocations do not overlap (though one may begin where another ends), and
-null is zero.
+What a C function answers may be the address of memory that is not the
+program's: a block of C's own allocator, a stream, a variable. Nothing is
+known of it but what the host says, that it is there and may be read or
+written. A read of it finds whatever bytes are there, all of them holding
+something, and an access to memory the host does not have is a violation, as
+one to an address in no allocation is before the program has called C.
+`free` and `realloc` of such an address are C's own.
 
-**The numbering.** Each allocation stands at a made-up base: the bases are
-handed out in creation order from `0x10000` upward, each aligned to 4096
-bytes and placed past the end of the one before with a gap of at least 4096
-bytes, and never reused, even after an allocation ends. The integer of an
-address is its allocation's base plus its byte offset: the offsets of the
-members on its path and its element index times the element's size, by the
-layout rules (compiler/docs/abi.md). Null is 0. The numbering is a function of the
-program's own evaluation order and of nothing on the host, so it is the
-same on every run and on both hosts.
+What C does with the program's memory is not seen either. From the call on,
+the bytes of each allocation an argument leads to count as holding
+something, whether C wrote them or not: those an address among the arguments
+points into, and those the addresses there point into, as far as their types
+say that they are addresses. A leak of C's own is not reported.
 
-**Provenance.** An integer made from an address keeps the allocation it
-came from (the scalar `AddressInteger`, holding the allocation and the byte
-offset), and arithmetic keeps it while the result still names a place in
-that allocation, its end included. An operation whose result would depend
-on the made-up base is refused as not covered (exit 71, the operation
-named), so no base ever reaches the output; what remains depends only on
-offsets, and so agrees with any compiled build of the same program. Since
-no operation the interpreter runs reads a base, it never computes one: the
-numbering is what makes the rules below true, not a value it keeps.
+### 4.2 An address as an integer
 
-To find an address's byte offset every allocation records its element -
-the type of a local, a parameter, a temporary or a module-level variable,
-one byte for a string's bytes, and for a heap block the type of its first
-typed access - and the offset of a cell within an element is the one the
-element's layout gives it.  Two pointers are ordered by it when they point
-into one allocation, and not covered when they do not.
+An address is a number, as in a compiled program: a cast to an integer gives
+it, every operation on that integer is the integer's own, and a cast back
+gives the address again.
 
-| construct | result |
-|---|---|
-| `p as u64` (or any integer type at least as wide as an address) | the base plus the offset, keeping the allocation; an address inside an enum's payload, an optional or a union, whose cell's offset depends on the value held, is not covered |
-| `null as u64` | 0, with no provenance |
-| `+`, `-` of an integer with no provenance, `++`, `--`, `+=`, `-=` | the offset moved, provenance kept, while it stays within the allocation or at its end |
-| `q - p`, both from one live allocation | their distance, with no provenance |
-| `x % m` or `x & (m - 1)`, `m` a power of two up to the alignment of the allocation's element type | the low bits, which that alignment leaves to the offset, with no provenance |
-| `==`, `!=` between two | equal when the allocation and offset are; two allocations' never are, unless either is at its allocation's end, which is not covered |
-| `<`, `<=`, `>`, `>=` between two from one allocation | by offset |
-| `==`, `!=` against 0 | false, true: a base is never 0 |
-| a widening `as`, or a conversion to a wider integer type | the same integer, provenance kept |
-| `x as T*` of an integer with provenance | the address of the cell that starts at its offset, again checked as section 4 says; an offset at which no cell of the allocation starts is not covered |
-| `0 as T*` | null |
+**Where storage lies.** The interpreter takes one range of the host's
+addresses before a run and puts every allocation in it. The range is asked
+for at the same place on every host, and what is taken from it follows only
+from what the program allocates and ends, so an address is the same number
+in every run. It is not the number a compiled build has, which differs
+between `-O0` and `-O2`, between hosts and between runs: a program whose
+output depends on where its values lie is not one two configurations agree
+on, and CryoSmith writes none.
 
-Not covered, each naming what was met:
+What a program can rely on holds here as it does compiled: two addresses in
+one allocation are their distance apart, an address is as aligned as its
+type says, no two live allocations overlap, and null is zero. One thing
+holds here that a compiled program cannot rely on: the end of an allocation
+is never the start of another.
 
-- any other operation with an operand that has provenance: `*`, `/`,
-  shifts, `^`, `|`, a prefix operator, a mask or modulus that is not a
-  power of two up to the allocation's alignment, a narrowing `as`,
-  comparing against an integer other than 0, and so anything that hashes,
-  prints or folds the value into `mix`;
-- an integer moved outside its allocation, past its end or before its
-  start;
-- ordering, or a distance, between two allocations;
-- any operation on an integer whose allocation has ended (a compiled
-  program may hand that address to a new allocation, the interpreter never
-  does);
-- `x as T*` of an integer with no provenance other than 0, since no
-  allocation is there;
-- reading an integer with provenance where its bits are taken whole: as an
-  index, a count, an exit code, a byte, a `printf` argument, or against an
-  integer pattern, each of which would take the base apart.
-
-A raw pointer's own `==`, `!=` and pointer arithmetic are unchanged:
-the operators over addresses already decide them without integers.
-
-**Why provenance, and not the numbering alone.** With the numbering alone,
-every construct above would run and print a number, and a program folding
-an address into its hash would print one line interpreted and another
-compiled; a disagreement the compiler is not at fault for, reported as one.
-Provenance turns that into "not covered" at the operation that let the base
-through, and it makes a round trip exact: an integer cast back to an
-address finds its allocation by provenance, not by searching the numbering,
-so the checks of section 4 still hold of the address that comes back.
+**The allocation an address was made from.** An address keeps it through
+arithmetic, and through memory while its eight bytes stay together. That
+is what refuses a step out of one allocation into the next, and a use of
+storage that ended after something else took its place, both of which are
+plain numbers to a compiled program. An integer keeps no allocation: one
+cast to an address is of whichever live allocation it is in, or at the end
+of, when it is cast. An address in none is a value like any other (a
+system's handle may be one), and refused where something reads or writes
+through it.
 
 ## 5. Execution
 
@@ -297,8 +264,9 @@ returns or a panic leaves the frame, whose storage then ends. Calls nested
 more than 4096 deep are a violation, so a recursion that does not end stops
 the run before it uses up the interpreter's own stack.
 
-Before `main` the library is told of the program's arguments - one, the
-program's own name - and of an empty environment, and the program's
+Before `main` the library is told of the program's arguments - its own name,
+the path of its source, and those given after `--` - and of the environment
+the interpreter was started in, and the program's
 module-level variables whose values are computed are computed: a module's
 after those of the modules it depends on, each module's as declared. One of
 the standard library's is computed when it is first reached.
@@ -319,6 +287,95 @@ stand. A panic goes on in the cleanup block the instruction names, where one
 is named, and to the caller at its end; one raised while another unwinds, or
 in a build that does not unwind, ends the program at once.
 
+### 5.1 Calls of C
+
+A foreign function with no rule (section 6) is C's own, called in the
+interpreter's process with each value passed as compiled code passes it: a
+struct by value goes in the registers or on the stack that the target's C
+rules say, by the classifier code generation uses.
+
+**Where it is found.** A project that names libraries in `[link]` has them
+linked by the C compiler that links the project, with the same flags, into a
+shared library made for the run and removed after it, and each name is
+looked up there. Any other program finds its names in the system's libraries
+that every program is linked with, and has the library made for a name they
+do not hold. A name found nowhere is not covered, with what the linker said.
+
+**Calls back.** The address of a function of the program may be called by C:
+the bytes there are machine code that enters the interpreter. A panic that
+leaves the function leaves C's frames too, with nothing of C's run, and goes
+on in the frame that called C. A thread C started may call the program: it
+is a thread of the program from then on, with thread-local variables of its
+own. A panic no frame of the program catches there ends the program.
+
+**Signals.** On Windows the function a program gives `signal` or
+`SetConsoleCtrlHandler` is called back like any other. A POSIX host sends a
+signal in the middle of whatever a thread does, where nothing can be
+interpreted, so what it calls only notes the signal, and a thread of the
+interpreter's calls the program's function for each one noted
+(`signals.cryo`). The function is therefore on a thread of its own, between
+two instructions of the others, and has run by the time a call of C that the
+signal cut short, or that sent it, gives its result.
+
+**What is not covered:** a function that handles a fault (`SIGSEGV`,
+`SIGBUS`, `SIGFPE`, `SIGILL`) or that asks where the signal came from
+(`SA_SIGINFO`), `longjmp`, and
+the POSIX thread calls with no rule, since the interpreter's threads and
+locks are its own; a function of variable arguments called from C; and a
+program interpreted for another target than the compiler's own, which calls
+no C at all. A block of the program's that C itself frees is C's to refuse:
+the program must free what it allocated.
+
+### 5.2 Threads and time
+
+**One runs at a time.** Each thread of the program has a thread of the host,
+for its stack, and exactly one of them runs. Its turn passes to the next in
+line where it waits, where it gives way (`thread::yield_now`), and after 10
+000 steps. The order depends on nothing outside the program, so a run goes
+the same way every time, on every host, unless it draws random bytes
+(`--fixed-random` holds those too): a program that comes out right only in
+some orders is seen in one of them, and always the same one. A statement of
+MIR is never cut in two, and what one thread writes the others see at once,
+whatever memory order is named: a missing `Acquire` goes unseen.
+
+**Waiting.** A thread waits for a lock, a condition, a barrier, another
+thread's end or a time. A lock's own bytes hold who has it, so a lock used
+after its storage ended, or before it was made, is a violation as any other
+access is; so are a lock taken again by the thread that holds it, and one
+let go of by a thread that does not. Where every thread waits and none for a
+time, the program would wait for good: a violation, `a deadlock`.
+
+**The clock is the run's own.** A step takes ten nanoseconds of it, and
+where every thread waits it goes at once to the first time one of them waits
+for: a program that sleeps for an hour takes no time to run, and two sleeps
+end in the order of their times. It starts at the time of day the run
+started at.
+
+**While a thread is in C** its turn is free. A call that ends within a
+millisecond changes no order, since the thread takes its turn again; one
+that lasts lets the next in line run meanwhile. Time then passes as the
+host's does, since only the host knows when the call ends, and the order of
+the threads depends on it. A program whose functions the host may call at any
+time, because it handles a signal or has been called on a thread C started,
+runs on the host's time from then on: a wait of a minute takes the minute,
+since something may come before it is over.
+
+**While a thread waits for the host.** The asynchronous executor waits on a
+completion port or an `epoll`, which are the interpreter's own (section 6).
+Once something of the host's is watched there, a socket or a pipe, only the
+host knows when the wait ends: the thread waits in a queue of the host's
+beside the interpreter's (`host_queue.cryo`), the next in line has its turn
+at once, and time passes as the host's does. What another thread of the
+program posts ends that wait too. A program that watches nothing of the
+host's keeps the run's own clock and order.
+
+**The end.** The program ends when `main` returns, wherever its other
+threads stand; what they had allocated is then no leak, since they had not
+finished with it. A violation, or a panic that is not caught, on any thread
+ends the program with that report. A panic a thread's end catches is
+reported as a compiled program reports it, without the name of the function.
+The program is told of four processors on every host.
+
 ## 6. The machine
 
 Every function with a body is interpreted, the standard library's included:
@@ -332,27 +389,34 @@ the machine is exactly two kinds of declaration:
   heap allocations (section 4); `size_of`/`align_of` answer from the
   type's layout (section 4); the bit operations (byte swaps,
   population and zero counts, rotations) compute their result by the
-  definitions `stdlib/core/intrinsics.cryo` gives them; the atomics act on the cell as a plain read and write (a run has
-  one thread); `panic` ends the run as a program panic (section 7);
+  definitions `stdlib/core/intrinsics.cryo` gives them; the atomics read and
+  write as any other access does (one thread runs at a time, section 5.2);
+  `panic` ends the run as a program panic (section 7);
   `location` builds the `Location` of the call: its file, line and column
   and the function it is in, or those of the call that entered the
   outermost `![caller_location]` function around it;
 - **foreign functions** and the runtime's, the declarations of an `extern` block, identified
   by the C symbol they bind - a fact of the boundary, not a spelling in
-  Cryo: `memcpy`, `memmove`, `memset`, `memcmp` and `strlen` act on cells;
-  `printf`, `putchar` and `fflush` write to standard output (the subset of
+  Cryo: `memcpy`, `memmove`, `memset`, `memcmp` and `strlen` act on bytes;
+  `printf` and `putchar` write to standard output (the subset of
   `printf` conversions the standard library's print path uses: `%.*s`,
-  `%c`, `%s`, `%d`, `%u`, `%llu`); the host's console queries answer that
-  standard output is not a console, so a run's output is the same on every
-  host; the operating system's random sources (`SystemFunction036`,
-  `getrandom`) fill their buffer from a fixed stream, the same in every
-  run, so a hash map's per-map key is drawn as the library draws it but
-  never varies; `memset` sets one-byte elements to its byte and wider ones
-  only to zero (each the integer 0 or the null address).
+  `%c`, `%s`, `%d`, `%u`, `%llu`, and C's own `printf` the rest); the
+  operating system's random sources (`SystemFunction036`,
+  `getrandom`) are the host's, since a key or the name of a temporary file
+  must be one nobody else has. With `--fixed-random`, and in a run for
+  another target, which cannot ask the host, they are a fixed stream of
+  bytes; the calls that start and
+  join threads, take locks and tell the time do what section 5.2 says,
+  Windows' and POSIX's each by its own documentation; and the objects the asynchronous executor
+  waits on (a completion port, an `epoll`, an `eventfd`) are the
+  interpreter's own, which take the host's sockets, pipes and files to watch
+  (section 5.2) and which no other call can be given. `fork` leaves the new process the thread
+  that called it alone.
 
 A machine rule is small and written against the C or LLVM definition of the
 operation, never against the compiler's lowering of it. A foreign function
-with no rule is not covered (section 7).
+with no rule is called (section 5.1): files, sockets, the console and other
+processes are the host's.
 
 **Why the library is interpreted rather than given rules.** A rule per
 library function would need an identity for each - `println`, `Box::new` -
@@ -380,7 +444,7 @@ and exits with its code:
 | 101 | `interpret: panic: <message> at <file>:<line>:<column>` | the program panicked, as a compiled build would |
 | 70 | `interpret: violation: <what> at <file>:<line>:<column>` | the program broke a rule of section 4 or 5: undefined or spec-forbidden behaviour, a value the compiler releases or moves wrongly, or an interpreter defect |
 | 71 | `interpret: not covered: <construct> at <file>:<line>:<column>` | the program uses a construct the interpreter does not run yet |
-| 72 | `interpret: step limit reached` | the program ran more steps than `--step-limit` (default 200 000 000) |
+| 72 | `interpret: step limit reached` | the program ran more steps than `--step-limit`; without it there is no limit |
 
 A violation is a finding about the program or the compiler, not a refusal: CryoSmith promises programs that never commit one.
 
@@ -390,16 +454,11 @@ Every construct the language has runs, `async` functions, trait objects,
 closures and unwinding included, and the standard library runs through its
 own bodies. What stops a run as not covered is what lies past the machine:
 
-- a foreign function with no rule of section 6: files, sockets, processes,
-  clocks and threads among them. `async main` is one of these, since the
-  executor that runs it asks the system for its number of processors to
-  start its threads; an `async` function polled by the program's own code
-  runs;
+- the calls of C that section 5.1 leaves out;
+- a handle or a descriptor of the interpreter's own given to a call with no
+  rule;
 - inline assembly;
-- an integer made from an address where its numeric value would show
-  (section 4.1);
-- a trait object read as the two words it is made of, and a run of bytes
-  that begins or ends inside a value.
+- a float operation that section 3 leaves out.
 
 The corpus check reports such a program as not covered, never as agreeing.
 Every program CryoSmith writes at its default options and at `--swarm` runs.
@@ -414,7 +473,8 @@ and also run with `cryo interpret --mir-phase=built` and with `cryo interpret
 builds are judged first, exactly as without `--interpret`; a seed whose
 builds pass then passes when each interpretation prints the same line and
 exits 0, and the releases agree (below). `smith-diff --interpret` puts the
-same two among its others, and its verdict leaves a not-covered configuration
+same two among its others, each with a step limit, since a program that does
+not end is a finding there, and its verdict leaves a not-covered configuration
 out of the comparison.
 
 **The releases.** A hash says nothing of where a value is released, so the
@@ -424,11 +484,12 @@ own, `[trace] enter <function> <file>:<line>`, and one for each destructor
 run by a release those functions make, of a value or of a part of one,
 `[trace] release <type>`. The three must write the same lines in the same
 order, and where they part the seed fails, named by the first line that
-differs. An interpretation never varies; a build that walks a hash map
-releases in an order of its own each time, so where it writes the same
-lines as the interpretations in another order it is run up to twenty times
-more, and its order is judged only if every run keeps it. The option is an
-instrument for work on the compiler, left out of the command line's help.
+differs. The interpretations run with `--fixed-random`, so they never vary;
+a build that walks a hash map releases in an order of its own each time, so
+where it writes the same lines as the interpretations in another order it is
+run up to twenty times more, and its order is judged only if every run keeps
+it. The option is an instrument for work on the compiler, left out of the
+command line's help.
 
 **The pinned releases.** Three runs that agree may all follow one release
 that MIR was built with in the wrong place. A pinned corpus therefore holds,
@@ -436,7 +497,7 @@ beside each seed's hash, what its release trace comes to: the number of its
 lines and a digest of them. A seed whose trace comes to anything else fails.
 The digest says that a release moved and not which: run the compiler that
 pinned the corpus and the one under test on the program with `cryo interpret
---trace-releases`, and compare the two traces. A change that is meant to
+--fixed-random --trace-releases`, and compare the two traces. A change that is meant to
 move a release re-pins the corpus (`make smith-corpus-pin`) and says why.
 
 The interpretations' verdict for a seed is one of: **agrees**, **disagrees**

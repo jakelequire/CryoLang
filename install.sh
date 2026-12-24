@@ -9,9 +9,9 @@
 #     Downloads the Linux x86_64 release tarball from GitHub Releases (or
 #     takes a local one with --archive), verifies its sha256, installs it
 #     into ~/.cryo, and adds ~/.cryo/bin to PATH via your shell rc.  An
-#     existing install is replaced whole.  The shipped `cryoc` and
-#     `cryolsp` are static binaries, and `cryo` loads the system's OpenSSL
-#     3.  No repo checkout required.
+#     existing install is replaced whole.  The shipped programs hold
+#     LLVM and load the system's C library, glibc 2.34 or newer, and `cryo`
+#     its OpenSSL 3.  No repo checkout required.
 #
 #     Compiling a program links it with a C compiler.  After installing, the
 #     installer builds a hello-world with the installed compiler; when that
@@ -304,10 +304,10 @@ prod_install() {
     # the install first, and the two renames that follow replace it whole.
     incoming="$(mktemp -d "${INSTALL_ROOT}.new.XXXXXX")" && mv "${tmp}/stage" "${incoming}/tree" \
         || die "could not write the new install beside ${INSTALL_ROOT}, so it is unchanged."
-    # The compiler needs nothing of this system; `cryo` needs its OpenSSL,
-    # which install-dependencies.sh sees to.
+    # The compiler needs only the C library of this system; `cryo` needs its
+    # OpenSSL too, which install-dependencies.sh sees to.
     "${incoming}/tree/bin/cryoc" --version >/dev/null 2>&1 \
-        || die "the new cryoc does not start on this machine, so ${INSTALL_ROOT} is unchanged."
+        || die "the new cryoc does not start on this machine, so ${INSTALL_ROOT} is unchanged. It needs an x86-64 Linux with glibc 2.34 or newer."
     prod_restore
     rm -rf "${INSTALL_ROOT}.old"
     if [ -e "$INSTALL_ROOT" ]; then

@@ -7298,7 +7298,7 @@ A Windows program is linked with 8 MiB of stack for its main thread, and for eac
 
 A library's `[link]` sections are its own: a program that depends on it, directly or through another library, links what every one of them declares, with no `[link]` of its own for them. A relative `search` directory or `static` archive in a library's sections is read from the library's directory.
 
-`[link.release-static]` carries the same three keys and is read only by a `--release-static` build, which links it in place of `[link.unix]`: the unix overlay names the host's shared libraries, which a fully static link refuses, and this section names their static equivalents. The compiler's own project uses it for the static libclang archive its release links; LLVM's static archives come from `llvm-config` either way.
+`[link.release-static]` carries the same three keys and is read only by a `--release-static` build, which links it in place of `[link.unix]`: the unix overlay names the host's shared libraries, which a program built this way is not to need, and this section names their static equivalents. The program holds LLVM and the C++ runtime, and loads the C library of the system it runs on. The compiler's own project uses it for the static libclang archive its release links; LLVM's static archives come from `llvm-config` either way.
 
 ```ini
 [link.unix]
@@ -7506,7 +7506,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | `cryo run`               | Build the project and run the resulting executable.                                                                 |
 | `cryo test [pattern...]` | Build and run the project's `![test]` functions, and its compile-fail files and test projects; each pattern selects what contains it. |
 | `cryo check <file>`      | Front-end + semantic analysis only; no codegen.                                                                     |
-| `cryo interpret <file>`  | Analyse the file as `check` does, then run its `main` step by step without generating code, `async` functions included, checking memory and ownership as it goes. What a build panics for, it panics for (exit 101); a program that starts threads or reads files is reported as not covered (exit 71) (`tools/CryoSmith/INTERPRETER.md`). |
+| `cryo interpret [file\|dir] [-- args]` | Analyse the file, or the project of the directory (default `.`), as `check` does, then run its `main` step by step without generating code, `async` functions and threads included, checking memory and ownership as it goes. Threads run by turns, in the same order every time, on a clock that skips the time they all wait unless something of the system's may end it. What follows `--` is the program's arguments. What a build panics for, it panics for (exit 101); C functions are called, those of the project's `[link]` libraries included, and may call back; files, sockets and other processes are the system's; what it does not run, such as inline assembly, is reported as not covered (exit 71) (`tools/CryoSmith/INTERPRETER.md`). |
 | `cryo fmt [file\|dir ...]` | Lay out the files named and the `.cryo` files below the directories named (default `.`); `--check` changes nothing, lists the files that would change, and exits 1 if any would. |
 | `cryo init [dir]`        | Scaffold a new project in `dir` (default `.`) without asking anything; `--library` for a library, `--name <name>` to name it. |
 | `cryo demangle <sym>`    | Decode a mangled symbol to its source form.                                                                         |
@@ -7556,7 +7556,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--opt-level=N`       | Optimization level `0`..`3`; overrides the profile and `[compiler] optimize`.                                                           |
 | `-g`, `--debug-info`  | Emit DWARF debug info.                                                                                                                  |
 | `--release`           | Build with the `release` profile (O2, no debug info, no overflow checks).                                                               |
-| `--release-static`    | Static-link libLLVM + the C++ runtime into a self-contained binary for distribution, with `[link.release-static]` in place of `[link.unix]` (Linux host only; implies `--release`). |
+| `--release-static`    | Link LLVM and the C++ runtime into a program for distribution, which then needs only the system's C library, with `[link.release-static]` in place of `[link.unix]` (Linux host only; implies `--release`). |
 | `--dev`               | Build with the `debug` profile (O0 + DWARF + overflow checks), the default when nothing selects a profile.                              |
 | `--profile=NAME`      | Build with a named profile (cache under `build/target/NAME/`).                                                                          |
 | `--no-incremental`    | Force a full build: skip the up-to-date short-circuit and the manifest/fingerprint write.                                               |
