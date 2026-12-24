@@ -70,13 +70,21 @@ type struct WrittenMethodCall {
 type struct OfferedMethod {
     given_by: DefId;
     declared: SourceSpan;
+    /// Whether a bound gives it, and no implementation.
+    by_bound: boolean;
 }
 
-/// An implementation of a trait a call may mean.
+/// An implementation of a trait, or a bound of one, a call may mean.
 type struct OfferedImplementation {
-    /// The trait as the implementation writes it, with its arguments.
+    /// The trait as it is written there, with its arguments.
     trait_shown: string;
     declared:    SourceSpan;
+    by_bound:    boolean;
+
+    /// What gives the trait `shown` to the type `owner`, as a note names it.
+    static source(shown: string, owner: string, by_bound: boolean) -> string {
+        return if (by_bound) { f"the bound `{owner}: {shown}`".into_raw() } else { f"`implement trait {shown} for {owner}`".into_raw() };
+    }
 }
 
 /// What is said of a method a type does not have.
@@ -120,6 +128,15 @@ type struct MethodRefusals {
 
     // ---- Which method is meant ----
 
+    /// What follows a path that is called with `arguments`; nothing after one
+    /// taken as a value.
+    private static called_with(arguments: &Option<string>) -> string {
+        return match (arguments) {
+            Option::Some(written) => { f"({written})".into_raw() }
+            Option::None          => { "" }
+        };
+    }
+
     /// Refuse (E0156) `name`, used at `span` on `owner`, which every trait
     /// of `offered` gives and no method of the type's own is chosen over.
     /// The help writes the path that names each trait's, with `arguments`
@@ -131,37 +148,35 @@ type struct MethodRefusals {
             fmt::format("`%s` is provided by more than one trait implemented for `%s`", leaf, owner_shown));
         diag = diag.at_with_label(span, fmt::format("which `%s` is meant here is ambiguous", leaf));
         mut traits: [DefId] = [];
+        const called: string = MethodRefusals::called_with(&arguments);
         for (mut i: i64 = 0; i < offered.length(); i++) { traits.push(offered[i].given_by); }
         const names: [string] = this.ctx.type_resolver.definitions_message_display(&traits);
         mut forms: [string] = [];
         for (mut i: i64 = 0; i < offered.length(); i++) {
-            const note: string = fmt::format("candidate #%lld: `%s::%s`, from `implement trait %s for %s`", i + 1, names[i], leaf,
-                names[i], owner_shown).into_raw();
+            const note: string = f"candidate #{i + 1}: `{names[i]}::{leaf}`, from {OfferedImplementation::source(names[i], owner_shown, offered[i].by_bound)}".into_raw();
             diag = if (offered[i].declared.has_location()) { diag.with_note_at(note, offered[i].declared) } else { diag.with_note(note) };
-            const called: string = match (&arguments) {
-                Option::Some(written) => { f"({written})".into_raw() }
-                Option::None          => { "" }
-            };
             forms.push(f"`({names[i]} for {owner_shown})::{leaf}{called}`".into_raw());
         }
         this.ctx.emit_diagnostic(diag.help(f"name the implementation the call is meant through: {forms.join(" or ")}"));
     }
 
-    /// Refuse (E0156) `call` on a value of type `owner`, for which the trait
-    /// `given_by` is implemented more than once, as `offered`, the method of
-    /// more than one of them taking the arguments as well as any.
-    given_more_than_once(&this, call: &WrittenMethodCall, owner: TypeRef, given_by: DefId, offered: &[OfferedImplementation]) -> void {
+    /// Refuse (E0156) the call of `name`, whose callee is at `span`, on a
+    /// value of type `owner`, for which the trait `given_by` is implemented
+    /// more than once, as `offered`, the method of more than one of them
+    /// taking `arguments` as well as any; none for a method taken as a value.
+    given_more_than_once(&this, name: SymbolStr, owner: TypeRef, given_by: DefId, offered: &[OfferedImplementation], arguments: Option<string>,
+                         span: SourceSpan) -> void {
         const trait_shown: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given_by));
         const owner_shown: string = this.shown(owner);
-        const leaf: string = this.ctx.resolve_str(call.name);
+        const leaf: string = this.ctx.resolve_str(name);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
-            f"`{trait_shown}` is implemented for `{owner_shown}` more than once, and more than one implementation's `{leaf}` accepts these arguments");
-        diag = diag.at_with_label(call.callee, "which implementation is meant here is ambiguous");
-        const arguments: string = this.arguments_text(call);
+            f"`{trait_shown}` is implemented for `{owner_shown}` more than once, and more than one implementation's `{leaf}` {if (arguments.is_some()) { "accepts these arguments" } else { "has the type wanted" }}");
+        diag = diag.at_with_label(span, "which implementation is meant here is ambiguous");
+        const called: string = MethodRefusals::called_with(&arguments);
         mut forms: [string] = [];
         for (mut i: i64 = 0; i < offered.length(); i++) {
-            diag = diag.with_note_at(f"candidate #{i + 1}: `implement trait {offered[i].trait_shown} for {owner_shown}`", offered[i].declared);
-            forms.push(f"`({offered[i].trait_shown} for {owner_shown})::{leaf}({arguments})`".into_raw());
+            diag = diag.with_note_at(f"candidate #{i + 1}: {OfferedImplementation::source(offered[i].trait_shown, owner_shown, offered[i].by_bound)}", offered[i].declared);
+            forms.push(f"`({offered[i].trait_shown} for {owner_shown})::{leaf}{called}`".into_raw());
         }
         this.ctx.emit_diagnostic(diag.help(f"name the implementation with the impl-qualified path: {forms.join(" or ")}"));
     }
@@ -187,12 +202,8 @@ type struct MethodRefusals {
 
     /// Refuse (E0214) the call at `span` of a method `name` on a value of
     /// type `owner`, whose arguments, of types `given`, none of the methods
-    /// of the name takes, their parameters being `offered`.  Nothing is
-    /// refused where an argument names no one type: there is nothing to judge.
+    /// of the name takes, their parameters being `offered`.
     no_overload(&this, name: SymbolStr, span: SourceSpan, owner: TypeRef, offered: &[[TypeRef]], given: &[TypeRef]) -> void {
-        for (mut i: i64 = 0; i < given.length(); i++) {
-            if (!this.checker.arg_type_names_one_type(given[i])) { return; }
-        }
         const calls: CallRefusals = CallRefusals { ctx: this.ctx, checker: this.checker };
         const leaf: string = this.ctx.resolve_str(name);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,

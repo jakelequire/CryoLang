@@ -10,8 +10,8 @@
 namespace compiler::typeck::casts;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
-import compiler::typeck::{ BodyRefusals, CompilationContext };
-import compiler::types::{ ConstantValue, FoldedInteger, InstantiatedType, Type, TypeChecker, TypeKind, TypeRef };
+import compiler::typeck::{ BodyRefusals, CompilationContext, Conversion };
+import compiler::types::{ ConstantValue, FoldedInteger, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
 import std::fmt;
 
 /// The value a cast converts, as far as the cast's refusal depends on it.
@@ -55,16 +55,15 @@ type struct CastRefusals {
                 span);
             return;
         }
-        if (!operand.is_address && this.checker.arg_type_names_one_type(from) && this.checker.arg_type_names_one_type(target)
-                && this.crosses_layout(from, target)) {
+        if (!operand.is_address && operand.is_settled && this.crosses_layout(from, target)) {
             this.across_layout(operand, target, span);
             return;
         }
-        if (this.checker.arg_type_is_concrete(from) && this.checker.arg_type_is_concrete(target)
-                && this.makes_another_aggregate(from, target)) {
+        if (operand.is_settled && this.makes_another_aggregate(from, target)) {
             this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
-                fmt::format("cannot cast `%s` to `%s`: a struct, tuple or array value is cast only from a value of its own type",
-                    this.shown(from), this.shown(target)))
+                fmt::format("cannot cast `%s` to `%s`: %s value is cast only from a value of its own type",
+                    this.shown(from), this.shown(target),
+                    if (this.shape_kind(target) == TypeKind::Enum) { "an enum" } else { "a struct, tuple or array" }))
                 .at_with_label(span, "no conversion makes this value"));
         }
     }
@@ -109,28 +108,14 @@ type struct CastRefusals {
 
     // ---- How a value is laid out ----
 
-    /// Whether `target` is a struct, tuple or array and `from` any other
-    /// type.  Such a value is laid out in memory, and no conversion builds
-    /// one from a pointer, a scalar or a different aggregate.  An
-    /// instantiation compares as the type it resolved to.
+    /// Whether `target` is a struct, a tuple, an array or an enum with data,
+    /// and `from` any other type.  Such a value is laid out in memory, and no
+    /// conversion builds one from a pointer, a scalar or a different
+    /// aggregate.  An instantiation compares as the type it resolved to, and
+    /// a type parameter may be of any type, `target` among them.
     private makes_another_aggregate(&this, from: TypeRef, target: TypeRef) -> boolean {
-        const source: TypeRef = this.resolved(from);
-        const made: TypeRef = this.resolved(target);
-        if (!source.is_valid() || !made.is_valid() || source == made) { return false; }
-        return match (this.ctx.type_arena.kind_of(made)) {
-            TypeKind::Struct | TypeKind::Tuple | TypeKind::Array => { true }
-            _                                                    => { false }
-        };
-    }
-
-    /// The type an instantiation resolved to; any other type is itself.
-    /// Invalid for an instantiation not yet resolved.
-    private resolved(&this, ty: TypeRef) -> TypeRef {
-        const t: Type* = this.ctx.type_arena.lookup(ty);
-        if (t == null) { return TypeRef::invalid(); }
-        if (t.kind != TypeKind::InstantiatedType) { return ty; }
-        const instance: InstantiatedType* = t.as_instantiated();
-        return if (instance.has_resolved_type()) { instance.resolved_type } else { TypeRef::invalid() };
+        const arena: TypeArena* = this.ctx.type_arena;
+        return this.is_aggregate(target) && !Conversion::is_of_argument(arena.kind_of(from)) && arena.concrete(from) != arena.concrete(target);
     }
 
     /// Whether a cast crosses between a value laid out in memory and a

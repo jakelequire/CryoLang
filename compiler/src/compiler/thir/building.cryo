@@ -9,6 +9,7 @@
 namespace compiler::thir::building;
 
 import compiler::ast::{ cryo_alloc_arena_set_active };
+import compiler::diag::{ DiagnosticSnapshot };
 import compiler::typeck::{ ClosureForms, CompilationContext, TypeckResults };
 import compiler::options::{ EmittedForm };
 import compiler::hir::{ HirItemKind, HirModule, HirOwner, HirProgram, OwnerId };
@@ -25,20 +26,18 @@ type struct ThirBuilding {
     program:  &HirProgram;
     /// What was decided about each owner with a body, by its number.
     results:  HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
-    /// How many bodies that run as they are written have no THIR.  A body
-    /// over type parameters runs only as its copies, and the first copy asked
-    /// of one with none is refused where it is used.
-    unbuilt:  i64;
     /// The text of the module being built, where it is written.
     text:     String;
     /// Every body, for the stages after this one.
     kept:     [ItemBody];
 
-    /// Build the body of every owner `checked` holds the check of; how many
-    /// that run as they are written could not be.  `kept` takes the bodies.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults], kept: mut &[ItemBody]) -> i64 {
+    /// Build the body of every owner `checked` holds the check of, none of
+    /// which was refused; `kept` takes them.  One that cannot be built holds
+    /// something the check left undecided, which is reported as this
+    /// compiler's own error: nothing after this stage decides it.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults], kept: mut &[ItemBody]) -> void {
         mut building: ThirBuilding = ThirBuilding {
-            ctx: ctx, program: program, results: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(), unbuilt: 0, text: String::new(), kept: [],
+            ctx: ctx, program: program, results: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(), text: String::new(), kept: [],
         };
         for (mut i: i64 = 0; i < checked.length(); i++) { building.results.insert(checked[i].owner.index, &checked[i]); }
         const modules: &[HirModule] = program.modules();
@@ -51,7 +50,6 @@ type struct ThirBuilding {
         }
         cryo_alloc_arena_set_active(true);
         mem::swap(kept, &building.kept);
-        return building.unbuilt;
     }
 
     private module_bodies(mut &this, module_: &HirModule) -> void {
@@ -105,6 +103,7 @@ type struct ThirBuilding {
     /// Build the body of `owner`, or that of the form of it that takes
     /// closures where there is one, of which `results` is the check.
     private build(mut &this, owner: &HirOwner, module_index: u32, results: &TypeckResults, form: Option<u32>) -> void {
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const made: Result<ThirBody, LoweringFailure> = ThirBuilder::build(this.ctx, this.program, &this.results, results);
         match (made) {
             Result::Ok(built)   => {
@@ -115,7 +114,10 @@ type struct ThirBuilding {
                 this.kept.push(ItemBody { owner: owner.id, form: form, module_index: module_index, body: built });
             }
             Result::Err(failed) => {
-                if (!results.is_open) { this.unbuilt++; }
+                // The default of a field may be refused where it is built.
+                if (this.ctx.diagnostics.errors_since(before) == 0) {
+                    this.ctx.ice_at(f"the check of this body left this undecided, and refused nothing: {failed.reason}", failed.span);
+                }
                 this.text.append(f"unbuilt {this.name_of(owner)}: {failed.reason}\n\n");
             }
         }

@@ -13,7 +13,7 @@ namespace compiler::typeck::every_type;
 import compiler::ast::{ ReceiverForm };
 import compiler::hir::{ HirItemKind, OwnerId };
 import compiler::names::{ DefId, SymbolStr };
-import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, MethodChoice, NamedMethods, PathCall, PathOwner, TraitMethod };
+import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, MethodChoice, NamedMethods, PathCall, PathOwner, TraitMethod, TraitMethodOn };
 import compiler::types::{ HeadTerms, TraitImplHead, TypeKind, TypeRef };
 
 implement struct BodyChecker {
@@ -45,6 +45,33 @@ implement struct BodyChecker {
                     }
                 }
                 _ => { }
+            }
+        }
+        return given;
+    }
+
+    /// The methods `name` that the implementations for every type give the
+    /// generic type `owner`, whose instance is still to be found: of
+    /// `required` alone where that is a trait, and at `asked` where those are
+    /// arguments of it.
+    methods_for_every_instance(&this, owner: &PathOwner, name: SymbolStr, required: DefId, asked: &[TypeRef]) -> [TraitMethodOn] {
+        mut given: [TraitMethodOn] = [];
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            if ((required.is_valid() && heads[i].trait_id != required) || this.is_reference(heads[i].terms.subject)) { continue; }
+            const method: OwnerId = match (this.method_declared_in(heads[i].trait_id, name)) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            const arguments: [TypeRef] = match (this.heads().written_for_every_type(i, owner.value, asked)) {
+                Option::Some(settled) => { settled }
+                Option::None          => { continue; }
+            };
+            const declared: TraitMethod = TraitMethod { declared_in: heads[i].trait_id, method: method };
+            const called: CalledFunction = CalledFunction::ForEveryType(this.program.owner(method).item.definition, i);
+            match (this.as_declared_on(&declared, called, name, owner.value, &arguments)) {
+                Option::Some(on_owner) => { given.push(on_owner); }
+                Option::None           => { }
             }
         }
         return given;
@@ -93,10 +120,11 @@ implement struct BodyChecker {
         };
     }
 
-    /// The method that a bound in scope on `owner`, a type that is no
-    /// parameter, or an implementation for every type gives it and that
-    /// takes the arguments of `call`, of the types `given`.
-    given_besides(&this, owner: &PathOwner, call: &PathCall, given: &[TypeRef]) -> Option<MethodCandidate> {
+    /// Check `call` as one of the method that a bound in scope on `owner`, a
+    /// type that is no parameter, or an implementation for every type gives
+    /// it and that takes the arguments, of the types `given`; none where
+    /// there is no such method.
+    call_besides(mut &this, owner: &PathOwner, call: &PathCall, given: &[TypeRef]) -> Option<TypeRef> {
         if (this.is_bounded_subject(owner.value)) { return Option::None; }
         mut everywhere: [MethodCandidate] = this.methods_for_every_type(owner.value, call.name, call.required, &call.asked, true);
         everywhere.append(&this.bounded_methods(owner.value, call.name, call.required, &call.asked, true).given);
@@ -105,9 +133,20 @@ implement struct BodyChecker {
             Option::Some(bound) => { bound }
             Option::None        => { return Option::None; }
         };
-        return match (this.choice(&settled, &call.arguments, given)) {
-            MethodChoice::Chosen(at, _) => { Option::Some(offered[at]) }
-            MethodChoice::None          => { Option::None }
+        const chosen: i64 = match (this.choice(&settled, &call.arguments, given)) {
+            MethodChoice::Chosen(at, tier) => {
+                mut taking: [MethodCandidate] = [];
+                for (mut i: i64 = 0; i < settled.length(); i++) {
+                    if (settled[i].has_parameters != settled[at].has_parameters) { continue; }
+                    if (this.takes_at(&settled[i], &call.arguments, given, tier)) { taking.push(offered[i]); }
+                }
+                if (taking.length() > 1) { return Option::Some(this.refuse_path_tie(owner, call, &taking)); }
+                at
+            }
+            MethodChoice::None             => { return Option::None; }
         };
+        mut checked: [TypeRef] = [];
+        checked.append(given);
+        return Option::Some(this.call_on_owner(owner, call, &offered[chosen], Option::Some(checked)));
     }
 }

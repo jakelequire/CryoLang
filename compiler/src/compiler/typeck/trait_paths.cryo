@@ -76,7 +76,7 @@ type struct TraitPathRefusals {
         diag = diag.at_with_label(span, "which implementation is meant here is ambiguous");
         mut forms: [string] = [];
         for (mut i: i64 = 0; i < offered.length(); i++) {
-            diag = diag.with_note_at(f"candidate #{i + 1}: `implement trait {offered[i].trait_shown} for {owner}`", offered[i].declared);
+            diag = diag.with_note_at(f"candidate #{i + 1}: {OfferedImplementation::source(offered[i].trait_shown, owner, offered[i].by_bound)}", offered[i].declared);
             forms.push(f"`({offered[i].trait_shown} for {owner})::{this.ctx.resolve_str(name)}`".into_raw());
         }
         this.ctx.emit_diagnostic(diag.help(f"write the trait's arguments in the head: {forms.join(" or ")}"));
@@ -109,7 +109,7 @@ implement struct BodyChecker {
 
     /// The trait `definition` at `arguments`, or by itself where there are
     /// none, as messages write it.
-    private trait_at(&this, definition: DefId, arguments: &[TypeRef]) -> string {
+    trait_at(&this, definition: DefId, arguments: &[TypeRef]) -> string {
         return this.ctx.type_resolver.trait_message_display(this.ctx.decl_index.type_of_def(definition), arguments);
     }
 
@@ -147,16 +147,20 @@ implement struct BodyChecker {
     /// The arguments the head `written` gives its trait; none where one is
     /// left to infer.
     arguments_of_head(&this, written: HirTypeId) -> [TypeRef] {
+        return match (&this.owner.type_at(written).kind) {
+            HirTypeKind::Path(path) => { this.arguments_of_trait(&path) }
+            _                       => { [] }
+        };
+    }
+
+    /// The arguments `path` writes for the trait it names; none where one of
+    /// them was refused.
+    private arguments_of_trait(&this, path: &HirPath) -> [TypeRef] {
         mut arguments: [TypeRef] = [];
-        match (&this.owner.type_at(written).kind) {
-            HirTypeKind::Path(path) => {
-                for (mut i: i64 = 0; i < path.arguments.length(); i++) {
-                    const argument: TypeRef = this.written_argument(path.arguments[i]);
-                    if (!argument.is_valid()) { return []; }
-                    arguments.push(argument);
-                }
-            }
-            _ => { }
+        for (mut i: i64 = 0; i < path.arguments.length(); i++) {
+            const argument: TypeRef = this.written_argument(path.arguments[i]);
+            if (!argument.is_valid()) { return []; }
+            arguments.push(argument);
         }
         return arguments;
     }
@@ -209,9 +213,9 @@ implement struct BodyChecker {
     /// of `arguments`, behind any reference or pointer.
     trait_call(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, required: DefId, arguments: &[HirExpressionId],
                expected: TypeRef) -> TypeRef {
-        if (!path.arguments.is_empty()) { return this.wait(id, "call"); }
         mut call: PathCall = this.path_call(id, callee, path, arguments, expected);
         call.required = required;
+        call.asked = this.arguments_of_trait(path);
         if (this.method_declared_in(required, call.name).is_none()) {
             this.path_arguments(&call, &[]);
             this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(call.shown, this.owner.expression(callee).span));
@@ -291,7 +295,7 @@ implement struct BodyChecker {
 
     /// Refuse the path at `span` to a method of `trait_def` at `arguments`
     /// for `parameter`, which no bound gives that.
-    private refuse_unbounded(&this, parameter: TypeRef, trait_def: DefId, arguments: &[TypeRef], span: SourceSpan) -> void {
+    refuse_unbounded(&this, parameter: TypeRef, trait_def: DefId, arguments: &[TypeRef], span: SourceSpan) -> void {
         this.ctx.emit_diagnostic(this.bound_refusals().not_given(this.ctx.type_resolver.message_display(parameter), this.trait_at(trait_def, arguments),
             &this.bound_place(parameter), span));
     }
@@ -306,8 +310,7 @@ implement struct BodyChecker {
 
     // ---- A type parameter ----
 
-    /// Check `call` of a method of the type parameter `owner`: the one its
-    /// bounds declare.
+    /// Check `call` of a method of the type `owner` that bounds give it.
     call_on_parameter(mut &this, owner: &PathOwner, call: &PathCall) -> TypeRef {
         const named: NamedMethods = this.bounded_methods(owner.value, call.name, call.required, &call.asked, true);
         if (named.given.is_empty()) {
@@ -316,14 +319,15 @@ implement struct BodyChecker {
             return this.no_parameter_member(owner.value, call.name, call.required, &call.asked, call.shown, call.owner_span, call.name_span);
         }
         const method: &MethodCandidate = &named.given[0];
-        if (named.given.length() > 1 || method.waits) { return this.wait(call.id, "call"); }
+        if (NamedMethods::any_waits(&named.given)) { return this.wait(call.id, "call"); }
         const rules: SignatureRules = this.signature_rules();
-        if (!SignatureRules::takes_count(rules.function(method.signature), call.arguments.length())) {
+        if (NamedMethods::taking(&rules, &named.given, call.arguments.length()).is_empty()) {
             this.path_arguments(call, &[]);
             this.calls().count(&this.written_call(call.id, &call.arguments), fmt::format("method `%s`", this.ctx.resolve_str(call.name)).into_raw(),
                 rules.function(method.signature));
             return TypeRef::invalid();
         }
+        if (named.given.length() > 1) { return this.call_among(owner, call, &named, Option::None); }
         return this.call_on_owner(owner, call, method, Option::None);
     }
 
@@ -374,7 +378,7 @@ implement struct BodyChecker {
             this.ctx.emit_diagnostic(this.trait_path_refusals().no_member(call.name, this.ctx.type_resolver.message_display(owner.declared),
                 call.required, call.name_span));
         } else {
-            const shown: string = this.ctx.type_resolver.message_display(if (owner.template == null) { owner.value } else { owner.declared });
+            const shown: string = this.ctx.type_resolver.message_display(owner.shown());
             this.trait_path_refusals().not_implemented(shown, this.trait_at(call.required, &call.asked), call.owner_span);
         }
         return TypeRef::invalid();
@@ -383,8 +387,7 @@ implement struct BodyChecker {
     /// Refuse `call`, whose head names more than one implementation of its
     /// trait for `owner` that takes the arguments.
     refuse_head_tie(mut &this, owner: &PathOwner, call: &PathCall) -> TypeRef {
-        if (call.receiver.is_some() || owner.template != null || this.is_unsettled(owner.value)) { return this.wait(call.id, "call"); }
-        this.trait_path_refusals().names_several(call.name, call.head, this.ctx.type_resolver.message_display(owner.value), call.required,
+        this.trait_path_refusals().names_several(call.name, call.head, this.ctx.type_resolver.message_display(owner.shown()), call.required,
             &this.implementations_of(call.required, owner.value), call.owner_span);
         return TypeRef::invalid();
     }

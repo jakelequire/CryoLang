@@ -15,8 +15,8 @@ import compiler::hir::{ HirExpressionId, HirExpressionKind };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, BorrowOrigin, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods,
-    OperatorTraitMap, WithheldMethod,
+    Adjustment, AdjustmentStep, BodyChecker, BorrowOrigin, BoundsAnswer, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice,
+    NamedMethods, OperatorTraitMap, WithheldMethod,
 };
 import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
 
@@ -52,9 +52,7 @@ implement struct BodyChecker {
         if (!declared_in.is_valid()) { return TraitAnswer::None; }
         if (this.is_bounded_subject(value)) {
             const bounded: NamedMethods = this.bounded_methods(value, name, declared_in, &[], false);
-            if (bounded.is_partial) { return TraitAnswer::Waits; }
-            if (bounded.given.is_empty()) { return if (this.given_to_every_type(name)) { TraitAnswer::Waits } else { TraitAnswer::None }; }
-            return if (bounded.given[0].waits || bounded.given[0].is_generic) { TraitAnswer::Waits } else { TraitAnswer::Method(bounded.given[0]) };
+            return if (bounded.is_partial) { TraitAnswer::Waits } else { this.one_of(&bounded.given, arguments, given) };
         }
         // No implementation names a fixed array: what one has, an
         // implementation for every type gives it.
@@ -72,15 +70,23 @@ implement struct BodyChecker {
                 for (mut i: i64 = 0; i < others.given.length(); i++) { if (!others.given[i].waits) { offered.push(others.given[i]); } }
             }
         }
-        if (offered.is_empty()) {
-            const is_for_it: boolean = this.ctx.generic_registry.has_head_for(declared_in, value, this.ctx.intern_table);
-            return if (is_for_it) { TraitAnswer::Waits } else { TraitAnswer::None };
-        }
-        if (NamedMethods::any_waits(&offered) || NamedMethods::any_generic(&offered)) { return TraitAnswer::Waits; }
-        return match (this.choice(&offered, arguments, given)) {
+        return this.one_of(&offered, arguments, given);
+    }
+
+    /// The one of `offered`, methods of one trait, that takes `arguments`,
+    /// of the types `given`.  The only one is what is called whether or not
+    /// it does, and refuses the argument.
+    private one_of(&this, offered: &[MethodCandidate], arguments: &[HirExpressionId], given: &[TypeRef]) -> TraitAnswer {
+        if (offered.is_empty()) { return TraitAnswer::None; }
+        if (NamedMethods::any_waits(offered) || NamedMethods::any_generic(offered)) { return TraitAnswer::Waits; }
+        if (offered.length() == 1) { return TraitAnswer::Method(offered[0]); }
+        return match (this.choice(offered, arguments, given)) {
             MethodChoice::Chosen(at, _) => { TraitAnswer::Method(offered[at]) }
-            // The only one is what is called, and refuses the argument.
-            MethodChoice::None          => { return if (offered.length() == 1) { TraitAnswer::Method(offered[0]) } else { TraitAnswer::Unfit(offered) }; }
+            MethodChoice::None          => {
+                mut unfit: [MethodCandidate] = [];
+                unfit.append(offered);
+                TraitAnswer::Unfit(unfit)
+            }
         };
     }
 
@@ -132,10 +138,14 @@ implement struct BodyChecker {
         const method: MethodCandidate = match (this.iterate_of(value)) {
             TraitAnswer::Method(found)                 => { found }
             TraitAnswer::Waits | TraitAnswer::Unfit(_) => {
-                return if (this.refuse_unmet_loop(value, span)) { TypeRef::invalid() } else { this.wait(collection, "loop") };
+                return if (this.refuse_withheld(this.ctx.declared.wellknown(LangItem::Iterable), this.ctx.intern("iterate"), value, span)) {
+                    TypeRef::invalid()
+                } else { this.wait(collection, "loop") };
             }
             TraitAnswer::None                          => {
-                this.refuse_loop(value, span);
+                if (!this.refuse_withheld(this.ctx.declared.wellknown(LangItem::Iterable), this.ctx.intern("iterate"), value, span)) {
+                    this.refuse_loop(value, span);
+                }
                 return TypeRef::invalid();
             }
         };
@@ -174,14 +184,14 @@ implement struct BodyChecker {
         this.refusals.not_looped_over(value, if (is_lent) { behind } else { TypeRef::invalid() }, span);
     }
 
-    /// Refuse the loop over the value of type `value` written at `span`
-    /// where the implementation of `Iterable` for it asks for a bound that is
-    /// not met; whether it was refused.
-    private refuse_unmet_loop(&this, value: TypeRef, span: SourceSpan) -> boolean {
-        const name: SymbolStr = this.ctx.intern("iterate");
+    /// Refuse what is written at `span` to call the method `name` of the
+    /// trait `declared_in` on a value of type `value`, where the
+    /// implementation for it asks for a bound that is not met; whether it was
+    /// refused.
+    refuse_withheld(&this, declared_in: DefId, name: SymbolStr, value: TypeRef, span: SourceSpan) -> boolean {
         const owner: TypeRef = this.method_owner(value);
         if (!owner.is_valid()) { return false; }
-        const named: NamedMethods = this.methods_named(value, owner, name, this.ctx.declared.wellknown(LangItem::Iterable), &[], false);
+        const named: NamedMethods = this.methods_named(value, owner, name, declared_in, &[], false);
         for (mut i: i64 = 0; i < named.withheld.length(); i++) {
             match (&named.withheld[i]) {
                 WithheldMethod::Unmet(given_by, unmet) => {
@@ -223,9 +233,9 @@ implement struct BodyChecker {
     /// Two references are compared by the values they refer to, through the
     /// referent's implementation whatever kind of type it is, and refused
     /// where it has none.  Any other operator is the left operand's
-    /// implementation where that is of a declared type, read through
-    /// references only where the built-in operator does not take them, or a
-    /// number's, a `char`'s or a `boolean`'s for the right operand's type.
+    /// implementation where that is of a declared type, or a bound's where it
+    /// is a type parameter, read through references only where the built-in
+    /// operator does not take them, or a number's, a `char`'s or a `boolean`'s for the right operand's type.
     /// Which of two strings comes first is what `string`'s own says.
     operator_method(mut &this, id: HirExpressionId, op: TokenType, left: HirExpressionId, first: TypeRef,
                     right: HirExpressionId, second: TypeRef, takes: boolean) -> OperatorAnswer {
@@ -240,7 +250,8 @@ implement struct BodyChecker {
         if (compares_referents) { value = this.checker.peel_indirection(first); }
         if (!takes) { value = this.behind_references(first); }
         const orders_strings: boolean = !takes && map.compares() && arena.kind_of(first) == TypeKind::String && arena.kind_of(second) == TypeKind::String;
-        if (!compares_referents && !orders_strings && !this.is_of_declared_kind(value)) {
+        const is_parameter: boolean = !takes && arena.kind_of(value) == TypeKind::GenericParam;
+        if (!compares_referents && !orders_strings && !is_parameter && !this.is_of_declared_kind(value)) {
             const none: [TypeRef] = [];
             const is_reflected: boolean = !takes && !map.compares() && match (arena.kind_of(first)) {
                 TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Bool => {
@@ -257,17 +268,20 @@ implement struct BodyChecker {
                     right, second, &method));
             }
             TraitAnswer::Unfit(offered) => {
-                // What a body's copies make of an operand says which.
-                if (this.is_open) { return OperatorAnswer::Waits; }
                 this.method_refusals().no_overload(this.ctx.intern(map.method), this.owner.expression(id).span, value,
                     &this.parameters_of(&offered), &[lent]);
                 return OperatorAnswer::Refused;
             }
-            TraitAnswer::Waits => { return OperatorAnswer::Waits; }
+            TraitAnswer::Waits => {
+                const refused: boolean = this.refuse_withheld(operator_trait, this.ctx.intern(map.method), value, this.owner.expression(id).span);
+                return if (refused) { OperatorAnswer::Refused } else { OperatorAnswer::Waits };
+            }
             TraitAnswer::None  => { }
         }
+        if (!takes && this.refuse_withheld(operator_trait, this.ctx.intern(map.method), value, this.owner.expression(id).span)) {
+            return OperatorAnswer::Refused;
+        }
         if (!compares_referents) { return OperatorAnswer::BuiltIn; }
-        if (this.is_unsettled(value)) { return OperatorAnswer::Waits; }
         this.operators().reference_comparison(&this.written_operand(left, first), &this.written_operand(right, second), first, &map, op,
             this.owner.expression(id).span);
         return OperatorAnswer::Refused;
@@ -290,22 +304,6 @@ implement struct BodyChecker {
         };
         this.lend(right, operand, lent, wanted);
         return if (map.compares()) { arena.get_bool() } else { given };
-    }
-
-    /// What `left op right` is where `left`, of type `first`, has only what
-    /// its bounds give it: what the method of the operator's trait gives.
-    bounded_operator(mut &this, id: HirExpressionId, op: TokenType, left: HirExpressionId, first: TypeRef, right: HirExpressionId,
-                     second: TypeRef) -> OperatorAnswer {
-        const map: OperatorTraitMap = OperatorTraitMap::for_binary(op);
-        const value: TypeRef = this.behind_references(first);
-        if (!map.valid || this.ctx.type_arena.kind_of(value) != TypeKind::GenericParam) { return OperatorAnswer::Waits; }
-        match (this.trait_method(this.ctx.declared.wellknown(map.lang), this.ctx.intern(map.method), value, &[], &[], &[])) {
-            TraitAnswer::Method(method) => {
-                return OperatorAnswer::Gives(this.operator_call(id, &map, &this.receiver_of(left, first, value),
-                    right, second, &method));
-            }
-            _ => { return OperatorAnswer::Waits; }
-        }
     }
 
     /// Record what makes the operand `id`, of type `given`, the `wanted` its
@@ -339,11 +337,10 @@ implement struct BodyChecker {
                     const made: TypeRef = this.call_by(id, &this.receiver_of(operand, given, value), &method);
                     return if (map.deref_wrap) { this.checker.peel_indirection(made) } else { made };
                 }
-                TraitAnswer::Waits | TraitAnswer::Unfit(_) => { return this.wait(id, "operator method"); }
-                TraitAnswer::None  => { }
+                _ => { }
             }
+            if (this.refuse_withheld(operator_trait, this.ctx.intern(map.method), value, this.owner.expression(id).span)) { return given; }
         }
-        if (this.is_unsettled(given)) { return this.wait(id, "operator method"); }
         const span: SourceSpan = this.owner.expression(id).span;
         if (!this.operators().missing_implementation(given, &map, op, span)) { this.operators().unary(refused, span); }
         return given;
@@ -385,11 +382,6 @@ implement struct BodyChecker {
                 TraitAnswer::None  => { }
             }
         }
-        const is_declared: boolean = value == subject && this.is_of_declared_kind(value)
-            && !this.given_to_every_type(this.ctx.defs.leaf_of(this.ctx.declared.wellknown(LangItem::IndexIndex)).spelling());
-        if ((this.is_unsettled(given) && !is_declared) || this.is_unsettled(at) || (this.is_declared_type(at) && !this.is_of_declared_kind(value))) {
-            return this.wait(id, "index");
-        }
         this.members().not_indexed(given, refused.error_message, this.owner.expression(id).span);
         return TypeRef::invalid();
     }
@@ -410,7 +402,6 @@ implement struct BodyChecker {
     /// is for each index type that meets its bounds and `at` does not;
     /// whether it was refused.
     private refuse_index(&this, id: HirExpressionId, read: LangItem, value: TypeRef, index: HirExpressionId, at: TypeRef) -> boolean {
-        if (this.is_unsettled(value) || this.is_unsettled(at)) { return false; }
         const method: DefId = this.ctx.declared.wellknown(read);
         const named: NamedMethods = this.methods_named(value, this.method_owner(value), this.ctx.defs.leaf_of(method).spelling(),
             this.ctx.defs.parent_of(method), &[], false);
@@ -418,7 +409,17 @@ implement struct BodyChecker {
         match (this.generic_method(&named.given[0], value)) {
             Option::Some(generic) => {
                 const found: CallInference = this.infer(&generic, &[], &[index], &[at], TypeRef::invalid());
-                return found.all_bound() && this.refuse_unmet(&generic, &found.bindings, this.owner.expression(id).span);
+                const span: SourceSpan = this.owner.expression(id).span;
+                if (!found.all_bound()) { return false; }
+                match (this.meets_bounds(&generic, &found.bindings)) {
+                    BoundsAnswer::Ungiven(unmet) => {
+                        // What an index is asked for is no bound a body
+                        // could write.
+                        this.type_arguments().unmet_bound(generic.name, generic.declared, &unmet, span, &this.ctx.traits());
+                        return true;
+                    }
+                    _ => { return this.refuse_unmet(&generic, &found.bindings, span); }
+                }
             }
             Option::None => { return false; }
         }

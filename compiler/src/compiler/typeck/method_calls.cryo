@@ -612,16 +612,6 @@ implement struct BodyChecker {
         return Option::Some(bound);
     }
 
-    /// Whether an implementation for every type, or for every reference, is
-    /// of a trait that declares a method `name`.
-    given_to_every_type(&this, name: SymbolStr) -> boolean {
-        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
-        for (mut i: i64 = 0; i < heads.length(); i++) {
-            if (this.trait_declares(heads[i].trait_id, name)) { return true; }
-        }
-        return false;
-    }
-
     /// Whether `trait_def` declares a member named `name`.
     trait_declares(&this, trait_def: DefId, name: SymbolStr) -> boolean {
         return match (this.program.owner_of(this.ctx.defs.table_key(trait_def))) {
@@ -630,10 +620,8 @@ implement struct BodyChecker {
         };
     }
 
-    /// Whether something not asked here may give a value of type `value` a
-    /// method `name`: an implementation for every type, where it is a type
-    /// over the body's parameters, or a bound written on that type, which is
-    /// no type parameter.
+    /// Whether a bound written on the type `value`, which is no type
+    /// parameter, may give a value of it a method `name`.
     may_be_given(&this, value: TypeRef, name: SymbolStr) -> boolean {
         for (mut i: i64 = 0; i < this.results.bounds.length() && !this.is_bounded_subject(value); i++) {
             if (this.results.bounds[i].subject != value) { continue; }
@@ -642,7 +630,7 @@ implement struct BodyChecker {
                 if (this.trait_declares(given[k], name)) { return true; }
             }
         }
-        return (!value.is_valid() || this.ctx.type_arena.contains_generic_param(value)) && this.given_to_every_type(name);
+        return false;
     }
 
     /// Whether a member of the item `id` is named `name`.
@@ -968,7 +956,7 @@ implement struct BodyChecker {
     }
 
     /// Whether `method` takes `arguments` at `tier`.
-    private takes_at(&this, method: &MethodCandidate, arguments: &[HirExpressionId], given: &[TypeRef], tier: i32) -> boolean {
+    takes_at(&this, method: &MethodCandidate, arguments: &[HirExpressionId], given: &[TypeRef], tier: i32) -> boolean {
         const wanted: &[TypeRef] = &this.signature_rules().function(method.signature).param_types;
         const rules: MethodRules = MethodRules { checker: this.checker };
         for (mut i: i64 = 0; i < wanted.length(); i++) {
@@ -1002,8 +990,7 @@ implement struct BodyChecker {
     /// give the type of `receiver`.
     private refuse_several(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, offered: &[MethodCandidate]) -> TypeRef {
         const tied: WrittenMethodCall = this.written_method_call(id, call, receiver);
-        const several: [OfferedMethod] = this.traits_giving(offered);
-        this.method_refusals().given_by_several(call.method.name, receiver.value, &several,
+        this.method_refusals().given_by_several(call.method.name, receiver.value, &this.traits_giving(offered),
             Option::Some(this.method_refusals().arguments_text(&tied)), tied.callee);
         return TypeRef::invalid();
     }
@@ -1014,14 +1001,15 @@ implement struct BodyChecker {
     private refuse_tied(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, offered: &[MethodCandidate], chosen: i64,
                         tier: i32, given: &[TypeRef]) -> boolean {
         const given_by: DefId = offered[chosen].given_by;
-        if (!given_by.is_valid() || this.is_unsettled(receiver.value)) { return false; }
+        if (!given_by.is_valid()) { return false; }
         mut is_tied: boolean = false;
         for (mut i: i64 = 0; i < offered.length(); i++) {
             if (i != chosen && this.takes_at(&offered[i], &call.arguments, given, tier)) { is_tied = true; }
         }
         if (!is_tied) { return false; }
-        this.method_refusals().given_more_than_once(&this.written_method_call(id, call, receiver), receiver.value, given_by,
-            &this.implementations_of(given_by, receiver.value));
+        const written: WrittenMethodCall = this.written_method_call(id, call, receiver);
+        this.method_refusals().given_more_than_once(written.name, receiver.value, given_by, &this.implementations_of(given_by, receiver.value),
+            Option::Some(this.method_refusals().arguments_text(&written)), written.callee);
         return true;
     }
 
@@ -1037,19 +1025,24 @@ implement struct BodyChecker {
         this.calls().tied(this.ctx.resolve_str(name), owner, plain, &generic, is_written, span);
     }
 
-    /// Each implementation of `given_by` for `value`, as a tie names it.
+    /// Each implementation of `given_by` for `value`, and each bound in scope
+    /// that gives it that trait, as a tie names it.
     implementations_of(&this, given_by: DefId, value: TypeRef) -> [OfferedImplementation] {
         mut implementations: [OfferedImplementation] = [];
         const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(given_by, value);
         for (mut i: i64 = 0; i < heads.length(); i++) {
             const terms: &HeadTerms = &heads[i].terms;
             if (!this.ctx.traits().recorded_head_applies(terms, &[], &[], value, 0)) { continue; }
-            mut arguments: [string] = [];
-            for (mut k: i64 = 0; k < terms.trait_arguments.length(); k++) {
-                arguments.push(this.ctx.type_resolver.message_display(terms.trait_arguments[k]));
-            }
-            const leaf: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given_by));
-            implementations.push(OfferedImplementation { trait_shown: f"{leaf}<{arguments.join(", ")}>".into_raw(), declared: heads[i].span });
+            implementations.push(OfferedImplementation {
+                trait_shown: this.trait_at(given_by, &terms.trait_arguments), declared: heads[i].span, by_bound: false,
+            });
+        }
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const bound: &HeadBound = &this.results.bounds[i];
+            if (bound.subject != value || !this.ctx.traits().recorded_traits_from(bound.definition).contains(&given_by)) { continue; }
+            implementations.push(OfferedImplementation {
+                trait_shown: this.trait_at(given_by, &this.results.trait_arguments_by(this.ctx, i, given_by)), declared: bound.span, by_bound: true,
+            });
         }
         return implementations;
     }
@@ -1067,7 +1060,7 @@ implement struct BodyChecker {
             this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.ctx.defs.parent_of(declared)))
         } else { this.ctx.type_resolver.message_display(receiver.value) };
         this.method_refusals().hides_trait_method(&this.written_method_call(id, call, receiver), receiver.value, owner_name,
-            this.declared_at(&own.called), &OfferedMethod { given_by: hidden[at].given_by, declared: this.declared_at(&hidden[at].called) });
+            this.declared_at(&own.called), &OfferedMethod { given_by: hidden[at].given_by, declared: this.declared_at(&hidden[at].called), by_bound: false });
     }
 
     /// Each trait that gives one of `offered`, with the first it gives.
@@ -1077,7 +1070,11 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < offered.length(); i++) {
             if (!offered[i].given_by.is_valid() || traits.contains(&offered[i].given_by)) { continue; }
             traits.push(offered[i].given_by);
-            given.push(OfferedMethod { given_by: offered[i].given_by, declared: this.declared_at(&offered[i].called) });
+            const by_bound: boolean = match (offered[i].called) {
+                CalledFunction::Required(_, _) => { true }
+                _                              => { false }
+            };
+            given.push(OfferedMethod { given_by: offered[i].given_by, declared: this.declared_at(&offered[i].called), by_bound: by_bound });
         }
         return given;
     }
@@ -1163,8 +1160,7 @@ implement struct BodyChecker {
     no_method(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, owner: TypeRef, named: &NamedMethods) -> TypeRef {
         const name: SymbolStr = call.method.name;
         if (call.required_trait.is_valid()) {
-            // A `<=>` of a generic body is asked of each copy.
-            if (this.is_open || this.owner.expression(id).origin != HirOrigin::ThreeWayComparison || this.may_be_given(receiver.value, name)) {
+            if (this.owner.expression(id).origin != HirOrigin::ThreeWayComparison || this.may_be_given(receiver.value, name)) {
                 return this.wait(id, "method call");
             }
             this.arguments_for(&call.arguments, &[]);
@@ -1263,7 +1259,7 @@ implement struct BodyChecker {
         const held: TypeRef = shape.field_type(this.ctx, position);
         const function_: FunctionType* = this.signature_rules().function(this.called_as(held));
         if (function_ == null) {
-            if (this.is_unsettled(held) || this.ctx.type_arena.contains_projection(held)) { return this.wait(id, "call of a bounded value"); }
+            if (this.ctx.type_arena.contains_projection(held)) { return this.wait(id, "call of a bounded value"); }
             this.arguments_for(&call.arguments, &[]);
             this.calls().not_callable(this.callee_span(id, call), held);
             return TypeRef::invalid();

@@ -831,25 +831,6 @@ type struct TypeChecker {
         return reads_only && this.gives_write_access(to);
     }
 
-    /// Whether `t` is concrete enough for argument / assignment type-checking to
-    /// judge.  A `void` VALUE is never a mismatch, so it is skipped here;
-    /// everything else defers to `arg_type_part_is_concrete`.  The unit value
-    /// `()` is judged like any other: written where a pointer is wanted, it is
-    /// a mismatch.
-    ///
-    /// The void skip belongs at the TOP LEVEL only.  Applied to a component it
-    /// says `void*` cannot be judged, which silently disabled the check for every
-    /// `void*` argument and assignment in the tree - and `void*` is the type the
-    /// FFI and type-erasure seams are made of, so that is the last place the
-    /// check should be absent.
-    arg_type_is_concrete(&this, t: TypeRef) -> boolean {
-        if (!t.is_valid()) { return false; }
-        const ty: Type* = this.arena.lookup(t);
-        if (ty == null) { return false; }
-        if (ty.kind == TypeKind::Void) { return false; }
-        return this.arg_type_part_is_concrete(t, false);
-    }
-
     /// Whether every part of `t` names a settled type - one a mismatch can be
     /// judged against.  False for generic/bounded params, function TEMPLATES,
     /// unreduced projections (`I::Item` is whatever the impl that binds `I`
@@ -864,9 +845,9 @@ type struct TypeChecker {
     /// callback field or parameter accepting any value at all, and the failure is
     /// a call through the slot into whatever was stored there.
     ///
-    /// An instantiation not yet minted is settled only when `unminted` is
-    /// true, and then only when each of its arguments is.
-    arg_type_part_is_concrete(&this, t: TypeRef, unminted: boolean) -> boolean {
+    /// An instantiation not yet minted is settled when each of its arguments
+    /// is.
+    private arg_type_part_is_concrete(&this, t: TypeRef) -> boolean {
         if (!t.is_valid()) { return false; }
         const ty: Type* = this.arena.lookup(t);
         if (ty == null) { return false; }
@@ -874,44 +855,44 @@ type struct TypeChecker {
         if (ty.kind == TypeKind::FunctionTemplate) { return false; }
         if (ty.kind == TypeKind::AssocProjection)  { return false; }
         if (ty.kind == TypeKind::Pointer) {
-            return this.arg_type_part_is_concrete(ty.as_pointer().pointee, unminted);
+            return this.arg_type_part_is_concrete(ty.as_pointer().pointee);
         }
         if (ty.kind == TypeKind::Reference) {
-            return this.arg_type_part_is_concrete(ty.as_reference().referent, unminted);
+            return this.arg_type_part_is_concrete(ty.as_reference().referent);
         }
         if (ty.kind == TypeKind::Array) {
-            return this.arg_type_part_is_concrete(ty.as_array().element, unminted);
+            return this.arg_type_part_is_concrete(ty.as_array().element);
         }
         if (ty.kind == TypeKind::Optional) {
-            return this.arg_type_part_is_concrete(ty.as_optional().wrapped, unminted);
+            return this.arg_type_part_is_concrete(ty.as_optional().wrapped);
         }
         if (ty.kind == TypeKind::Tuple) {
             const tt: TupleType* = ty.as_tuple();
             for (mut i: i64 = 0; i < tt.elements.length(); i++) {
-                if (!this.arg_type_part_is_concrete(tt.elements[i], unminted)) { return false; }
+                if (!this.arg_type_part_is_concrete(tt.elements[i])) { return false; }
             }
             return true;
         }
         if (ty.kind == TypeKind::Function) {
             const ft: FunctionType* = ty.as_function();
             for (mut i: i64 = 0; i < ft.param_types.length(); i++) {
-                if (!this.arg_type_part_is_concrete(ft.param_types[i], unminted)) { return false; }
+                if (!this.arg_type_part_is_concrete(ft.param_types[i])) { return false; }
             }
-            return this.arg_type_part_is_concrete(ft.return_type, unminted);
+            return this.arg_type_part_is_concrete(ft.return_type);
         }
         if (ty.kind == TypeKind::InstantiatedType) {
             const inst: InstantiatedType* = ty.as_instantiated();
             if (inst.has_resolved_type()) { return true; }
-            if (!unminted || inst.type_args.length() == 0) { return false; }
+            if (inst.type_args.length() == 0) { return false; }
             for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
-                if (!this.arg_type_part_is_concrete(inst.type_args[i], unminted)) { return false; }
+                if (!this.arg_type_part_is_concrete(inst.type_args[i])) { return false; }
             }
             return true;
         }
         if (ty.kind == TypeKind::Object) {
             const args: &[TypeRef] = &ty.as_object().args;
             for (mut i: i64 = 0; i < args.length(); i++) {
-                if (!this.arg_type_part_is_concrete(args[i], unminted)) { return false; }
+                if (!this.arg_type_part_is_concrete(args[i])) { return false; }
             }
         }
         return true;
@@ -924,13 +905,13 @@ type struct TypeChecker {
     /// does - and so does `&String<GlobalAllocator>`, so the rule holds through
     /// every pointer, reference and other compound, or an argument of that
     /// type is never judged.  An argument that is a parameter, or holds one,
-    /// names none.
+    /// names none, and neither does a `void` value, though `void*` does.
     arg_type_names_one_type(&this, t: TypeRef) -> boolean {
         if (!t.is_valid()) { return false; }
         const ty: Type* = this.arena.lookup(t);
         if (ty == null) { return false; }
         if (ty.kind == TypeKind::Void) { return false; }
-        return this.arg_type_part_is_concrete(t, true);
+        return this.arg_type_part_is_concrete(t);
     }
 
     /// Whether two branches of an expression that gives a value, of types
@@ -995,20 +976,6 @@ type struct TypeChecker {
 
         if (lhs_type == null || rhs_type == null) {
             return TypeCheckResult::fail("Type lookup failed");
-        }
-
-        // A generic parameter is opaque to these rules: what an operator
-        // does with one is the business of the trait its bound names.
-        const lhs_generic: boolean = lhs_type.kind == TypeKind::GenericParam;
-        const rhs_generic: boolean = rhs_type.kind == TypeKind::GenericParam;
-        if (lhs_generic || rhs_generic) {
-            // Comparison ops produce bool; everything else passes the
-            // generic side through so substitution can resolve it.
-            if (op == TokenType::EqualEqual || op == TokenType::ExclaimEqual || op == TokenType::LAngle || op == TokenType::RAngle
-                || op == TokenType::LessEqual || op == TokenType::GreaterEqual) {
-                return TypeCheckResult::ok(this.arena.get_bool());
-            }
-            return TypeCheckResult::ok(if (lhs_generic) { lhs } else { rhs });
         }
 
         // Arithmetic: + - * / %
@@ -1309,25 +1276,23 @@ type struct TypeChecker {
             }
         }
 
+        // An index with no type was refused where it was checked.
+        const counts: boolean = !index.is_valid() || this.arena.kind_of(index) == TypeKind::Int;
         if (base_type.kind == TypeKind::Array) {
-            mut arr: ArrayType* = base_type.as_array();
-            // Index must be integer
-            mut idx_type: Type* = this.arena.lookup(index);
-            if (idx_type != null && idx_type.kind == TypeKind::Int) {
-                return TypeCheckResult::ok(arr.element);
-            }
-            return TypeCheckResult::fail("Array index must be an integer");
+            if (!counts) { return TypeCheckResult::fail("Array index must be an integer"); }
+            return TypeCheckResult::ok(base_type.as_array().element);
         }
 
         // Pointer indexing is pointer arithmetic (`*(ptr + i)` -> T), whatever
         // the pointer points at, an array among them.
         if (base_type.kind == TypeKind::Pointer) {
-            const ptr_type: PointerType* = base_type.as_pointer();
-            return TypeCheckResult::ok(ptr_type.pointee);
+            if (!counts) { return TypeCheckResult::fail("Pointer index must be an integer"); }
+            return TypeCheckResult::ok(base_type.as_pointer().pointee);
         }
 
         // String indexing: string[i] -> char
         if (base_type.kind == TypeKind::String) {
+            if (!counts) { return TypeCheckResult::fail("String index must be an integer"); }
             return TypeCheckResult::ok(this.arena.get_char());
         }
 
