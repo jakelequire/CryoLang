@@ -90,7 +90,7 @@ after a link.
 ### 1.2 The command
 
 ```
-cryo interpret [file|directory] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret [file|directory] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N] [--fixed-random]
 ```
 
 A directory, the current one where none is given, stands for the project
@@ -315,13 +315,13 @@ the program must free what it allocated.
 
 **One runs at a time.** Each thread of the program has a thread of the host,
 for its stack, and exactly one of them runs. Its turn passes to the next in
-line where it waits, where it gives way (`thread::yield_now`), and after
-10 000 steps. The order depends on nothing outside the program, so a run
-goes the same way every time, on every host: a program that comes out right
-only in some orders is seen in one of them, and always the same one. A
-statement of MIR is never cut in two, and what one thread writes the others
-see at once, whatever memory order is named: a missing `Acquire` goes
-unseen.
+line where it waits, where it gives way (`thread::yield_now`), and after 10
+000 steps. The order depends on nothing outside the program, so a run goes
+the same way every time, on every host, unless it draws random bytes
+(`--fixed-random` holds those too): a program that comes out right only in
+some orders is seen in one of them, and always the same one. A statement of
+MIR is never cut in two, and what one thread writes the others see at once,
+whatever memory order is named: a missing `Acquire` goes unseen.
 
 **Waiting.** A thread waits for a lock, a condition, a barrier, another
 thread's end or a time. A lock's own bytes hold who has it, so a lock used
@@ -376,8 +376,9 @@ the machine is exactly two kinds of declaration:
   `%c`, `%s`, `%d`, `%u`, `%llu`, and C's own `printf` the rest); the
   operating system's random sources (`SystemFunction036`,
   `getrandom`) are the host's, since a key or the name of a temporary file
-  must be one nobody else has, and only in a run for another target, which
-  cannot ask the host, a fixed stream of bytes; the calls that start and
+  must be one nobody else has. With `--fixed-random`, and in a run for
+  another target, which cannot ask the host, they are a fixed stream of
+  bytes; the calls that start and
   join threads, take locks and tell the time do what section 5.2 says,
   Windows' and POSIX's each by its own documentation; and the objects the asynchronous executor waits on (a
   completion port, an `epoll`, an `eventfd`) are the interpreter's own,
@@ -454,11 +455,12 @@ own, `[trace] enter <function> <file>:<line>`, and one for each destructor
 run by a release those functions make, of a value or of a part of one,
 `[trace] release <type>`. The three must write the same lines in the same
 order, and where they part the seed fails, named by the first line that
-differs. An interpretation never varies; a build that walks a hash map
-releases in an order of its own each time, so where it writes the same
-lines as the interpretations in another order it is run up to twenty times
-more, and its order is judged only if every run keeps it. The option is an
-instrument for work on the compiler, left out of the command line's help.
+differs. The interpretations run with `--fixed-random`, so they never vary;
+a build that walks a hash map releases in an order of its own each time, so
+where it writes the same lines as the interpretations in another order it is
+run up to twenty times more, and its order is judged only if every run keeps
+it. The option is an instrument for work on the compiler, left out of the
+command line's help.
 
 **The pinned releases.** Three runs that agree may all follow one release
 that MIR was built with in the wrong place. A pinned corpus therefore holds,
@@ -466,7 +468,7 @@ beside each seed's hash, what its release trace comes to: the number of its
 lines and a digest of them. A seed whose trace comes to anything else fails.
 The digest says that a release moved and not which: run the compiler that
 pinned the corpus and the one under test on the program with `cryo interpret
---trace-releases`, and compare the two traces. A change that is meant to
+--fixed-random --trace-releases`, and compare the two traces. A change that is meant to
 move a release re-pins the corpus (`make smith-corpus-pin`) and says why.
 
 The interpretations' verdict for a seed is one of: **agrees**, **disagrees**
