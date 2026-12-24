@@ -33,16 +33,16 @@
 ///! `intrinsics::try_catch(body, data)` invokes an OPAQUE `(void*) -> void`
 ///! trampoline inside a catch-all landing pad and returns whether it caught.
 ///! `catch_unwind` builds a per-`T` `CatchCtx` (the body fn-ptr + a pointer to
-///! an uninitialized result slot), points `data` at it, and passes the
+///! an `Option<T>` that is `None`), points `data` at it, and passes the
 ///! monomorphized `run_catch_body<T>` as the trampoline. The trampoline runs
-///! the body and stores its result through the raw `T*` - writing through the
-///! pointer avoids drop-synthesis on the uninitialized destination, the same
-///! idiom `thread::thread_body` uses. On a panic the store never runs and the
-///! result slot stays uninitialized (so it is never dropped on the `Err` path).
+///! the body and stores its result there. On a panic the store never runs, so
+///! what is released on the `Err` path is a `None`, never a value the body did
+///! not give.
 
 namespace std::core::panic_unwind;
 
 import std::core::intrinsics;
+import std::core::option::{ Option };
 import std::core::result::{ Result };
 
 /// The payload a caught panic reports: the panic message and the source
@@ -62,21 +62,19 @@ public type struct PanicInfo {
 /// which releases it once whichever way the call ends.
 private type struct CatchCtx<F, T> {
     private body: F*;
-    private out:  mut T*;
+    private out:  mut Option<T>*;
 }
 
 /// The void-returning trampoline `intrinsics::try_catch` invokes inside its
-/// catch pad. Recovers the context from `data`, runs the body, and stores the
-/// result through the raw `T*`. Writing through the pointer keeps the store
-/// invisible to drop-synthesis so the uninitialized destination is not dropped
-/// (same idiom as `thread::thread_body`'s `*rptr = body(c)`). If `body()`
-/// panics, control unwinds out before the store - straight through this frame,
-/// which owns no droppable locals - to the catch pad in `try_catch`'s frame.
+/// catch pad. Recovers the context from `data`, runs the body, and stores its
+/// result over the `None` the caller put there. If `body()` panics, control
+/// unwinds out before the store - straight through this frame, which owns no
+/// droppable locals - to the catch pad in `try_catch`'s frame.
 private function run_catch_body<F, T>(data: mut u8*) -> void where F: () -> T {
     const ctx:  CatchCtx<F, T>* = data as CatchCtx<F, T>*;
-    const out:  mut T*          = (*ctx).out;
+    const out:  mut Option<T>*  = (*ctx).out;
     const body: F*              = (*ctx).body;
-    *out = (*body)();
+    *out = Option::Some((*body)());
 }
 
 /// The runtime's unwind strategy stashes the in-flight panic's message/file/line
@@ -97,21 +95,21 @@ private extern "C" {
 /// transitively calls) panicked. See the module doc for the requirements and
 /// the abort-strategy caveat.
 public function catch_unwind<F, T>(f: F) -> Result<T, PanicInfo> where F: () -> T {
-    // Uninitialized result slot: written only on the normal path (through the
-    // trampoline's raw `T*`, invisible to drop-synthesis) and moved out into
-    // `Ok` there; on the `Err` path it is never assigned, so it is not dropped.
-    mut result: T;
+    // `None` until the body returns, which it does not when it panics.
+    mut result: Option<T> = Option::None;
     mut ctx: CatchCtx<F, T> = CatchCtx::<F, T> { body: &f, out: &result };
     const tramp: (mut u8*) -> void = run_catch_body::<F, T>;
-    const caught: boolean = intrinsics::try_catch(tramp as void*, &ctx as mut void*);
-    if (caught) {
-        return Result::Err(PanicInfo {
-            msg:  __cryo_panic_taken_message(),
-            file: __cryo_panic_taken_file(),
-            line: __cryo_panic_taken_line(),
-        });
-    }
-    return Result::Ok(result);
+    intrinsics::try_catch(tramp as void*, &ctx as mut void*);
+    return match (result) {
+        Option::Some(value) => { Result::Ok(value) }
+        Option::None        => {
+            Result::Err(PanicInfo {
+                msg:  __cryo_panic_taken_message(),
+                file: __cryo_panic_taken_file(),
+                line: __cryo_panic_taken_line(),
+            })
+        }
+    };
 }
 
 /// Read the in-flight panic's stashed message/file/line back as a `PanicInfo`.
