@@ -1,11 +1,11 @@
 # The interpreter
 
-`cryo interpret <file>` runs a Cryo program without generating code. It runs
-the program's **MIR**, the graph of basic blocks the compiler builds of every
-body and generates code from, on a machine with an explicit memory model. It
-is a configuration of CryoSmith's corpus check (DESIGN.md section 9, item
-12): a program it runs and a compiled build print the same `cryosmith-hash`
-line, or something between MIR and the executable is wrong.
+`cryo interpret [file|directory]` runs a Cryo program without generating
+code. It runs the program's **MIR**, the graph of basic blocks the compiler
+builds of every body and generates code from, on a machine with an explicit
+memory model. It is a configuration of CryoSmith's corpus check (DESIGN.md
+section 9, item 12): a program it runs and a compiled build print the same
+`cryosmith-hash` line, or something between MIR and the executable is wrong.
 
 Comparing `-O0` with `-O2` cannot see a mistake both levels make. The
 interpreter sees three classes of them:
@@ -375,11 +375,11 @@ the machine is exactly two kinds of declaration:
   `printf` conversions the standard library's print path uses: `%.*s`,
   `%c`, `%s`, `%d`, `%u`, `%llu`, and C's own `printf` the rest); the
   operating system's random sources (`SystemFunction036`,
-  `getrandom`) fill their buffer from a fixed stream, the same in every
-  run, so a hash map's per-map key is drawn as the library draws it but
-  never varies; the calls that start and join threads, take locks and tell
-  the time do what section 5.2 says, Windows' and POSIX's each by its own
-  documentation; and the objects the asynchronous executor waits on (a
+  `getrandom`) are the host's, since a key or the name of a temporary file
+  must be one nobody else has, and only in a run for another target, which
+  cannot ask the host, a fixed stream of bytes; the calls that start and
+  join threads, take locks and tell the time do what section 5.2 says,
+  Windows' and POSIX's each by its own documentation; and the objects the asynchronous executor waits on (a
   completion port, an `epoll`, an `eventfd`) are the interpreter's own,
   which no other call can be given. `fork` leaves the new process the thread
   that called it alone.
