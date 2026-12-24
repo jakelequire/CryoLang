@@ -5017,7 +5017,7 @@ function main() -> i32 {
 }
 ```
 
-`new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V` does the same for a unit variant. What is placed is a value: a trait is no type (`E0313`), an enum is placed as one of its variants (`E0200`), a variant with a payload is given it (`E0216`), and a generic type written without arguments is of the instance expected (`const c: mut Cell<i64>* = new Cell { value: 7 };`), or refused where none is known (`E0307`).
+`new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V` does the same for a unit variant. What is placed is a value, and it is written: a type alone, `new Person` or `new i64`, is refused (`E0200`), since the memory would hold whatever it last held. A trait is no type (`E0313`), an enum is placed as one of its variants (`E0200`), a variant with a payload is given it (`E0216`), and a generic type written without arguments is of the instance expected (`const c: mut Cell<i64>* = new Cell { value: 7 };`), or refused where none is known (`E0307`).
 
 **Placing a call's value (`new Path(args)`).** `new` followed by a call places the value the call returns and yields a pointer to it:
 

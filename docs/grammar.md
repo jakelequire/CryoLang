@@ -455,7 +455,8 @@ NewExpr            ::= "new" Type ("(" ArgList? ")")?
                           is placed: a variant's, a static method's, a
                           function's.  Generic arguments before the last
                           segment are the scope's, `new Cell<i32>::make(5)`.
-                          Without them, a type or a unit variant `new E::V` *)
+                          Without them, a unit variant `new E::V`; a type
+                          alone names no value and is refused (E0200)     *)
                      | "new" Type "[" Expr "]"
                      | "new" Type "{" Ident ":" Expr
                                   ("," Ident ":" Expr)* ","? "}"
