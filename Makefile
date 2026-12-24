@@ -1283,8 +1283,8 @@ endif
 # ---- release packaging -------------------------------------------------
 # Build distributable archives under dist/.  `release` does the host
 # platform; on Linux `release-windows` cross-builds the windows zip.
-# Linux ships a static `cryoc` (--release-static) and `cryo`; see scripts/build-release.sh
-# for the static-link env knobs (musl under Alpine).  The recipe shell on
+# The Linux `cryoc` holds LLVM (--release-static) and loads the system's C
+# library, as `cryo` does; see scripts/build-release.sh.  The recipe shell on
 # Windows is cmd, so the script is handed to Git's `sh`; the Linux release
 # is built on a Linux host.
 ifeq ($(HOST_OS),windows)

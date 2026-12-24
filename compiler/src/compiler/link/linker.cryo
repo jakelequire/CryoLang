@@ -6,7 +6,6 @@ namespace compiler::link::linker;
 import std::env;
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
-import std::core::slice::{ Slice };
 import std::fs::path::{ Path, PathBuf };
 import std::process::command::{ Command, Output };
 
@@ -194,14 +193,16 @@ type struct Linker {
             cmd.append(Str::new(" -Wl,--stack,8388608"));
         }
         Linker::append_project_libraries(ctx, &cmd);
-        // `--release-static`: splice the static libLLVM component set
-        // (`-L<libdir> -lLLVMCore ... -lrt -ldl -lm -lz -lzstd -lxml2`) from
+        // `--release-static`: splice the static libLLVM component set from
         // llvm-config in place of the dynamic `-lLLVM-20` skipped above.
         // Placed after the objects and the stdlib archive and before the
         // system libs, so the single-pass static link order is objects ->
         // libcryo.a -> LLVM -> libstdc++ -> libm.  Static LLVM is C++, so its
         // C++ runtime is named here and on no other link line: a shared
         // libLLVM names its own, and a program that links no LLVM needs none.
+        // The C library stays the system's: `cryo interpret` loads the C
+        // libraries of the program it runs, which are linked against the
+        // system's, and a process can hold only one.
         if (ctx.options.static_link) {
             const llvm_static: string = Linker::static_llvm_link_flags(Linker::pick_llvm_config());
             if (llvm_static.length() == 0) {
@@ -211,7 +212,7 @@ type struct Linker {
             }
             cmd.append(Str::new(" "));
             cmd.append(Str::new(llvm_static));
-            cmd.append(Str::new(" -lstdc++"));
+            cmd.append(Str::new(" -l:libstdc++.a"));
         }
         // A freestanding link has no libc to satisfy the panic/alloc/backtrace
         // lang items, so the runtime archive supplies them all.  A hosted
@@ -234,16 +235,6 @@ type struct Linker {
         if (!cfg.no_runtime) {
             cmd.append(Str::new(" "));
             cmd.append(Str::new(link_cfg.extra_system_libs));
-        }
-
-        // `--release-static`: statically link libc (`-static`) and the C++
-        // runtime (`-static-libstdc++ -static-libgcc`) so the produced binary
-        // has no `libLLVM-20.so`/`libstdc++.so` runtime dependency.  These are
-        // position-independent driver flags, so trailing placement is safe;
-        // `-static-libstdc++` makes the `-lstdc++` after LLVM resolve to the
-        // archive.  Linux host only (this branch is the unix link path).
-        if (ctx.options.static_link) {
-            cmd.append(Str::new(" -static -static-libstdc++ -static-libgcc"));
         }
 
         Log::debug(LogArea::Link, f"linking {artifacts.object_files.length()} objects into {exe_path.as_str()}");
@@ -319,7 +310,7 @@ type struct Linker {
     /// cross-compile.  The OS is read off the effective triple; anything
     /// that isn't windows is treated as unix (the host line and every
     /// other supported triple today).  `[link.unix]` names the host's
-    /// shared libraries, which a fully static link refuses;
+    /// shared libraries, which a `--release-static` program is not to need;
     /// `[link.release-static]` names their static equivalents, and
     /// llvm-config's component set (spliced in below) stands for the
     /// shared libLLVM.
@@ -515,9 +506,7 @@ type struct Linker {
     /// for `--release-static`.  `CRYO_LLVM_CONFIG` overrides; default
     /// `llvm-config-20` (matches the LLVM 20 the compiler is built against).
     /// Only consulted on the `--release-static` path, so a normal dev build
-    /// never needs it present.  The env override is what lets a musl release
-    /// build under Alpine point at its own `llvm-config` (which reports the
-    /// musl-built static `.a` set) with no source change.
+    /// never needs it present.
     static pick_llvm_config() -> string {
         match (env::var(Str::new("CRYO_LLVM_CONFIG"))) {
             Option::Some(v) => {
@@ -529,15 +518,16 @@ type struct Linker {
         return "llvm-config-20";
     }
 
-    /// Slurp `<llvm-config> --ldflags --libs --system-libs --link-static` and
-    /// return it as one space-separated flag string (`-L<libdir> -lLLVMCore ...
-    /// -lrt -ldl -lm -lz -lzstd -lxml2`) for splicing into the `--release-static`
-    /// link line.  This is how the 200+ component `.a` set AND its search dir are
-    /// obtained without hardcoding a list/path that would drift across LLVM
-    /// packagings - the `-L` from `--ldflags` is what makes this portable to a
-    /// musl/Alpine release where the static libs live elsewhere.  llvm-config
-    /// emits the sections in flag order: `-L` first, then the component libs,
-    /// then the system libs - the correct single-pass static link order.
+    /// Ask `<llvm-config> --ldflags --libs --system-libs --link-static` for the
+    /// component archives of LLVM and the libraries they use, and return them as
+    /// one space-separated flag string for splicing into the `--release-static`
+    /// link line.  The set and its search directory are llvm-config's to say, so
+    /// neither is a list here that would drift across LLVM packagings.
+    /// llvm-config emits the sections in flag order: `-L` first, then the
+    /// component libs, then the system libs - the correct single-pass static
+    /// link order.  Each library is named as its archive (`-l:libz.a`), since
+    /// `-lz` takes the shared one where the system has both; those of the C
+    /// library keep their `-l` and are the system's.
     /// Returns "" on spawn failure, empty output, or a non-zero exit so the
     /// caller can fail the link with a clear diagnostic.  Captures the tool's
     /// stdout via `Command::output()`.  Runs at link time (after IR is emitted),
@@ -553,24 +543,28 @@ type struct Linker {
             Result::Ok(out) => {
                 mut o: Output = out;
                 if (!o.status().success()) { return ""; }
-                const bytes: &Slice<u8> = o.stdout();
-                if (bytes.length() == 0) { return ""; }
-                // llvm-config prints `--libs` and `--system-libs` on separate
-                // lines; flatten every newline to a space so the result is one
-                // flat argument string (libs first, then system libs - the
-                // correct single-pass static link order).
                 mut flags: String = String::new();
-                mut i: i64 = 0;
-                while (i < bytes.length()) {
-                    const b: u8 = bytes.get(i).unwrap_or(0 as u8);
-                    if (b == 10 as u8 || b == 13 as u8) { flags.push_byte(32 as u8); }
-                    else { flags.push_byte(b); }
-                    i++;
+                const reported: String = String::from_utf8_lossy(o.stdout());
+                for (flag in reported.as_str().split_whitespace()) {
+                    if (!flags.is_empty()) { flags.append(Str::new(" ")); }
+                    if (flag.starts_with(Str::new("-l")) && !Linker::is_of_the_c_library(flag)) {
+                        flags.append(f"-l:lib{flag.byte_substring(2, flag.length())}.a".as_str());
+                    } else {
+                        flags.append(flag);
+                    }
                 }
                 return flags.into_raw();
             }
             Result::Err(_) => { return ""; }
         }
+    }
+
+    /// Whether the linker's `flag` names a part of the C library.
+    private static is_of_the_c_library(flag: Str) -> boolean {
+        for (part in ["-lc", "-lm", "-ldl", "-lrt", "-lpthread"]) {
+            if (flag == Str::new(part)) { return true; }
+        }
+        return false;
     }
 
     /// Per-profile link-target path for the active target, with `.exe`

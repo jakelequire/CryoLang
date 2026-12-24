@@ -29,22 +29,12 @@ jobs:
   # publishes LLVM_MAJOR only for the Ubuntu releases it lists.
   #
   # ---------------------------------------------------------------------------
-  # Linux x86_64 - static `cryoc` and `cryolsp` (--release-static), and a
-  # `cryo` that loads the system's OpenSSL and glibc.
-  #
-  # The compiler is a fully-static GLIBC binary (no libLLVM-20.so dependency):
-  # the validated, low-risk path. It runs on any glibc Linux.
-  #
-  # FUTURE (fully-static MUSL, runs on Alpine too): switch this job to
-  #   container: alpine:3.20
-  # and `apk add llvm20-static llvm20-dev clang lld musl-dev g++ make
-  # tar bash gcompat`, then build with the musl static-link knobs:
-  #   CRYO_LLVM_CONFIG=llvm-config CRYO_CC=clang scripts/build-release.sh linux
-  # The one fragile step is running the committed glibc bin/cryo under gcompat
-  # to seed the build; if that proves flaky, keep this glibc-static job.
+  # Linux x86_64 - `cryoc` and `cryolsp`, which hold LLVM (--release-static),
+  # and `cryo`, which loads the system's OpenSSL.  All three load the system's
+  # glibc, 2.34 or newer (OLDEST_GLIBC in build-release.sh).
   # ---------------------------------------------------------------------------
   linux:
-    name: linux x86_64 (static)
+    name: linux x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -72,7 +62,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libzstd-dev zlib1g-dev libxml2-dev libssl-dev
 
-      - name: Build static release tarball
+      - name: Build the release tarball
         run: ./scripts/build-release.sh linux
 
       - name: Build the Debian package from the tarball
@@ -85,8 +75,6 @@ jobs:
           path: |
             dist/cryo-*-linux-x86_64.tar.gz
             dist/cryo-*-linux-x86_64.tar.gz.sha256
-            dist/cryo-*-linux-x86_64-relink.tar.gz
-            dist/cryo-*-linux-x86_64-relink.tar.gz.sha256
             dist/cryo_*_amd64.deb
             dist/cryo_*_amd64.deb.sha256
 
@@ -305,6 +293,20 @@ jobs:
       - name: Install the tarball with install.sh and use it
         run: make install-check ARCHIVE="$(ls dist/cryo-*-linux-x86_64.tar.gz)"
 
+      # The programs are linked on this system, whose glibc is newer than the
+      # oldest one they run on.  Here that one interprets a program that calls
+      # C, for which the compiler loads the system's own C library.
+      - name: The shipped programs start and interpret on the oldest system
+        run: |
+          mkdir -p /tmp/oldest/cryo /tmp/oldest/hello
+          tar -xzf dist/cryo-*-linux-x86_64.tar.gz -C /tmp/oldest/cryo --strip-components=1
+          printf 'namespace hello;\n\nimport std::fmt;\n\nfunction main() -> int {\n    fmt::println("hello from C");\n    return 0;\n}\n' > /tmp/oldest/hello/main.cryo
+          docker run --rm -v /tmp/oldest:/oldest:ro ubuntu:22.04 sh -c \
+            '! ldd /oldest/cryo/bin/cryolsp 2>&1 | grep "not found" && /oldest/cryo/bin/cryoc interpret /oldest/hello/main.cryo' \
+            | tee /tmp/oldest.log
+          grep -qx 'hello from C' /tmp/oldest.log \
+            || { echo "::error::the shipped compiler does not interpret on Ubuntu 22.04"; exit 1; }
+
       - name: Install the .deb with apt and use it
         run: |
           sudo apt-get update
@@ -449,7 +451,7 @@ jobs:
           # Every artifact is named by the version the gate named.
           FULL="${{ steps.gate.outputs.version }}"
           DEB="${{ steps.gate.outputs.deb_version }}"
-          for artifact in "cryo-${FULL}-linux-x86_64.tar.gz" "cryo-${FULL}-linux-x86_64-relink.tar.gz" \
+          for artifact in "cryo-${FULL}-linux-x86_64.tar.gz" \
                           "cryo-${FULL}-windows-x86_64.zip" \
                           "cryo-${FULL}-windows-x86_64.msi" "cryo_${DEB}-1_amd64.deb" \
                           "cryo-analyzer-${FULL}.vsix"; do
@@ -471,19 +473,9 @@ jobs:
           # expected layout here, mirroring the windows zip check below.
           for f in bin/cryo bin/cryoc bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
                    runtime/.bin/shipped install-dependencies.sh VERSION LICENSE \
-                   THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt \
-                   THIRD_PARTY_LICENSES/libc6-dev.txt THIRD_PARTY_LICENSES/RELINKING.txt; do
+                   THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt; do
             test -e /tmp/relcheck/cryo-*/"$f" \
               || { echo "::error::linux tarball is missing $f"; exit 1; }
-          done
-          # The glibc relink kit: the objects, the link line, its notices.
-          # Unpacked apart from the install trees, which the stdlib check
-          # below takes as every cryo-* directory under /tmp/relcheck.
-          mkdir -p /tmp/relcheck-relink
-          tar -xzf "cryo-${FULL}-linux-x86_64-relink.tar.gz" -C /tmp/relcheck-relink
-          for f in cryoc.o cryolsp.o relink.sh README.md LICENSE THIRD_PARTY_LICENSES/libc6-dev.txt; do
-            test -e "/tmp/relcheck-relink/cryo-${FULL}-linux-x86_64-relink/$f" \
-              || { echo "::error::the relink kit is missing $f"; exit 1; }
           done
 
           unzip -q -d /tmp/relcheck-win cryo-*-windows-x86_64.zip
@@ -507,7 +499,7 @@ jobs:
 
           # The .deb holds the tarball's tree under /usr/lib/cryo, the
           # /usr/bin links, and depends on the C toolchain, and on the glibc,
-          # libgcc and OpenSSL the tool loads.
+          # libgcc and OpenSSL the programs load.
           deb="$(ls cryo_*_amd64.deb)"
           for program in cryo cryoc cryolsp; do
             dpkg-deb -c "$deb" | grep -q " ./usr/lib/cryo/bin/${program}\$" || { echo "::error::$deb holds no /usr/lib/cryo/bin/${program}"; exit 1; }
@@ -549,8 +541,7 @@ jobs:
 
           | Platform | Artifact | Notes |
           | --- | --- | --- |
-          | Linux x86_64 (any glibc distro) | \`cryo-${FULL}-linux-x86_64.tar.gz\` | The compiler is one static binary, with no LLVM to install; the \`cryo\` command needs OpenSSL 3 (\`libssl.so.3\`), which the installer offers to install. |
-          | Linux x86_64 | \`cryo-${FULL}-linux-x86_64-relink.tar.gz\` | The static programs' objects without glibc, to link them against another glibc (LGPL-2.1). |
+          | Linux x86_64 (glibc 2.34 or newer) | \`cryo-${FULL}-linux-x86_64.tar.gz\` | The compiler has LLVM built in; the \`cryo\` command needs OpenSSL 3 (\`libssl.so.3\`), which the installer offers to install. |
           | Debian / Ubuntu x86_64 | \`cryo_${DEB}-1_amd64.deb\` | \`sudo apt install ./cryo_${DEB}-1_amd64.deb\`; pulls in gcc, the C library headers and OpenSSL 3. |
           | Windows 10+ x86_64 | \`cryo-${FULL}-windows-x86_64.zip\` | \`cryo.exe\` and \`cryoc.exe\` + the LLVM and OpenSSL DLLs they load; the installer offers llvm-mingw for the link. |
           | Windows 10+ x86_64 | \`cryo-${FULL}-windows-x86_64.msi\` | Setup wizard; a per-user install, \`%USERPROFILE%\\.cryo\` by default, added to PATH. |
@@ -582,8 +573,6 @@ jobs:
           files: |
             dist/cryo-*-linux-x86_64.tar.gz
             dist/cryo-*-linux-x86_64.tar.gz.sha256
-            dist/cryo-*-linux-x86_64-relink.tar.gz
-            dist/cryo-*-linux-x86_64-relink.tar.gz.sha256
             dist/cryo-*-windows-x86_64.zip
             dist/cryo-*-windows-x86_64.zip.sha256
             dist/cryo_*_amd64.deb
