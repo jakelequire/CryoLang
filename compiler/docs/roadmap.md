@@ -7,7 +7,7 @@ What 1.0 keeps stable while this lands is in
 
 ## Known limitations
 
-Four defects of 1.0 are known and still open. Each has a workaround, and
+Three defects of 1.0 are known and still open. Each has a workaround, and
 each is a program that is refused or a program that compiles when it should
 not, never a miscompile of a program 1.0 accepts.
 
@@ -77,12 +77,6 @@ function main() -> int {
     return if (count_all(numbers.iterate()) == 2) { 0 } else { 1 };
 }
 ```
-
-**A Windows program links standard-library code it does not use.** The empty
-program is about 1.7 MB on Windows, because an always-linked object holds a
-generic instance whose methods reach the hash map's keyed hasher and, through
-it, the secure random source. Nothing runs that the program does not call; it
-costs size only.
 
 ## Memory safety
 
