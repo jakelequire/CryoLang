@@ -1,0 +1,12 @@
+const std = @import("std");
+
+fn print(io: std.Io, comptime format: []const u8, arguments: anytype) !void {
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.File.Writer = .init(.stdout(), io, &buffer);
+    try writer.interface.print(format, arguments);
+    try writer.interface.flush();
+}
+
+pub fn main(init: std.process.Init) !void {
+    try print(init.io, "hello\n", .{});
+}
