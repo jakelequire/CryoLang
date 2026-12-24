@@ -1,0 +1,137 @@
+namespace CallsC::Main;
+
+import std::collections::string::{ String };
+import std::core::panic_unwind::{ catch_unwind, PanicInfo };
+import std::core::intrinsics::{ location };
+import std::core::panic::{ panic };
+import std::ffi::libc;
+import std::fmt::{ println };
+import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::thread;
+
+type struct Three { a: u8; b: u8; c: u8; }
+type struct Floats { x: f32; y: f32; z: f32; }
+type struct Mixed { n: i64; d: f64; }
+type struct Large { a: i64; b: i64; c: i64; }
+type struct Node { next: mut Node*; value: i64; name: [u8; 8]; }
+
+extern "C" {
+    mut callback_counter: i32;
+    function callback_read_counter() -> i32;
+    function callback_turn_three(v: Three) -> Three;
+    function callback_turn_floats(v: Floats) -> Floats;
+    function callback_change_mixed(k: i32, v: Mixed) -> Mixed;
+    function callback_turn_large(v: Large, k: i32) -> Large;
+    function callback_with_mixed(f: (Mixed, i32) -> i64) -> i64;
+    function callback_for_mixed(f: (i64) -> Mixed) -> i64;
+    function callback_with_large(f: (Large, f32, f64) -> i64) -> i64;
+    function callback_for_large(f: (i64) -> Large) -> i64;
+    function callback_nested(f: (mut u8*, i64) -> i64, data: mut u8*, count: i64) -> i64;
+    function callback_on_threads(f: (mut u8*, i64) -> i64, data: mut u8*) -> i64;
+    function callback_make_list(count: i64) -> mut Node*;
+    function callback_sum_list(first: Node*) -> i64;
+    function callback_fill(made: mut Node*) -> void;
+    function callback_open(f: (mut u8*, i64) -> i64, data: mut u8*) -> mut u8*;
+    function callback_tell(opened: mut u8*, n: i64) -> i64;
+    function callback_close(opened: mut u8*) -> void;
+    function qsort(base: mut void*, count: u64, size: u64, order: (void*, void*) -> i32) -> void;
+    function snprintf(into: mut u8*, size: u64, format: u8*, ...) -> i32;
+}
+
+function with_mixed(v: Mixed, k: i32) -> i64 { return v.n + v.d as i64 + k as i64; }
+function for_mixed(n: i64) -> Mixed { return Mixed { n: n, d: 6.0 }; }
+function with_large(v: Large, x: f32, y: f64) -> i64 { return v.a + v.b * 10 + v.c * 100 + ((x as f64 + y) * 4.0) as i64 * 1000; }
+function for_large(n: i64) -> Large { return Large { a: n, b: n + 1, c: n + 2 }; }
+
+![thread_local]
+private mut seen: i64 = 1;
+
+const TOLD: Atomic<i64> = Atomic::<i64>::new(0);
+
+/// What a thread of C's calls: text of its own, what is its own thread's, and
+/// what every thread shares.
+function on_thread(data: mut u8*, n: i64) -> i64 {
+    seen = seen + n;
+    const text: String = f"thread {n}";
+    TOLD.fetch_add(text.length() as i64, MemoryOrder::Relaxed);
+    return seen;
+}
+
+function add_to(data: mut u8*, n: i64) -> i64 {
+    const total: mut i64* = data as mut i64*;
+    *total = *total + n;
+    return n;
+}
+
+type struct Noisy { name: string; }
+implement trait Drop for struct Noisy { drop(mut &this) -> void { println(f"released {this.name}"); } }
+
+function panics_at_two(data: mut u8*, n: i64) -> i64 {
+    const _held: Noisy = Noisy { name: "in the call back" };
+    if (n == 2) { panic("told two", location()); }
+    return n;
+}
+
+function ascending(a: void*, b: void*) -> i32 { return *(a as i32*) - *(b as i32*); }
+
+function main() -> i32 {
+    const three: Three = callback_turn_three(Three { a: 1, b: 2, c: 3 });
+    const floats: Floats = callback_turn_floats(Floats { x: 1.5, y: 2.5, z: 3.5 });
+    const mixed: Mixed = callback_change_mixed(3, Mixed { n: 4, d: 1.5 });
+    const large: Large = callback_turn_large(Large { a: 1, b: 2, c: 3 }, 10);
+    println(f"by value: {three.a} {three.b} {three.c}, {floats.x} {floats.y} {floats.z}, {mixed.n} {mixed.d}, {large.a} {large.b} {large.c}");
+    println(f"called back: {callback_with_mixed(with_mixed)} {callback_for_mixed(for_mixed)} {callback_with_large(with_large)} {callback_for_large(for_large)}");
+
+    mut total: i64 = 0;
+    println(f"nested: {callback_nested(add_to, &total as mut u8*, 10)} {total}");
+    println(f"on threads of C: {callback_on_threads(on_thread, null)}, told {TOLD.load(MemoryOrder::Relaxed)}, here {seen}");
+
+    const waiting: thread::JoinHandle<i64> = thread::spawn(() -> i64 { return callback_on_threads(on_thread, null); });
+    println(f"from two threads: {callback_on_threads(on_thread, null)} {waiting.join().unwrap()}");
+
+    callback_counter = callback_counter + 1;
+    println(f"a variable of C: {callback_counter} {callback_read_counter()}");
+
+    const first: mut Node* = callback_make_list(4);
+    first.next.value = 100;
+    mut walked: i64 = 0;
+    mut at: mut Node* = first;
+    while (at != null) {
+        walked += at.value;
+        const next: mut Node* = at.next;
+        if (next == null) { println(f"last node: {at.name[0]} {at.name[3]}"); }
+        at = next;
+    }
+    println(f"a list of C: {walked} {callback_sum_list(first)}");
+    at = first;
+    while (at != null) {
+        const next: mut Node* = at.next;
+        libc::free(at as mut u8*);
+        at = next;
+    }
+
+    mut own: Node = Node { next: null, value: 0, name: [0; 8] };
+    callback_fill(&own);
+    println(f"filled by C: {own.value} {own.name[0]} {own.next == (&own as mut Node*)} {own.next.value}");
+
+    const opened: mut u8* = callback_open(add_to, &total as mut u8*);
+    callback_tell(opened, 20);
+    callback_tell(opened, 25);
+    callback_close(opened);
+    println(f"told through a handle: {total}");
+
+    mut numbers: [i32; 5] = [30, -4, 12, 7, 0];
+    qsort(&numbers as mut void*, 5, 4, ascending);
+    mut text: [u8; 32] = [0; 32];
+    const length: i32 = snprintf(&text as mut u8*, 32, "%d|%.3f|%s|%lld" as u8*, numbers[0], 2.5, "text", 1 as i64 << 40);
+    println(f"sorted: {numbers[0]} {numbers[1]} {numbers[4]}, written {length}: {&text as string}");
+
+    for (mut i: i64 = 0; i < 2; i++) {
+        match (catch_unwind(() -> i64 { return callback_nested(panics_at_two, null, 3); })) {
+            Result::Ok(sum) => { println(f"no panic: {sum}"); }
+            Result::Err(_)  => { println("a panic left C"); }
+        }
+    }
+    println(f"after it: {callback_with_mixed(with_mixed)}");
+    return 7;
+}

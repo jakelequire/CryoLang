@@ -510,7 +510,8 @@ row, printed whatever the count.
   { "outcome": "run", "expect": { "exit_code": 0, "stdout_contains": "ready" } }
   ```
 
-- **`interpret`** - run the file `arguments` names with `cryo interpret`
+- **`interpret`** - run what `arguments` names, a file or `.` for the
+  project itself, with `cryo interpret`
   (tools/CryoSmith/INTERPRETER.md); the assertions judge the interpreter's
   exit and its streams, as `run`'s judge the program's.  The interpreter's
   own tests are these: what a program prints when interpreted, and the

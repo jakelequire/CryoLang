@@ -776,6 +776,23 @@ void LLVMAddModuleFlag(LLVMModuleRef M, unsigned Behavior,
     const char *Key, size_t KeyLen, LLVMMetadataRef Val);
 
 
+/* ===================================================================
+ * Code made and run in this process (MCJIT)
+ *
+ * The interpreter calls C, and is called by it, through code made here.
+ * An engine owns the modules it is given.
+ * =================================================================== */
+
+typedef void *LLVMExecutionEngineRef;
+
+void     LLVMLinkInMCJIT(void);
+LLVMBool LLVMCreateMCJITCompilerForModule(LLVMExecutionEngineRef *OutJIT, LLVMModuleRef M,
+    void *Options, size_t SizeOfOptions, char **OutError);
+void     LLVMAddModule(LLVMExecutionEngineRef EE, LLVMModuleRef M);
+uint64_t LLVMGetFunctionAddress(LLVMExecutionEngineRef EE, const char *Name);
+void     LLVMDisposeExecutionEngine(LLVMExecutionEngineRef EE);
+
+
 #ifdef __cplusplus
 }
 #endif

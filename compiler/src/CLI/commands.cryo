@@ -15,7 +15,10 @@ import compiler::project::{ ExecutablePath, project_config, ProjectConfig };
 import compiler::host_llvm::{ HostLlvm };
 import compiler::command_line::{ CommandKind, ParsedArgs, Program };
 import compiler::names::demangler;
+import compiler::codegen::{ HostCode };
 import compiler::interpret::{ Machine, MirInterpreter, Stop };
+import compiler::link::{ LinkerConfig, ProgramLibraries };
+import std::alloc::box::{ Box };
 import cli::api_index;
 import cli::text_tree::{ TextTree };
 import compiler::vendor::registry;
@@ -3238,16 +3241,19 @@ type struct Executor {
         return 1;
     }
 
-    /// `cryo interpret <file>`: the `check` front end, then the program's
-    /// `main` run by the interpreter from its MIR: with every release decided
+    /// `cryo interpret [file|directory]`: the `check` front end over the
+    /// file, or over the project of the directory, this one where none is
+    /// given, then the program's `main` run by the interpreter from its MIR: with every release decided
     /// and before anything is optimized, unless `--mir-phase=` names another
     /// phase.  The program's output is written as it would write it; the exit
     /// code is `main`'s, the front end's refusal's (1), or the interpreter's
     /// for a stop (one line on stderr).
     static cmd_interpret(args: ParsedArgs) -> int {
-        const file: string = args.input_file();
-        if (file == "") {
-            fmt::eprintf("Error: No input file specified.\nUsage: cryo interpret <file> [flags]\n");
+        const given: string = if (args.positional_count() > 0) { args.input_file() } else { "." };
+        const is_project: boolean = path::Path::from(given).is_directory();
+        const config_path: string = if (is_project) { project_config::ProjectConfig::find_cryoconfig(given) } else { "" };
+        if (is_project && config_path == "") {
+            fmt::eprintf("Error: No cryoconfig found in '%s' or parent directories.\nUsage: cryo interpret [file|directory] [flags]\n", given);
             return 1;
         }
         mut config: instance::CompilerConfig = instance::CompilerConfig::default();
@@ -3274,25 +3280,43 @@ type struct Executor {
             }
         }
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
-        const build: instance::ProjectBuild = compiler.compile_for_interpret(file);
+        const build: instance::ProjectBuild = if (is_project) { compiler.compile_project_for_interpret(config_path) } else { compiler.compile_for_interpret(given) };
         if (!build.result.success || build.ctx == null) {
             return 1;
         }
-        const ctx: mut CompilationContext* = build.ctx;
-        const program: mut MirProgram* = build.program;
-        const running: thread::JoinHandle<int> = thread::Builder::new()
-            .stack_size(Machine::STACK_BYTES)
-            .spawn(move () -> int { return Executor::interpret(ctx, program, step_limit); });
-        return running.join().unwrap();
+        return Executor::interpret(build.ctx, build.program, step_limit);
     }
 
     /// Run `program`, built in `ctx`, by the interpreter, and write what it
     /// wrote and how it ended when it did not end by itself: its exit code.
     private static interpret(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64) -> int {
-        mut interpreter: MirInterpreter = MirInterpreter::new(ctx, program, step_limit);
+        mut running: Box<MirInterpreter> = Box::new(MirInterpreter::new(ctx, program, step_limit));
+        const interpreter: mut MirInterpreter* = running.get_mutable();
+        mut libraries: Box<ProgramLibraries> = Box::new(ProgramLibraries::of(ctx, program));
+        mut code: Option<Box<HostCode>> = Option::None;
+        // Only the host's own programs can call what is in this process.
+        if (LinkerConfig::linker_config_for_triple(ctx.options.target_triple).host) {
+            match (HostCode::make(ctx)) {
+                Result::Ok(made)    => { code = Option::Some(made); }
+                Result::Err(reason) => { fmt::eprintln(f"warning: the program cannot call C: {reason}"); }
+            }
+        }
+        match (&code) {
+            Option::Some(made) => { interpreter.machine.c.connect(made.get_mutable(), libraries.get_mutable()); }
+            Option::None       => { }
+        }
         const ending: Result<i32, Stop> = interpreter.run();
-        fmt::print(interpreter.machine.output.as_str());
-        fmt::eprint(interpreter.machine.errors.as_str());
+        // What a call of C that has not ended goes on with stays until the
+        // process ends.
+        if (interpreter.machine.threads.outlive_the_run()) {
+            running.into_raw();
+            libraries.into_raw();
+            match (code.take()) {
+                Option::Some(made) => { made.into_raw(); }
+                Option::None       => { }
+            }
+        }
+        libc::fflush(null);
         return match (&ending) {
             Result::Ok(code) => { code as int }
             Result::Err(stop) => {

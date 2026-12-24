@@ -65,17 +65,40 @@ implement struct Machine {
     }
 
     /// The value of the handle that names object `number`.  Handles are
-    /// multiples of four and descriptors count on from the standard
-    /// streams'.
-    private static handle_of(number: i64) -> Scalar { return Scalar::Pointer(Address { allocation: Address::NO_ALLOCATION, at: (number as u64 + 1) * 4 }); }
+    /// multiples of four, and both they and descriptors begin far past any
+    /// the host gives out, whose own the rest are.
+    private static handle_of(number: i64) -> Scalar { return Scalar::Pointer(Address::outside(Machine::FIRST_HANDLE + number as u64 * 4)); }
 
-    private static descriptor_of(number: i64) -> i64 { return number + 3; }
+    private static descriptor_of(number: i64) -> i64 { return number + Machine::FIRST_DESCRIPTOR; }
+
+    private const FIRST_HANDLE:     u64 = 0x5C3A0000;
+    private const FIRST_DESCRIPTOR: i64 = 0x3A5C0000;
+
+    /// Whether `value` is the handle or the descriptor of an object, one
+    /// that is closed too.
+    names_object(&this, value: u64) -> boolean {
+        const count: u64 = this.objects.length() as u64;
+        const is_descriptor: boolean = value >= Machine::FIRST_DESCRIPTOR as u64 && value - (Machine::FIRST_DESCRIPTOR as u64) < count;
+        const is_handle: boolean = value >= Machine::FIRST_HANDLE && value % 4 == 0 && (value - Machine::FIRST_HANDLE) / 4 < count;
+        return is_descriptor || is_handle;
+    }
+
+    /// Whether the first argument is a handle or a descriptor that is not
+    /// the machine's, and C can be asked of it.
+    private is_of_host(&this, values: &[MachineArgument]) -> boolean {
+        if (!this.c.is_connected() || values.is_empty()) { return false; }
+        return match (values[0].value) {
+            Scalar::Pointer(address) => { !this.names_object(address.at) }
+            Scalar::Integer(bits, _) => { !this.names_object(bits as u64) }
+            _                        => { false }
+        };
+    }
 
     /// The number of the object the handle argument at `index` names.
     private handle_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
         const handle: u64 = this.address_argument(values, index, span)?.at;
-        const number: i64 = (handle / 4) as i64 - 1;
-        if (handle % 4 != 0 || !this.is_open(number)) { return Result::Err(Machine::violation("a handle that names nothing", span)); }
+        const number: i64 = (handle as i64 - Machine::FIRST_HANDLE as i64) / 4;
+        if (handle < Machine::FIRST_HANDLE || handle % 4 != 0 || !this.is_open(number)) { return Result::Err(Machine::violation("a handle that names nothing", span)); }
         return Result::Ok(number);
     }
 
@@ -104,7 +127,7 @@ implement struct Machine {
     }
 
     /// Where the running thread's `errno` is.
-    private errno_place(mut &this, span: SourceSpan) -> Result<Address, Stop> {
+    errno_place(mut &this, span: SourceSpan) -> Result<Address, Stop> {
         const thread: mut ProgramThread* = this.threads.current;
         if (thread.errno.is_null()) {
             thread.errno = this.memory.allocate(4, 4, AllocationKind::Global);
@@ -141,12 +164,12 @@ implement struct Machine {
 
     // ---- Numbers in the program's memory ----
 
-    private store_number(mut &this, place: Address, value: u64, width: u32, span: SourceSpan) -> Result<(), Stop> {
+    store_number(mut &this, place: Address, value: u64, width: u32, span: SourceSpan) -> Result<(), Stop> {
         const kind: IntegerKind = IntegerKind::new(width, false);
         return this.store(place, Scalar::Integer(kind.reduce(value), kind), span);
     }
 
-    private load_number(&this, place: Address, width: u32, span: SourceSpan) -> Result<u64, Stop> {
+    load_number(&this, place: Address, width: u32, span: SourceSpan) -> Result<u64, Stop> {
         return Result::Ok(this.load_integer(place, IntegerKind::new(width, false), span)? as u64);
     }
 
@@ -460,6 +483,10 @@ implement struct Machine {
     /// The foreign function `symbol`, of the operating system.
     system_call(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         return match (symbol) {
+            // What the machine did not open is the host's.
+            "WaitForSingleObject" | "CloseHandle" | "read" | "write" | "close" if (this.is_of_host(values)) => {
+                this.call_c(symbol, values, result, span)
+            }
             // Windows threads.
             "WaitForSingleObject" => {
                 const number: i64 = this.thread_argument(values, 0, span)?;
@@ -770,7 +797,7 @@ implement struct Machine {
                 }
                 this.integer_result(0, result, span)
             }
-            _ => { Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)) }
+            _ => { this.call_c(symbol, values, result, span) }
         };
     }
 

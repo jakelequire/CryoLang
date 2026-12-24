@@ -1,0 +1,189 @@
+/// The C libraries of an interpreted program: the addresses in this process
+/// of the functions and variables it is declared to find there.
+///
+/// A project that names libraries has them linked, by the C compiler that
+/// links the project and with the same flags, into one shared library that
+/// holds the address of each name the program uses, so that a name is found
+/// where the compiled program finds it.  Any other program finds its names in
+/// the system's libraries as they are, and has the library made only for one
+/// they do not hold, as the ones a toolchain adds to each program of its own.
+
+namespace compiler::link::program_libraries;
+
+import compiler::interpret::{ ForeignLibraries };
+import compiler::link::{ Linker, LinkerConfig, ToolCommand };
+import compiler::mir::{ ForeignUses, MirProgram };
+import compiler::names::{ SymbolStr };
+import compiler::typeck::{ CompilationContext };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::ffi::libc;
+import std::fs::file::{ File };
+import std::fs::path::{ PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::sys::syscall;
+
+type struct ProgramLibraries {
+    private ctx:      mut CompilationContext*;
+    private program:  mut MirProgram*;
+    /// The system's libraries, opened when the first name is looked up.
+    private system:   [mut void*];
+    /// Where the library made for the program is; none before it is.
+    private place:    Option<TemporaryDirectory>;
+    /// The address of each name it holds, or why there is none.
+    private linked:   HashMap<String, u64>;
+    private refused:  String;
+
+    static of(ctx: mut CompilationContext*, program: mut MirProgram*) -> ProgramLibraries {
+        return ProgramLibraries {
+            ctx: ctx, program: program, system: [], place: Option::None, linked: HashMap::<String, u64>::new(), refused: String::new(),
+        };
+    }
+
+    private in_system(mut &this, symbol: string) -> u64 {
+        if (this.system.is_empty()) { this.system = system_libraries(); }
+        for (mut i: i64 = 0; i < this.system.length(); i++) {
+            const found: u64 = address_in(this.system[i], symbol);
+            if (found != 0) { return found; }
+        }
+        return 0;
+    }
+
+    private in_linked(mut &this, symbol: string) -> u64 {
+        if (this.place.is_none()) { this.link(); }
+        return match (this.linked.get(&String::from(symbol))) {
+            Option::Some(address) => { address }
+            Option::None          => { 0 }
+        };
+    }
+
+    /// Whether the name is one the compiler or its runtime defines, which no
+    /// C library holds.
+    private static is_of_runtime(symbol: string) -> boolean { return Str::new(symbol).starts_with("__cryo_") || Str::new(symbol).starts_with("llvm."); }
+
+    /// Link the library of the names the program uses, and open it.
+    private link(mut &this) -> void {
+        match (TemporaryDirectory::create()) {
+            Result::Ok(made) => { this.place = Option::Some(made); }
+            Result::Err(_)   => {
+                this.refused = String::from("no temporary directory to link its libraries in");
+                return;
+            }
+        }
+        const directory: PathBuf = PathBuf::from(this.place.as_reference().unwrap().path().as_str());
+        // What the machine itself asks C for comes with the program's names.
+        mut names: [string] = ["free", "realloc"];
+        const used: [SymbolStr] = ForeignUses::of(&*this.program.bodies, this.ctx.decl_index);
+        for (mut i: i64 = 0; i < used.length(); i++) {
+            const name: string = this.ctx.resolve_str(used[i]);
+            if (!ProgramLibraries::is_of_runtime(name) && !names.contains(&name)) { names.push(name); }
+        }
+        // Declared under a name of its own, each is no function the C
+        // compiler knows by another type.
+        mut source: String = String::new();
+        for (mut i: i64 = 0; i < names.length(); i++) { source.append(f"extern char c{i}[] __asm__(\"{names[i]}\");\n".as_str()); }
+        source.append(ProgramLibraries::EXPORTED);
+        source.append(" void *cryo_addresses[] = {\n");
+        for (mut i: i64 = 0; i < names.length(); i++) { source.append(f"    c{i},\n".as_str()); }
+        source.append("};\n");
+        const source_path: PathBuf = directory.as_path().join("names.c");
+        const library: PathBuf = directory.as_path().join(if (HOST_IS_WINDOWS) { "names.dll" } else { "names.so" });
+        const log: PathBuf = directory.as_path().join("link.log");
+        match (File::write_text(source_path.as_path(), source.as_str())) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => {
+                this.refused = String::from("its libraries' names could not be written");
+                return;
+            }
+        }
+        const config: LinkerConfig = LinkerConfig::linker_config_for_triple(this.ctx.options.target_triple);
+        // Its own names are its own, as an executable's are: an archive made
+        // for one calls them so.
+        mut command: String = f"{config.link_driver()} -shared {ProgramLibraries::SHARED_FLAGS}-o {ToolCommand::link_quote(library.as_path().as_str())} {ToolCommand::link_quote(source_path.as_path().as_str())}";
+        Linker::append_project_libraries(this.ctx, &command);
+        command.append(f" {config.extra_system_libs}".as_str());
+        mut said: string = "";
+        if (ToolCommand::capture_tool(command.as_str(), log.as_path(), &said) != 0) {
+            this.refused = f"the program's libraries could not be linked: {said}";
+            return;
+        }
+        const opened: mut void* = open_library(library.as_path().as_str());
+        const addresses: u64 = if (opened == null) { 0 } else { address_in(opened, "cryo_addresses") };
+        if (addresses == 0) {
+            this.refused = f"the program's libraries could not be loaded: {why_not_opened()}";
+            return;
+        }
+        for (mut i: i64 = 0; i < names.length(); i++) { this.linked.insert(String::from(names[i]), (addresses as u64*)[i]); }
+    }
+
+    private const EXPORTED:     string = if (HOST_IS_WINDOWS) { "__declspec(dllexport)" } else { "__attribute__((visibility(\"default\")))" };
+    private const SHARED_FLAGS: string = if (HOST_IS_WINDOWS) { "" } else { "-fPIC -Wl,-Bsymbolic " };
+}
+
+implement trait ForeignLibraries for struct ProgramLibraries {
+    address_of(mut &this, symbol: string) -> Result<u64, String> {
+        const names_libraries: boolean = Linker::names_libraries(this.ctx);
+        mut found: u64 = if (names_libraries) { this.in_linked(symbol) } else { this.in_system(symbol) };
+        if (found == 0) { found = if (names_libraries) { this.in_system(symbol) } else { this.in_linked(symbol) }; }
+        if (found != 0) { return Result::Ok(found); }
+        return Result::Err(if (this.refused.is_empty()) { String::from("no library of the program holds it") } else { this.refused.clone() });
+    }
+}
+
+![target(windows)]
+private const HOST_IS_WINDOWS: boolean = true;
+![target(unix)]
+private const HOST_IS_WINDOWS: boolean = false;
+
+/// The C runtime this process runs with, which is the one a program it
+/// compiles runs with, and the libraries each program is linked with.
+![target(windows)]
+private function system_libraries() -> [mut void*] {
+    mut opened: [mut void*] = [];
+    for (runtime in ["ucrtbase.dll", "msvcrt.dll"]) {
+        const held: mut void* = syscall::GetModuleHandleA(runtime as u8*) as mut void*;
+        if (held == null) { continue; }
+        const errno: u64 = address_in(held, "_errno");
+        if (errno != 0 && (errno as void* as () -> mut i32*)() == libc::_errno()) { opened.push(held); }
+    }
+    for (name in ["kernel32.dll", "ntdll.dll", "ws2_32.dll", "crypt32.dll", "advapi32.dll", "user32.dll", "shell32.dll"]) {
+        const held: mut void* = open_library(Str::new(name));
+        if (held != null) { opened.push(held); }
+    }
+    return opened;
+}
+
+![target(unix)]
+private function system_libraries() -> [mut void*] {
+    mut opened: [mut void*] = [];
+    for (name in ["libc.so.6", "libm.so.6"]) {
+        const held: mut void* = open_library(Str::new(name));
+        if (held != null) { opened.push(held); }
+    }
+    return opened;
+}
+
+/// Open the library at `path`; null where the host refuses it.
+![target(windows)]
+private function open_library(path: Str) -> mut void* { return syscall::LoadLibraryA(String::from_str(path).as_c_string()) as mut void*; }
+
+![target(unix)]
+private function open_library(path: Str) -> mut void* { return libc::dlopen(String::from_str(path).as_c_string(), libc::RTLD_NOW | libc::RTLD_LOCAL) as mut void*; }
+
+/// Where `library` has `symbol`; 0 where it has none.
+![target(windows)]
+private function address_in(library: mut void*, symbol: string) -> u64 { return syscall::GetProcAddress(library as u8*, symbol as u8*) as u64; }
+
+![target(unix)]
+private function address_in(library: mut void*, symbol: string) -> u64 { return libc::dlsym(library, symbol as u8*) as u64; }
+
+/// What the host says of the library it refused last.
+![target(windows)]
+private function why_not_opened() -> String { return f"error {syscall::GetLastError()}"; }
+
+![target(unix)]
+private function why_not_opened() -> String {
+    const said: u8* = libc::dlerror();
+    return if (said == null) { String::from("no reason given") } else { String::from(said as string) };
+}

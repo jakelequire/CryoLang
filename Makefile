@@ -162,6 +162,10 @@ TEST_HELPERS_DIR := $(ROOT)/tests/helpers
 TEST_HELPERS_C   := $(TEST_HELPERS_DIR)/abi_helpers.c
 TEST_HELPERS_O   := $(TEST_HELPERS_DIR)/abi_helpers-$(HELPER_OS).o
 TEST_HELPERS_A   := $(TEST_HELPERS_DIR)/libabihelpers-$(HELPER_OS).a
+# In the same archive: C that calls back and starts threads, for the projects
+# calls_c_and_back and interpret_calls_c_and_back.
+TEST_CALLBACKS_C := $(TEST_HELPERS_DIR)/callback_helpers.c
+TEST_CALLBACKS_O := $(TEST_HELPERS_DIR)/callback_helpers-$(HELPER_OS).o
 
 # C++-side helper for the ffi_cpp_link project (the C++ direct-mangled-binding
 # exemplar).  Compiled with the host C++ compiler so the project can `![link]`
@@ -915,10 +919,11 @@ incremental-check: cryo $(CRYOGATE)
 # (e.g. `make test ARGS="--ignored some_filter"`).
 # Build the C-side test helpers archive.  Uses cc + ar from the host
 # toolchain.  Only rebuilds when the .c source changes.
-$(TEST_HELPERS_A): $(TEST_HELPERS_C)
+$(TEST_HELPERS_A): $(TEST_HELPERS_C) $(TEST_CALLBACKS_C)
 	@echo "==> Building ABI test helpers archive"
-	@cc -O0 -fPIC -c -o $(TEST_HELPERS_O) $<
-	@ar rcs $@ $(TEST_HELPERS_O)
+	@cc -O0 -fPIC -c -o $(TEST_HELPERS_O) $(TEST_HELPERS_C)
+	@cc -O0 -fPIC -c -o $(TEST_CALLBACKS_O) $(TEST_CALLBACKS_C)
+	@ar rcs $@ $(TEST_HELPERS_O) $(TEST_CALLBACKS_O)
 
 # C++ helper archive for the ffi_cpp_link project (Itanium-mangled symbols).
 $(TEST_CPP_HELPERS_A): $(TEST_CPP_HELPERS_CPP)

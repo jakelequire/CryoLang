@@ -15,13 +15,14 @@ namespace compiler::interpret::machine;
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
-import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, FloatValue, Layout, Meaning, Memory, Scalar, ScalarForm, Stop, SystemObject, Threads };
+import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, FloatValue, Foreign, Layout, Meaning, Memory, Scalar, ScalarForm, Stop, SystemObject, Threads };
 import compiler::types::{ EnumType, FloatKind, GlobalEntry, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::names::{ DefId, DefKey, IntrinsicKind, LangItem, SymbolStr };
 import compiler::mir::{ MirInstance };
 import std::collections::hashmap::{ HashMap };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::fmt;
 import std::core::hash::{ Hash };
 import std::core::intrinsics;
 
@@ -68,10 +69,6 @@ type struct Machine {
     trace:  ReleaseTrace;
     layout: Layout;
     memory: Memory;
-    /// What the program wrote to its standard output.
-    output: String;
-    /// What the program wrote to its standard error.
-    errors: String;
     /// The standard error stream `fdopen` answered, or null before it.
     error_stream: Address;
     steps:        u64;
@@ -101,6 +98,8 @@ type struct Machine {
     lambdas:      HashMap<u64, Address>;
     tables:       HashMap<u64, Address>;
     lists:        [ArgumentList];
+    /// How C is called, and calls back.
+    c:            Foreign;
 
     /// A machine for the program analysed in `ctx`, stopping after
     /// `step_limit` steps.
@@ -109,11 +108,11 @@ type struct Machine {
         TypeLayouts::lower_arena(ctx);
         mut made: Machine = Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
-            trace: ReleaseTrace { ctx: ctx }, output: String::new(), errors: String::new(), error_stream: Address::null(),
+            trace: ReleaseTrace { ctx: ctx }, error_stream: Address::null(),
             steps: 0, step_limit: step_limit, pause_at: 0, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0,
             literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(),
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
-            lists: [],
+            lists: [], c: Foreign::none(),
         };
         made.begin_share();
         return made;
@@ -154,7 +153,7 @@ type struct Machine {
     /// block allocated has leaked, which is a violation, unless a thread
     /// still runs that may yet have freed it.
     finish(&this, code: i32, span: SourceSpan) -> Result<i32, Stop> {
-        if (this.threads.others_run()) { return Result::Ok(code); }
+        if (this.threads.are_several()) { return Result::Ok(code); }
         const leaked: i64 = this.memory.leaked();
         if (leaked > 0) {
             return Result::Err(Stop::violation(f"{leaked} heap block(s) still allocated at exit: a leak", span));
@@ -238,7 +237,7 @@ type struct Machine {
             Option::Some(made) => { return made; }
             Option::None       => { }
         }
-        const made: Address = this.memory.standing_for(Meaning::Function(entry));
+        const made: Address = this.memory.standing_for_code(Meaning::Function(entry), this.c.first_call());
         this.functions.insert(entry, made);
         return made;
     }
@@ -250,7 +249,7 @@ type struct Machine {
             Option::Some(made) => { return made; }
             Option::None       => { }
         }
-        const made: Address = this.memory.standing_for(Meaning::Lambda(body));
+        const made: Address = this.memory.standing_for_code(Meaning::Lambda(body), this.c.first_call());
         this.lambdas.insert(body as u64, made);
         return made;
     }
@@ -271,7 +270,8 @@ type struct Machine {
 
     /// What the program's entry passes on: the count of the program's
     /// arguments, their vector, and its environment.  The program has one
-    /// argument, its own name, and an empty environment.
+    /// argument, its own name, and the environment the interpreter was given,
+    /// or an empty one where C cannot be asked for it.
     entry_arguments(mut &this, span: SourceSpan) -> Result<[MachineArgument], Stop> {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const text: TypeRef = arena.get_pointer_to(arena.get_u8());
@@ -283,7 +283,7 @@ type struct Machine {
         return Result::Ok([
             MachineArgument { value: Scalar::Integer(1, IntegerKind::new(32, true)), argument_type: arena.get_i32() },
             MachineArgument { value: Scalar::Pointer(names), argument_type: texts },
-            MachineArgument { value: Scalar::Pointer(names.advanced(8)), argument_type: texts },
+            MachineArgument { value: Scalar::Pointer(this.host_environment().unwrap_or(names.advanced(8))), argument_type: texts },
         ]);
     }
 
@@ -316,12 +316,12 @@ type struct Machine {
     /// Trace the destructor of a value of type `t` running for a release
     /// written at `span`.
     trace_release(mut &this, t: TypeRef, span: SourceSpan) -> void {
-        if (this.trace.covers(span)) { this.errors.append(this.trace.released(t).as_str()); }
+        if (this.trace.covers(span)) { fmt::eprint(this.trace.released(t).as_str()); }
     }
 
     /// Trace entering the function named `name`, whose body is at `body`.
     trace_entry(mut &this, name: SymbolStr, body: SourceSpan) -> void {
-        if (this.trace.covers(body)) { this.errors.append(this.trace.entered(name, body).as_str()); }
+        if (this.trace.covers(body)) { fmt::eprint(this.trace.entered(name, body).as_str()); }
     }
 
     /// Whether every part of the value of type `t` at `place` is there.  Of a
@@ -577,14 +577,18 @@ type struct Machine {
                 this.integer_result(text.length() as u64, result, span)
             }
             "printf" => {
-                const text: String = this.formatted(values, 0, span)?;
-                this.output.append(text.as_str());
+                const text: String = match (this.formatted(values, 0, span)) {
+                    Result::Ok(made)                                                          => { made }
+                    Result::Err(stop) if (this.c.is_connected() && stop.is_not_covered()) => { return this.call_c(symbol, values, result, span); }
+                    Result::Err(stop)                                                         => { return Result::Err(stop); }
+                };
+                fmt::print(text.as_str());
                 this.integer_result(text.length() as u64, result, span)
             }
             "vprintf" => {
                 const listed: [MachineArgument] = this.listed_arguments(values, 0, span)?;
                 const text: String = this.formatted(&listed, 0, span)?;
-                this.output.append(text.as_str());
+                fmt::print(text.as_str());
                 this.integer_result(text.length() as u64, result, span)
             }
             "vasprintf" => {
@@ -597,16 +601,16 @@ type struct Machine {
             }
             "putchar" => {
                 const byte: i64 = this.count_argument(values, 0, span)?;
-                this.output.push_byte(byte as u8);
+                Machine::put_byte(byte as u8, false);
                 this.integer_result(byte as u64, result, span)
             }
-            "fflush" => { this.integer_result(0, result, span) }
+            "fflush" if (!this.c.is_connected()) => { this.integer_result(0, result, span) }
             // The streams hold the bytes written to them in every mode.
-            "_setmode" => { this.integer_result(0, result, span) }
-            // The standard error stream: `fdopen` of its descriptor answers the
-            // stream's address, and `fwrite` and `fputc` through it write to
-            // the run's standard error.
-            "fdopen" => {
+            "_setmode" if (!this.c.is_connected()) => { this.integer_result(0, result, span) }
+            // The standard error stream, of a run that cannot call C:
+            // `fdopen` of its descriptor answers the stream's address, and
+            // `fwrite` and `fputc` through it write to standard error.
+            "fdopen" if (!this.c.is_connected()) => {
                 if (this.count_argument(values, 0, span)? != Machine::STANDARD_ERROR_DESCRIPTOR) {
                     return Result::Err(Machine::not_covered("`fdopen` of a descriptor other than standard error", span));
                 }
@@ -615,17 +619,17 @@ type struct Machine {
                 }
                 Machine::address_result(this.error_stream)
             }
-            "fwrite" => {
+            "fwrite" if (!this.c.is_connected()) => {
                 this.standard_error_argument(values, 3, span)?;
                 const count: i64 = this.count_argument(values, 2, span)?;
                 const text: String = this.byte_run(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)? * count, span)?;
-                this.errors.append(text.as_str());
+                fmt::eprint(text.as_str());
                 this.integer_result(count as u64, result, span)
             }
-            "fputc" => {
+            "fputc" if (!this.c.is_connected()) => {
                 this.standard_error_argument(values, 1, span)?;
                 const byte: i64 = this.count_argument(values, 0, span)?;
-                this.errors.push_byte(byte as u8);
+                Machine::put_byte(byte as u8, true);
                 this.integer_result(byte as u64, result, span)
             }
             // The operating system's random sources: `SystemFunction036`
@@ -640,21 +644,28 @@ type struct Machine {
                 this.fill_random(this.address_argument(values, 0, span)?, count, span)?;
                 this.integer_result(count as u64, result, span)
             }
-            // The host's console queries: a run's standard output is never a
-            // console, so it is the same bytes on every host.
-            "_get_osfhandle" | "GetConsoleMode" => { this.integer_result(0, result, span) }
+            // The host's console queries.  A run that cannot ask it has no
+            // console.
+            "_get_osfhandle" | "GetConsoleMode" if (!this.c.is_connected()) => { this.integer_result(0, result, span) }
             "__cryo_panic_taken_message" => { Machine::address_result(this.text(this.caught_panic(span)?.message.as_str())) }
             "__cryo_panic_taken_file"    => { Machine::address_result(this.text(Str::new(this.caught_panic(span)?.span.file))) }
             "__cryo_panic_taken_line"    => { this.integer_result(this.caught_panic(span)?.span.start_line as u64, result, span) }
             "__cryo_panic_write_report"  => {
                 const panic: &Stop = this.caught_panic(span)?;
                 const report: String = f"panicked at {panic.span.file}:{panic.span.start_line}:{panic.span.start_col}: {panic.message}\n";
-                this.errors.append(report.as_str());
+                fmt::eprint(report.as_str());
                 Result::Ok(Option::None)
             }
             "__cryo_out_of_memory"       => { Result::Err(Machine::out_of_memory(this.count_argument(values, 0, span)?, span)) }
             _ => { this.system_call(symbol, values, result, span) }
         };
+    }
+
+    /// Write one byte to the standard output, or to the standard error.
+    private static put_byte(byte: u8, to_errors: boolean) -> void {
+        mut text: String = String::new();
+        text.push_byte(byte);
+        if (to_errors) { fmt::eprint(text.as_str()); } else { fmt::print(text.as_str()); }
     }
 
     // ---- Arguments and results ----
@@ -758,7 +769,7 @@ type struct Machine {
     }
 
     /// The list that lies where the argument at `index` points.
-    private list_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+    list_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
         return match (this.memory.meaning(this.load_address(this.address_argument(values, index, span)?, span)?)) {
             Meaning::Arguments(list) => { Result::Ok(list) }
             _ => { Result::Err(Machine::violation("variadic arguments read from a value that holds none", span)) }
@@ -815,9 +826,16 @@ type struct Machine {
     /// A heap block of `bytes` bytes, or null for more than a host can give.
     block(mut &this, bytes: i64, alignment: i64) -> Address { return this.memory.allocate(bytes, alignment, AllocationKind::Heap); }
 
-    /// `free`: the start of a live heap block, or null.
+    /// `free`: the start of a live heap block, or null.  A block of C's own
+    /// allocator goes back to it.
     free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
         if (address.is_null()) { return Result::Ok(()); }
+        if (this.memory.is_of_c(address)) {
+            const arena: mut TypeArena* = this.ctx.type_arena;
+            const block: MachineArgument = MachineArgument { value: Scalar::Pointer(address), argument_type: arena.get_pointer_to(arena.get_void()) };
+            this.call_c("free", &[block], arena.get_void(), span)?;
+            return Result::Ok(());
+        }
         const held: &Allocation = match (this.memory.allocation_at(address)) {
             Option::Some(found) => { found }
             Option::None        => {
@@ -840,6 +858,18 @@ type struct Machine {
     /// as both reach, the old one freed; null, and the old one kept, where
     /// the host has no block that large.
     private reallocate(mut &this, address: Address, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
+        if (this.memory.is_of_c(address)) {
+            const arena: mut TypeArena* = this.ctx.type_arena;
+            const block: TypeRef = arena.get_pointer_to(arena.get_void());
+            const given: [MachineArgument] = [
+                MachineArgument { value: Scalar::Pointer(address), argument_type: block },
+                MachineArgument { value: Scalar::Integer(bytes as u64, IntegerKind::new(64, false)), argument_type: arena.get_u64() },
+            ];
+            return match (this.call_c("realloc", &given, block, span)?) {
+                Option::Some(Scalar::Pointer(grown)) => { Result::Ok(grown) }
+                _                                    => { Result::Ok(Address::null()) }
+            };
+        }
         const block: Address = this.block(bytes, Machine::BLOCK_ALIGNMENT);
         if (block.is_null() || address.is_null()) { return Result::Ok(block); }
         const before: i64 = match (this.memory.allocation_at(address)) {

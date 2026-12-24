@@ -5,7 +5,7 @@
 namespace compiler::interpret::memory;
 
 import compiler::types::{ OverloadId, TypeRef };
-import compiler::interpret::{ AccessFault, Address, ByteRun, Bytes, Region, Scalar, ScalarForm };
+import compiler::interpret::{ AccessFault, Address, ByteRun, Bytes, CodeTarget, HostMemory, Region, Scalar, ScalarForm };
 import compiler::mir::{ MirInstance };
 import std::collections::str::{ Str };
 import std::core::drop::{ Drop };
@@ -97,6 +97,10 @@ type struct Memory {
     /// The free places of each size below a page, then those of whole pages.
     private small:  [[i64]];
     private large:  [[i64]];
+    /// The free places among the pages that hold code.
+    private code:   [i64];
+    /// The host's memory that is C's, once the program has called it.
+    c:      HostMemory;
     /// Whether the host has refused storage the program did not ask the
     /// allocator for, and so cannot be told of.
     exhausted: boolean;
@@ -112,7 +116,7 @@ type struct Memory {
     /// every allocation is.
     private const UNIT: u64 = 16;
 
-    static new() -> Memory { return Memory { region: Region::reserve(), places: [], pages: [], small: [], large: [], exhausted: false }; }
+    static new() -> Memory { return Memory { region: Region::reserve(), places: [], pages: [], small: [], large: [], code: [], c: HostMemory::unseen(), exhausted: false }; }
 
     // ---- Allocations ----
 
@@ -162,6 +166,33 @@ type struct Memory {
         const made: Address = this.allocate(0, 1, AllocationKind::Literal);
         if (!made.is_null()) { this.places[made.allocation & Memory::PLACE].meaning = meaning; }
         return made;
+    }
+
+    /// The address of a function, which never ends, and which C may call: the
+    /// bytes there, no part of the program's storage, are the machine's code
+    /// of a jump to `target` that says which function was called.
+    standing_for_code(mut &this, meaning: Meaning, target: CodeTarget) -> Address {
+        if (this.code.is_empty()) {
+            const count: u64 = Region::PAGE / CodeTarget::BYTES;
+            const first: i64 = match (this.divide(1, CodeTarget::BYTES, count)) {
+                Option::Some(made) => { made }
+                Option::None       => {
+                    this.exhausted = true;
+                    return Address::null();
+                }
+            };
+            // A host that runs no code there still runs the program, which
+            // calls a function by what its address stands for.
+            this.region.let_run(this.places[first].start, Region::PAGE);
+            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { this.code.push(first + i); }
+        }
+        const made: mut &Allocation = &this.places[this.code.pop().unwrap()];
+        made.live = true;
+        made.kind = AllocationKind::Literal;
+        made.bytes = 0;
+        made.meaning = meaning;
+        target.write_at(made.start);
+        return Address { allocation: made.number, at: made.start };
     }
 
     /// A free piece of `piece` bytes, the size `size`, whose bytes hold
@@ -271,11 +302,21 @@ type struct Memory {
 
     private page_of(&this, at: u64) -> &Page { return &this.pages[((at - this.region.start) / Region::PAGE) as i64]; }
 
+    /// Whether `address` is of memory that is not the program's, which it
+    /// may have from C: made from none of its storage, and outside the range
+    /// that lies in.
+    is_of_c(&this, address: Address) -> boolean {
+        return address.allocation == Address::NO_ALLOCATION && !address.is_null() && this.c.is_seen && !this.region.spans(address.at);
+    }
+
     // ---- Accesses ----
 
     /// Why `address` cannot be accessed for `count` bytes, if it cannot.
-    check(&this, address: Address, count: i64) -> AccessFault {
+    check(&this, address: Address, count: i64) -> AccessFault { return this.checked(address, count, false); }
+
+    private checked(&this, address: Address, count: i64, for_writing: boolean) -> AccessFault {
         if (address.is_null()) { return AccessFault::NullAddress; }
+        if (this.is_of_c(address)) { return if (this.c.reaches(address.at, count as u64, for_writing)) { AccessFault::None } else { AccessFault::Unallocated }; }
         const number: i64 = this.settled(address).allocation;
         if (!this.is_live(number)) {
             return if (number == Address::NO_ALLOCATION && !this.is_within(address.at)) { AccessFault::Unallocated } else { AccessFault::Ended };
@@ -288,8 +329,8 @@ type struct Memory {
 
     /// Why `count` bytes cannot be written at `address`, if they cannot.
     check_writable(&this, address: Address, count: i64) -> AccessFault {
-        const fault: AccessFault = this.check(address, count);
-        if (!fault.is_none()) { return fault; }
+        const fault: AccessFault = this.checked(address, count, true);
+        if (!fault.is_none() || this.is_of_c(address)) { return fault; }
         return match (this.places[this.settled(address).allocation & Memory::PLACE].kind) {
             AllocationKind::Literal => { AccessFault::ReadOnly }
             _                       => { AccessFault::None }
@@ -297,7 +338,7 @@ type struct Memory {
     }
 
     /// The bytes from `address`, which must be accessible.
-    run(&this, address: Address) -> ByteRun { return this.region.run(address.at); }
+    run(&this, address: Address) -> ByteRun { return if (this.region.spans(address.at)) { this.region.run(address.at) } else { ByteRun::unmarked(address.at as mut u8*) }; }
 
     /// The scalar of `form` at `address`, or why it cannot be read.
     read(&this, address: Address, form: ScalarForm) -> Result<Scalar, AccessFault> {

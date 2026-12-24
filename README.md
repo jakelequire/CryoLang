@@ -204,7 +204,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo pkg publish` | Put a library on the registry, once signed in with `cryo pkg login`; `cryo help pkg` lists what its owners can do there. |
 | `cryo vendor` | Register a C library for `import vendor::Name`. |
 | `cryo upgrade` | Replace this install with the newest release of Cryo (`--check`: only say whether there is one). |
-| `cryo interpret <file>` | Run a file without compiling it, `async` functions included, checking memory as it goes (experimental; it stops at what it does not cover, such as threads). |
+| `cryo interpret [file\|directory]` | Run a file or a project without compiling it, calling C where it does, checking memory as it goes (experimental; it stops at what it does not cover, such as inline assembly). |
 | `cryo demangle <symbol>` | Decode a mangled Cryo symbol. |
 | `cryo version` | Print the version (`--verbose`: the binary, the standard library, LLVM, the target). |
 

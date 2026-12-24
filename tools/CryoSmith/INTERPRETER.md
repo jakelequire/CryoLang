@@ -90,10 +90,15 @@ after a link.
 ### 1.2 The command
 
 ```
-cryo interpret <file> [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret [file|directory] [--mir-phase=built|elaborated|optimized] [--skip-mir-pass=NAME,...] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
 ```
 
-What the program writes to standard output is written there. The exit code
+A directory, the current one where none is given, stands for the project
+whose `cryoconfig` is in it or above it, with its dependencies and the C
+libraries its `[link]` sections name; of a project with several executables
+the last runs, as under `cryo run`.
+
+What the program writes is written as it writes it. The exit code
 is the program's own (what `main` returns) when it runs to its end; a
 refusal by the front end exits 1, as `cryo check` does; anything the
 interpreter itself reports exits with a code of its own (section 7).
@@ -198,7 +203,23 @@ At exit every heap block must have been freed. A block still live is a
 **leak** and a violation: this is how the interpreter judges the standard
 library's reference counting without trusting it (section 6).
 
-### 4.1 An address as an integer
+### 4.1 Memory of C's
+
+What a C function answers may be the address of memory that is not the
+program's: a block of C's own allocator, a stream, a variable. Nothing is
+known of it but what the host says, that it is there and may be read or
+written. A read of it finds whatever bytes are there, all of them holding
+something, and an access to memory the host does not have is a violation, as
+one to an address in no allocation is before the program has called C.
+`free` and `realloc` of such an address are C's own.
+
+What C does with the program's memory is not seen either. From the call on,
+the bytes of each allocation an argument leads to count as holding
+something, whether C wrote them or not: those an address among the arguments
+points into, and those the addresses there point into, as far as their types
+say that they are addresses. A leak of C's own is not reported.
+
+### 4.2 An address as an integer
 
 An address is a number, as in a compiled program: a cast to an integer gives
 it, every operation on that integer is the integer's own, and a cast back
@@ -262,7 +283,35 @@ stand. A panic goes on in the cleanup block the instruction names, where one
 is named, and to the caller at its end; one raised while another unwinds, or
 in a build that does not unwind, ends the program at once.
 
-### 5.1 Threads and time
+### 5.1 Calls of C
+
+A foreign function with no rule (section 6) is C's own, called in the
+interpreter's process with each value passed as compiled code passes it: a
+struct by value goes in the registers or on the stack that the target's C
+rules say, by the classifier code generation uses.
+
+**Where it is found.** A project that names libraries in `[link]` has them
+linked by the C compiler that links the project, with the same flags, into a
+shared library made for the run and removed after it, and each name is
+looked up there. Any other program finds its names in the system's libraries
+that every program is linked with, and has the library made for a name they
+do not hold. A name found nowhere is not covered, with what the linker said.
+
+**Calls back.** The address of a function of the program may be called by C:
+the bytes there are machine code that enters the interpreter. A panic that
+leaves the function leaves C's frames too, with nothing of C's run, and goes
+on in the frame that called C. A thread C started may call the program: it
+is a thread of the program from then on, with thread-local variables of its
+own. A panic no frame of the program catches there ends the program.
+
+**What is not covered:** a function that handles a signal, `longjmp`, and
+the POSIX thread calls with no rule, since the interpreter's threads and
+locks are its own; a function of variable arguments called from C; and a
+program interpreted for another target than the compiler's own, which calls
+no C at all. A block of the program's that C itself frees is C's to refuse:
+the program must free what it allocated.
+
+### 5.2 Threads and time
 
 **One runs at a time.** Each thread of the program has a thread of the host,
 for its stack, and exactly one of them runs. Its turn passes to the next in
@@ -287,6 +336,12 @@ for: a program that sleeps for an hour takes no time to run, and two sleeps
 end in the order of their times. It starts at the time of day the run
 started at.
 
+**While a thread is in C** its turn is free. A call that ends within a
+millisecond changes no order, since the thread takes its turn again; one
+that lasts lets the next in line run meanwhile. Time then passes as the
+host's does, since only the host knows when the call ends, and the order of
+the threads depends on it.
+
 **The end.** The program ends when `main` returns, wherever its other
 threads stand; what they had allocated is then no leak, since they had not
 finished with it. A violation, or a panic that is not caught, on any thread
@@ -308,7 +363,7 @@ the machine is exactly two kinds of declaration:
   type's layout (section 4); the bit operations (byte swaps,
   population and zero counts, rotations) compute their result by the
   definitions `stdlib/core/intrinsics.cryo` gives them; the atomics read and
-  write as any other access does (one thread runs at a time, section 5.1);
+  write as any other access does (one thread runs at a time, section 5.2);
   `panic` ends the run as a program panic (section 7);
   `location` builds the `Location` of the call: its file, line and column
   and the function it is in, or those of the call that entered the
@@ -316,21 +371,23 @@ the machine is exactly two kinds of declaration:
 - **foreign functions** and the runtime's, the declarations of an `extern` block, identified
   by the C symbol they bind - a fact of the boundary, not a spelling in
   Cryo: `memcpy`, `memmove`, `memset`, `memcmp` and `strlen` act on bytes;
-  `printf`, `putchar` and `fflush` write to standard output (the subset of
+  `printf` and `putchar` write to standard output (the subset of
   `printf` conversions the standard library's print path uses: `%.*s`,
-  `%c`, `%s`, `%d`, `%u`, `%llu`); the host's console queries answer that
-  standard output is not a console, so a run's output is the same on every
-  host; the operating system's random sources (`SystemFunction036`,
+  `%c`, `%s`, `%d`, `%u`, `%llu`, and C's own `printf` the rest); the
+  operating system's random sources (`SystemFunction036`,
   `getrandom`) fill their buffer from a fixed stream, the same in every
   run, so a hash map's per-map key is drawn as the library draws it but
   never varies; the calls that start and join threads, take locks and tell
-  the time do what section 5.1 says, Windows' and POSIX's each by its own
+  the time do what section 5.2 says, Windows' and POSIX's each by its own
   documentation; and the objects the asynchronous executor waits on (a
-  completion port, an `epoll`, an `eventfd`) are the interpreter's own.
+  completion port, an `epoll`, an `eventfd`) are the interpreter's own,
+  which no other call can be given. `fork` leaves the new process the thread
+  that called it alone.
 
 A machine rule is small and written against the C or LLVM definition of the
 operation, never against the compiler's lowering of it. A foreign function
-with no rule is not covered (section 7).
+with no rule is called (section 5.1): files, the console and other
+processes are the host's.
 
 **Why the library is interpreted rather than given rules.** A rule per
 library function would need an identity for each - `println`, `Box::new` -
@@ -368,8 +425,9 @@ Every construct the language has runs, `async` functions, trait objects,
 closures and unwinding included, and the standard library runs through its
 own bodies. What stops a run as not covered is what lies past the machine:
 
-- a foreign function with no rule of section 6: files, sockets, processes
-  and any library of the program's own among them;
+- the calls of C that section 5.1 leaves out;
+- a socket the asynchronous executor waits on, and a handle or a descriptor
+  of the interpreter's own given to a call with no rule;
 - inline assembly;
 - a float operation that section 3 leaves out.
 

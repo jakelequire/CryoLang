@@ -1,0 +1,646 @@
+/// Calls of C, and C's calls back.  A C function the machine has no rule for
+/// is the host's own: it runs in this process, on the host's thread of the
+/// program's thread that calls it, with the program's memory as it is, whose
+/// addresses are the host's.
+///
+/// A function of the program is a number to the interpreter, but C may call
+/// its address: the bytes there jump to code that calls the interpreter.
+///
+/// What C does is not seen.  Whatever it is given the address of counts as
+/// written once it has been, and memory it gives the address of is read and
+/// written with nothing known of it (`HostMemory`).
+
+namespace compiler::interpret::foreign;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{
+    Address, Allocation, AllocationKind, ByteRun, Bytes, Machine, MachineArgument, Meaning, MirArgument, MirInterpreter, MirValue, ProgramThread, Scalar, ScalarForm, Stop,
+};
+import compiler::mir::{ MirInstance, MirLocalId };
+import compiler::types::{ FunctionType, OverloadId, Type, TypeKind, TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::ffi::libc;
+import std::sys::syscall;
+import std::time::clock::{ sleep };
+import std::time::duration::{ Duration };
+
+/// Makes the native code that values cross between the interpreter and C by.
+type trait NativeCode {
+    /// The address of code that calls a C function taking `parameters` and
+    /// giving `result`.  It takes the function's address, the address of the
+    /// addresses of the arguments, where the result goes, and the place that
+    /// holds where a call is left to; it answers 1 where the call was left,
+    /// else 0.
+    caller(mut &this, parameters: &[TypeRef], result: TypeRef) -> Result<u64, String>;
+
+    /// The address of code that C calls as a function taking `parameters`
+    /// and giving `result`, with the called address in the register the
+    /// jump there leaves it in.  It calls `answers` with that address, the
+    /// address of the arguments' addresses and where the result goes, and
+    /// leaves C for the place that answers, unless it is null.
+    entry(mut &this, parameters: &[TypeRef], result: TypeRef, answers: u64) -> Result<u64, String>;
+}
+
+/// The C libraries of the program.
+type trait ForeignLibraries {
+    /// The address of what `symbol` names, or why it has none.
+    address_of(mut &this, symbol: string) -> Result<u64, String>;
+}
+
+/// What a machine calls C by.
+type struct Foreign {
+    private code:        Option<virtual mut &NativeCode>;
+    private libraries:   Option<virtual mut &ForeignLibraries>;
+    /// The interpreter that C's calls reach.
+    private interpreter: mut MirInterpreter*;
+    /// Where each C name looked up so far is.
+    private found:       HashMap<u64, u64>;
+    /// Whether the program has C call a function of it at the end.
+    ends_by_exit:        boolean;
+
+    /// No way to call C.
+    static none() -> Foreign { return Foreign { code: Option::None, libraries: Option::None, interpreter: null, found: HashMap::<u64, u64>::new(), ends_by_exit: false }; }
+
+    /// Call the functions of `libraries` by what `code` makes.
+    connect(mut &this, code: virtual mut &NativeCode, libraries: virtual mut &ForeignLibraries) -> void {
+        this.code = Option::Some(code);
+        this.libraries = Option::Some(libraries);
+    }
+
+    /// Whether C can be called.
+    is_connected(&this) -> boolean { return this.code.is_some(); }
+
+    /// `interpreter` answers C's calls.
+    called_back_in(mut &this, interpreter: mut MirInterpreter*) -> void { this.interpreter = interpreter; }
+
+    /// Where the first call of one of the program's functions from C goes.
+    first_call(&this) -> CodeTarget {
+        const first: () -> void = first_call_from_c;
+        return CodeTarget { code: first as void* as u64, interpreter: this.interpreter as u64 };
+    }
+}
+
+/// Where the code at the address of one of the program's functions goes on,
+/// and the interpreter the function is of.
+type struct CodeTarget {
+    code:        u64;
+    interpreter: u64;
+
+    /// How much of the memory a function's address stands for it takes: the
+    /// two instructions, then the two addresses.
+    const BYTES: u64 = 32;
+    private const CODE_AT:        u64 = 16;
+    private const INTERPRETER_AT: u64 = 24;
+
+    /// `movabs $at, %r10` and `jmp *0(%rip)`.  No C function is passed
+    /// anything in `r10`.
+    write_at(&this, at: u64) -> void {
+        const begun: mut u8* = at as mut u8*;
+        begun[0] = 0x49;
+        begun[1] = 0xBA;
+        libc::memcpy(begun + 2, &at, 8);
+        const jump: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
+        libc::memcpy(begun + 10, &jump, 6);
+        *((at + CodeTarget::CODE_AT) as mut u64*) = this.code;
+        *((at + CodeTarget::INTERPRETER_AT) as mut u64*) = this.interpreter;
+    }
+
+    /// From now on the code at `at` goes on at `code`.
+    static redirect(at: u64, code: u64) -> void { *((at + CodeTarget::CODE_AT) as mut u64*) = code; }
+
+    /// The interpreter of the function at `at`.
+    static interpreter_of(at: u64) -> mut MirInterpreter* { return *((at + CodeTarget::INTERPRETER_AT) as u64*) as mut MirInterpreter*; }
+}
+
+/// The signature of one of the program's functions.
+type struct CalledSignature {
+    parameters: [TypeRef];
+    result:     TypeRef;
+}
+
+implement struct Machine {
+    // ---- Calls of C ----
+
+    /// Where C keeps the texts of the environment, for a program whose entry
+    /// is given them.
+    host_environment(mut &this) -> Option<Address> {
+        if (!this.c.is_connected()) { return Option::None; }
+        const texts: u64 = environment();
+        if (texts == 0) { return Option::None; }
+        this.memory.c.see();
+        return Option::Some(Address::outside(texts));
+    }
+
+    /// Whether C's `symbol` does with a thread or its calls what only the
+    /// machine, whose they are, could: end it, leave its calls, or use the
+    /// machine's locks as C's own.
+    private static changes_the_run(symbol: string) -> boolean {
+        return match (symbol) {
+            "longjmp" | "siglongjmp" | "_longjmp" | "setjmp" | "_setjmp" | "sigsetjmp" | "ExitThread" | "TerminateThread" | "SuspendThread" | "vfork" => { true }
+            _ => { Str::new(symbol).starts_with("pthread_") }
+        };
+    }
+
+    /// Refuse the signal handler `handler`, unless it is one of the system's,
+    /// 0 and 1: C would run it in the middle of whatever the interpreter does.
+    private no_handler(&this, handler: Address, span: SourceSpan) -> Result<(), Stop> {
+        if (handler.at <= 1) { return Result::Ok(()); }
+        return Result::Err(Machine::not_covered("a function of the program that handles a signal", span));
+    }
+
+    /// `fork`, which leaves the new process the calling thread alone.  The
+    /// turn is kept, so that no other thread holds it there.
+    private fork(mut &this, result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const process: i32 = fork_process();
+        if (process == 0) { this.threads.are_gone(); }
+        if (process < 0) { this.store_number(this.errno_place(span)?, libc::errno() as u64, 32, span)?; }
+        return this.integer_result(process as i64 as u128, result, span);
+    }
+
+    /// Refuse to give C a handle or a descriptor that is the machine's own.
+    private no_object_of_ours(&this, value: Scalar, span: SourceSpan) -> Result<(), Stop> {
+        const is_ours: boolean = match (value) {
+            Scalar::Pointer(address) => { address.allocation == Address::NO_ALLOCATION && this.names_object(address.at) }
+            Scalar::Integer(bits, _) => { this.names_object(bits as u64) }
+            _                        => { false }
+        };
+        if (!is_ours) { return Result::Ok(()); }
+        return Result::Err(Machine::not_covered("this call on a thread, a port, a poll or a counter of the program's", span));
+    }
+
+    /// Call the C function `symbol`: its result, an aggregate's where it
+    /// lies, which is the caller's to end.
+    call_c(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        if (Machine::changes_the_run(symbol)) { return Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)); }
+        match (symbol) {
+            "signal"    => { this.no_handler(this.address_argument(values, 1, span)?, span)?; }
+            "sigaction" => {
+                const asked: Address = this.address_argument(values, 1, span)?;
+                if (!asked.is_null()) { this.no_handler(this.load_address(asked, span)?, span)?; }
+            }
+            "fork" => { return this.fork(result, span); }
+            "atexit" | "on_exit" | "_onexit" => { this.c.ends_by_exit = true; }
+            _ => { }
+        }
+        return this.call_c_at(this.c_address(symbol, span)?.at, values, result, span);
+    }
+
+    /// Where C has `symbol`, a function or a variable.
+    c_address(mut &this, symbol: string, span: SourceSpan) -> Result<Address, Stop> {
+        this.memory.c.see();
+        const key: u64 = symbol as u8* as u64;
+        match (this.c.found.get(&key)) {
+            Option::Some(known) => { return Result::Ok(Address::outside(known)); }
+            Option::None        => { }
+        }
+        const looked_up: Result<u64, String> = match (&this.c.libraries) {
+            Option::Some(libraries) => { libraries.address_of(symbol) }
+            Option::None            => { Result::Err(String::from("the program is interpreted as for another machine than this one")) }
+        };
+        return match (looked_up) {
+            Result::Ok(address) => {
+                this.c.found.insert(key, address);
+                Result::Ok(Address::outside(address))
+            }
+            Result::Err(reason) => { Result::Err(Stop::not_covered(f"C's `{symbol}`: {reason}", span)) }
+        };
+    }
+
+    /// Call the C function at the address `function_`, as `call_c` does.
+    call_c_at(mut &this, function_: u64, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < values.length(); i++) { parameters.push(values[i].argument_type); }
+        const made: Result<u64, String> = match (&this.c.code) {
+            Option::Some(code) => { code.caller(&parameters, result) }
+            Option::None       => { Result::Err(String::from("the program is interpreted as for another machine than this one")) }
+        };
+        const caller: (u64, u64, u64, u64) -> i32 = match (made) {
+            Result::Ok(address) => { address as void* as (u64, u64, u64, u64) -> i32 }
+            Result::Err(reason) => { return Result::Err(Stop::not_covered(f"this call of C: {reason}", span)); }
+        };
+        this.memory.c.see();
+
+        // Each argument where the call reads it: an aggregate where it lies.
+        mut words: [u64] = [];
+        words.resize(values.length() * 2, 0);
+        mut places: [u64] = [];
+        mut lists: [[u64]] = [];
+        mut given: HashSet<i64> = HashSet::<i64>::new();
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            const held: TypeRef = values[i].argument_type;
+            const word: mut u64* = words.as_mutable_pointer() + i * 2;
+            this.no_object_of_ours(values[i].value, span)?;
+            match (values[i].value) {
+                Scalar::Pointer(place) if (this.layout.is_aggregate(held)) => {
+                    this.give_parts(place, held, 1, &given);
+                    places.push(place.at);
+                    continue;
+                }
+                Scalar::Pointer(_) if (this.layout.kind_of(held) == TypeKind::VaList) => {
+                    mut list: [u64] = this.listed_words(values, i, span)?;
+                    *word = as_va_list(&list);
+                    lists.push(list);
+                }
+                Scalar::Pointer(place) => {
+                    this.give(place, this.layout.pointee(held), &given);
+                    ByteRun::unmarked(word as mut u8*).write(values[i].value);
+                }
+                value => { ByteRun::unmarked(word as mut u8*).write(value); }
+            }
+            places.push(word as u64);
+        }
+        const answers_aggregate: boolean = this.layout.is_aggregate(result);
+        const placed: Address = if (answers_aggregate) { this.allocate(result, AllocationKind::Stack) } else { Address::null() };
+        this.has_storage(span)?;
+        mut answer: [u64; 2] = [0, 0];
+
+        const running: mut ProgramThread* = this.threads.current;
+        const errno: Address = this.errno_place(span)?;
+        const error_before: i32 = this.load_number(errno, 32, span)? as i32;
+        const last_error_before: u32 = running.last_error;
+        this.leave_for_c(running);
+        set_errors(error_before, last_error_before);
+        const left: i32 = caller(function_, places.as_pointer() as u64, if (answers_aggregate) { placed.at } else { &answer as void* as u64 }, &running.landing as void* as u64);
+        const error_after: i32 = libc::errno();
+        const last_error_after: u32 = last_error();
+        const goes_on: boolean = this.come_from_c(running);
+        if (left != 0) {
+            match (running.left_with.take()) {
+                Option::Some(stop) => { return Result::Err(stop); }
+                Option::None       => { }
+            }
+        }
+        if (!goes_on) { return Result::Err(Stop::ended(span)); }
+        running.last_error = last_error_after;
+        this.store_number(errno, error_after as u64, 32, span)?;
+
+        if (answers_aggregate) {
+            this.memory.run(placed).mark_holding(this.layout.bytes(result));
+            return Result::Ok(Option::Some(Scalar::Pointer(placed)));
+        }
+        return match (this.layout.form(result)) {
+            Option::Some(form) => {
+                match (ByteRun::unmarked(&answer as mut u8*).read(form)) {
+                    Result::Ok(value)  => { Result::Ok(Option::Some(value)) }
+                    Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
+                }
+            }
+            Option::None       => { Result::Ok(Option::None) }
+        };
+    }
+
+    /// The words a list of variable arguments holds in memory, each in eight
+    /// bytes: what is left of the one that lies where the argument at
+    /// `index` points.
+    private listed_words(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<[u64], Stop> {
+        const list: i64 = this.list_argument(values, index, span)?;
+        mut words: [u64] = [];
+        for (mut i: i64 = this.lists[list].read; i < this.lists[list].values.length(); i++) {
+            mut word: u64 = 0;
+            ByteRun::unmarked(&word as mut u8*).write(this.lists[list].values[i].value);
+            words.push(word);
+        }
+        return Result::Ok(words);
+    }
+
+    /// C is given `address`, where a value of type `pointee` lies, or many:
+    /// each byte from there to the end of the allocation holds something
+    /// from now on, and no address among them is known by its allocation,
+    /// since C may write any.  What the addresses there point at is given
+    /// too, by their types: past a `void*` or a `u8*`, C knows no more than
+    /// the program tells it.
+    private give(mut &this, address: Address, pointee: TypeRef, given: mut &HashSet<i64>) -> void {
+        const held: Allocation = match (this.memory.allocation_at(address)) {
+            Option::Some(found) => { *found }
+            Option::None        => { return; }
+        };
+        const is_writable: boolean = match (held.kind) {
+            AllocationKind::Literal => { false }
+            _                       => { true }
+        };
+        if (!is_writable || !given.insert(held.number)) { return; }
+        const left: i64 = held.bytes - (address.at - held.start) as i64;
+        this.memory.run(address).mark_holding(left);
+        const each: i64 = this.layout.bytes(pointee);
+        if (each > 0) { this.give_parts(address, pointee, left / each, given); }
+    }
+
+    /// Give C what the addresses in the `count` values of type `t` from
+    /// `place` on point at.
+    private give_parts(mut &this, place: Address, t: TypeRef, count: i64, given: mut &HashSet<i64>) -> void {
+        if (!this.holds_addresses(t)) { return; }
+        const each: i64 = this.layout.bytes(t);
+        for (mut i: i64 = 0; i < count; i++) {
+            const value: Address = place.advanced(i * each);
+            match (this.layout.kind_of(t)) {
+                TypeKind::Struct | TypeKind::Tuple => {
+                    for (mut field: i64 = 0; field < this.layout.field_count(t); field++) {
+                        this.give_parts(value.advanced(this.layout.field_offset(t, field)), this.layout.field_type(t, field), 1, given);
+                    }
+                }
+                TypeKind::Array => {
+                    const element: TypeRef = this.layout.type_of(t).as_array().element;
+                    this.give_parts(value, element, each / this.layout.bytes(element), given);
+                }
+                _ => {
+                    match (this.memory.read(value, ScalarForm::Pointer)) {
+                        Result::Ok(Scalar::Pointer(next)) => { this.give(next, this.layout.pointee(t), given); }
+                        _                                 => { }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a value of type `t` holds addresses C can go by: a pointer or
+    /// a text, by itself or as a part of a struct, a tuple or an array.
+    private holds_addresses(&this, t: TypeRef) -> boolean {
+        return match (this.layout.kind_of(t)) {
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::String => { true }
+            TypeKind::Array => {
+                const element: TypeRef = this.layout.type_of(t).as_array().element;
+                this.layout.bytes(element) > 0 && this.holds_addresses(element)
+            }
+            TypeKind::Struct | TypeKind::Tuple => {
+                for (mut field: i64 = 0; field < this.layout.field_count(t); field++) {
+                    if (this.holds_addresses(this.layout.field_type(t, field))) { return true; }
+                }
+                false
+            }
+            _ => { false }
+        };
+    }
+}
+
+implement struct MirInterpreter {
+    // ---- Calls from C ----
+
+    /// The signature the function at `place` is called by from C.
+    private signature_at(&this, place: Address) -> Result<CalledSignature, Stop> {
+        const body: MirInstance* = match (this.machine.memory.meaning(place)) {
+            Meaning::Function(entry) => {
+                const found: MirInstance* = this.program.bodies.function_body(entry);
+                if (found == null) { return this.declared_signature(entry); }
+                found
+            }
+            Meaning::Lambda(found)   => { found }
+            _                        => { return Result::Err(Machine::violation("a call from C of what is no function", SourceSpan::none())); }
+        };
+        if (body.body.variadic.is_some()) {
+            return Result::Err(Machine::not_covered("a function of variable arguments called from C", body.body.source_scopes[0].span));
+        }
+        mut parameters: [TypeRef] = [];
+        for (mut i: u32 = 1; i as i64 <= body.body.argument_count as i64; i++) { parameters.push(body.local_type(MirLocalId { index: i })); }
+        return Result::Ok(CalledSignature { parameters: parameters, result: body.local_type(MirLocalId::result()) });
+    }
+
+    /// The signature `entry`, which has no body, is declared with.
+    private declared_signature(&this, entry: OverloadId) -> Result<CalledSignature, Stop> {
+        const declared: Type* = this.machine.layout.type_of(this.machine.ctx.decl_index.entry_signature(entry));
+        const called: FunctionType* = declared.as_function();
+        mut parameters: [TypeRef] = [];
+        parameters.append(&called.param_types);
+        return Result::Ok(CalledSignature { parameters: parameters, result: called.return_type });
+    }
+
+    /// Where C's calls of the function at `place` go from its first on.
+    first_called_from_c(mut &this, place: u64) -> u64 {
+        const calling: mut ProgramThread* = this.machine.threads.here();
+        if (!this.machine.come_from_c(calling)) { this.stay(calling); }
+        const made: Result<u64, Stop> = this.entry_for(place);
+        return match (made) {
+            Result::Ok(code)  => {
+                CodeTarget::redirect(place, code);
+                this.machine.leave_for_c(calling);
+                code
+            }
+            Result::Err(stop) => {
+                this.machine.threads.end_program(Result::Err(stop));
+                this.stay(calling);
+                0
+            }
+        };
+    }
+
+    private entry_for(mut &this, place: u64) -> Result<u64, Stop> {
+        const signature: CalledSignature = this.signature_at(Address::outside(place))?;
+        const answers: (u64, u64*, mut u8*) -> mut void* = called_from_c;
+        const made: Result<u64, String> = match (&this.machine.c.code) {
+            Option::Some(code) => { code.entry(&signature.parameters, signature.result, answers as void* as u64) }
+            Option::None       => { Result::Err(String::from("no code is made for it")) }
+        };
+        return match (made) {
+            Result::Ok(code)    => { Result::Ok(code) }
+            Result::Err(reason) => { Result::Err(Stop::not_covered(f"this call from C: {reason}", SourceSpan::none())) }
+        };
+    }
+
+    /// Answer C's call of the function at `place`: where C is left to, or
+    /// null for it to go on.
+    answer_c(mut &this, place: u64, arguments: u64*, result: mut u8*) -> mut void* {
+        const calling: mut ProgramThread* = this.machine.threads.here();
+        const landing: mut void* = calling.landing;
+        if (!this.machine.come_from_c(calling)) {
+            if (landing == null) { this.stay(calling); }
+            calling.let_go();
+            return landing;
+        }
+        match (this.answered(Address::outside(place), arguments, result)) {
+            Result::Ok(_)     => {
+                this.machine.leave_for_c(calling);
+                return null;
+            }
+            Result::Err(stop) => {
+                if (landing == null) {
+                    // Nothing of the program's is there to go back to.
+                    this.machine.threads.end_program(Result::Err(stop));
+                    this.stay(calling);
+                } else {
+                    calling.left_with = Option::Some(stop);
+                    this.machine.leave_for_c(calling);
+                }
+                return landing;
+            }
+        }
+    }
+
+    /// The program has ended, and C is not to go on: the host's thread
+    /// stays here until the process ends.
+    private stay(&this, calling: mut ProgramThread*) -> void {
+        calling.let_go();
+        while (true) { sleep(Duration::from_seconds(3600)); }
+    }
+
+    /// Call the function at `place` with what `arguments` point at, and put
+    /// what it gives at `into`.
+    private answered(mut &this, place: Address, arguments: u64*, into: mut u8*) -> Result<(), Stop> {
+        const signature: CalledSignature = this.signature_at(place)?;
+        const span: SourceSpan = SourceSpan::none();
+        mut given: [MirArgument] = [];
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const held: TypeRef = signature.parameters[i];
+            const passed: ByteRun = ByteRun::unmarked(arguments[i] as mut u8*);
+            const value: MirValue = match (this.machine.layout.form(held)) {
+                Option::Some(form) => {
+                    match (passed.read(form)) {
+                        Result::Ok(read)   => { MirValue::One(read) }
+                        Result::Err(fault) => { return Result::Err(Machine::fault(fault, span)); }
+                    }
+                }
+                Option::None       => {
+                    const whole: Bytes = Bytes::new(this.machine.layout.bytes(held));
+                    whole.run().copy_from(&passed, whole.count);
+                    MirValue::Run(whole)
+                }
+            };
+            given.push(MirArgument { value: value, argument_type: held });
+        }
+        match (this.call_value(Scalar::Pointer(place), given, signature.result, span)?) {
+            MirValue::Nothing    => { }
+            MirValue::One(value) => { ByteRun::unmarked(into).write(value); }
+            MirValue::Run(whole) => {
+                const made: ByteRun = whole.run();
+                ByteRun::unmarked(into).copy_from(&made, whole.count);
+            }
+        }
+        return Result::Ok(());
+    }
+}
+
+/// What the code C calls asks: `MirInterpreter::answer_c`.
+private function called_from_c(place: u64, arguments: u64*, result: mut u8*) -> mut void* {
+    return CodeTarget::interpreter_of(place).answer_c(place, arguments, result);
+}
+
+/// The code for the calls of the function at `place`.
+![no_mangle]
+function cryo_interpret_first_called(place: u64) -> u64 { return CodeTarget::interpreter_of(place).first_called_from_c(place); }
+
+/// Keep every register that may hold an argument, and `r10`, which holds the
+/// function called; ask where its calls go; and go there.
+![target(windows)] ![naked]
+private function first_call_from_c() {
+    ![arch(x86_64, att)]
+    asm {
+        pushq %rcx
+        pushq %rdx
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        subq $96, %rsp
+        movups %xmm0, 32(%rsp)
+        movups %xmm1, 48(%rsp)
+        movups %xmm2, 64(%rsp)
+        movups %xmm3, 80(%rsp)
+        movq %r10, %rcx
+        call cryo_interpret_first_called
+        movups 32(%rsp), %xmm0
+        movups 48(%rsp), %xmm1
+        movups 64(%rsp), %xmm2
+        movups 80(%rsp), %xmm3
+        addq $96, %rsp
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdx
+        popq %rcx
+        jmp *%rax
+    }
+}
+
+![target(unix)] ![naked]
+private function first_call_from_c() {
+    ![arch(x86_64, att)]
+    asm {
+        pushq %rdi
+        pushq %rsi
+        pushq %rdx
+        pushq %rcx
+        pushq %r8
+        pushq %r9
+        pushq %rax
+        pushq %r10
+        subq $136, %rsp
+        movups %xmm0, 0(%rsp)
+        movups %xmm1, 16(%rsp)
+        movups %xmm2, 32(%rsp)
+        movups %xmm3, 48(%rsp)
+        movups %xmm4, 64(%rsp)
+        movups %xmm5, 80(%rsp)
+        movups %xmm6, 96(%rsp)
+        movups %xmm7, 112(%rsp)
+        movq %r10, %rdi
+        call cryo_interpret_first_called
+        movq %rax, %r11
+        movups 0(%rsp), %xmm0
+        movups 16(%rsp), %xmm1
+        movups 32(%rsp), %xmm2
+        movups 48(%rsp), %xmm3
+        movups 64(%rsp), %xmm4
+        movups 80(%rsp), %xmm5
+        movups 96(%rsp), %xmm6
+        movups 112(%rsp), %xmm7
+        addq $136, %rsp
+        popq %r10
+        popq %rax
+        popq %r9
+        popq %r8
+        popq %rcx
+        popq %rdx
+        popq %rsi
+        popq %rdi
+        jmp *%r11
+    }
+}
+
+// The host's `errno`, and what Windows says of its last error, are the
+// running program's for as long as a call of C lasts.
+
+![target(windows)]
+private function set_errors(errno: i32, last: u32) -> void {
+    libc::set_errno(errno);
+    syscall::SetLastError(last);
+}
+
+![target(windows)]
+private function last_error() -> u32 { return syscall::GetLastError(); }
+
+![target(unix)]
+private function set_errors(errno: i32, last: u32) -> void { libc::set_errno(errno); }
+
+![target(unix)]
+private function last_error() -> u32 { return 0; }
+
+/// A program for Windows asks the system for its environment instead.
+![target(windows)]
+private function environment() -> u64 { return 0; }
+
+![target(unix)]
+private function environment() -> u64 { return *(libc::dlsym(null, "environ" as u8*) as u64*); }
+
+![target(windows)]
+private function fork_process() -> i32 { return -1; }
+
+![target(unix)]
+private function fork_process() -> i32 { return libc::fork(); }
+
+/// The `va_list` whose arguments are `words`: where the next one is.
+![target(windows)]
+private function as_va_list(words: mut &[u64]) -> u64 { return words.as_pointer() as u64; }
+
+/// The `va_list` whose arguments are `words`: one with no register's left, so
+/// that each is read from memory.  It is put before them, in the three words
+/// of `__va_list_tag`: how much of the registers is used up, all 48 bytes of
+/// the integers' and all 176 of the two kinds', where the next in memory is,
+/// and where the registers are.
+![target(unix)]
+private function as_va_list(words: mut &[u64]) -> u64 {
+    words.insert(0, 0);
+    words.insert(0, 0);
+    words.insert(0, 48 | (176 << 32));
+    words[1] = (words.as_pointer() + 3) as u64;
+    return words.as_pointer() as u64;
+}

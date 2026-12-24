@@ -130,6 +130,9 @@ implement enum AccessFault {
 /// makes one has checked that what is asked of it lies within the run.
 type struct ByteRun {
     data:    mut u8*;
+    /// Null for bytes of which nothing is known but what they are: C's, whose
+    /// memory every byte of holds something, and no address of which is known
+    /// to be made from an allocation.
     marks:   mut u8*;
     /// One for each eight bytes, holding the origin of the address that
     /// starts among them: two addresses never start in the same eight.
@@ -151,8 +154,12 @@ type struct ByteRun {
     /// The marks of a whole address: each byte's place in it, in order.
     private const WHOLE_ADDRESS: u64     = 0x3D352D251D150D05;
 
+    /// The bytes at `data`, of which nothing is known.
+    static unmarked(data: mut u8*) -> ByteRun { return ByteRun { data: data, marks: null, origins: null, skew: 0 }; }
+
     /// The run from byte `offset` of this one on.
     from(&this, offset: i64) -> ByteRun {
+        if (this.marks == null) { return ByteRun::unmarked(this.data + offset); }
         const start: i64 = this.skew + offset;
         return ByteRun { data: this.data + offset, marks: this.marks + offset, origins: this.origins + start / 8, skew: start % 8 };
     }
@@ -168,6 +175,7 @@ type struct ByteRun {
     /// Why the first `count` bytes cannot be read as a value, if they
     /// cannot.
     unreadable(&this, count: i64) -> AccessFault {
+        if (this.marks == null) { return AccessFault::None; }
         mut i: i64 = 0;
         while (i < count) {
             if (count - i >= 8 && (this.marks_at(i) & ByteRun::EACH_STATE) == ByteRun::EACH_HOLDING) {
@@ -184,6 +192,7 @@ type struct ByteRun {
 
     /// Whether any of the first `count` bytes holds something.
     holds_any(&this, count: i64) -> boolean {
+        if (this.marks == null) { return true; }
         mut i: i64 = 0;
         while (i < count) {
             if (count - i >= 8) {
@@ -199,10 +208,11 @@ type struct ByteRun {
 
     /// Say that the first `count` bytes hold what `data` has there, none of
     /// it an address.
-    mark_holding(&this, count: i64) -> void { libc::memset(this.marks, ByteRun::HOLDING as i32, count as u64); }
+    mark_holding(&this, count: i64) -> void { if (this.marks != null) { libc::memset(this.marks, ByteRun::HOLDING as i32, count as u64); } }
 
     /// Say that what the first `count` bytes held was moved out.
     mark_moved(&this, count: i64) -> void {
+        if (this.marks == null) { return; }
         for (mut i: i64 = 0; i < count; i++) {
             if ((this.marks[i] & ByteRun::HOLDING) != 0) { this.marks[i] = ByteRun::MOVED; }
         }
@@ -254,14 +264,14 @@ type struct ByteRun {
     private address(&this) -> Address {
         mut at: u64 = 0;
         libc::memcpy(&at, this.data, 8);
-        if (this.marks_at(0) != ByteRun::WHOLE_ADDRESS) { return Address::outside(at); }
+        if (this.marks == null || this.marks_at(0) != ByteRun::WHOLE_ADDRESS) { return Address::outside(at); }
         return Address { allocation: this.origins[0], at: at };
     }
 
     private put_address(&this, address: Address) -> void {
         const at: u64 = address.at;
         libc::memcpy(this.data, &at, 8);
-        if (address.allocation == Address::NO_ALLOCATION) {
+        if (this.marks == null || address.allocation == Address::NO_ALLOCATION) {
             this.mark_holding(8);
             return;
         }
@@ -282,6 +292,11 @@ type struct ByteRun {
     /// all: a byte that holds nothing is copied as one that holds nothing,
     /// so a read of it is refused where it happens.  The two may overlap.
     copy_from(&this, source: &ByteRun, count: i64) -> void {
+        if (this.marks == null || source.marks == null) {
+            libc::memmove(this.data, source.data, count as u64);
+            this.mark_holding(count);
+            return;
+        }
         // The origins go first, by the marks `source` still has, in the
         // direction that reads each before it is written over.
         const upward: boolean = (this.data as u64) <= (source.data as u64);

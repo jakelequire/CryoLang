@@ -622,6 +622,30 @@ type struct CompilerInstance {
         return this.analyse_file(source_text, CompileMode::Interpret);
     }
 
+    /// Compile the project of the cryoconfig at `config_path_text` as
+    /// `compile_for_interpret` does a file.  Of a project with several
+    /// executables it is the last, the one `cryo run` runs.
+    compile_project_for_interpret(mut &this, config_path_text: string) -> ProjectBuild {
+        mut config: ProjectConfig = match (this.configured_project(config_path_text)) {
+            Result::Ok(read) => { read }
+            Result::Err(_)   => { return ProjectBuild::refused(); }
+        };
+        if (config.bins.length() > 0) {
+            const last: BinTarget = config.bins[config.bins.length() - 1];
+            config = CompilerInstance::make_bin_view(config, last);
+        }
+        if (config.is_multi_target() || !config.requires_entry_point()) {
+            fmt::eprintln("error: the project has no executable to interpret");
+            return ProjectBuild::refused();
+        }
+        const root_path: string = config.discovery_root_path();
+        if (!Path::from(root_path).exists()) {
+            fmt::eprintln(f"error: entry point not found: {root_path}");
+            return ProjectBuild::refused();
+        }
+        return this.compile_project_to_context(config, CompileMode::Interpret, []);
+    }
+
     /// Analyse the single file `source_text` as its own project in `mode`,
     /// which generates no code, and return the context it was analysed in.
     analyse_file(&this, source_text: string, mode: CompileMode) -> ProjectBuild {
@@ -755,22 +779,17 @@ type struct CompilerInstance {
         }
     }
 
-    /// Compile a multi-module project using whole-program multi-pass.
-    /// Parses cryoconfig, discovers all modules, then runs each pipeline
-    /// stage across ALL modules before advancing to the next stage.
-    compile_project(mut &this, config_path_text: string) -> CompilationResult {
-        const config_path: string = config_path_text;
-        Log::debug(LogArea::Driver, f"compiling the project at {config_path}");
-
-        // Project configuration
+    /// The project of the cryoconfig at `config_path_text`, with what the
+    /// command line says instead of it.
+    private configured_project(mut &this, config_path_text: string) -> Result<ProjectConfig, CompilationResult> {
         mut config: ProjectConfig = ProjectConfig::parse(config_path_text);
         if (config.error_count > 0) {
             // ProjectConfig::parse already wrote diagnostics to stderr;
             // bail before any module discovery / codegen runs against
             // a half-validated config.
-            return CompilationResult::failed(config.error_count as u32, 0);
+            return Result::Err(CompilationResult::failed(config.error_count as u32, 0));
         }
-        if (!this.config.read_project_options(&config.args)) { return CompilationResult::failed(1, 0); }
+        if (!this.config.read_project_options(&config.args)) { return Result::Err(CompilationResult::failed(1, 0)); }
         // CLI `--build-dir=PATH` overrides the cryoconfig output_dir
         // before any consumer (codegen .ll/.o paths, link bin path)
         // reads it.  Required for self-host fixed-point testing
@@ -810,6 +829,20 @@ type struct CompilerInstance {
         if (config.debug) {
             Log::configure_from_project(Str::new("debug"), "cryoconfig");
         }
+        return Result::Ok(config);
+    }
+
+    /// Compile a multi-module project using whole-program multi-pass.
+    /// Parses cryoconfig, discovers all modules, then runs each pipeline
+    /// stage across ALL modules before advancing to the next stage.
+    compile_project(mut &this, config_path_text: string) -> CompilationResult {
+        const config_path: string = config_path_text;
+        Log::debug(LogArea::Driver, f"compiling the project at {config_path}");
+
+        const config: ProjectConfig = match (this.configured_project(config_path_text)) {
+            Result::Ok(read)     => { read }
+            Result::Err(refused) => { return refused; }
+        };
 
         // Multi-target projects ([lib] and/or [[bin]]) build each output
         // in sequence in this process.  CodegenContext, TypeArena, and
