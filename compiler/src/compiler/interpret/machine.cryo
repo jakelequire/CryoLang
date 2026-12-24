@@ -15,7 +15,7 @@ namespace compiler::interpret::machine;
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
-import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, FloatValue, Foreign, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
+import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
 import compiler::types::{ EnumType, FloatKind, GlobalEntry, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::names::{ DefId, DefKey, IntrinsicKind, LangItem, SymbolStr };
 import compiler::mir::{ MirInstance };
@@ -52,6 +52,13 @@ type struct MachineArgument {
 type struct ArgumentList {
     values: [MachineArgument];
     read:   i64;
+}
+
+/// A module-level variable whose first value is being computed: where it
+/// lies, and the number of the thread that computes it.
+type struct UnmadeGlobal {
+    place:  u64;
+    thread: i64;
 }
 
 /// What an atomic operation writes in the place of what it found.
@@ -96,7 +103,9 @@ type struct Machine {
     /// The storage of each module-level variable reached so far that the
     /// threads share.
     globals:      HashMap<DefKey, Address>;
-    /// The addresses of the functions, the closures that capture nothing and
+    /// Those of them that have no value yet.
+    unmade:       [UnmadeGlobal];
+    /// The addresses of the functions,the closures that capture nothing and
     /// the method tables reached so far, by the entry, by the body and by
     /// the type.
     functions:    HashMap<OverloadId, Address>;
@@ -116,7 +125,7 @@ type struct Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, error_stream: Address::null(),
             steps: 0, step_limit: step_limit, pause_at: 0, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
-            literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(),
+            literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
             lists: [], c: Foreign::none(), signals: Signals::new(),
         };
@@ -318,6 +327,35 @@ type struct Machine {
         if (variable.thread_local) { this.threads.current.globals.insert(key, place); }
         else { this.globals.insert(key, place); }
         return place;
+    }
+
+    /// The running thread computes the first value of the variable at
+    /// `place`.
+    begin_global(mut &this, place: Address) -> void { this.unmade.push(UnmadeGlobal { place: place.at, thread: this.threads.current.number }); }
+
+    /// That value is computed: the threads that wait for it go on.
+    end_global(mut &this, place: Address) -> void {
+        for (mut i: i64 = 0; i < this.unmade.length(); i++) {
+            if (this.unmade[i].place == place.at) {
+                this.unmade.remove(i);
+                break;
+            }
+        }
+        this.threads.wake_all(Awaited::Place(place.at));
+    }
+
+    /// Wait while another thread computes the first value of the variable
+    /// at `place`: a thread's share of steps may end in the middle of it.
+    await_global(mut &this, place: Address, span: SourceSpan) -> Result<(), Stop> {
+        while (this.is_unmade_elsewhere(place)) { this.wait(Awaited::Place(place.at), Threads::NEVER, span)?; }
+        return Result::Ok(());
+    }
+
+    private is_unmade_elsewhere(&this, place: Address) -> boolean {
+        for (mut i: i64 = 0; i < this.unmade.length(); i++) {
+            if (this.unmade[i].place == place.at) { return this.unmade[i].thread != this.threads.current.number; }
+        }
+        return false;
     }
 
     // ---- Ownership ----

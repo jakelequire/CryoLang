@@ -134,12 +134,11 @@ A value is one of:
   every arithmetic result is reduced to its type's width at the operation
   that produced it, never later;
 - **a float** - an `f32` or `f64` value by IEEE 754, each literal, cast and
-  `+ - * /` rounded once, to nearest with ties to even, at its own type (an
+  `+ - * / %` rounded once, to nearest with ties to even, at its own type (an
   `f32` held widened to `f64`, which holds it exactly, and narrowed back to
   compute); comparisons by IEEE order, where no number equals anything; a
   cast to an integer truncates toward zero, and one whose truncated value
-  lies outside the integer type, or of no number, is not covered, as is a
-  float's `%` and a cast to a float of an integer wider than 64 bits;
+  lies outside the integer type, or of no number, is not covered;
 - **a boolean**;
 - **unit**;
 - **an aggregate** - a struct's, tuple's, fixed array's, union's or enum's
@@ -171,7 +170,9 @@ Every value lives in a tracked **place**. A place is a slot in an
 - each local and parameter of a running call is an allocation of its own,
   made when the declaration runs and ended when its scope ends;
 - each module-level variable is an allocation made, and initialised in
-  declaration order, before `main` runs;
+  declaration order, before `main` runs; one of the standard library's is
+  made when it is first reached, and a second thread that reaches it then
+  waits for its value;
 - each string literal's bytes are a read-only allocation, ending in a zero
   byte;
 - each block a program obtains from the allocator machine rule (section 6)
@@ -458,7 +459,7 @@ own bodies. What stops a run as not covered is what lies past the machine:
 - a handle or a descriptor of the interpreter's own given to a call with no
   rule;
 - inline assembly;
-- a float operation that section 3 leaves out.
+- a cast to an integer of a float whose value lies outside the integer's type.
 
 The corpus check reports such a program as not covered, never as agreeing.
 Every program CryoSmith writes at its default options and at `--swarm` runs.

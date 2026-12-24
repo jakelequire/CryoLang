@@ -15,6 +15,7 @@ import compiler::interpret::{
 import compiler::types::{ GlobalEntry, OverloadId, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
 import std::collections::hashmap::{ HashMap };
+import std::core::panic_unwind::{ catch_unwind };
 import std::ffi::libc;
 import std::sys::syscall;
 import std::thread;
@@ -70,9 +71,11 @@ type struct MirInterpreter {
         const begun: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
             .stack_size(Machine::STACK_BYTES)
             .try_spawn(move () -> () {
-                threads.enter(first);
-                threads.end_program(interpreter.run_main());
-                first.let_go();
+                MirInterpreter::on_thread(() -> () {
+                    threads.enter(first);
+                    threads.end_program(interpreter.run_main());
+                    first.let_go();
+                });
             });
         match (begun) {
             Result::Ok(host) => { first.host = Option::Some(host); }
@@ -80,6 +83,21 @@ type struct MirInterpreter {
         }
         hold_signals();
         return threads.close();
+    }
+
+    /// Do `work`, all that a thread of the host's does for the program.  A
+    /// panic out of it is the interpreter's own defect.  The thread has the
+    /// turn, which every other one would wait for, so the process ends there.
+    static on_thread<F>(work: F) -> void where F: () -> () {
+        match (catch_unwind::<F, ()>(work)) {
+            Result::Ok(_)     => { }
+            Result::Err(info) => {
+                libc::fflush(null);
+                const failed: Stop = Stop::violation(f"the interpreter itself failed: {info.msg}", SourceSpan::new(info.file, info.line, 1, info.line, 1));
+                failed.report();
+                libc::_exit(failed.exit_code());
+            }
+        }
     }
 
     /// Run `main`, with what is done before and after it.
@@ -293,7 +311,7 @@ type struct MirInterpreter {
         const made: mut ProgramThread* = this.machine.threads.add();
         const started: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
             .stack_size(Machine::STACK_BYTES)
-            .try_spawn(move () -> () { interpreter.run_thread(made, entry, argument, span); });
+            .try_spawn(move () -> () { MirInterpreter::on_thread(() -> () { interpreter.run_thread(made, entry, argument, span); }); });
         match (started) {
             Result::Ok(host) => { made.host = Option::Some(host); }
             Result::Err(_)   => {
@@ -399,7 +417,10 @@ type struct MirInterpreter {
     /// first time it is reached: zero for one written without a value.
     global(mut &this, definition: DefId, span: SourceSpan) -> Result<Address, Stop> {
         match (this.machine.global(definition)) {
-            Option::Some(made) => { return Result::Ok(made); }
+            Option::Some(made) => {
+                this.machine.await_global(made, span)?;
+                return Result::Ok(made);
+            }
             Option::None       => { }
         }
         const variable: GlobalEntry = this.machine.ctx.decl_index.global_entry_of_def(definition);
@@ -410,8 +431,10 @@ type struct MirInterpreter {
         const body: MirInstance* = this.program.bodies.global_body(definition);
         if (body == null) { Machine::checked(this.machine.memory.fill(place, 0, this.machine.layout.bytes(held)), span)?; }
         else {
-            const first: MirValue = this.call_body(body, [], span)?;
-            this.store(place, &first, held, span)?;
+            this.machine.begin_global(place);
+            const first: Result<MirValue, Stop> = this.call_body(body, [], span);
+            this.machine.end_global(place);
+            this.store(place, &first?, held, span)?;
         }
         return Result::Ok(place);
     }
