@@ -1,0 +1,345 @@
+/// The program's threads.  Each runs on a stack of the host's own, and
+/// exactly one runs at a time: the others wait for their turn, which passes
+/// where a thread waits, gives way or has run for its share of steps.  The
+/// order is the same in every run.
+///
+/// Time is the run's own.  It passes with the steps taken, and where every
+/// thread waits it goes at once to the first time one of them waits for.
+
+namespace compiler::interpret::threads;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ Address, Machine, Scalar, Stop };
+import compiler::names::{ DefKey };
+import std::alloc::box::{ Box };
+import std::core::{ Pair };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::deque::{ Deque };
+import std::collections::hashmap::{ HashMap };
+import std::sync::condition_variable::{ ConditionVariable };
+import std::sync::mutex::{ Mutex, MutexGuard };
+import std::thread::{ JoinHandle };
+import std::time::clock::{ SystemTime };
+
+/// What a waiting thread waits for.
+type enum Awaited with [Eq] {
+    /// A time.
+    Time;
+    /// What another thread does to the lock, the condition or the barrier at
+    /// this address.
+    Place(u64);
+    /// The end of the thread of this number.
+    End(i64);
+    /// What reaches the system object of this number.
+    Object(i64);
+}
+
+type enum ThreadState {
+    /// Running, or in line to.
+    Ready;
+    /// Until what is awaited happens, or the time comes.
+    Waiting(Awaited, i64);
+    Finished;
+}
+
+type struct ProgramThread {
+    number:     i64;
+    state:      ThreadState;
+    /// Whether what it waited for last happened, rather than the time coming.
+    woken:      boolean;
+    /// How many calls are running.
+    depth:      i64;
+    /// The last panic a call caught, for the runtime's accessors.
+    caught:     Option<Stop>;
+    /// The storage of each `![thread_local]` variable reached so far.
+    globals:    HashMap<DefKey, Address>;
+    /// What it keeps under each of the program's thread-storage keys.
+    kept:       HashMap<u32, Address>;
+    /// What the last system call that failed says of it: Windows' number,
+    /// and where C's `errno` is, once asked for.
+    last_error: u32;
+    errno:      Address;
+    /// What its function answered.
+    answer:     Option<Scalar>;
+    /// The host's thread, but for the program's first, which has the run's.
+    host:       Option<JoinHandle<()>>;
+    /// Told when its turn comes.
+    turn:       ConditionVariable;
+    /// The turn, while it has it.
+    held:       Option<MutexGuard<(), GlobalAllocator>>;
+
+    static new(number: i64) -> ProgramThread {
+        return ProgramThread {
+            number: number, state: ThreadState::Ready, woken: false, depth: 0, caught: Option::None,
+            globals: HashMap::<DefKey, Address>::new(), kept: HashMap::<u32, Address>::new(), last_error: 0, errno: Address::null(),
+            answer: Option::None, host: Option::None, turn: ConditionVariable::new(), held: Option::None,
+        };
+    }
+
+    /// Keep `stop` as the last panic a call caught.
+    catches(mut &this, stop: Stop) -> void { this.caught = Option::Some(stop); }
+
+    /// Let the thread that `current` names have the turn.
+    let_go(mut &this) -> void { this.held = Option::None; }
+
+    /// It runs no more.
+    end(mut &this) -> void { this.state = ThreadState::Finished; }
+
+    is_finished(&this) -> boolean {
+        return match (this.state) {
+            ThreadState::Finished => { true }
+            _                     => { false }
+        };
+    }
+}
+
+type struct Threads {
+    all:     [Box<ProgramThread>];
+    current: mut ProgramThread*;
+    /// Those in line to run, and those waiting, in the order they came.
+    line:    Deque<mut ProgramThread*>;
+    waiting: [mut ProgramThread*];
+    /// Held by the thread that runs, which is what keeps the others from it.
+    turn:    Mutex<()>;
+    /// Whether the program has ended, and why where a thread other than the
+    /// first ended it.
+    ended:   boolean;
+    ending:  Option<Stop>;
+    /// The nanoseconds gone at once while every thread waited.
+    skipped: i64;
+    /// The time of day the run's clock is at when it is at zero.
+    epoch:   i64;
+
+    static new() -> Threads {
+        mut made: Threads = Threads {
+            all: [], current: null, line: Deque::<mut ProgramThread*>::new(), waiting: [], turn: Mutex::new(()), ended: false, ending: Option::None,
+            skipped: Threads::START, epoch: SystemTime::now().duration_since_epoch().as_nanoseconds() as i64 - Threads::START,
+        };
+        made.current = made.add();
+        return made;
+    }
+
+    /// What the run's clock starts at, which is no program's earliest time.
+    private const START: i64 = 86400000000000;
+
+    /// The time no waiting thread is woken at.
+    const NEVER: i64 = i64::MAX;
+
+    /// A thread that is not in line yet.
+    add(mut &this) -> mut ProgramThread* {
+        this.all.push(Box::new(ProgramThread::new(this.all.length())));
+        return this.all[this.all.length() - 1].get_mutable();
+    }
+
+    /// Whether a thread other than the one that runs has not finished.
+    others_run(&this) -> boolean {
+        for (mut i: i64 = 0; i < this.all.length(); i++) {
+            if (i != this.current.number && !this.all[i].is_finished()) { return true; }
+        }
+        return false;
+    }
+
+    /// Where in `waiting` the thread is that is woken first by the time
+    /// alone, and when that is.
+    private earliest(&this) -> Option<Pair<i64, i64>> {
+        mut found: i64 = -1;
+        mut least: i64 = Threads::NEVER;
+        for (mut i: i64 = 0; i < this.waiting.length(); i++) {
+            match (this.waiting[i].state) {
+                ThreadState::Waiting(_, until) if (until < least) => {
+                    found = i;
+                    least = until;
+                }
+                _ => { }
+            }
+        }
+        return if (found < 0) { Option::None } else { Option::Some(Pair { first: found, second: least }) };
+    }
+
+    /// Put the thread at `index` of those waiting in line.
+    private wake_at(mut &this, index: i64, woken: boolean) -> void {
+        const thread: mut ProgramThread* = this.waiting[index];
+        this.waiting.remove(index);
+        thread.state = ThreadState::Ready;
+        thread.woken = woken;
+        this.line.push_back(thread);
+    }
+
+    /// Wake up to `most` of the threads that wait for `awaited`, the first
+    /// to wait first.
+    wake(mut &this, awaited: Awaited, most: i64) -> void {
+        mut left: i64 = most;
+        mut i: i64 = 0;
+        while (i < this.waiting.length() && left > 0) {
+            const reached: boolean = match (this.waiting[i].state) {
+                ThreadState::Waiting(what, _) => { what == awaited }
+                _                             => { false }
+            };
+            if (reached) {
+                this.wake_at(i, true);
+                left -= 1;
+            } else { i++; }
+        }
+    }
+
+    wake_all(mut &this, awaited: Awaited) -> void { this.wake(awaited, i64::MAX); }
+
+    /// Give the turn to `next`, which the thread that has it goes on to
+    /// wait for or never asks for again.
+    private pass_to(mut &this, next: mut ProgramThread*) -> void {
+        this.current = next;
+        next.turn.notify_one();
+    }
+
+    /// Wait on the host until `thread` has its turn: whether the program
+    /// goes on.
+    private await_turn(mut &this, thread: mut ProgramThread*) -> boolean {
+        while (this.current != thread && !this.ended) {
+            match (&thread.held) {
+                Option::Some(held) => { thread.turn.wait(&this.turn, &held); }
+                Option::None       => { return false; }
+            }
+        }
+        return !this.ended;
+    }
+
+    /// Begin `thread` on the host thread that calls this: whether it is to
+    /// run.
+    enter(mut &this, thread: mut ProgramThread*) -> boolean {
+        thread.held = Option::Some(this.turn.lock());
+        return this.await_turn(thread);
+    }
+
+    /// The program ends, for the reason `stop`, on the thread that runs.
+    end_program(mut &this, stop: Stop) -> void {
+        if (this.ended) { return; }
+        this.ending = Option::Some(stop);
+        this.ended = true;
+        this.pass_to(this.all[0].get_mutable());
+    }
+
+    /// The program's end reached by its first thread, as `result`: every
+    /// other thread stops where it stands, one after the other, and the
+    /// reason one of them ended the program for is the program's.
+    close(mut &this, result: Result<i32, Stop>) -> Result<i32, Stop> {
+        this.ended = true;
+        const first: mut ProgramThread* = this.all[0].get_mutable();
+        for (mut i: i64 = 1; i < this.all.length(); i++) { this.all[i].turn.notify_one(); }
+        first.let_go();
+        for (mut i: i64 = 1; i < this.all.length(); i++) {
+            match (this.all[i].host.take()) {
+                Option::Some(host) => { host.join().unwrap(); }
+                Option::None       => { }
+            }
+        }
+        return match (this.ending.take()) {
+            Option::Some(stop) => { Result::Err(stop) }
+            Option::None       => { result }
+        };
+    }
+}
+
+implement struct Machine {
+    // ---- Time ----
+
+    /// The nanoseconds of the run's clock.
+    now(&this) -> i64 { return this.threads.skipped.saturating_add(this.steps.saturating_multiply(Machine::STEP_TIME) as i64); }
+
+    /// The time `nanoseconds` from now.
+    after(&this, nanoseconds: i64) -> i64 { return this.now().saturating_add(nanoseconds); }
+
+    /// The nanoseconds a step takes.
+    private const STEP_TIME: u64 = 10;
+
+    /// The nanoseconds that pass where a thread gives way and no other is
+    /// ready: a loop that gives way until a time comes reaches it.
+    private const GIVE_WAY_TIME: i64 = 10000;
+
+    /// The steps a thread runs before the others in line have their turn.
+    private const SHARE: u64 = 10000;
+
+    // ---- Turns ----
+
+    /// The next share of steps begins.
+    begin_share(mut &this) -> void {
+        const share: u64 = this.steps.saturating_add(Machine::SHARE);
+        this.pause_at = if (share > this.step_limit) { this.step_limit.saturating_add(1) } else { share };
+    }
+
+    /// Put in line the threads whose time has come.
+    private wake_due(mut &this) -> void {
+        loop {
+            match (this.threads.earliest()) {
+                Option::Some(due) if (due.second <= this.now()) => { this.threads.wake_at(due.first, false); }
+                _ => { return; }
+            }
+        }
+    }
+
+    /// Let the next thread in line run, until it is the turn of the one that
+    /// runs now, which is in line or waits.
+    private pass_on(mut &this, span: SourceSpan) -> Result<(), Stop> {
+        const leaving: mut ProgramThread* = this.threads.current;
+        const next: mut ProgramThread* = this.next_in_line(span)?;
+        if (next != leaving) {
+            this.threads.pass_to(next);
+            if (!this.threads.await_turn(leaving)) { return Result::Err(Stop::ended(span)); }
+        }
+        this.begin_share();
+        return Result::Ok(());
+    }
+
+    /// Take the next thread to run out of the line, the time going to when
+    /// there is one.
+    private next_in_line(mut &this, span: SourceSpan) -> Result<mut ProgramThread*, Stop> {
+        this.wake_due();
+        loop {
+            match (this.threads.line.pop_front()) {
+                Option::Some(next) => { return Result::Ok(next); }
+                Option::None       => { }
+            }
+            match (this.threads.earliest()) {
+                Option::Some(due) => { this.threads.skipped += due.second - this.now(); }
+                Option::None      => {
+                    return Result::Err(Machine::violation("a deadlock: every thread waits for what only another could do", span));
+                }
+            }
+            this.wake_due();
+        }
+    }
+
+    /// Let the others in line run first.
+    take_turns(mut &this, span: SourceSpan) -> Result<(), Stop> {
+        this.threads.line.push_back(this.threads.current);
+        return this.pass_on(span);
+    }
+
+    /// `sched_yield` and its like.
+    give_way(mut &this, span: SourceSpan) -> Result<(), Stop> {
+        if (this.threads.line.is_empty()) { this.threads.skipped = this.threads.skipped.saturating_add(Machine::GIVE_WAY_TIME); }
+        return this.take_turns(span);
+    }
+
+    /// Wait for `awaited` until the time `until`: whether it happened.
+    wait(mut &this, awaited: Awaited, until: i64, span: SourceSpan) -> Result<boolean, Stop> {
+        const waiting: mut ProgramThread* = this.threads.current;
+        waiting.state = ThreadState::Waiting(awaited, until);
+        this.threads.waiting.push(waiting);
+        this.pass_on(span)?;
+        return Result::Ok(waiting.woken);
+    }
+
+    /// The thread that runs has run its function to its end: the next in
+    /// line goes on.
+    leave_thread(mut &this, span: SourceSpan) -> void {
+        const leaving: mut ProgramThread* = this.threads.current;
+        for (own in leaving.globals.values()) { this.memory.end(own.allocation); }
+        this.memory.end(leaving.errno.allocation);
+        leaving.end();
+        this.threads.wake_all(Awaited::End(leaving.number));
+        match (this.next_in_line(span)) {
+            Result::Ok(next)  => { this.threads.pass_to(next); }
+            Result::Err(stop) => { this.threads.end_program(stop); }
+        }
+    }
+}

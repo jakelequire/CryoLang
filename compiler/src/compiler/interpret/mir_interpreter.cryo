@@ -8,11 +8,16 @@ namespace compiler::interpret::mir_interpreter;
 import compiler::mir::{ MirInstance, MirLocalId, MirProgram, ObjectTable, PlacedTable, TableMethod };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::thir::{ BodyOwner };
-import compiler::interpret::{ AccessFault, Address, AllocationKind, Bytes, Located, Machine, MachineArgument, Meaning, MirFrame, Scalar, Stop };
-import compiler::types::{ OverloadId, TypeRef };
+import compiler::thir::{ BodyOwner, IntegerKind };
+import compiler::interpret::{
+    AccessFault, Address, AllocationKind, Awaited, Bytes, Located, Machine, MachineArgument, Meaning, MirFrame, ProgramThread, Scalar, Stop, Threads,
+};
+import compiler::types::{ GlobalEntry, OverloadId, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
 import std::collections::hashmap::{ HashMap };
+import std::ffi::libc;
+import std::sys::syscall;
+import std::thread;
 
 /// A value read from where it was: an instruction's operands are all read
 /// before its result is written.
@@ -35,8 +40,6 @@ type struct MirInterpreter {
     program: mut MirProgram*;
     /// The tables of the program's trait objects, by symbol.
     tables:  HashMap<u32, ObjectTable*>;
-    /// How many calls are running.
-    depth:   i64;
 
     /// An interpreter over `program`, stopping after `step_limit` steps.
     static new(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64) -> MirInterpreter {
@@ -44,12 +47,20 @@ type struct MirInterpreter {
         mut tables: HashMap<u32, ObjectTable*> = HashMap::<u32, ObjectTable*>::new();
         const placed: &[PlacedTable] = &program.instances.tables;
         for (mut i: i64 = 0; i < placed.length(); i++) { tables.insert(placed[i].table.symbol.id, &placed[i].table); }
-        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, depth: 0 };
+        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables };
     }
 
-    /// Run the program's `main` to its end: its exit code, or why it
-    /// stopped.
+    /// Run the program to its end: its exit code, or why it stopped.  The
+    /// interpreter stays where it is meanwhile, for the program's threads.
     run(mut &this) -> Result<i32, Stop> {
+        const threads: mut Threads* = &this.machine.threads;
+        threads.enter(threads.current);
+        const ended: Result<i32, Stop> = this.run_main();
+        return threads.close(ended);
+    }
+
+    /// Run `main`, with what is done before it.
+    private run_main(mut &this) -> Result<i32, Stop> {
         const main: MirInstance* = this.program.bodies.function_body(this.machine.ctx.decl_index.entry_of_def(this.machine.ctx.names.entry_fn));
         if (main == null) { return Result::Err(Machine::not_covered("a program with no `main`", SourceSpan::none())); }
         const span: SourceSpan = main.body.source_scopes[0].span;
@@ -151,7 +162,10 @@ type struct MirInterpreter {
                 }
             }
         }
-        const made: Option<Scalar> = this.machine.run(kind, entry, &values, result, span)?;
+        const made: Option<Scalar> = match (kind) {
+            IntrinsicKind::Call => { this.foreign(this.machine.ctx.intern_table.shown(this.machine.ctx.decl_index.entry_symbol(entry)), &values, result, span)? }
+            _                   => { this.machine.run(kind, &values, result, span)? }
+        };
         for (mut i: i64 = 0; i < kept.length(); i++) { this.machine.memory.end(kept[i]); }
         return match (made) {
             Option::Some(value) => { Result::Ok(MirValue::One(value)) }
@@ -159,9 +173,99 @@ type struct MirInterpreter {
         };
     }
 
+    /// The foreign function `symbol`: here where it calls a function of the
+    /// program, else the machine's rule for it.
+    private foreign(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        return match (symbol) {
+            "CreateThread" => {
+                match (this.start_thread(values[2].value, values[3], span)) {
+                    Option::Some(number) => { Result::Ok(Option::Some(this.machine.thread_handle(number))) }
+                    Option::None         => {
+                        this.machine.threads.current.last_error = syscall::ERROR_NOT_ENOUGH_MEMORY;
+                        Result::Ok(Option::Some(Scalar::Pointer(Address::null())))
+                    }
+                }
+            }
+            "pthread_create" => {
+                match (this.start_thread(values[2].value, values[3], span)) {
+                    Option::Some(number) => {
+                        this.machine.name_thread(this.machine.address_argument(values, 0, span)?, number, span)?;
+                        this.machine.integer_result(0, result, span)
+                    }
+                    Option::None         => { this.machine.integer_result(libc::EAGAIN as u64, result, span) }
+                }
+            }
+            "pthread_once" => {
+                this.call_once(this.machine.address_argument(values, 0, span)?, values[1].value, span)?;
+                this.machine.integer_result(0, result, span)
+            }
+            _ => { this.machine.foreign(symbol, values, result, span) }
+        };
+    }
+
+    /// Put a new thread in line, which calls `entry` with `argument`: its
+    /// number, or none where the host has no thread to give.
+    private start_thread(mut &this, entry: Scalar, argument: MachineArgument, span: SourceSpan) -> Option<i64> {
+        const interpreter: mut MirInterpreter* = &this;
+        const made: mut ProgramThread* = this.machine.threads.add();
+        const started: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
+            .stack_size(Machine::STACK_BYTES)
+            .try_spawn(move () -> () { interpreter.run_thread(made, entry, argument, span); });
+        match (started) {
+            Result::Ok(host) => { made.host = Option::Some(host); }
+            Result::Err(_)   => {
+                made.end();
+                return Option::None;
+            }
+        }
+        this.machine.threads.line.push_back(made);
+        return Option::Some(made.number);
+    }
+
+    /// Run `made`, a thread of the program, to its end, on the host's thread
+    /// that calls this.
+    private run_thread(mut &this, made: mut ProgramThread*, entry: Scalar, argument: MachineArgument, span: SourceSpan) -> void {
+        if (this.machine.threads.enter(made)) {
+            this.machine.begin_share();
+            const given: MirArgument = MirArgument { value: MirValue::One(argument.value), argument_type: argument.argument_type };
+            match (this.call_value(entry, [given], this.machine.ctx.type_arena.get_void(), span)) {
+                Result::Ok(MirValue::One(answer)) => {
+                    made.answer = Option::Some(answer);
+                    this.machine.leave_thread(span);
+                }
+                Result::Ok(_)     => { this.machine.leave_thread(span); }
+                Result::Err(stop) => { this.machine.threads.end_program(stop); }
+            }
+        }
+        made.let_go();
+    }
+
+    /// `pthread_once`: call `begin` unless the four bytes at `place` say a
+    /// thread has, waiting for one that does.
+    private call_once(mut &this, place: Address, begin: Scalar, span: SourceSpan) -> Result<(), Stop> {
+        const kind: IntegerKind = IntegerKind::new(32, true);
+        while (true) {
+            const state: u128 = this.machine.load_integer(place, kind, span)?;
+            if (state == MirInterpreter::ONCE_DONE) { return Result::Ok(()); }
+            if (state == 0) { break; }
+            this.machine.wait(Awaited::Place(place.at), Threads::NEVER, span)?;
+        }
+        this.machine.store(place, Scalar::Integer(MirInterpreter::ONCE_BEGUN, kind), span)?;
+        const ended: Result<MirValue, Stop> = this.call_value(begin, [], this.machine.ctx.type_arena.get_void(), span);
+        // One that panics leaves it to the next to call.
+        this.machine.store(place, Scalar::Integer(if (ended.is_ok()) { MirInterpreter::ONCE_DONE } else { 0 }, kind), span)?;
+        this.machine.threads.wake_all(Awaited::Place(place.at));
+        ended?;
+        return Result::Ok(());
+    }
+
+    private const ONCE_BEGUN: u128 = 1;
+    private const ONCE_DONE:  u128 = 2;
+
     /// Run `instance` with `arguments` for its parameters: its result.
     call_body(mut &this, instance: MirInstance*, arguments: [MirArgument], span: SourceSpan) -> Result<MirValue, Stop> {
-        if (this.depth >= Machine::DEEPEST_CALL) {
+        const running: mut ProgramThread* = this.machine.threads.current;
+        if (running.depth >= Machine::DEEPEST_CALL) {
             return Result::Err(Machine::violation("calls nested deeper than the interpreter's limit", span));
         }
         const declared: i64 = instance.body.argument_count as i64;
@@ -174,11 +278,11 @@ type struct MirInterpreter {
             }
             _ => { }
         }
-        this.depth = this.depth + 1;
+        running.depth += 1;
         mut frame: MirFrame = MirFrame::enter(&this, instance);
         const ended: Result<MirValue, Stop> = frame.run(&arguments, span);
         frame.leave();
-        this.depth = this.depth - 1;
+        running.depth -= 1;
         return ended;
     }
 
@@ -215,8 +319,9 @@ type struct MirInterpreter {
             Option::Some(made) => { return Result::Ok(made); }
             Option::None       => { }
         }
-        const held: TypeRef = this.machine.ctx.decl_index.global_entry_of_def(definition).type_ref;
-        const place: Address = this.machine.add_global(definition, held);
+        const variable: GlobalEntry = this.machine.ctx.decl_index.global_entry_of_def(definition);
+        const held: TypeRef = variable.type_ref;
+        const place: Address = this.machine.add_global(definition, &variable);
         const body: MirInstance* = this.program.bodies.global_body(definition);
         if (body == null) { Machine::checked(this.machine.memory.fill(place, 0, this.machine.layout.bytes(held)), span)?; }
         else {

@@ -1,0 +1,109 @@
+/// Locks, conditions and barriers.  Each is the program's own bytes, which
+/// hold its whole state: a lock is zero where nothing holds it, twice the
+/// count of the threads that share it, or one more than twice what is one
+/// more than the number of the thread that has it alone.
+
+namespace compiler::interpret::locks;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ Address, Awaited, Machine, Scalar, Stop, Threads };
+import compiler::thir::{ IntegerKind };
+
+implement struct Machine {
+    /// Make the `bytes` bytes of the lock, condition or barrier at `place`
+    /// those of one nothing holds.
+    begin_lock(mut &this, place: Address, bytes: i64, span: SourceSpan) -> Result<(), Stop> {
+        return Machine::checked(this.memory.fill(place, 0, bytes), span);
+    }
+
+    private lock_word(&this, place: Address, span: SourceSpan) -> Result<u64, Stop> {
+        return Result::Ok(this.load_integer(place, IntegerKind::new(64, false), span)? as u64);
+    }
+
+    private set_lock_word(mut &this, place: Address, word: u64, span: SourceSpan) -> Result<(), Stop> {
+        return this.store(place, Scalar::Integer(word, IntegerKind::new(64, false)), span);
+    }
+
+    /// What a lock the running thread has alone holds.
+    private own_word(&this) -> u64 { return (this.threads.current.number as u64 + 1) * 2 + 1; }
+
+    /// Take the lock at `place`, alone or shared, if it can be had now:
+    /// whether it could.
+    try_lock(mut &this, place: Address, shared: boolean, span: SourceSpan) -> Result<boolean, Stop> {
+        const word: u64 = this.lock_word(place, span)?;
+        if (shared) {
+            if (word % 2 == 1) { return Result::Ok(false); }
+            this.set_lock_word(place, word + 2, span)?;
+        } else {
+            if (word != 0) { return Result::Ok(false); }
+            this.set_lock_word(place, this.own_word(), span)?;
+        }
+        return Result::Ok(true);
+    }
+
+    /// Take the lock at `place`, waiting until it can be had.
+    lock(mut &this, place: Address, shared: boolean, span: SourceSpan) -> Result<(), Stop> {
+        while (!this.try_lock(place, shared, span)?) {
+            if (this.lock_word(place, span)? == this.own_word()) {
+                return Result::Err(Machine::violation("a lock taken again by the thread that holds it: a deadlock", span));
+            }
+            this.wait(Awaited::Place(place.at), Threads::NEVER, span)?;
+        }
+        return Result::Ok(());
+    }
+
+    /// Let go of the lock at `place`, which the running thread has alone, or
+    /// shares where it is `shared`.
+    unlock(mut &this, place: Address, shared: boolean, span: SourceSpan) -> Result<(), Stop> {
+        const word: u64 = this.lock_word(place, span)?;
+        if (if (shared) { word == 0 || word % 2 == 1 } else { word != this.own_word() }) {
+            return Result::Err(Machine::violation("a lock let go of by a thread that does not hold it", span));
+        }
+        this.set_lock_word(place, if (shared) { word - 2 } else { 0 }, span)?;
+        this.threads.wake_all(Awaited::Place(place.at));
+        return Result::Ok(());
+    }
+
+    /// Let go of the lock at `place` however the running thread holds it.
+    unlock_either(mut &this, place: Address, span: SourceSpan) -> Result<(), Stop> {
+        const shared: boolean = this.lock_word(place, span)? % 2 == 0;
+        return this.unlock(place, shared, span);
+    }
+
+    /// Wait for the condition at `condition` until the time `until`, the
+    /// lock at `place` let go of meanwhile: whether another thread told of
+    /// it.
+    wait_condition(mut &this, condition: Address, place: Address, shared: boolean, until: i64, span: SourceSpan) -> Result<boolean, Stop> {
+        this.lock_word(condition, span)?;
+        this.unlock(place, shared, span)?;
+        const told: boolean = this.wait(Awaited::Place(condition.at), until, span)?;
+        this.lock(place, shared, span)?;
+        return Result::Ok(told);
+    }
+
+    /// Tell up to `most` of the threads waiting for the condition at
+    /// `condition`.
+    tell(mut &this, condition: Address, most: i64, span: SourceSpan) -> Result<(), Stop> {
+        this.lock_word(condition, span)?;
+        this.threads.wake(Awaited::Place(condition.at), most);
+        return Result::Ok(());
+    }
+
+    /// Make the 32 bytes at `place` a barrier for `count` threads: how many
+    /// it is for, then how many have come.
+    begin_barrier(mut &this, place: Address, count: u64, span: SourceSpan) -> Result<(), Stop> {
+        this.begin_lock(place, 32, span)?;
+        return this.set_lock_word(place, count, span);
+    }
+
+    /// Wait at the barrier at `place` until every thread it is for has come:
+    /// whether this one was the last.
+    wait_at_barrier(mut &this, place: Address, span: SourceSpan) -> Result<boolean, Stop> {
+        const come: u64 = this.lock_word(place.advanced(8), span)? + 1;
+        const last: boolean = come == this.lock_word(place, span)?;
+        this.set_lock_word(place.advanced(8), if (last) { 0 } else { come }, span)?;
+        if (last) { this.threads.wake_all(Awaited::Place(place.at)); }
+        else { this.wait(Awaited::Place(place.at), Threads::NEVER, span)?; }
+        return Result::Ok(last);
+    }
+}

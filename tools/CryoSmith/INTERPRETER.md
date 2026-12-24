@@ -51,7 +51,9 @@ parse -> resolve names -> lower to HIR -> declare -> type-check bodies
 ```
 
 `interpret/machine.cryo` is the **machine**: the memory of section 4, the
-operators, the casts and the functions of section 6. `mir_interpreter.cryo`
+operators, the casts and the functions of section 6. `threads.cryo` runs the
+program's threads by turns and keeps its clock, `locks.cryo` its locks, and
+`system.cryo` is the operating system it calls. `mir_interpreter.cryo`
 finds the body a call runs, a global's first value and a release's
 destructor, and `mir_frame.cryo` does what each MIR instruction says.
 
@@ -260,6 +262,38 @@ stand. A panic goes on in the cleanup block the instruction names, where one
 is named, and to the caller at its end; one raised while another unwinds, or
 in a build that does not unwind, ends the program at once.
 
+### 5.1 Threads and time
+
+**One runs at a time.** Each thread of the program has a thread of the host,
+for its stack, and exactly one of them runs. Its turn passes to the next in
+line where it waits, where it gives way (`thread::yield_now`), and after
+10 000 steps. The order depends on nothing outside the program, so a run
+goes the same way every time, on every host: a program that comes out right
+only in some orders is seen in one of them, and always the same one. A
+statement of MIR is never cut in two, and what one thread writes the others
+see at once, whatever memory order is named: a missing `Acquire` goes
+unseen.
+
+**Waiting.** A thread waits for a lock, a condition, a barrier, another
+thread's end or a time. A lock's own bytes hold who has it, so a lock used
+after its storage ended, or before it was made, is a violation as any other
+access is; so are a lock taken again by the thread that holds it, and one
+let go of by a thread that does not. Where every thread waits and none for a
+time, the program would wait for good: a violation, `a deadlock`.
+
+**The clock is the run's own.** A step takes ten nanoseconds of it, and
+where every thread waits it goes at once to the first time one of them waits
+for: a program that sleeps for an hour takes no time to run, and two sleeps
+end in the order of their times. It starts at the time of day the run
+started at.
+
+**The end.** The program ends when `main` returns, wherever its other
+threads stand; what they had allocated is then no leak, since they had not
+finished with it. A violation, or a panic that is not caught, on any thread
+ends the program with that report. A panic a thread's end catches is
+reported as a compiled program reports it, without the name of the function.
+The program is told of four processors on every host.
+
 ## 6. The machine
 
 Every function with a body is interpreted, the standard library's included:
@@ -274,7 +308,8 @@ the machine is exactly two kinds of declaration:
   type's layout (section 4); the bit operations (byte swaps,
   population and zero counts, rotations) compute their result by the
   definitions `stdlib/core/intrinsics.cryo` gives them; the atomics read and
-  write as any other access does (a run has one thread); `panic` ends the run as a program panic (section 7);
+  write as any other access does (one thread runs at a time, section 5.1);
+  `panic` ends the run as a program panic (section 7);
   `location` builds the `Location` of the call: its file, line and column
   and the function it is in, or those of the call that entered the
   outermost `![caller_location]` function around it;
@@ -288,7 +323,10 @@ the machine is exactly two kinds of declaration:
   host; the operating system's random sources (`SystemFunction036`,
   `getrandom`) fill their buffer from a fixed stream, the same in every
   run, so a hash map's per-map key is drawn as the library draws it but
-  never varies.
+  never varies; the calls that start and join threads, take locks and tell
+  the time do what section 5.1 says, Windows' and POSIX's each by its own
+  documentation; and the objects the asynchronous executor waits on (a
+  completion port, an `epoll`, an `eventfd`) are the interpreter's own.
 
 A machine rule is small and written against the C or LLVM definition of the
 operation, never against the compiler's lowering of it. A foreign function
@@ -330,11 +368,8 @@ Every construct the language has runs, `async` functions, trait objects,
 closures and unwinding included, and the standard library runs through its
 own bodies. What stops a run as not covered is what lies past the machine:
 
-- a foreign function with no rule of section 6: files, sockets, processes,
-  clocks, threads and the locks between them among them. `async main` is one
-  of these, since the executor that runs it asks the system for its number
-  of processors to start its threads; an `async` function polled by the
-  program's own code runs;
+- a foreign function with no rule of section 6: files, sockets, processes
+  and any library of the program's own among them;
 - inline assembly;
 - a float operation that section 3 leaves out.
 

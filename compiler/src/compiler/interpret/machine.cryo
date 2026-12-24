@@ -15,8 +15,8 @@ namespace compiler::interpret::machine;
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
-import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, FloatValue, Layout, Meaning, Memory, Scalar, ScalarForm, Stop };
-import compiler::types::{ EnumType, FloatKind, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
+import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, FloatValue, Layout, Meaning, Memory, Scalar, ScalarForm, Stop, SystemObject, Threads };
+import compiler::types::{ EnumType, FloatKind, GlobalEntry, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::names::{ DefId, DefKey, IntrinsicKind, LangItem, SymbolStr };
 import compiler::mir::{ MirInstance };
 import std::collections::hashmap::{ HashMap };
@@ -76,6 +76,14 @@ type struct Machine {
     error_stream: Address;
     steps:        u64;
     step_limit:   u64;
+    /// The count of steps at which the running thread's share is used up or
+    /// the limit passed.
+    pause_at:     u64;
+    threads:      Threads;
+    /// What the program's handles and descriptors name, by number.
+    objects:      [SystemObject];
+    /// How many keys of the threads' own storage the program has made.
+    storage_keys: u32;
     /// Where the random sources' stream is (`fill_random`).
     random_state: u64;
     /// The read-only bytes made for each text of the program, by where the
@@ -83,7 +91,8 @@ type struct Machine {
     literals:     HashMap<u64, Address>;
     /// The `Location` made for each place of the program.
     locations:    HashMap<LocationKey, Address>;
-    /// The storage of each module-level variable reached so far.
+    /// The storage of each module-level variable reached so far that the
+    /// threads share.
     globals:      HashMap<DefKey, Address>;
     /// The addresses of the functions, the closures that capture nothing and
     /// the method tables reached so far, by the entry, by the body and by
@@ -92,22 +101,22 @@ type struct Machine {
     lambdas:      HashMap<u64, Address>;
     tables:       HashMap<u64, Address>;
     lists:        [ArgumentList];
-    /// The last panic a call caught, for the runtime's accessors.
-    caught:       Option<Stop>;
 
     /// A machine for the program analysed in `ctx`, stopping after
     /// `step_limit` steps.
     static new(ctx: mut CompilationContext*, step_limit: u64) -> Machine {
         // The types made since the program was analysed have no layout yet.
         TypeLayouts::lower_arena(ctx);
-        return Machine {
+        mut made: Machine = Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, output: String::new(), errors: String::new(), error_stream: Address::null(),
-            steps: 0, step_limit: step_limit, random_state: 0,
+            steps: 0, step_limit: step_limit, pause_at: 0, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0,
             literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(),
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
-            lists: [], caught: Option::None,
+            lists: [],
         };
+        made.begin_share();
+        return made;
     }
 
     /// The steps a run takes before it is stopped, unless the command
@@ -117,16 +126,20 @@ type struct Machine {
     /// How deep calls may nest before a run is refused.
     const DEEPEST_CALL: i64 = 4096;
 
-    /// The stack a run is given: the interpreter calls itself for each call
-    /// the program makes, so the limit above needs far more than a program's
-    /// main thread has.  Only what a
-    /// run reaches is ever held in memory.
+    /// The stack each of the program's threads is given: the interpreter
+    /// calls itself for each call the program makes, so the limit above needs
+    /// far more than a program's thread has.  Only what a thread reaches is
+    /// ever held in memory.
     const STACK_BYTES: u64 = 1 << 30;
 
-    /// Count one step, refusing to go past the limit.
+    /// Count one step, refusing to go past the limit, and let the other
+    /// threads run once this one has had its share.
     step(mut &this, span: SourceSpan) -> Result<(), Stop> {
         this.steps = this.steps + 1;
-        if (this.steps > this.step_limit) { return Result::Err(Stop::step_limit(span)); }
+        if (this.steps >= this.pause_at) {
+            if (this.steps > this.step_limit) { return Result::Err(Stop::step_limit(span)); }
+            this.take_turns(span)?;
+        }
         return this.has_storage(span);
     }
 
@@ -138,8 +151,10 @@ type struct Machine {
     }
 
     /// How a run whose `main` gave `code` ended: one that leaves a heap
-    /// block allocated has leaked, which is a violation.
+    /// block allocated has leaked, which is a violation, unless a thread
+    /// still runs that may yet have freed it.
     finish(&this, code: i32, span: SourceSpan) -> Result<i32, Stop> {
+        if (this.threads.others_run()) { return Result::Ok(code); }
         const leaked: i64 = this.memory.leaked();
         if (leaked > 0) {
             return Result::Err(Stop::violation(f"{leaked} heap block(s) still allocated at exit: a leak", span));
@@ -272,20 +287,27 @@ type struct Machine {
         ]);
     }
 
-    /// The storage of the module-level variable `definition`, or none
-    /// before it is first reached.
+    /// The storage the running thread has for the module-level variable
+    /// `definition`, or none before it is first reached.
     global(&this, definition: DefId) -> Option<Address> {
-        return match (this.globals.get(&this.ctx.defs.table_key(definition))) {
+        const key: DefKey = this.ctx.defs.table_key(definition);
+        match (this.globals.get(&key)) {
+            Option::Some(made) => { return Option::Some(made); }
+            Option::None       => { }
+        }
+        return match (this.threads.current.globals.get(&key)) {
             Option::Some(made) => { Option::Some(made) }
             Option::None       => { Option::None }
         };
     }
 
-    /// Storage for the module-level variable `definition`, of type `t`,
-    /// uninitialised.
-    add_global(mut &this, definition: DefId, t: TypeRef) -> Address {
-        const place: Address = this.allocate(t, AllocationKind::Global);
-        this.globals.insert(this.ctx.defs.table_key(definition), place);
+    /// Storage for the module-level variable `variable`, uninitialised: the
+    /// running thread's own for a `![thread_local]` one.
+    add_global(mut &this, definition: DefId, variable: &GlobalEntry) -> Address {
+        const place: Address = this.allocate(variable.type_ref, AllocationKind::Global);
+        const key: DefKey = this.ctx.defs.table_key(definition);
+        if (variable.thread_local) { this.threads.current.globals.insert(key, place); }
+        else { this.globals.insert(key, place); }
         return place;
     }
 
@@ -359,12 +381,10 @@ type struct Machine {
 
     // ---- Declarations with no body ----
 
-    /// Run the rule for the declaration `entry`, which lowers as `kind`,
-    /// over `values`: its result, if it has one.
-    run(mut &this, kind: IntrinsicKind, entry: OverloadId, values: &[MachineArgument], result: TypeRef,
-        span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+    /// Run the rule for the intrinsic `kind` over `values`: its result, if
+    /// it has one.
+    run(mut &this, kind: IntrinsicKind, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         return match (kind) {
-            IntrinsicKind::Call        => { this.foreign(entry, values, result, span) }
             IntrinsicKind::Panic       => {
                 const message: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
                 Result::Err(Stop::panic(message, this.location_argument(values, 1, span)?))
@@ -510,9 +530,9 @@ type struct Machine {
         return Result::Ok(Option::Some(Scalar::Integer(before, kind)));
     }
 
-    /// A foreign function, by the C symbol it binds.
-    private foreign(mut &this, entry: OverloadId, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
-        const symbol: string = this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry));
+    /// The foreign function `symbol`: the C library's and the runtime's
+    /// here, the operating system's in `system.cryo`.
+    foreign(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         return match (symbol) {
             "malloc" => { Machine::address_result(this.block(this.count_argument(values, 0, span)?, Machine::BLOCK_ALIGNMENT)) }
             // C11 `aligned_alloc(alignment, size)`: a heap block, released by
@@ -520,7 +540,11 @@ type struct Machine {
             "aligned_alloc" => {
                 Machine::address_result(this.block(this.count_argument(values, 1, span)?, this.count_argument(values, 0, span)?))
             }
-            "free" => {
+            // Windows' own, `(size, alignment)`.
+            "_aligned_malloc" => {
+                Machine::address_result(this.block(this.count_argument(values, 0, span)?, this.count_argument(values, 1, span)?))
+            }
+            "free" | "_aligned_free" => {
                 this.free(this.address_argument(values, 0, span)?, span)?;
                 Result::Ok(Option::None)
             }
@@ -622,8 +646,14 @@ type struct Machine {
             "__cryo_panic_taken_message" => { Machine::address_result(this.text(this.caught_panic(span)?.message.as_str())) }
             "__cryo_panic_taken_file"    => { Machine::address_result(this.text(Str::new(this.caught_panic(span)?.span.file))) }
             "__cryo_panic_taken_line"    => { this.integer_result(this.caught_panic(span)?.span.start_line as u64, result, span) }
+            "__cryo_panic_write_report"  => {
+                const panic: &Stop = this.caught_panic(span)?;
+                const report: String = f"panicked at {panic.span.file}:{panic.span.start_line}:{panic.span.start_col}: {panic.message}\n";
+                this.errors.append(report.as_str());
+                Result::Ok(Option::None)
+            }
             "__cryo_out_of_memory"       => { Result::Err(Machine::out_of_memory(this.count_argument(values, 0, span)?, span)) }
-            _ => { Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)) }
+            _ => { this.system_call(symbol, values, result, span) }
         };
     }
 
@@ -634,7 +664,7 @@ type struct Machine {
     }
 
     /// `value` as the integer result of type `t`.
-    private integer_result(&this, value: u128, t: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+    integer_result(&this, value: u128, t: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         match (this.layout.integer_kind(t)) {
             Option::Some(kind) => { return Result::Ok(Option::Some(Scalar::Integer(kind.reduce(value), kind))); }
             Option::None => { }
@@ -684,7 +714,7 @@ type struct Machine {
         return Result::Ok(());
     }
 
-    private count_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+    count_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
         if (index >= values.length()) { return Result::Err(Machine::violation("a foreign call missing an argument", span)); }
         return match (values[index].value) {
             Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits).signed_value()) }
@@ -705,7 +735,7 @@ type struct Machine {
     }
 
     private caught_panic(&this, span: SourceSpan) -> Result<&Stop, Stop> {
-        return match (&this.caught) {
+        return match (&this.threads.current.caught) {
             Option::Some(panic) => { Result::Ok(&panic) }
             Option::None        => { Result::Err(Machine::violation("the payload of a panic read when none was caught", span)) }
         };
@@ -889,7 +919,7 @@ type struct Machine {
     }
 
     /// `count` bytes from `address`.
-    private byte_run(&this, address: Address, count: i64, span: SourceSpan) -> Result<String, Stop> {
+    byte_run(&this, address: Address, count: i64, span: SourceSpan) -> Result<String, Stop> {
         if (count <= 0) { return Result::Ok(String::new()); }
         return Result::Ok(String::from_str(this.bytes_at(address, count, span)?));
     }

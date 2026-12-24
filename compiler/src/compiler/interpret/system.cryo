@@ -1,0 +1,782 @@
+/// The operating system the program runs on: the calls that make and end
+/// threads, wait and tell the time, and the objects its handles and
+/// descriptors name.  Each rule is written against the call's own
+/// documentation (POSIX, the Linux manual, the Windows API).
+
+namespace compiler::interpret::system;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ Address, AllocationKind, Awaited, Machine, MachineArgument, ProgramThread, Scalar, Stop, Threads };
+import compiler::thir::{ IntegerKind };
+import compiler::types::{ TypeRef };
+import std::collections::string::{ String };
+import std::encoding::utf16::{ Utf16 };
+import std::ffi::libc;
+import std::sys::syscall;
+
+/// What a completion port hands on: the key, the address and the count of
+/// bytes it was given.
+type struct Completion {
+    key:        Address;
+    overlapped: Address;
+    bytes:      u64;
+}
+
+/// A descriptor an `epoll` watches.
+type struct Watched {
+    descriptor: i64;
+    events:     u32;
+    /// The eight bytes given back with an event, as two halves.
+    data:       [u32; 2];
+}
+
+/// What a handle or a descriptor names.
+type enum SystemObject {
+    /// Nothing any more.
+    Closed;
+    /// The thread of this number.
+    Thread(i64);
+    /// A completion port and what has reached it.
+    CompletionPort([Completion]);
+    /// The socket driver, opened by itself.
+    SocketDriver;
+    /// An `eventfd`: its count, and whether a read of none answers at once.
+    Counter(u64, boolean);
+    /// An `epoll` and what it watches.
+    Poll([Watched]);
+}
+
+implement struct Machine {
+    // ---- Objects ----
+
+    /// The number of a new object, the least one free.
+    add_object(mut &this, made: SystemObject) -> i64 {
+        for (mut i: i64 = 0; i < this.objects.length(); i++) {
+            match (&this.objects[i]) {
+                SystemObject::Closed => {
+                    this.objects[i] = made;
+                    return i;
+                }
+                _ => { }
+            }
+        }
+        this.objects.push(made);
+        return this.objects.length() - 1;
+    }
+
+    /// The value of the handle that names object `number`.  Handles are
+    /// multiples of four and descriptors count on from the standard
+    /// streams'.
+    private static handle_of(number: i64) -> Scalar { return Scalar::Pointer(Address { allocation: Address::NO_ALLOCATION, at: (number as u64 + 1) * 4 }); }
+
+    private static descriptor_of(number: i64) -> i64 { return number + 3; }
+
+    /// The number of the object the handle argument at `index` names.
+    private handle_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+        const handle: u64 = this.address_argument(values, index, span)?.at;
+        const number: i64 = (handle / 4) as i64 - 1;
+        if (handle % 4 != 0 || !this.is_open(number)) { return Result::Err(Machine::violation("a handle that names nothing", span)); }
+        return Result::Ok(number);
+    }
+
+    private is_open(&this, number: i64) -> boolean {
+        if (number < 0 || number >= this.objects.length()) { return false; }
+        return match (&this.objects[number]) {
+            SystemObject::Closed => { false }
+            _                    => { true }
+        };
+    }
+
+    /// The number of the thread the handle argument at `index` names.
+    private thread_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+        return match (&this.objects[this.handle_argument(values, index, span)?]) {
+            SystemObject::Thread(number) => { Result::Ok(number) }
+            _                            => { Result::Err(Machine::not_covered("this call on a handle that names no thread", span)) }
+        };
+    }
+
+    // ---- What a call that failed says ----
+
+    /// The answer of a Windows call that failed for the reason `code`.
+    private failed(mut &this, code: u32, result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        this.threads.current.last_error = code;
+        return this.integer_result(0, result, span);
+    }
+
+    /// Where the running thread's `errno` is.
+    private errno_place(mut &this, span: SourceSpan) -> Result<Address, Stop> {
+        const thread: mut ProgramThread* = this.threads.current;
+        if (thread.errno.is_null()) {
+            thread.errno = this.memory.allocate(4, 4, AllocationKind::Global);
+            this.store_number(thread.errno, 0, 32, span)?;
+        }
+        return Result::Ok(thread.errno);
+    }
+
+    /// The answer -1 of a POSIX call that failed for the reason `code`.
+    private refused(mut &this, code: i32, result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const place: Address = this.errno_place(span)?;
+        this.store_number(place, code as u64, 32, span)?;
+        return this.integer_result(u64::MAX, result, span);
+    }
+
+    // ---- Pages ----
+
+    /// `bytes` bytes of zeroes, a heap block at the start of a page, or null
+    /// where the host has no memory for them.
+    private pages(mut &this, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
+        const made: Address = this.block(bytes, Machine::PAGE_BYTES as i64);
+        if (!made.is_null()) { Machine::checked(this.memory.fill(made, 0, bytes), span)?; }
+        return Result::Ok(made);
+    }
+
+    /// Whether the block `munmap` is given, `bytes` bytes at `place`, is
+    /// the whole of one.
+    private is_whole_block(&this, place: Address, bytes: i64) -> boolean {
+        return match (this.memory.allocation_at(place)) {
+            Option::Some(held) => { place.at == held.start && bytes == held.bytes }
+            Option::None       => { false }
+        };
+    }
+
+    // ---- Numbers in the program's memory ----
+
+    private store_number(mut &this, place: Address, value: u64, width: u32, span: SourceSpan) -> Result<(), Stop> {
+        const kind: IntegerKind = IntegerKind::new(width, false);
+        return this.store(place, Scalar::Integer(kind.reduce(value), kind), span);
+    }
+
+    private load_number(&this, place: Address, width: u32, span: SourceSpan) -> Result<u64, Stop> {
+        return Result::Ok(this.load_integer(place, IntegerKind::new(width, false), span)? as u64);
+    }
+
+    /// The number the argument at `index` is, which may be an enum's.
+    private code_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+        const value: Scalar = values[index].value;
+        return match (value) {
+            Scalar::Pointer(place) => { Result::Ok(this.load_number(place, 32, span)? as i64) }
+            _                      => { this.count_argument(values, index, span) }
+        };
+    }
+
+    // ---- Time ----
+
+    /// The nanoseconds of the `timespec` at `place`.
+    private time_at(&this, place: Address, span: SourceSpan) -> Result<i64, Stop> {
+        const seconds: i64 = this.load_number(place, 64, span)? as i64;
+        const nanoseconds: i64 = this.load_number(place.advanced(8), 64, span)? as i64;
+        return Result::Ok(seconds.saturating_multiply(Machine::SECOND).saturating_add(nanoseconds));
+    }
+
+    private store_time(mut &this, place: Address, nanoseconds: i64, span: SourceSpan) -> Result<(), Stop> {
+        this.store_number(place, (nanoseconds / Machine::SECOND) as u64, 64, span)?;
+        return this.store_number(place.advanced(8), (nanoseconds % Machine::SECOND) as u64, 64, span);
+    }
+
+    private const SECOND: i64 = 1000000000;
+
+    /// The flags of `eventfd`: a read takes one off its count, and a read of
+    /// none answers at once.
+    private const COUNTS_DOWN:     i32 = 1 << 0;
+    private const ANSWERS_AT_ONCE: i32 = 1 << 11;
+
+    /// The time of day, in nanoseconds since the first of January 1970.
+    private time_of_day(&this) -> i64 { return this.threads.epoch + this.now(); }
+
+    /// The time a wait of `milliseconds` ends, all of 32 bits for one that
+    /// does not.
+    private until(&this, milliseconds: i64) -> i64 {
+        if (milliseconds as u32 == syscall::INFINITE) { return Threads::NEVER; }
+        return this.after(milliseconds * 1000000);
+    }
+
+    /// Wait for the time `until` and nothing else.
+    private sleep_until(mut &this, until: i64, span: SourceSpan) -> Result<(), Stop> {
+        this.wait(Awaited::Time, until, span)?;
+        return Result::Ok(());
+    }
+
+    // ---- Threads ----
+
+    /// The thread of number `number` has ended, waited for where it has not:
+    /// what its function answered.
+    private joined(mut &this, number: i64, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        while (!this.threads.all[number].is_finished()) { this.wait(Awaited::End(number), Threads::NEVER, span)?; }
+        return Result::Ok(this.threads.all[number].answer);
+    }
+
+    /// The number of the thread a `pthread_t` argument at `index` is, which
+    /// is one more.
+    private posix_thread_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+        const number: i64 = this.count_argument(values, index, span)? - 1;
+        if (number < 0 || number >= this.threads.all.length()) { return Result::Err(Machine::violation("a `pthread_t` that names no thread", span)); }
+        return Result::Ok(number);
+    }
+
+    /// Keep where the caller asked for it what names the new thread
+    /// `number`.
+    name_thread(mut &this, place: Address, number: i64, span: SourceSpan) -> Result<(), Stop> {
+        return this.store_number(place, number as u64 + 1, 64, span);
+    }
+
+    /// The handle of the new thread `number`.
+    thread_handle(mut &this, number: i64) -> Scalar { return Machine::handle_of(this.add_object(SystemObject::Thread(number))); }
+
+    /// Refuse the attributes at the argument `index`, where any are given.
+    private no_attributes(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<(), Stop> {
+        if (this.address_argument(values, index, span)?.is_null()) { return Result::Ok(()); }
+        return Result::Err(Machine::not_covered("the attributes of a lock, a condition or a barrier", span));
+    }
+
+    /// The new key of the threads' own storage.
+    private next_key(mut &this) -> u32 {
+        this.storage_keys += 1;
+        return this.storage_keys - 1;
+    }
+
+    /// What the running thread keeps under `key`.
+    private kept_under(&this, key: i64) -> Address {
+        return match (this.threads.current.kept.get(&(key as u32))) {
+            Option::Some(kept) => { kept }
+            Option::None       => { Address::null() }
+        };
+    }
+
+    // ---- Completion ports ----
+
+    /// `GetQueuedCompletionStatusEx`: up to as many as asked for of what has
+    /// reached the port, waited for where nothing has.
+    private take_completions(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const port: i64 = this.handle_argument(values, 0, span)?;
+        const entries: Address = this.address_argument(values, 1, span)?;
+        const most: i64 = this.count_argument(values, 2, span)?;
+        const removed: Address = this.address_argument(values, 3, span)?;
+        const until: i64 = this.until(this.count_argument(values, 4, span)?);
+        while (true) {
+            mut taken: [Completion] = [];
+            match (&this.objects[port]) {
+                SystemObject::CompletionPort(reached) => { while (!reached.is_empty() && taken.length() < most) { taken.push(reached.remove(0)); } }
+                _ => { return Result::Err(Machine::violation("completions taken from a handle that names no completion port", span)); }
+            }
+            this.store_number(removed, taken.length() as u64, 32, span)?;
+            for (mut i: i64 = 0; i < taken.length(); i++) {
+                const entry: Address = entries.advanced(i * Machine::COMPLETION_BYTES);
+                this.store(entry, Scalar::Pointer(taken[i].key), span)?;
+                this.store(entry.advanced(8), Scalar::Pointer(taken[i].overlapped), span)?;
+                this.store_number(entry.advanced(16), 0, 64, span)?;
+                this.store_number(entry.advanced(24), taken[i].bytes, 32, span)?;
+            }
+            if (!taken.is_empty()) { return this.integer_result(1, result, span); }
+            if (!this.wait(Awaited::Object(port), until, span)?) { break; }
+        }
+        return this.failed(syscall::WAIT_TIMEOUT, result, span);
+    }
+
+    /// The path in the `OBJECT_ATTRIBUTES` at `attributes`.
+    private object_path(&this, attributes: Address, span: SourceSpan) -> Result<String, Stop> {
+        const name: Address = this.load_address(attributes.advanced(16), span)?;
+        const units: i64 = this.load_number(name, 16, span)? as i64 / 2;
+        const text: Address = this.load_address(name.advanced(8), span)?;
+        mut read: [u16] = [];
+        for (mut i: i64 = 0; i < units; i++) { read.push(this.load_number(text.advanced(i * 2), 16, span)? as u16); }
+        return Result::Ok(Utf16::decode_lossy(&read));
+    }
+
+    // ---- Descriptors ----
+
+    /// The number of the object the descriptor argument at `index` names,
+    /// or none where it names nothing the machine keeps.
+    private descriptor_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<Option<i64>, Stop> {
+        const number: i64 = this.count_argument(values, index, span)? - Machine::descriptor_of(0);
+        if (number < 0) { return Result::Err(Machine::not_covered("this call on a standard stream", span)); }
+        return Result::Ok(if (this.is_open(number)) { Option::Some(number) } else { Option::None });
+    }
+
+    /// What a watched descriptor is ready for, of what `epoll` tells.
+    private readiness(&this, descriptor: i64) -> u32 {
+        const number: i64 = descriptor - Machine::descriptor_of(0);
+        if (!this.is_open(number)) { return 0; }
+        return match (&this.objects[number]) {
+            SystemObject::Counter(count, _) if (count > 0) => { libc::EPOLLIN | libc::EPOLLOUT }
+            SystemObject::Counter(_, _)                    => { libc::EPOLLOUT }
+            _                                              => { 0 }
+        };
+    }
+
+    /// Object `number` has changed: those who wait for it, and for an
+    /// `epoll` that watches it, look again.
+    private changed(mut &this, number: i64) -> void {
+        this.threads.wake_all(Awaited::Object(number));
+        for (mut i: i64 = 0; i < this.objects.length(); i++) {
+            const watches: boolean = match (&this.objects[i]) {
+                SystemObject::Poll(watched) => { Machine::position_of(&watched, Machine::descriptor_of(number)).is_some() }
+                _                           => { false }
+            };
+            if (watches) { this.threads.wake_all(Awaited::Object(i)); }
+        }
+    }
+
+    private static position_of(watched: &[Watched], descriptor: i64) -> Option<i64> {
+        for (mut i: i64 = 0; i < watched.length(); i++) {
+            if (watched[i].descriptor == descriptor) { return Option::Some(i); }
+        }
+        return Option::None;
+    }
+
+    /// `epoll_ctl`.
+    private watch(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const poll: i64 = match (this.descriptor_argument(values, 0, span)?) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.refused(libc::EBADF, result, span); }
+        };
+        const operation: i64 = this.code_argument(values, 1, span)?;
+        const target: i64 = match (this.descriptor_argument(values, 2, span)?) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.refused(libc::EBADF, result, span); }
+        };
+        match (&this.objects[target]) {
+            SystemObject::Counter(_, _) => { }
+            _                           => { return Result::Err(Machine::not_covered("`epoll` on this descriptor", span)); }
+        }
+        const descriptor: i64 = Machine::descriptor_of(target);
+        mut asked: Watched = Watched { descriptor: descriptor, events: 0, data: [0; 2] };
+        if (operation != Machine::POLL_REMOVE) {
+            const event: Address = this.address_argument(values, 3, span)?;
+            asked.events = this.load_number(event, 32, span)? as u32;
+            asked.data = [this.load_number(event.advanced(4), 32, span)? as u32, this.load_number(event.advanced(8), 32, span)? as u32];
+        }
+        match (&this.objects[poll]) {
+            SystemObject::Poll(watched) => {
+                const position: Option<i64> = Machine::position_of(&watched, descriptor);
+                match (position) {
+                    Option::Some(_) if (operation == Machine::POLL_ADD)     => { return this.refused(libc::EEXIST, result, span); }
+                    Option::Some(at) if (operation == Machine::POLL_REMOVE) => { watched.remove(at); }
+                    Option::Some(at)                                        => { watched[at] = asked; }
+                    Option::None if (operation == Machine::POLL_ADD)        => { watched.push(asked); }
+                    Option::None                                            => { return this.refused(libc::ENOENT, result, span); }
+                }
+            }
+            _ => { return this.refused(libc::EINVAL, result, span); }
+        }
+        this.threads.wake_all(Awaited::Object(poll));
+        return this.integer_result(0, result, span);
+    }
+
+    private const POLL_ADD:    i64 = 1;
+    private const POLL_REMOVE: i64 = 2;
+
+    /// The bytes of a `struct epoll_event`: a 32-bit mask, and the eight
+    /// bytes of data right after it.
+    private const POLL_EVENT_BYTES: i64 = 12;
+
+    /// `epoll_wait`.
+    private poll(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const number: i64 = match (this.descriptor_argument(values, 0, span)?) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.refused(libc::EBADF, result, span); }
+        };
+        const events: Address = this.address_argument(values, 1, span)?;
+        const most: i64 = this.count_argument(values, 2, span)?;
+        const milliseconds: i64 = this.count_argument(values, 3, span)?;
+        const until: i64 = if (milliseconds < 0) { Threads::NEVER } else { this.until(milliseconds) };
+        while (true) {
+            mut found: i64 = 0;
+            const watched: mut &[Watched] = match (&this.objects[number]) {
+                SystemObject::Poll(held) => { &held }
+                _                        => { return this.refused(libc::EINVAL, result, span); }
+            };
+            for (mut i: i64 = 0; i < watched.length() && found < most; i++) {
+                const ready: u32 = this.readiness(watched[i].descriptor) & watched[i].events;
+                if (ready == 0) { continue; }
+                const event: Address = events.advanced(found * Machine::POLL_EVENT_BYTES);
+                this.store_number(event, ready, 32, span)?;
+                this.store_number(event.advanced(4), watched[i].data[0], 32, span)?;
+                this.store_number(event.advanced(8), watched[i].data[1], 32, span)?;
+                if ((watched[i].events & libc::EPOLLONESHOT) != 0) { watched[i].events = 0; }
+                found += 1;
+            }
+            if (found > 0) { return this.integer_result(found as u64, result, span); }
+            if (!this.wait(Awaited::Object(number), until, span)?) { break; }
+        }
+        return this.integer_result(0, result, span);
+    }
+
+    /// `read` of a descriptor.
+    private read_descriptor(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const number: i64 = match (this.descriptor_argument(values, 0, span)?) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.refused(libc::EBADF, result, span); }
+        };
+        while (true) {
+            match (&this.objects[number]) {
+                SystemObject::Counter(count, at_once) if (count > 0) => {
+                    this.store_number(this.address_argument(values, 1, span)?, count, 64, span)?;
+                    this.objects[number] = SystemObject::Counter(0, at_once);
+                    this.changed(number);
+                    return this.integer_result(8, result, span);
+                }
+                SystemObject::Counter(_, at_once) if (at_once) => { return this.refused(libc::EAGAIN, result, span); }
+                SystemObject::Counter(_, _) => { this.wait(Awaited::Object(number), Threads::NEVER, span)?; }
+                _                               => { break; }
+            }
+        }
+        return Result::Err(Machine::not_covered("`read` of this descriptor", span));
+    }
+
+    /// `write` to a descriptor.
+    private write_descriptor(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const number: i64 = match (this.descriptor_argument(values, 0, span)?) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.refused(libc::EBADF, result, span); }
+        };
+        match (&this.objects[number]) {
+            SystemObject::Counter(count, at_once) => {
+                const added: u64 = this.load_number(this.address_argument(values, 1, span)?, 64, span)?;
+                this.objects[number] = SystemObject::Counter(count.saturating_add(added), at_once);
+                this.changed(number);
+                return this.integer_result(8, result, span);
+            }
+            _ => { return Result::Err(Machine::not_covered("`write` to this descriptor", span)); }
+        }
+    }
+
+    /// The processors the program is told of: the same on every host.
+    private const PROCESSORS: u64 = 4;
+
+    private const PAGE_BYTES: u64 = 4096;
+
+    /// The bytes of an `OVERLAPPED_ENTRY`.
+    private const COMPLETION_BYTES: i64 = 32;
+
+    /// The 100-nanosecond intervals from the first of January 1601, which
+    /// Windows counts the time of day from, to the first of January 1970.
+    private const WINDOWS_EPOCH: i64 = 116444736000000000;
+
+    /// The `sysconf` names of the bytes of a page and of the processors
+    /// that run.
+    private const PAGE_SIZE_NAME:  i64 = 30;
+    private const PROCESSORS_NAME: i64 = 84;
+
+    /// The foreign function `symbol`, of the operating system.
+    system_call(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        return match (symbol) {
+            // Windows threads.
+            "WaitForSingleObject" => {
+                const number: i64 = this.thread_argument(values, 0, span)?;
+                const until: i64 = this.until(this.count_argument(values, 1, span)?);
+                while (!this.threads.all[number].is_finished()) {
+                    if (!this.wait(Awaited::End(number), until, span)?) { return this.integer_result(syscall::WAIT_TIMEOUT, result, span); }
+                }
+                this.integer_result(syscall::WAIT_OBJECT_0, result, span)
+            }
+            "GetExitCodeThread" => {
+                const number: i64 = this.thread_argument(values, 0, span)?;
+                const code: u64 = match (this.threads.all[number].answer) {
+                    Option::Some(Scalar::Integer(bits, _)) => { bits as u64 }
+                    _                                      => { Machine::STILL_ACTIVE }
+                };
+                this.store_number(this.address_argument(values, 1, span)?, code, 32, span)?;
+                this.integer_result(1, result, span)
+            }
+            "CloseHandle" => {
+                this.objects[this.handle_argument(values, 0, span)?] = SystemObject::Closed;
+                this.integer_result(1, result, span)
+            }
+            "GetCurrentThreadId" => { this.integer_result((this.threads.current.number as u64 + 1) * 4, result, span) }
+            "SwitchToThread" => {
+                this.give_way(span)?;
+                this.integer_result(1, result, span)
+            }
+            "SetThreadDescription" => { this.integer_result(0, result, span) }
+            // A thread of the interpreter's own keeps back what its stack
+            // needs.
+            "__cryo_thread_start" => { Result::Ok(Option::None) }
+            "GetLastError" => { this.integer_result(this.threads.current.last_error, result, span) }
+            "SetLastError" => {
+                this.threads.current.last_error = this.count_argument(values, 0, span)? as u32;
+                Result::Ok(Option::None)
+            }
+            "GetSystemInfo" => {
+                const place: Address = this.address_argument(values, 0, span)?;
+                Machine::checked(this.memory.fill(place, 0, 48), span)?;
+                this.store_number(place.advanced(4), Machine::PAGE_BYTES, 32, span)?;
+                this.store_number(place.advanced(32), Machine::PROCESSORS, 32, span)?;
+                this.store_number(place.advanced(40), 65536, 32, span)?;
+                Result::Ok(Option::None)
+            }
+            "MultiByteToWideChar" => {
+                const text: Address = this.address_argument(values, 2, span)?;
+                const given: i64 = this.count_argument(values, 3, span)?;
+                const read: String = if (given < 0) { this.c_string(text, span)? } else { this.byte_run(text, given, span)? };
+                mut units: [u16] = Utf16::encode(read.as_str());
+                if (given < 0) { units.push(0); }
+                const room: i64 = this.count_argument(values, 5, span)?;
+                if (room == 0) { return this.integer_result(units.length() as u64, result, span); }
+                if (room < units.length()) { return this.failed(syscall::ERROR_INSUFFICIENT_BUFFER, result, span); }
+                const into: Address = this.address_argument(values, 4, span)?;
+                for (mut i: i64 = 0; i < units.length(); i++) { this.store_number(into.advanced(i * 2), units[i], 16, span)?; }
+                this.integer_result(units.length() as u64, result, span)
+            }
+            // Windows locks, conditions and barriers.
+            "InitializeSRWLock" | "InitializeConditionVariable" => {
+                this.begin_lock(this.address_argument(values, 0, span)?, 8, span)?;
+                Result::Ok(Option::None)
+            }
+            "AcquireSRWLockExclusive" | "AcquireSRWLockShared" => {
+                this.lock(this.address_argument(values, 0, span)?, symbol == "AcquireSRWLockShared", span)?;
+                Result::Ok(Option::None)
+            }
+            "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared" => {
+                const had: boolean = this.try_lock(this.address_argument(values, 0, span)?, symbol == "TryAcquireSRWLockShared", span)?;
+                this.integer_result(had as u64, result, span)
+            }
+            "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" => {
+                this.unlock(this.address_argument(values, 0, span)?, symbol == "ReleaseSRWLockShared", span)?;
+                Result::Ok(Option::None)
+            }
+            "SleepConditionVariableSRW" => {
+                const until: i64 = this.until(this.count_argument(values, 2, span)?);
+                const shared: boolean = this.count_argument(values, 3, span)? != 0;
+                if (this.wait_condition(this.address_argument(values, 0, span)?, this.address_argument(values, 1, span)?, shared, until, span)?) {
+                    return this.integer_result(1, result, span);
+                }
+                this.failed(syscall::ERROR_TIMEOUT, result, span)
+            }
+            "WakeConditionVariable" | "WakeAllConditionVariable" => {
+                this.tell(this.address_argument(values, 0, span)?, if (symbol == "WakeConditionVariable") { 1 } else { i64::MAX }, span)?;
+                Result::Ok(Option::None)
+            }
+            "InitializeSynchronizationBarrier" => {
+                this.begin_barrier(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)? as u64, span)?;
+                this.integer_result(1, result, span)
+            }
+            "EnterSynchronizationBarrier" => { this.integer_result(this.wait_at_barrier(this.address_argument(values, 0, span)?, span)? as u64, result, span) }
+            "DeleteSynchronizationBarrier" => { this.integer_result(1, result, span) }
+            // Windows' storage of each thread's own.
+            "TlsAlloc" => { this.integer_result(this.next_key(), result, span) }
+            "TlsFree"  => { this.integer_result(1, result, span) }
+            "TlsGetValue" => { Result::Ok(Option::Some(Scalar::Pointer(this.kept_under(this.count_argument(values, 0, span)?)))) }
+            "TlsSetValue" => {
+                this.threads.current.kept.insert(this.count_argument(values, 0, span)? as u32, this.address_argument(values, 1, span)?);
+                this.integer_result(1, result, span)
+            }
+            // Windows' clocks.
+            "Sleep" => {
+                const milliseconds: i64 = this.count_argument(values, 0, span)?;
+                if (milliseconds == 0) { this.give_way(span)?; } else { this.sleep_until(this.until(milliseconds), span)?; }
+                Result::Ok(Option::None)
+            }
+            "QueryPerformanceCounter" => {
+                this.store_number(this.address_argument(values, 0, span)?, (this.now() / 100) as u64, 64, span)?;
+                this.integer_result(1, result, span)
+            }
+            "QueryPerformanceFrequency" => {
+                this.store_number(this.address_argument(values, 0, span)?, (Machine::SECOND / 100) as u64, 64, span)?;
+                this.integer_result(1, result, span)
+            }
+            "GetSystemTimePreciseAsFileTime" => {
+                const place: Address = this.address_argument(values, 0, span)?;
+                const count: u64 = (this.time_of_day() / 100 + Machine::WINDOWS_EPOCH) as u64;
+                this.store_number(place, count, 32, span)?;
+                this.store_number(place.advanced(4), count >> 32, 32, span)?;
+                Result::Ok(Option::None)
+            }
+            // Windows' completion ports.
+            "CreateIoCompletionPort" => {
+                // A port is made for no handle at all, and what a handle that
+                // is given one completes reaches it.
+                if (this.address_argument(values, 0, span)?.at == syscall::INVALID_HANDLE_VALUE as u64) {
+                    return Result::Ok(Option::Some(Machine::handle_of(this.add_object(SystemObject::CompletionPort([])))));
+                }
+                this.handle_argument(values, 0, span)?;
+                Result::Ok(Option::Some(Machine::handle_of(this.handle_argument(values, 1, span)?)))
+            }
+            "GetQueuedCompletionStatusEx" => { this.take_completions(values, result, span) }
+            "PostQueuedCompletionStatus" => {
+                const port: i64 = this.handle_argument(values, 0, span)?;
+                const made: Completion = Completion {
+                    key: Address { allocation: Address::NO_ALLOCATION, at: this.count_argument(values, 2, span)? as u64 },
+                    overlapped: this.address_argument(values, 3, span)?, bytes: this.count_argument(values, 1, span)? as u64,
+                };
+                match (&this.objects[port]) {
+                    SystemObject::CompletionPort(reached) => { reached.push(made); }
+                    _ => { return Result::Err(Machine::violation("a completion given to a handle that names no completion port", span)); }
+                }
+                this.threads.wake_all(Awaited::Object(port));
+                this.integer_result(1, result, span)
+            }
+            "NtCreateFile" => {
+                if (!this.object_path(this.address_argument(values, 2, span)?, span)?.starts_with("\\Device\\Afd")) {
+                    return Result::Err(Machine::not_covered("`NtCreateFile` of a path other than the socket driver's", span));
+                }
+                this.store(this.address_argument(values, 0, span)?, Machine::handle_of(this.add_object(SystemObject::SocketDriver)), span)?;
+                this.integer_result(syscall::STATUS_SUCCESS, result, span)
+            }
+
+            // POSIX threads.
+            "pthread_join" => {
+                const answer: Option<Scalar> = this.joined(this.posix_thread_argument(values, 0, span)?, span)?;
+                const place: Address = this.address_argument(values, 1, span)?;
+                if (!place.is_null()) { this.store(place, answer.unwrap_or(Scalar::Pointer(Address::null())), span)?; }
+                this.integer_result(0, result, span)
+            }
+            "pthread_detach" | "pthread_setname_np" => {
+                this.posix_thread_argument(values, 0, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_self"  => { this.integer_result(this.threads.current.number as u64 + 1, result, span) }
+            "pthread_equal" => { this.integer_result((this.count_argument(values, 0, span)? == this.count_argument(values, 1, span)?) as u64, result, span) }
+            "sched_yield" => {
+                this.give_way(span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_attr_init" => {
+                Machine::checked(this.memory.fill(this.address_argument(values, 0, span)?, 0, 56), span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_attr_destroy" => { this.integer_result(0, result, span) }
+            "pthread_attr_setstacksize" => {
+                const enough: boolean = this.count_argument(values, 1, span)? >= Machine::LEAST_STACK;
+                this.integer_result(if (enough) { 0 } else { libc::EINVAL as u64 }, result, span)
+            }
+            "__errno_location" | "_errno" => { Result::Ok(Option::Some(Scalar::Pointer(this.errno_place(span)?))) }
+            "sysconf" => {
+                const name: i64 = this.count_argument(values, 0, span)?;
+                if (name == Machine::PROCESSORS_NAME) { return this.integer_result(Machine::PROCESSORS, result, span); }
+                if (name == Machine::PAGE_SIZE_NAME) { return this.integer_result(Machine::PAGE_BYTES, result, span); }
+                Result::Err(Machine::not_covered("this name of `sysconf`", span))
+            }
+            // POSIX locks, conditions and barriers.
+            "pthread_mutex_init" | "pthread_cond_init" | "pthread_rwlock_init" => {
+                this.no_attributes(values, 1, span)?;
+                this.begin_lock(this.address_argument(values, 0, span)?, match (symbol) {
+                    "pthread_mutex_init" => { 40 }
+                    "pthread_cond_init"  => { 48 }
+                    _                    => { 56 }
+                }, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_mutex_destroy" | "pthread_cond_destroy" | "pthread_rwlock_destroy" | "pthread_barrier_destroy" => { this.integer_result(0, result, span) }
+            "pthread_mutex_lock" | "pthread_rwlock_wrlock" | "pthread_rwlock_rdlock" => {
+                this.lock(this.address_argument(values, 0, span)?, symbol == "pthread_rwlock_rdlock", span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_mutex_trylock" | "pthread_rwlock_trywrlock" | "pthread_rwlock_tryrdlock" => {
+                const had: boolean = this.try_lock(this.address_argument(values, 0, span)?, symbol == "pthread_rwlock_tryrdlock", span)?;
+                this.integer_result(if (had) { 0 } else { libc::EBUSY as u64 }, result, span)
+            }
+            "pthread_mutex_unlock" => {
+                this.unlock(this.address_argument(values, 0, span)?, false, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_rwlock_unlock" => {
+                this.unlock_either(this.address_argument(values, 0, span)?, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_cond_wait" => {
+                this.wait_condition(this.address_argument(values, 0, span)?, this.address_argument(values, 1, span)?, false, Threads::NEVER, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_cond_timedwait" => {
+                const until: i64 = this.time_at(this.address_argument(values, 2, span)?, span)?.saturating_subtract(this.threads.epoch);
+                const told: boolean = this.wait_condition(this.address_argument(values, 0, span)?, this.address_argument(values, 1, span)?, false, until, span)?;
+                this.integer_result(if (told) { 0 } else { libc::ETIMEDOUT as u64 }, result, span)
+            }
+            "pthread_cond_signal" | "pthread_cond_broadcast" => {
+                this.tell(this.address_argument(values, 0, span)?, if (symbol == "pthread_cond_signal") { 1 } else { i64::MAX }, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_barrier_init" => {
+                this.no_attributes(values, 1, span)?;
+                const count: i64 = this.count_argument(values, 2, span)?;
+                if (count == 0) { return this.integer_result(libc::EINVAL as u64, result, span); }
+                this.begin_barrier(this.address_argument(values, 0, span)?, count as u64, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_barrier_wait" => { this.integer_result(if (this.wait_at_barrier(this.address_argument(values, 0, span)?, span)?) { u64::MAX } else { 0 }, result, span) }
+            // POSIX storage of each thread's own.
+            "pthread_key_create" => {
+                if (!this.address_argument(values, 1, span)?.is_null()) {
+                    return Result::Err(Machine::not_covered("a function run on what a thread keeps when it ends", span));
+                }
+                this.store_number(this.address_argument(values, 0, span)?, this.next_key(), 32, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_key_delete"  => { this.integer_result(0, result, span) }
+            "pthread_getspecific" => { Result::Ok(Option::Some(Scalar::Pointer(this.kept_under(this.count_argument(values, 0, span)?)))) }
+            "pthread_setspecific" => {
+                this.threads.current.kept.insert(this.count_argument(values, 0, span)? as u32, this.address_argument(values, 1, span)?);
+                this.integer_result(0, result, span)
+            }
+            // POSIX clocks.
+            "clock_gettime" => {
+                const of_day: boolean = match (this.code_argument(values, 0, span)?) {
+                    0 | 5         => { true }
+                    1 | 4 | 6 | 7 => { false }
+                    _             => { return Result::Err(Machine::not_covered("this clock", span)); }
+                };
+                this.store_time(this.address_argument(values, 1, span)?, if (of_day) { this.time_of_day() } else { this.now() }, span)?;
+                this.integer_result(0, result, span)
+            }
+            "nanosleep" => {
+                this.sleep_until(this.after(this.time_at(this.address_argument(values, 0, span)?, span)?), span)?;
+                this.integer_result(0, result, span)
+            }
+            // Pages.
+            "VirtualAlloc" => {
+                const both: u32 = syscall::MEM_COMMIT | syscall::MEM_RESERVE;
+                if (!this.address_argument(values, 0, span)?.is_null() || this.count_argument(values, 2, span)? as u32 != both
+                    || this.count_argument(values, 3, span)? as u32 != syscall::PAGE_READWRITE) {
+                    return Result::Err(Machine::not_covered("pages not taken and given at once, or not written to", span));
+                }
+                Result::Ok(Option::Some(Scalar::Pointer(this.pages(this.count_argument(values, 1, span)?, span)?)))
+            }
+            "VirtualFree" => {
+                if (this.count_argument(values, 2, span)? as u32 != syscall::MEM_RELEASE) { return Result::Err(Machine::not_covered("pages given back but kept", span)); }
+                this.free(this.address_argument(values, 0, span)?, span)?;
+                this.integer_result(1, result, span)
+            }
+            "mmap" => {
+                if (!this.address_argument(values, 0, span)?.is_null() || this.count_argument(values, 2, span)? as i32 != (libc::PROT_READ | libc::PROT_WRITE)
+                    || this.count_argument(values, 3, span)? as i32 != (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS)) {
+                    return Result::Err(Machine::not_covered("a mapping other than of pages of the program's own", span));
+                }
+                const made: Address = this.pages(this.count_argument(values, 1, span)?, span)?;
+                if (made.is_null()) { this.store_number(this.errno_place(span)?, libc::ENOMEM as u64, 32, span)?; }
+                Result::Ok(Option::Some(Scalar::Pointer(if (made.is_null()) { Address { allocation: Address::NO_ALLOCATION, at: u64::MAX } } else { made })))
+            }
+            "munmap" => {
+                const place: Address = this.address_argument(values, 0, span)?;
+                if (!this.is_whole_block(place, this.count_argument(values, 1, span)?)) { return Result::Err(Machine::not_covered("a part of a mapping given back", span)); }
+                this.free(place, span)?;
+                this.integer_result(0, result, span)
+            }
+            // Linux descriptors.
+            "epoll_create1" => { this.integer_result(Machine::descriptor_of(this.add_object(SystemObject::Poll([]))) as u64, result, span) }
+            "eventfd" => {
+                const flags: i32 = this.count_argument(values, 1, span)? as i32;
+                if ((flags & Machine::COUNTS_DOWN) != 0) { return Result::Err(Machine::not_covered("an `eventfd` that counts down by one", span)); }
+                const count: u64 = this.count_argument(values, 0, span)? as u64;
+                this.integer_result(Machine::descriptor_of(this.add_object(SystemObject::Counter(count, (flags & Machine::ANSWERS_AT_ONCE) != 0))) as u64, result, span)
+            }
+            "epoll_ctl"  => { this.watch(values, result, span) }
+            "epoll_wait" => { this.poll(values, result, span) }
+            "read"       => { this.read_descriptor(values, result, span) }
+            "write"      => { this.write_descriptor(values, result, span) }
+            "close" => {
+                match (this.descriptor_argument(values, 0, span)?) {
+                    Option::Some(number) => { this.objects[number] = SystemObject::Closed; }
+                    Option::None         => { return this.refused(libc::EBADF, result, span); }
+                }
+                this.integer_result(0, result, span)
+            }
+            _ => { Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)) }
+        };
+    }
+
+    /// What the exit code of a thread that has not ended is.
+    private const STILL_ACTIVE: u64 = 259;
+
+    /// The least stack a POSIX thread may be asked for.
+    private const LEAST_STACK: i64 = 16384;
+}
