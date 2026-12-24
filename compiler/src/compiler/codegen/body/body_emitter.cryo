@@ -4,7 +4,7 @@
 namespace compiler::codegen::body::body_emitter;
 
 import compiler::codegen::{ ArgClass, CodegenContext, LBasicBlock, LContext, llvm, LType, LTypeKind, LValue, ParamPlan, SignaturePlan };
-import compiler::codegen::body::{ PendingFunctions, ValueLocals };
+import compiler::codegen::body::{ JoinedBlocks, PendingFunctions, ValueLocals };
 import compiler::diag::{ SourceSpan };
 import compiler::mir::{
     MirBody, MirConstant, MirConstantValue, MirInstance, MirLocalId, MirOperand, MirOrigin, MirPlace, MirProjection, MirScopeId, MirSourceScope, MirStatement,
@@ -27,6 +27,9 @@ type enum ValueForm {
 type enum Held {
     Nothing;
     Value(LValue);
+    /// The two parts of the value, each an LLVM value: what a checked
+    /// operation gives.
+    Pair(LValue, LValue);
     /// The address of the value.
     At(LValue);
 }
@@ -46,7 +49,10 @@ type struct BodyEmitter {
     /// Each local's value or storage; nothing for one that takes no room
     /// and one whose value is not computed yet.
     locals:    [Held];
-    /// The LLVM block of each block.
+    /// The blocks written in the LLVM block of the one before them.
+    joined:    JoinedBlocks;
+    /// The LLVM block of each block; null for one that is not written, and
+    /// for one that is joined.
     blocks:    [LBasicBlock];
     /// The landing pad going on to each cleanup block something unwinds to.
     pads:      [LBasicBlock];
@@ -71,7 +77,8 @@ type struct BodyEmitter {
         mut emitter: BodyEmitter = BodyEmitter {
             cg: cg, arena: cg.ctx.type_arena, pending: pending, instance: instance, body: body, function_: function_,
             result_at: if (plan.sret_slot) { function_.get_param(0) } else { result_at }, plan: plan,
-            uses: ValueLocals::of(instance, BitSet::empty(body.locals.length())), locals: [], blocks: [], pads: [],
+            uses: ValueLocals::of(instance, BitSet::empty(body.locals.length())), locals: [],
+            joined: JoinedBlocks::of(instance), blocks: [], pads: [],
             unwinding: LValue::null(), lambdas: [], unwinds: cg.ctx.options.unwinds() && !cg.ctx.options.freestanding(), name: cg.intrinsics.function_name, scopes: [],
         };
         for (mut i: i64 = 0; i < body.nested.length(); i++) { emitter.lambdas.push(LValue::null()); }
@@ -84,12 +91,12 @@ type struct BodyEmitter {
     write(mut &this) -> void {
         for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
             const written: boolean = (this.unwinds || !this.body.blocks[b].cleanup) && this.instance.runs(b);
-            this.blocks.push(if (written) { LBasicBlock::append(this.function_, "bb") } else { LBasicBlock::null() });
+            this.blocks.push(if (written && !this.joined.contains(b)) { LBasicBlock::append(this.function_, "bb") } else { LBasicBlock::null() });
             this.pads.push(LBasicBlock::null());
         }
         this.place_locals();
         this.take_arguments();
-        this.cg.builder.build_br(this.blocks[0]);
+        if (this.joined.contains(0)) { this.write_from(0); } else { this.cg.builder.build_br(this.blocks[0]); }
         this.write_blocks();
     }
 
@@ -133,9 +140,13 @@ type struct BodyEmitter {
         const lowered: LType = this.mapped(held);
         if (lowered.kind() == LTypeKind::Array) { return ValueForm::Stored; }
         if (lowered.kind() != LTypeKind::Struct) { return ValueForm::Direct; }
-        // A pair of scalars at most: more is cheaper left where it is.
+        // A pair of scalars at most: more is cheaper left where it is.  So
+        // is a declared pair where nothing optimizes: its two parts would be
+        // stored one by one and then copied as one, and that copy waits for
+        // both to reach the cache.
         const count: u32 = llvm::LLVMCountStructElementTypes(lowered.raw);
         if (count == 0 || count > 2) { return ValueForm::Stored; }
+        if (count == 2 && t.kind == TypeKind::Struct && this.cg.ctx.options.opt_level == 0) { return ValueForm::Stored; }
         for (mut i: u32 = 0; i < count; i++) {
             const part: LType = LType { raw: llvm::LLVMStructGetTypeAtIndex(lowered.raw, i) };
             if (part.is_aggregate()) { return ValueForm::Stored; }
@@ -299,6 +310,7 @@ type struct BodyEmitter {
         match (value) {
             Held::Nothing       => { }
             Held::Value(whole)  => { this.cg.builder.build_store(whole, address); }
+            Held::Pair(_, _)    => { this.cg.builder.build_store(this.loaded(value, held), address); }
             Held::At(source)    => {
                 const lowered: LType = this.mapped(held);
                 this.cg.builder.build_copy(this.cg.llvm_module, lowered, source, this.cg.llvm_module.abi_align_of(lowered) as u32, address);
@@ -311,9 +323,9 @@ type struct BodyEmitter {
     address_of(mut &this, value: Held, held: TypeRef) -> LValue {
         match (value) {
             Held::At(address)  => { return address; }
-            Held::Value(whole) => {
+            Held::Value(_) | Held::Pair(_, _) => {
                 const storage: LValue = this.storage(held, "spilled");
-                this.cg.builder.build_store(whole, storage);
+                this.store(storage, value, held);
                 return storage;
             }
             Held::Nothing      => { return this.cg.flow.temp_slot(LType::i8(), "nothing"); }
@@ -324,6 +336,11 @@ type struct BodyEmitter {
     loaded(mut &this, value: Held, held: TypeRef) -> LValue {
         return match (value) {
             Held::Value(whole) => { whole }
+            Held::Pair(first, second) => {
+                const undefined: LValue = LValue { raw: llvm::LLVMGetUndef(this.mapped(held).raw) };
+                const begun: LValue = this.cg.builder.build_insert_value(undefined, first, 0, "whole");
+                this.cg.builder.build_insert_value(begun, second, 1, "whole")
+            }
             Held::At(address)  => { this.cg.builder.build_load(this.mapped(held), address, "loaded") }
             Held::Nothing      => { LValue::null() }
         };
@@ -369,6 +386,7 @@ type struct BodyEmitter {
         return match (whole) {
             Held::Nothing        => { Held::Nothing }
             Held::Value(value)   => { Held::Value(this.cg.builder.build_extract_value(value, this.cg.type_mapper.field_element_index(owner, index) as u32, "part")) }
+            Held::Pair(first, second) => { Held::Value(if (index == 0) { first } else { second }) }
             Held::At(address)    => { Held::At(this.part_at(address, held, index)) }
         };
     }
@@ -398,9 +416,8 @@ type struct BodyEmitter {
     value_at(mut &this, place: &MirPlace) -> Held {
         const held: TypeRef = this.type_of(place);
         return match (this.reach(place)) {
-            Held::At(address)  => { this.read(address, held) }
-            Held::Value(whole) => { Held::Value(whole) }
-            Held::Nothing      => { Held::Nothing }
+            Held::At(address) => { this.read(address, held) }
+            other             => { other }
         };
     }
 
@@ -422,7 +439,10 @@ type struct BodyEmitter {
         const position: i64 = local.index as i64;
         const held: TypeRef = this.instance.local_type(local);
         if (this.uses.needs_none(position)) {
-            this.locals[position] = Held::Value(this.loaded(value, held));
+            this.locals[position] = match (value) {
+                Held::Pair(_, _) => { value }
+                _                => { Held::Value(this.loaded(value, held)) }
+            };
             return;
         }
         match (this.locals[position]) {
@@ -530,6 +550,16 @@ type struct BodyEmitter {
         for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
             if (!this.blocks[b].is_valid()) { continue; }
             this.cg.builder.position_at_end(this.blocks[b]);
+            this.write_from(b);
+        }
+    }
+
+    /// Write the block at `first`, from where the builder is, and those
+    /// joined on to it.
+    private write_from(mut &this, first: i64) -> void {
+        mut written: Option<i64> = Option::Some(first);
+        while (written.is_some()) {
+            const b: i64 = written.unwrap();
             for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
                 const statement: &MirStatement = &this.body.blocks[b].statements[s];
                 this.stand_at(&statement.origin);
@@ -537,6 +567,7 @@ type struct BodyEmitter {
             }
             this.stand_at(&this.body.blocks[b].terminator.origin);
             this.terminator(&this.body.blocks[b].terminator);
+            written = this.joined.after(b);
         }
     }
 

@@ -3,7 +3,7 @@
 
 namespace compiler::codegen::body::terminator_emitter;
 
-import compiler::codegen::{ LBasicBlock, llvm, LType, LTypeKind, LValue, SignaturePlan };
+import compiler::codegen::{ LBasicBlock, LIntPredicate, llvm, LType, LTypeKind, LValue, SignaturePlan };
 import compiler::codegen::body::{ BodyEmitter, Held };
 import compiler::codegen::ops::{ ExprOps, OverflowOperation };
 import compiler::diag::{ SourceSpan };
@@ -52,10 +52,29 @@ implement struct BodyEmitter {
         }
     }
 
-    private go_to(mut &this, block: MirBlockId) -> void { this.cg.builder.build_br(this.blocks[block.index as i64]); }
+    /// Go on to `block`; one joined to this is written next, right here.
+    private go_to(mut &this, block: MirBlockId) -> void {
+        if (!this.joined.contains(block.index as i64)) { this.cg.builder.build_br(this.blocks[block.index as i64]); }
+    }
 
+    /// A choice of two is a branch, which stays one with the comparison it is
+    /// made on where nothing optimizes; a switch does not.
     private switch_to(mut &this, choice: &MirSwitch) -> void {
         const value: LValue = this.scalar(&choice.value);
+        if (choice.targets.length() == 1) {
+            const listed: LBasicBlock = this.blocks[choice.targets[0].block.index as i64];
+            const other: LBasicBlock = this.blocks[choice.otherwise.index as i64];
+            const is_flag: boolean = value.type_of().raw == LType::i1().raw;
+            if (is_flag && choice.targets[0].value == 0) {
+                this.cg.builder.build_cond_br(value, other, listed);
+            } else {
+                const is_listed: LValue = if (is_flag) { value } else {
+                    this.cg.builder.build_icmp(LIntPredicate::EQ, value, this.integer(value.type_of(), choice.targets[0].value), "is_listed")
+                };
+                this.cg.builder.build_cond_br(is_listed, listed, other);
+            }
+            return;
+        }
         const chosen: LValue = this.cg.builder.build_switch(value, this.blocks[choice.otherwise.index as i64], choice.targets.length() as u32);
         for (mut i: i64 = 0; i < choice.targets.length(); i++) {
             chosen.add_case(this.integer(value.type_of(), choice.targets[i].value), this.blocks[choice.targets[i].block.index as i64]);
@@ -274,6 +293,7 @@ implement struct BodyEmitter {
             MirUnwind::Cleanup(block) if (this.unwinds) => {
                 const pad: LBasicBlock = this.pad(block);
                 const returned: LBasicBlock = LBasicBlock::append(this.function_, "returned");
+                returned.move_after(this.cg.builder.get_insert_block());
                 const made: LValue = this.cg.builder.build_invoke(signature, function_, given, count, returned, pad, "");
                 this.cg.builder.position_at_end(returned);
                 return made;

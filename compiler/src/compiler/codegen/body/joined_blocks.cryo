@@ -1,0 +1,70 @@
+/// Which blocks of a body are written in the LLVM block of the one before
+/// them.
+///
+/// A block that one other always goes on to, and nothing else goes to, needs
+/// no LLVM block of its own.  Without the optimizer nothing is kept in a
+/// register from one LLVM block to the next, so what a call gives would be
+/// stored where it returns and loaded again by the statement after it.
+
+namespace compiler::codegen::body::joined_blocks;
+
+import compiler::mir::{ MirBlock, MirBlockId, MirBody, MirInstance, MirTerminatorKind };
+import compiler::utils::{ BitSet };
+
+type struct JoinedBlocks {
+    private joined: BitSet;
+    /// The block joined on to each; none where none is.
+    private next:   [Option<i64>];
+
+    /// The blocks of `instance` that are joined.  The first one is joined on
+    /// to the function's start where nothing goes back to it.
+    static of(instance: MirInstance*) -> JoinedBlocks {
+        const body: MirBody* = instance.body;
+        const count: i64 = body.blocks.length();
+        mut blocks: JoinedBlocks = JoinedBlocks { joined: BitSet::empty(count), next: [] };
+        mut arrivals: [i64] = [];
+        arrivals.resize(count, 0);
+        for (mut b: i64 = 0; b < count; b++) {
+            if (!instance.runs(b)) { continue; }
+            const following: [MirBlockId] = instance.following(b);
+            for (mut i: i64 = 0; i < following.length(); i++) { arrivals[following[i].index as i64] += 1; }
+        }
+        if (arrivals[0] == 0) { blocks.joined.insert(0); }
+        for (mut b: i64 = 0; b < count; b++) {
+            mut joined: Option<i64> = Option::None;
+            match (JoinedBlocks::goes_on_to(instance, b)) {
+                // One written before `b` may already have been read from.
+                Option::Some(to) if (to > b && arrivals[to] == 1 && body.blocks[to].cleanup == body.blocks[b].cleanup) => {
+                    blocks.joined.insert(to);
+                    joined = Option::Some(to);
+                }
+                _ => { }
+            }
+            blocks.next.push(joined);
+        }
+        return blocks;
+    }
+
+    /// Whether the block at `block` has no LLVM block of its own.
+    contains(&this, block: i64) -> boolean { return this.joined.contains(block); }
+
+    /// The block written straight after the one at `block`, in its LLVM
+    /// block.
+    after(&this, block: i64) -> Option<i64> { return this.next[block]; }
+
+    /// The block that the one at `block` goes on to whenever it does not
+    /// unwind; none where it chooses, and where it does not run.
+    private static goes_on_to(instance: MirInstance*, block: i64) -> Option<i64> {
+        if (!instance.runs(block)) { return Option::None; }
+        const kind: &MirTerminatorKind = &instance.body.blocks[block].terminator.kind;
+        const to: Option<MirBlockId> = match (kind) {
+            MirTerminatorKind::StaticSwitch(choice) => { instance.target_taken(&choice) }
+            MirTerminatorKind::Assert(_)            => { Option::None }
+            _                                       => { kind.completion() }
+        };
+        return match (to) {
+            Option::Some(found) => { Option::Some(found.index as i64) }
+            Option::None        => { Option::None }
+        };
+    }
+}
