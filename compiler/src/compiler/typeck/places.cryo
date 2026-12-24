@@ -27,6 +27,10 @@ type enum ReadOnlyCause with [Eq] {
     Pointer;
     /// Held by a `const` binding, through no indirection.
     ConstBinding;
+    /// Held by a closure, which captured it, through no indirection.
+    Capture;
+    /// Held by a constant that a type declares.
+    TypeConstant;
 }
 
 /// What stops a place being written, with the expression that decides it, of
@@ -162,6 +166,19 @@ type struct PlaceRefusals {
         this.ctx.emit_diagnostic(this.with_mut_binding_fix(diag, keyword, name));
     }
 
+    /// Refuse (E0218) to assign, at `span`, to `name`, or to a part of it,
+    /// in a closure that captures it.
+    captured_binding(&this, name: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0218_IMMUTABLE_ASSIGNMENT,
+            fmt::format("cannot assign to `%s`, which the closure captures", name));
+        diag = diag.at_with_label(span, "a closure's captures cannot be assigned to");
+        this.ctx.emit_diagnostic(diag.help(PlaceRefusals::written_in_closure()));
+    }
+
+    private static written_in_closure() -> string {
+        return "capture a `mut &` to the value, or a pointer, and write through that";
+    }
+
     /// `diag`, a change to the variable `name` that was declared without
     /// `mut`, with its declaration labelled and the fix that declares it
     /// `mut`; `diag` unchanged where `keyword` is no place.  Every change to
@@ -202,25 +219,32 @@ type struct PlaceRefusals {
     /// The report of a write (`what`) to a place that `by` makes read-only,
     /// naming it.  The place's label says what made it read-only:
     /// `done_through` and the read-only borrow or pointer it is reached
-    /// through, or `done_to` and the `const` binding holding it.
+    /// through, or `done_to` and the `const` binding or the closure holding
+    /// it.
     private read_only(&this, code: ErrorCode, cause: ReadOnlyCause, by: &DecidingExpression, span: SourceSpan,
                       what: string, done_through: string, done_to: string) -> Diagnostic {
         const is_receiver: boolean = match (&by.binding) {
             Option::Some(binding) => { binding.receiver }
             Option::None          => { false }
         };
-        const held: boolean = cause == ReadOnlyCause::ConstBinding;
+        const holder: string = match (cause) {
+            ReadOnlyCause::ConstBinding => { "a `const` binding" }
+            ReadOnlyCause::Capture      => { "a closure, which captured it" }
+            ReadOnlyCause::TypeConstant => { "a type's constant" }
+            _                           => { "" }
+        };
+        const held: boolean = holder != "";
         const through: string = if (is_receiver) { "the `&this` receiver" }
             else { fmt::format("`%s`", this.ctx.type_resolver.message_display(by.shown_type)).into_raw() };
         const read_only: string = if (is_receiver) { "the read-only `&this`" }
             else { fmt::format("the read-only %s", through).into_raw() };
         mut diag: Diagnostic = Diagnostic::error(code, if (held) {
-            fmt::format("cannot %s a place held by a `const` binding", what).into_raw()
+            fmt::format("cannot %s a place held by %s", what, holder).into_raw()
         } else {
             fmt::format("cannot %s a place reached through %s, which is read-only", what, through).into_raw()
         });
         diag = diag.at_with_label(span, if (held) {
-            fmt::format("%s a `const` binding", done_to).into_raw()
+            fmt::format("%s %s", done_to, if (cause == ReadOnlyCause::Capture) { "a closure's capture" } else { holder }).into_raw()
         } else {
             fmt::format("%s %s", done_through, read_only).into_raw()
         });
@@ -235,6 +259,8 @@ type struct PlaceRefusals {
                     "nothing is written through a `T*`; take a `mut T*` where the place is written"
                 });
             }
+            ReadOnlyCause::Capture      => { return diag.help(PlaceRefusals::written_in_closure()); }
+            ReadOnlyCause::TypeConstant => { return diag.help("copy the constant into a `mut` binding, and write that"); }
             ReadOnlyCause::ConstBinding => {
                 diag = diag.help("declare the binding with `mut` to write it");
                 return match (&by.binding) {

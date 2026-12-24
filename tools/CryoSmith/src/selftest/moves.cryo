@@ -3,7 +3,9 @@
 ///! variable of an owned type, nothing names the variable after the move -
 ///! not a read, an assignment, a borrow or a second move - and no variable
 ///! is moved inside a loop it was declared outside, which would move it
-///! again on the next trip.  The printed order is stricter than the order
+///! again on the next trip.  A part of a group is held to the same: once it
+///! is moved, neither it nor the whole group is named again, and the other
+///! parts may be.  The printed order is stricter than the order
 ///! the program runs in: a move in an `if`'s first branch and a read in its
 ///! second are refused here, as the generator never writes them.
 
@@ -12,27 +14,42 @@ namespace cryosmith::selftest::moves;
 import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::pair::{ Pair };
 import std::core::result::{ Result };
 
 import cryosmith::configuration::{ GenerationOptions };
 import cryosmith::generate::{ Generator };
-import cryosmith::model::{ Program };
+import cryosmith::model::{ ExpressionKind, Program };
 import cryosmith::selftest::runner::{ SelfTest };
 import cryosmith::selftest::uses::{ Use, UseKind, UseWalk };
 
 /// How many programs the move audit reads.
 const MOVE_AUDITED_PROGRAMS: u64 = 200;
 
+/// The moves a program makes.
+internal type struct MovesMade {
+    /// Of a variable's whole value.
+    internal whole: i64;
+    /// Of one part of a group.
+    internal parts: i64;
+
+    /// Count `other`'s too.
+    internal add(mut &this, other: &MovesMade) -> void {
+        this.whole = this.whole + other.whole;
+        this.parts = this.parts + other.parts;
+    }
+}
+
 /// The audit of one program's moves.
 internal type struct MoveAudit {
     /// The number of moves the program makes, each within the rules; or
     /// the first that breaks one.
-    internal static check(program: &Program) -> Result<i64, String> {
-        mut moves: i64 = 0;
+    internal static check(program: &Program) -> Result<MovesMade, String> {
+        mut moves: MovesMade = MovesMade { whole: 0, parts: 0 };
         mut index: i64 = 0;
         while (index < program.functions.length()) {
             match (MoveAudit::function(program, UseWalk::of(program, program.function_at(index)))) {
-                Result::Ok(count)   => { moves = moves + count; }
+                Result::Ok(made)    => { moves.add(&made); }
                 Result::Err(reason) => { return Result::Err(f"function {index}: {reason.as_str()}"); }
             }
             index = index + 1;
@@ -41,10 +58,12 @@ internal type struct MoveAudit {
     }
 
     /// The moves in one function's `uses`, or the first rule broken.
-    private static function(program: &Program, uses: Array<Use>) -> Result<i64, String> {
+    private static function(program: &Program, uses: Array<Use>) -> Result<MovesMade, String> {
         mut declared: Array<i64> = Array::<i64>::new();
         mut loop_marks: Array<i64> = Array::<i64>::new();
         mut moved: Array<i64> = Array::<i64>::new();
+        // The parts moved: each one's variable and field.
+        mut parts: Array<Pair<i64, i64>> = Array::<Pair<i64, i64>>::new();
         for (used in uses.iter()) {
             const variable: i64 = used.variable;
             match (used.kind) {
@@ -53,44 +72,74 @@ internal type struct MoveAudit {
                 UseKind::LoopLeft => { loop_marks.truncate(loop_marks.length() - 1); }
                 UseKind::Moved => {
                     if (moved.contains(&variable)) { return Result::Err(f"variable {variable} is moved twice"); }
+                    if (parts.iter().any((part: Pair<i64, i64>) -> boolean { return part.first == variable; })) { return Result::Err(f"variable {variable} is moved after a part of it was"); }
                     if (!program.variable_at(variable).value_type.moves()) { return Result::Err(f"variable {variable} is moved but holds no owned value"); }
-                    if (loop_marks.length() > 0) {
-                        const mark: i64 = loop_marks.get(loop_marks.length() - 1).unwrap();
-                        mut position: i64 = 0;
-                        while (position < mark) {
-                            if (declared.get(position).unwrap() == variable) {
-                                return Result::Err(f"variable {variable} is moved inside a loop it was declared outside");
-                            }
-                            position = position + 1;
-                        }
+                    if (MoveAudit::is_from_outside(variable, &declared, &loop_marks)) {
+                        return Result::Err(f"variable {variable} is moved inside a loop it was declared outside");
                     }
                     moved.push(variable);
+                }
+                UseKind::PartMoved => {
+                    const part: Pair<i64, i64> = Pair::new(variable, MoveAudit::part(program, used.node));
+                    if (moved.contains(&variable) || parts.contains(&part)) { return Result::Err(f"field {part.second} of variable {variable} is moved twice"); }
+                    if (MoveAudit::is_from_outside(variable, &declared, &loop_marks)) {
+                        return Result::Err(f"a part of variable {variable} is moved inside a loop it was declared outside");
+                    }
+                    parts.push(part);
+                }
+                UseKind::PartNamed => {
+                    const part: Pair<i64, i64> = Pair::new(variable, MoveAudit::part(program, used.node));
+                    if (moved.contains(&variable) || parts.contains(&part)) { return Result::Err(f"field {part.second} of variable {variable} is named after it was moved out"); }
                 }
                 UseKind::StatementStarted => { }
                 UseKind::ReturnStarted => { }
                 UseKind::ReturnEnded => { }
                 UseKind::Propagated => { }
                 _ => {
-                    if (moved.contains(&variable)) { return Result::Err(f"variable {variable} is named after its value was moved out"); }
+                    if (moved.contains(&variable) || parts.iter().any((part: Pair<i64, i64>) -> boolean { return part.first == variable; })) {
+                        return Result::Err(f"variable {variable} is named after its value was moved out");
+                    }
                 }
             }
         }
-        return Result::Ok(moved.length());
+        return Result::Ok(MovesMade { whole: moved.length(), parts: parts.length() });
+    }
+
+    /// Whether `variable` was declared before the innermost loop the walk is
+    /// in: one of the first of `declared`, `loop_marks` holding how many
+    /// there were as each loop began.
+    private static is_from_outside(variable: i64, declared: &Array<i64>, loop_marks: &Array<i64>) -> boolean {
+        if (loop_marks.is_empty()) { return false; }
+        const mark: i64 = loop_marks.get(loop_marks.length() - 1).unwrap();
+        for (position in 0..mark) {
+            if (declared.get(position).unwrap() == variable) { return true; }
+        }
+        return false;
+    }
+
+    /// The field of a group the expression `node` reads or moves.
+    private static part(program: &Program, node: i64) -> i64 {
+        return match (program.expression_at(node).kind) {
+            ExpressionKind::MovePart(_, field) => { field }
+            ExpressionKind::Field(_, field)    => { field }
+            _                                  => { -1 }
+        };
     }
 }
 
 implement struct SelfTest {
     /// Every move keeps the rules, and the audit finds moves to check.
     internal move_audit(mut &this) -> void {
-        mut moves: i64 = 0;
+        mut moves: MovesMade = MovesMade { whole: 0, parts: 0 };
         mut seed: u64 = 1;
         while (seed <= MOVE_AUDITED_PROGRAMS) {
             match (MoveAudit::check(this.default_model(seed))) {
-                Result::Ok(count)   => { moves = moves + count; }
+                Result::Ok(made)    => { moves.add(&made); }
                 Result::Err(reason) => { this.expect(false, f"seed {seed}: {reason.as_str()}"); }
             }
             seed = seed + 1;
         }
-        this.expect(moves > 0, String::from_str(Str::new("the move audit found no move")));
+        this.expect(moves.whole > 0, String::from_str(Str::new("the move audit found no move")));
+        this.expect(moves.parts > 0, String::from_str(Str::new("the move audit found no part of a group moved")));
     }
 }

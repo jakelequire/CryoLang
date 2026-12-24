@@ -58,7 +58,7 @@ if ! { [ -f "$cached" ] && [ "$(digest "$cached")" = "$want" ]; }; then
         || { echo "error: no ${pin} matching ${sidecar} is in the cache ${cache}, and curl is not installed to fetch ${url}" >&2; exit 1; }
     echo "==> fetching ${pin} from ${url}"
     rm -f "${cached}.part"
-    if ! curl -fsSL -o "${cached}.part" "$url"; then
+    if ! curl -fsSL --retry 3 --retry-all-errors -o "${cached}.part" "$url"; then
         rm -f "${cached}.part"
         echo "error: no ${pin} matching ${sidecar} is in place or in the cache ${cache}, and ${url} could not be fetched" >&2
         exit 1

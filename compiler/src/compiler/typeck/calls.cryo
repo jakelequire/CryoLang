@@ -266,7 +266,7 @@ implement struct BodyChecker {
                 }
                 const through: DefId = this.trait_of_path(&path);
                 if (through.is_valid()) { return this.trait_call(id, callee, &path, through, arguments, expected); }
-                if (!path.relative.is_empty() && !this.type_constant(&path).is_valid()) { return this.static_call(id, callee, &path, arguments, expected); }
+                if (!path.relative.is_empty() && !BodyChecker::type_constant(this.ctx, &path).is_valid()) { return this.static_call(id, callee, &path, arguments, expected); }
                 called = fmt::format("`%s`", this.path_text(&path)).into_raw();
             }
             HirExpressionKind::Local(local) => {
@@ -310,21 +310,14 @@ implement struct BodyChecker {
             this.calls().not_callable(this.owner.expression(callee).span, held);
             return TypeRef::invalid();
         }
-        const is_closure: boolean = this.closures().is_closure(signature);
-        if (is_computed && is_closure) { return this.wait(id, "call of a closure"); }
         const given: [TypeRef] = this.arguments_for(arguments, &function_.param_types);
-        if (is_closure && !SignatureRules::takes_count(function_, arguments.length())) { return this.wait(id, "call of a closure"); }
         if (this.passes_closure(&given)) {
-            const is_function: boolean = arena.kind_of(held) == TypeKind::Function;
-            match (&this.owner.expression(callee).kind) {
-                HirExpressionKind::Local(_) if (is_function)        => {
-                    this.refuse_passed(arguments, &given, &function_.param_types, f"the function value {called}".into_raw());
-                }
-                HirExpressionKind::Member(_, name) if (is_function) => {
-                    this.refuse_passed(arguments, &given, &function_.param_types, f"`{this.ctx.resolve_str(name.name)}`".into_raw());
-                }
-                _ => { return this.wait(id, "call with a closure"); }
-            }
+            const taking: string = match (&this.owner.expression(callee).kind) {
+                HirExpressionKind::Local(_)        => { f"the function value {called}".into_raw() }
+                HirExpressionKind::Member(_, name) => { f"`{this.ctx.resolve_str(name.name)}`".into_raw() }
+                _                                  => { called }
+            };
+            this.refuse_passed(arguments, &given, &function_.param_types, taking);
         }
         if (!this.calls().count(&this.written_call(id, arguments), called, function_)) {
             this.give_arguments(arguments, &given, &function_.param_types);
@@ -747,10 +740,20 @@ implement struct BodyChecker {
 
     /// The steps from the argument `id`, of type `given`, to the type
     /// `wanted` that takes it.  A value given where a reference to one is
-    /// wanted is borrowed for the call.
-    private passed_as(&this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> Coercion {
+    /// wanted is borrowed for the call: for writing, only where it is a
+    /// place that may be written.
+    private passed_as(mut &this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> Coercion {
         const t: Type* = this.ctx.type_arena.lookup(wanted);
         if (t.kind == TypeKind::Reference && this.checker.is_same_type(given, t.as_reference().referent)) {
+            if (t.as_reference().is_mutable()) {
+                match (this.place_access(id)) {
+                    PlaceAccess::ReadOnly(cause, by) => {
+                        this.places().borrow(cause, &this.deciding_expression(by), this.owner.expression(id).span);
+                        return Coercion::Left;
+                    }
+                    PlaceAccess::Writable            => { this.write_through(id); }
+                }
+            }
             const origin: BorrowOrigin = if (this.is_borrowed_receiver(id)) { BorrowOrigin::Receiver } else { BorrowOrigin::Argument };
             return Coercion::Made([Adjustment { step: AdjustmentStep::Borrow(origin), gives: wanted }]);
         }

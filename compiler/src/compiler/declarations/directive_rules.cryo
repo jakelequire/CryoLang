@@ -132,6 +132,8 @@ type struct DirectedFunction {
     is_async:      boolean;
     /// Whether its body holds `asm { }` blocks and nothing else.
     only_assembly: boolean;
+    /// Whether it has type parameters of its own.
+    is_generic:    boolean;
 }
 
 /// What a module's directives say about tests, gathered while they are read.
@@ -655,11 +657,11 @@ type struct DirectiveRules {
             }
             "symbol" => {
                 const symbol: Option<string> = directive.sole_text();
-                if (symbol.is_some()) { effects.link_name = symbol; }
+                if (symbol.is_some() && this.may_be_named(directive, function_)) { effects.link_name = symbol; }
             }
             // A name `![symbol]` writes is the one it is linked by.
             "no_mangle" => {
-                if (effects.link_name.is_none()) { effects.link_name = Option::Some(function_.name); }
+                if (this.may_be_named(directive, function_) && effects.link_name.is_none()) { effects.link_name = Option::Some(function_.name); }
             }
             "weak"      => { effects.weak = true; }
             "section" => {
@@ -681,6 +683,18 @@ type struct DirectiveRules {
             "should_panic" => { effects.should_panic = true; }
             _ => { }
         }
+    }
+
+    /// Whether `function_` can be linked under the name `directive` gives
+    /// it, refused when it cannot: each instance of a generic function is a
+    /// function of its own, and one name is one function's.
+    private may_be_named(&this, directive: &Directive, function_: &DirectedFunction) -> boolean {
+        if (!function_.is_generic) { return true; }
+        const name: string = directive.name.as_string();
+        this.misplaced(directive, fmt::format(
+            "directive `![%s]` cannot be applied to a generic function: each instance is linked as a function of its own, and one name is one function's",
+            name), f"remove the `![{name}]` directive");
+        return false;
     }
 
     /// Whether `function_` can take its caller's location, refused when it
@@ -738,9 +752,18 @@ type struct DirectiveRules {
 
     /// What `directive` asks of a global, `imported` when a C library
     /// defines it.  A global Cryo defines is linked by its module's symbol,
-    /// which nothing overrides.
+    /// which nothing overrides; one a library defines is placed by it.
     private global(&this, directive: &Directive, imported: boolean, effects: mut &GlobalEffects) -> void {
         if (directive.is("thread_local")) { effects.thread_local = true; }
+        if (directive.is("align")) {
+            if (imported) {
+                this.misplaced(directive, "directive `![align]` does not apply to an imported global; the library that defines it says where it is placed",
+                    "remove the `![align]` directive");
+            } else if (effects.min_alignment != 0) {
+                this.layout_conflict(directive, "align", "align");
+            } else { effects.min_alignment = directive.arguments[0].integer().unwrap_or(0) as u64; }
+            return;
+        }
         if (!directive.is("symbol")) { return; }
         match (directive.sole_text()) {
             Option::Some(symbol) => {

@@ -8,8 +8,9 @@
 ///! where it is written (E0253).
 ///!
 ///! A `![weak]` definition beside another module's is the exception: it is left
-///! out, and its callers call the other.  The linker cannot be left to choose,
-///! since a Windows object's weak definition does not give way to a plain one.
+///! out, and its callers call the other, which must be a function of the same
+///! type.  The linker cannot be left to choose, since a Windows object's weak
+///! definition does not give way to a plain one.
 
 namespace compiler::declarations::link_names;
 
@@ -132,8 +133,11 @@ type struct LinkNames {
         const index: mut DeclarationIndex* = ctx.decl_index;
         for (mut i: i64 = 0; i < this.definitions.length(); i++) {
             for (mut j: i64 = 0; j < this.definitions.length(); j++) {
-                if (!this.definitions[i].yields_to(&this.definitions[j])) { continue; }
-                index.yield_definition(this.definitions[i].entry);
+                const weak: &NamedDefinition = &this.definitions[i];
+                const other: &NamedDefinition = &this.definitions[j];
+                if (!weak.yields_to(other)) { continue; }
+                if (index.entry_signature(weak.entry) != index.entry_signature(other.entry)) { LinkNames::report_replacement(ctx, weak, other); }
+                index.yield_definition(weak.entry);
                 break;
             }
         }
@@ -141,7 +145,8 @@ type struct LinkNames {
 
     /// Take the function `owner` is, when it is defined here under a name
     /// the program wrote.  The program's `main` is one: the entry point is
-    /// linked as `main`.
+    /// linked as `main`, or where a function that catches what it throws is
+    /// `main` instead, as the one that calls.
     private take_written(mut &this, ctx: CompilationContext*, owner: &HirOwner, module_index: u32) -> void {
         match (&owner.item.kind) {
             HirItemKind::Function(signature) => {
@@ -161,22 +166,37 @@ type struct LinkNames {
             Option::None => { }
         }
         if (definition.is_valid() && definition == ctx.names.entry_fn && !ctx.options.mode.skip_user_main()) {
-            link_name = Option::Some("main");
+            this.take(ctx, owner, "main", module_index, weak);
+            link_name = Option::Some("__cryo_user_main");
         }
         match (link_name) {
-            Option::Some(linked) => {
-                this.definitions.push(NamedDefinition {
-                    link_name: linked,
-                    name:      ctx.resolve_str(owner.item.name),
-                    entry:     ctx.decl_index.entry_of_def(definition),
-                    span:      if (owner.item.name_span.has_location()) { owner.item.name_span } else { owner.item.span },
-                    module_index: module_index,
-                    weak:      weak,
-                    instance:  false,
-                });
-            }
-            Option::None => { }
+            Option::Some(linked) => { this.take(ctx, owner, linked, module_index, weak); }
+            Option::None         => { }
         }
+    }
+
+    private take(mut &this, ctx: CompilationContext*, owner: &HirOwner, linked: string, module_index: u32, weak: boolean) -> void {
+        this.definitions.push(NamedDefinition {
+            link_name: linked,
+            name:      ctx.resolve_str(owner.item.name),
+            entry:     ctx.decl_index.entry_of_def(owner.item.definition),
+            span:      if (owner.item.name_span.has_location()) { owner.item.name_span } else { owner.item.span },
+            module_index: module_index,
+            weak:      weak,
+            instance:  false,
+        });
+    }
+
+    /// Refuse (E0253) the weak definition `weak`, whose callers would call
+    /// `other`, a function of another type.
+    private static report_replacement(ctx: mut CompilationContext*, weak: &NamedDefinition, other: &NamedDefinition) -> void {
+        const replaced: string = ctx.type_resolver.message_display(ctx.decl_index.entry_signature(weak.entry));
+        const replacing: string = ctx.type_resolver.message_display(ctx.decl_index.entry_signature(other.entry));
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0253_LINK_NAME_TAKEN,
+            f"`{other.name}` replaces the `![weak]` definition of `{weak.link_name}`, whose type is another");
+        diag = diag.at_with_label(other.span, f"this is `{replacing}`");
+        diag = diag.with_note_at(f"calls of this `{replaced}` would call it", weak.span);
+        ctx.emit_diagnostic(diag.help("give both one signature, or link one of them under another name"));
     }
 
     private static report(ctx: mut CompilationContext*, earlier: &NamedDefinition, later: &NamedDefinition) -> void {

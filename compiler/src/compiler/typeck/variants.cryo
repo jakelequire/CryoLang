@@ -165,15 +165,16 @@ implement struct BodyChecker {
 
     /// The instance that `arguments`, of the types `given`, bind for the
     /// variant `named`: each the type of a parameter the variant holds as it
-    /// is, beside those the path writes.  Invalid where one is left open.
-    private bound_variant(&this, named: &NamedVariant, given: &[TypeRef]) -> TypeRef {
+    /// is, beside those the path writes.  Invalid where one is left open, as
+    /// one is by an argument whose own type is not decided.
+    private bound_variant(&this, named: &NamedVariant, arguments: &[HirExpressionId], given: &[TypeRef]) -> TypeRef {
         mut parameters: [TypeRef] = [];
         parameters.append(&this.ctx.generic_registry.template_of_type(named.declared).param_types);
         mut bound: InferCtx = InferCtx::for_template(this.ctx.type_arena, parameters);
         for (mut i: i64 = 0; i < named.written.length(); i++) { bound.bind_slot(i, named.written[i]); }
         const held: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
         for (mut i: i64 = 0; i < held.length(); i++) {
-            if (this.is_judged(given[i])) { bound.bind_slot(bound.binding_index(held[i]), given[i]); }
+            if (this.is_judged(given[i]) && !this.is_undecided(arguments[i])) { bound.bind_slot(bound.binding_index(held[i]), given[i]); }
         }
         return this.bound_instance(named.declared, &bound.bindings);
     }
@@ -224,7 +225,7 @@ implement struct BodyChecker {
             if (given.contains(&TypeRef::invalid())) {
                 return if (this.results.waiting.length() > waiting) { this.wait(id, "call") } else { TypeRef::invalid() };
             }
-            instance = this.bound_variant(named, &given);
+            instance = this.bound_variant(named, arguments, &given);
             if (instance.is_valid()) { payload = this.payload_of(named.declared, named.position, instance); }
         }
         this.results.members.insert(callee.index, MemberAnswer::Variant(named.position));
@@ -272,11 +273,16 @@ implement struct BodyChecker {
         return if (is_variant && this.ctx.generic_registry.is_template(this.results.type_of(value))) { Option::Some(path) } else { Option::None };
     }
 
-    /// Whether one of `arguments` is a variant or a struct literal still
-    /// typed as what its instances are of.
+    /// Whether `value` is a variant or a struct literal still typed as what
+    /// its instances are of.
+    is_undecided(&this, value: HirExpressionId) -> boolean {
+        return this.undecided.contains(&value) && this.ctx.generic_registry.is_template(this.results.type_of(value));
+    }
+
+    /// Whether one of `arguments` is such a value.
     gives_undecided(&this, arguments: &[HirExpressionId]) -> boolean {
         for (mut i: i64 = 0; i < arguments.length(); i++) {
-            if (this.undecided.contains(&arguments[i]) && this.ctx.generic_registry.is_template(this.results.type_of(arguments[i]))) { return true; }
+            if (this.is_undecided(arguments[i])) { return true; }
         }
         return false;
     }
@@ -301,7 +307,8 @@ implement struct BodyChecker {
     /// Give `value`, where it is a variant still typed as its generic enum,
     /// the type `wanted` that the place it stands in is found to have, where
     /// that is an instance of the enum.  What it holds was checked without
-    /// it, and waits where it is not what the instance holds.
+    /// it, and is refused where it is not what the instance holds; a value
+    /// whose own instance is not known yet waits.
     decide_variant(mut &this, value: HirExpressionId, wanted: TypeRef) -> void {
         const path: HirExpressionId = match (this.undecided_variant(value)) {
             Option::Some(found) => { found }
@@ -319,7 +326,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < held.length(); i++) {
             this.decide_variant(held[i], payload[i]);
             given.push(this.results.type_of(held[i]));
-            if (!given[i].is_valid() || this.checker.can_assign(given[i], payload[i]) || this.is_held(held[i], payload[i])) { continue; }
+            if (!given[i].is_valid() || !this.ctx.generic_registry.is_template(given[i]) || this.checker.can_assign(given[i], payload[i])) { continue; }
             this.wait(held[i], "payload of a variant");
             given[i] = TypeRef::invalid();
         }
@@ -343,24 +350,27 @@ implement struct BodyChecker {
             Option::None        => { return true; }
         };
         const arena: TypeArena* = this.ctx.type_arena;
-        if (arena.inst_generic_base(wanted) != named.declared) { return true; }
+        const instance: TypeRef = this.value_behind(wanted);
+        if (arena.inst_generic_base(instance) != named.declared) { return true; }
         mut parameters: [TypeRef] = [];
         parameters.append(&this.ctx.generic_registry.template_of_type(named.declared).param_types);
         mut own: InferCtx = InferCtx::for_template(arena, parameters);
         const payload: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
         const held: [HirExpressionId] = this.held_by(value);
         for (mut i: i64 = 0; i < held.length(); i++) {
-            if (this.is_judged(this.results.type_of(held[i]))) { own.unify(payload[i], this.results.type_of(held[i])); }
+            if (this.is_judged(this.results.type_of(held[i])) && !this.is_undecided(held[i])) { own.unify(payload[i], this.results.type_of(held[i])); }
         }
-        for (mut i: i64 = 0; i < own.bindings.length() && i < arena.inst_type_arg_count(wanted); i++) {
-            if (own.bindings[i].is_valid()) { bound.unify(arena.inst_type_arg_at(wanted, i), own.bindings[i]); }
+        for (mut i: i64 = 0; i < own.bindings.length() && i < arena.inst_type_arg_count(instance); i++) {
+            if (own.bindings[i].is_valid()) { bound.unify(arena.inst_type_arg_at(instance, i), own.bindings[i]); }
         }
         return true;
     }
 
     /// Refuse `value`, a variant, where nothing said which instance of its
-    /// enum it is of.
+    /// enum it is of.  One that holds another such value is not refused
+    /// beside it: what decides the inner one decides both.
     refuse_undecided_variant(mut &this, value: HirExpressionId) -> void {
+        if (this.gives_undecided(&this.held_by(value))) { return; }
         const path: HirExpressionId = match (this.undecided_variant(value)) {
             Option::Some(found) => { found }
             Option::None        => { return; }

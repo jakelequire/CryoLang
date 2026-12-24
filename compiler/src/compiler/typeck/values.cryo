@@ -4,17 +4,17 @@
 ///
 /// A global with no written type is of its value's type, which every body
 /// that reads it needs: a module's are checked before its other values and
-/// its bodies, in the order they are written.  A field's default is checked
-/// once, where the struct declares it and in the struct's own parameters,
-/// and only when a struct literal leaves the field to it.
+/// its bodies, and each before whatever reads it, wherever it is written.  A
+/// field's default is checked once, where the struct declares it and in the
+/// struct's own parameters.
 
 namespace compiler::typeck::values;
 
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ BodyChecker, CompilationContext, DeclaredType, GivenTo, TypeckResults };
-import compiler::hir::{ HirExpressionId, HirField, HirGlobal, HirItem, HirItemKind, HirModule, HirOrigin, HirProgram, OwnerId };
-import compiler::names::{ DefId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirField, HirGlobal, HirItem, HirItemKind, HirModule, HirOrigin, HirOwner, HirPath, HirProgram, OwnerId };
+import compiler::names::{ DefId, ResBase };
 import compiler::types::{ TypeChecker, TypeRef };
 
 /// What a declaration with an initializer binds: the type of the value
@@ -22,12 +22,6 @@ import compiler::types::{ TypeChecker, TypeRef };
 type struct DeclaredValue {
     given: TypeRef;
     held:  TypeRef;
-}
-
-/// The default value of one field, which a struct literal leaves to it.
-type struct WantedDefault with [Eq] {
-    owner: OwnerId;
-    field: i64;
 }
 
 implement struct BodyChecker {
@@ -38,6 +32,57 @@ implement struct BodyChecker {
         return match (&item.kind) {
             HirItemKind::Global(declared) => { declared.global_type.is_none() }
             _                             => { false }
+        };
+    }
+
+    /// Check the value `id`, whose global has no written type, after those
+    /// it reads.  `open` are the values this is asked for in the check of: one
+    /// among them is made from itself, and says so where it reads itself.
+    static untyped_value(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId, open: mut &[OwnerId],
+                         checked: mut &[TypeckResults]) -> void {
+        const definition: DefId = program.owner(id).item.definition;
+        if (open.contains(&id) || ctx.decl_index.global_entry_of_def(definition).valid || ctx.decl_index.value_waits(definition)) { return; }
+        open.push(id);
+        BodyChecker::values_read_by(ctx, program, checker, id, open, checked);
+        open.pop();
+        BodyChecker::check(ctx, program, checker, id, &ItemScope::within(ctx, program, program.holder_of(id).unwrap_or(id)), checked);
+    }
+
+    /// Check each value whose global has no written type that `reader` reads
+    /// and that is not checked yet.
+    static values_read_by(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, reader: OwnerId, open: mut &[OwnerId],
+                          checked: mut &[TypeckResults]) -> void {
+        const owner: &HirOwner = program.owner(reader);
+        mut has_moved: boolean = false;
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            const read: OwnerId = match (&owner.expressions[i].kind) {
+                HirExpressionKind::Path(path) => {
+                    match (BodyChecker::untyped_value_named(ctx, program, &path)) {
+                        Option::Some(found) => { found }
+                        Option::None        => { continue; }
+                    }
+                }
+                _ => { continue; }
+            };
+            const definition: DefId = program.owner(read).item.definition;
+            if (ctx.decl_index.global_entry_of_def(definition).valid) { continue; }
+            BodyChecker::enter_module_of(ctx, program, program.holder_of(read).unwrap_or(read));
+            BodyChecker::untyped_value(ctx, program, checker, read, open, checked);
+            has_moved = true;
+        }
+        if (has_moved) { BodyChecker::enter_module_of(ctx, program, program.holder_of(reader).unwrap_or(reader)); }
+    }
+
+    /// The global or the constant with no written type that `path` names.
+    private static untyped_value_named(ctx: CompilationContext*, program: &HirProgram, path: &HirPath) -> Option<OwnerId> {
+        const named: DefId = match (path.base) {
+            ResBase::Def(definition) if (path.relative.is_empty()) => { definition }
+            _                                                      => { BodyChecker::type_constant(ctx, path) }
+        };
+        if (!named.is_valid()) { return Option::None; }
+        return match (program.owner_of(ctx.defs.table_key(named))) {
+            Option::Some(id) if (BodyChecker::is_untyped_value(&program.owner(id).item)) => { Option::Some(id) }
+            _                                                                          => { Option::None }
         };
     }
 
@@ -52,6 +97,8 @@ implement struct BodyChecker {
             return;
         }
         if (!value.held.is_valid() || !this.undecided.is_empty() || !this.results.waiting.is_empty()) {
+            // What waits may be what says the type of the others.
+            if (this.results.waiting.is_empty()) { this.refuse_undecided(); }
             this.leave_undecided(0);
             this.ctx.decl_index.mark_value_waiting(item.definition);
             return;
@@ -63,65 +110,39 @@ implement struct BodyChecker {
         this.ctx.decl_index.set_decl_visibility(item.definition, declared.visibility);
     }
 
-    /// Refuse (E0201) `id`, which reads the value `definition`, declared
-    /// with no type, before that value is checked.  Any other whose type is
-    /// not known waits or was refused itself, and leaves `id` waiting.
+    /// Refuse (E0307) `id`, which reads the value `definition`, declared with
+    /// no type, in the check of that value.  Any other whose type is not
+    /// known waits or was refused itself, and leaves `id` waiting.
     unknown_value(mut &this, id: HirExpressionId, definition: DefId, shown: string) -> TypeRef {
         const is_untyped: boolean = match (this.heads().owner_defining(definition)) {
             Option::Some(declared) => { BodyChecker::is_untyped_value(&declared.item) }
             Option::None           => { false }
         };
         if (!is_untyped || this.ctx.decl_index.value_waits(definition)) { return this.wait(id, "path"); }
-        this.members().no_value(shown, this.owner.expression(id).span);
+        this.members().value_of_itself(shown, this.owner.expression(id).span);
         return TypeRef::invalid();
     }
 
     // ---- The default values of fields ----
 
-    /// Check the default of each field that a struct literal in `checked`,
-    /// or in such a default, leaves to it, and add what was decided.
-    static defaults(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, checked: mut &[TypeckResults]) -> void {
-        mut wanted: [WantedDefault] = [];
-        for (mut i: i64 = 0; i < checked.length(); i++) { BodyChecker::add_wanted(ctx, program, &checked[i], &wanted); }
-        mut structs: [BodyChecker] = [];
-        for (mut i: i64 = 0; i < wanted.length(); i++) {
-            mut at: i64 = 0;
-            while (at < structs.length() && structs[at].results.owner != wanted[i].owner) { at++; }
-            if (at == structs.length()) {
-                structs.push(BodyChecker::of(ctx, program, checker, wanted[i].owner, &ItemScope::within(ctx, program, wanted[i].owner)));
-                structs[at].read_scope();
-            }
-            BodyChecker::enter_module_of(ctx, program, wanted[i].owner);
-            structs[at].field_default(wanted[i].field);
-            BodyChecker::add_wanted(ctx, program, &structs[at].results, &wanted);
-        }
-        while (!structs.is_empty()) {
-            const done: BodyChecker = structs.pop().unwrap();
-            checked.push(done.results);
-        }
-    }
-
-    /// Add to `wanted` the defaults the literals in `results` leave fields
-    /// to, each once.
-    private static add_wanted(ctx: CompilationContext*, program: &HirProgram, results: &TypeckResults, wanted: mut &[WantedDefault]) -> void {
-        for (mut i: i64 = 0; i < results.expressions.length(); i++) {
-            const at: u32 = i as u32;
-            match (results.defaulted.get_reference(&at)) {
-                Option::Some(fields) => {
-                    const base: TypeRef = ctx.type_arena.inst_generic_base(results.expressions[i]);
-                    const built: DefId = ctx.decl_index.def_of(if (base.is_valid()) { base } else { results.expressions[i] }, ctx.type_arena);
-                    if (!built.is_valid()) { continue; }
-                    match (program.owner_of(ctx.defs.table_key(built))) {
-                        Option::Some(owner) => {
-                            for (mut k: i64 = 0; k < fields.length(); k++) {
-                                const default_: WantedDefault = WantedDefault { owner: owner, field: fields[k] };
-                                if (!wanted.contains(&default_)) { wanted.push(default_); }
-                            }
-                        }
-                        Option::None        => { }
+    /// Check the default of each field that has one, and add what was
+    /// decided.
+    static field_defaults(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, checked: mut &[TypeckResults]) -> void {
+        const modules: &[HirModule] = program.modules();
+        for (mut m: i64 = 0; m < modules.length(); m++) {
+            ctx.names.switch_to_module(modules[m].index as i64);
+            for (mut i: i64 = 0; i < modules[m].items.length(); i++) {
+                const id: OwnerId = modules[m].items[i];
+                match (&program.owner(id).item.kind) {
+                    HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                        if (!declared.fields.iterate_references().any((field: &HirField) -> boolean { return field.default_value.is_some(); })) { continue; }
+                        mut check: BodyChecker = BodyChecker::of(ctx, program, checker, id, &ItemScope::within(ctx, program, id));
+                        check.read_scope();
+                        for (mut f: i64 = 0; f < declared.fields.length(); f++) { check.field_default(&declared.fields[f]); }
+                        checked.push(check.results);
                     }
+                    _ => { }
                 }
-                Option::None => { }
             }
         }
     }
@@ -137,24 +158,18 @@ implement struct BodyChecker {
         }
     }
 
-    /// Check the default value of the field at `position` of the struct.
-    private field_default(mut &this, position: i64) -> void {
-        match (&this.owner.item.kind) {
-            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
-                const field: &HirField = &declared.fields[position];
-                match (field.default_value) {
-                    Option::Some(value) => {
-                        this.value_for(value, &DeclaredType {
-                            named: this.written_type(field.field_type), written: Option::None, due_to: SourceSpan::none(),
-                            given_to: GivenTo::Default(this.ctx.resolve_str(field.name)),
-                        });
-                        this.refuse_undecided();
-                        this.undecided.truncate(0);
-                    }
-                    Option::None        => { }
-                }
+    /// Check the default value of `field`, where it has one.
+    private field_default(mut &this, field: &HirField) -> void {
+        match (field.default_value) {
+            Option::Some(value) => {
+                this.value_for(value, &DeclaredType {
+                    named: this.written_type(field.field_type), written: Option::None, due_to: SourceSpan::none(),
+                    given_to: GivenTo::Default(this.ctx.resolve_str(field.name)),
+                });
+                this.refuse_undecided();
+                this.undecided.truncate(0);
             }
-            _ => { }
+            Option::None        => { }
         }
     }
 }

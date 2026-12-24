@@ -6,16 +6,16 @@
 
 namespace compiler::typeck::writes;
 
-import compiler::ast::{ ReceiverForm };
+import compiler::ast::{ AsmOpDir, ReceiverForm };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ BinaryOperator, HirExpression, HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirOrigin };
+import compiler::hir::{ BinaryOperator, HirAssemblyOperand, HirExpression, HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirOrigin };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, LangItem };
+import compiler::names::{ DefId, LangItem, ResBase };
 import compiler::typeck::{
-    BodyChecker, ConstantReading, DecidingBinding, DecidingExpression, DeclaredType, GivenTo, OperatorAnswer, OperatorTraitMap, PlaceAccess, PlaceRefusals,
-    ReadOnlyCause,
+    BodyChecker, ConstantReading, DecidingBinding, DecidingExpression, DeclaredType, GivenTo, MemberAnswer, OperatorAnswer, OperatorTraitMap, PlaceAccess,
+    PlaceRefusals, ReadOnlyCause,
 };
-import compiler::types::{ RefMutability, Type, TypeCheckResult, TypeKind, TypeRef };
+import compiler::types::{ GlobalEntry, RefMutability, Type, TypeCheckResult, TypeKind, TypeRef };
 import std::fmt;
 
 implement struct BodyChecker {
@@ -211,6 +211,10 @@ implement struct BodyChecker {
         match (&written.kind) {
             HirExpressionKind::Local(local) => {
                 const binding: &HirLocal = this.owner.local(local);
+                if (this.is_captured(local)) {
+                    this.places().captured_binding(if (binding.kind == HirLocalKind::Receiver) { "this" } else { this.ctx.resolve_str(binding.name) }, written.span);
+                    return;
+                }
                 if (this.is_writable_local(local) || binding.kind == HirLocalKind::Receiver) { return; }
                 this.places().immutable_binding(this.ctx.resolve_str(binding.name), this.writable_keyword(local), written.span);
             }
@@ -222,6 +226,9 @@ implement struct BodyChecker {
             }
             HirExpressionKind::Member(object, _) => { this.check_part_writable(object, this.indirection(object), written.span); }
             HirExpressionKind::Index(array, _)   => { this.check_part_writable(array, this.element_access(array), written.span); }
+            HirExpressionKind::Path(path) if (!this.place_access(id).is_writable()) => {
+                this.places().immutable_binding(this.path_text(&path), SourceSpan::none(), written.span);
+            }
             _ => { }
         }
     }
@@ -238,12 +245,13 @@ implement struct BodyChecker {
         const held: PlaceAccess<HirExpressionId> = this.place_access(holder);
         match (held) {
             PlaceAccess::ReadOnly(cause, _) => {
-                // A `const` binding is refused as the binding it is.
-                if (cause != ReadOnlyCause::ConstBinding) { this.refuse_write(held, span); return; }
+                // A `const` binding, and what a closure captures, is refused
+                // as the binding it is.
+                if (cause != ReadOnlyCause::ConstBinding && cause != ReadOnlyCause::Capture) { this.refuse_write(held, span); return; }
             }
             PlaceAccess::Writable => { }
         }
-        if (!this.is_unsettled(this.results.type_of(holder))) { this.check_writable(holder); }
+        this.check_writable(holder);
     }
 
     /// Refuse a write at `span` where `access` only reads.
@@ -291,7 +299,7 @@ implement struct BodyChecker {
     /// captures is not written in it.
     private is_writable_local(&this, local: HirLocalId) -> boolean {
         const binding: &HirLocal = this.owner.local(local);
-        if (binding.kind != HirLocalKind::Receiver && this.is_captured(local)) { return false; }
+        if (this.is_captured(local)) { return false; }
         return if (binding.kind == HirLocalKind::Pattern) { this.written_through[local.index as i64] } else { binding.mutable };
     }
 
@@ -302,22 +310,35 @@ implement struct BodyChecker {
     }
 
     /// What stops `id` being written: for a local how it is declared, for a
-    /// place behind a pointer or a reference what that gives, and for a part
-    /// of a place what stops that.  A global, and a value nothing holds, is
-    /// the program's own.
+    /// global whether it is a constant, for a place behind a pointer or a
+    /// reference what that gives, and for a part of a place what stops that.
+    /// A value nothing holds is the program's own.
     place_access(&this, id: HirExpressionId) -> PlaceAccess<HirExpressionId> {
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Local(local) => {
                 const binding: &HirLocal = this.owner.local(local);
+                if (this.is_captured(local)) { return PlaceAccess::ReadOnly(ReadOnlyCause::Capture, id); }
                 if (this.is_writable_local(local)) { return PlaceAccess::Writable; }
                 if (binding.kind != HirLocalKind::Receiver) { return PlaceAccess::ReadOnly(ReadOnlyCause::ConstBinding, id); }
-                if (this.is_captured(local)) { return PlaceAccess::Writable; }
                 return match (this.receiver) {
                     ReceiverForm::ByReference => { PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, id) }
                     _                         => { PlaceAccess::Writable }
                 };
             }
+            HirExpressionKind::Path(path) => {
+                match (this.results.members.get(&id.index)) {
+                    Option::Some(MemberAnswer::Constant(_)) => { return PlaceAccess::ReadOnly(ReadOnlyCause::TypeConstant, id); }
+                    _                                       => { }
+                }
+                return match (path.base) {
+                    ResBase::Def(named) if (path.relative.is_empty() && this.is_constant_global(named)) => {
+                        PlaceAccess::ReadOnly(ReadOnlyCause::ConstBinding, id)
+                    }
+                    _ => { PlaceAccess::Writable }
+                };
+            }
             HirExpressionKind::Dereference(pointer) => {
+                if (this.is_receiver(pointer)) { return this.place_access(pointer); }
                 if (this.read_out_of(id).is_some() || this.viewed_by(pointer).is_some()) { return this.access_within(pointer); }
                 const through: Option<PlaceAccess<HirExpressionId>> =
                     PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(pointer), pointer, true);
@@ -331,6 +352,23 @@ implement struct BodyChecker {
                 };
             }
             _ => { return PlaceAccess::Writable; }
+        }
+    }
+
+    /// Whether `named` is a global that the program does not give another
+    /// value.
+    private is_constant_global(&this, named: DefId) -> boolean {
+        const held: GlobalEntry = this.ctx.decl_index.global_entry_of_def(named);
+        return held.valid && !held.mutable;
+    }
+
+    /// Check that what the `asm` block writes through `operand` may be
+    /// written.
+    check_assembly_operand(mut &this, operand: &HirAssemblyOperand) -> void {
+        this.expression(operand.expression, TypeRef::invalid());
+        match (operand.direction) {
+            AsmOpDir::Out | AsmOpDir::InOut => { this.check_written_place(operand.expression, ""); }
+            AsmOpDir::In                    => { }
         }
     }
 
