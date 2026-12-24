@@ -2664,6 +2664,21 @@ type struct NameResolver {
         this.ctx.diagnostics.emit(d);
     }
 
+    /// E0307 at type arguments written on any of the first `count` segments
+    /// of `path`, each of which names a module.
+    refuse_module_arguments(&this, path: &WrittenPath, count: i64) -> void {
+        for (mut i: i64 = 0; i < count; i++) {
+            const written: i64 = path.segments[i].type_args.length();
+            if (written == 0) { continue; }
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+                fmt::format("`%s` is a module, which has no type parameters, and %lld type argument%s %s written",
+                    this.resolver.intern_table.resolve(path.segments[i].name), written,
+                    if (written == 1) { "" } else { "s" }, if (written == 1) { "is" } else { "are" }));
+            d = d.at_with_label(path.segments[i].span, "too many type arguments");
+            this.ctx.diagnostics.emit(d);
+        }
+    }
+
     /// E0316 at an object type whose `virtual` is written on something that
     /// is not a trait (`virtual &i32`, `virtual &Point` for a struct): only
     /// a trait has a table of methods to reach a value through.  A name the
@@ -2838,10 +2853,25 @@ type struct NameResolver {
         // leaf binds here, which is not the same thing.
         match (this.type_spelling_res(&node.type_path, e.span)) {
             ResSlot::Answered(r) => {
+                // An enum's variant is refused as one, where the literal is
+                // checked.
+                const of_member: boolean = match (r) {
+                    Res::TypeRelative(ResBase::Def(d), _) => {
+                        const owner: DeclarationNode* = this.ctx.declared.declaration_of(d);
+                        owner == null || DeclarationNode::enum_of(owner) == null
+                    }
+                    Res::TypeRelative(_, _)               => { true }
+                    _                                     => { false }
+                };
                 if (this.names_generic_alias(r)) {
                     NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span);
                     this.ctx.resolutions.answer(e.id, Res::Err);
+                } else if (of_member) {
+                    // A member of a type is no type a literal builds.
+                    this.refuse_unbound_type(&node.type_path, e.span);
+                    this.ctx.resolutions.answer(e.id, Res::Err);
                 } else {
+                    this.refuse_module_arguments(&node.type_path, node.type_path.length() - 1);
                     this.ctx.resolutions.answer(e.id, r);
                 }
             }
@@ -3498,9 +3528,8 @@ type struct NameResolver {
             // `import M;` answer differently for the same `N`.
             // (b) is a DIFFERENT question, asked only when the module offers
             // no such symbol: build `<resolved_module>::<name>`, locate that
-            // sub-module in the graph, and wildcard-import its exports -
-            // exactly what `import compiler::options::compile_mode;` does in Wildcard
-            // mode.
+            // sub-module in the graph, and name it as
+            // `import compiler::options::compile_mode;` does.
             // Each entry records what it named, by identity, for whatever
             // later asks where a definition is written; a second resolution
             // of the tree records it afresh.
@@ -3645,8 +3674,9 @@ type struct NameResolver {
                     }
                     // `import A::{ B as C }` (and `import A::B as C;`, which
                     // is that) naming a sub-module binds the module under the
-                    // alias, as a whole-path alias does; without one the
-                    // entry brings in the sub-module's exports.
+                    // alias, as a whole-path alias does; without one it names
+                    // the module and binds none of its names, as `import A::B;`
+                    // does.
                     const sub_module: ModulePath = this.ctx.module_graph.get_module(sub_idx).path();
                     if (this.refuse_internal_module(decl, sub_module)) {
                         this.resolver.declare_refused(bind_as, decl.span);
@@ -3663,19 +3693,6 @@ type struct NameResolver {
                         if (node.is_export) { sub_alias.visibility = SymbolVisibility::Public; }
                         this.resolver.declare(sub_alias);
                         if (node.is_export) { this.resolver.export_symbol(sub_alias_id); }
-                        continue;
-                    }
-                    // Import all public exports from the resolved sub-module.
-                    const sub_exports: [SymbolID] = this.resolver.get_exports(sub_module);
-                    for (mut j: i64 = 0; j < sub_exports.length(); j++) {
-                        const sub_export_sym: Symbol = this.resolver.get_symbol(sub_exports[j]);
-                        if (this.resolver.offered_here(&sub_export_sym)) {
-                            const id: SymbolID = this.resolver.alloc_symbol_id();
-                            const import_sym: Symbol = Symbol::import_sym(
-                                id, sub_export_sym.name, this.resolver.current_scope,
-                                decl.span, sub_export_sym.source_module, sub_export_sym.def);
-                            this.resolver.declare_import(import_sym, this.resolver.declaration_of(sub_exports[j]), false, false);
-                        }
                     }
                 }
             }
@@ -4013,7 +4030,9 @@ implement trait Walk for struct NameResolver {
             ResSlot::Answered(r) => {
                 this.ctx.resolutions.answer(decl.id, r);
             }
-            _                    => { }
+            _                    => {
+                if (this.refuse_unbound_type(&target_path, node.target_type_span)) { this.ctx.resolutions.answer(decl.id, Res::Err); }
+            }
         }
         // `This::` in the body names what the head was just answered with.
         const outer_owner: ResBase = this.this_owner;
@@ -4286,6 +4305,14 @@ implement trait Walk for struct NameResolver {
             // the stamp is built from the lookup already performed rather than from
             // a second one asking the same question.
             this.stamp_module_scope(e, node, scope_name, node.scope.span(), scope_sym);
+            // Every segment before the type is a module, and where the member
+            // is a module's own so is the last.
+            const modules: i64 = match (this.ctx.resolutions.name(e.id)) {
+                ResSlot::Answered(Res::Def(owner)) if (this.resolver.defs.kind_of(owner) == DefKind::Module) => { node.scope.length() }
+                ResSlot::Answered(Res::Err)                                                                 => { 0 }
+                _                                                                                           => { node.scope.length() - 1 }
+            };
+            this.refuse_module_arguments(&node.scope, modules);
         }
         // The scope segments' own arguments (`Pair<String, String>::new`) and
         // the member's (`Layout::of<Entry<K, V>>`) are written types in their
@@ -4368,6 +4395,15 @@ implement trait Walk for struct NameResolver {
             this.walk_expr(node.value);
             return;
         }
+        // `new Path { .. }` names the type of the literal it holds.
+        if (node.has_struct_init()) {
+            this.walk_expr(node.struct_init);
+            match (this.ctx.resolutions.name(node.struct_init.id)) {
+                ResSlot::Answered(r) => { this.ctx.resolutions.answer(e.id, r); }
+                _                    => { }
+            }
+            return;
+        }
         // `new <path>` denotes one of two things and the parser decides
         // neither: a TYPE to allocate, or a VARIANT of an enum.  One question
         // separates them, and it is the question every path already asks.
@@ -4438,14 +4474,6 @@ implement trait Walk for struct NameResolver {
             this.walk_expr(node.array_size);
         }
 
-        // Struct-initializer form `new Foo { field: value }`: resolve the field
-        // initializer expressions so identifier references inside them are
-        // recorded in the resolution map, as a struct literal's are.
-        // Without this, a local used only as a `new`-init field value looks
-        // unreferenced (drives W0001 false positives and misses LSP hover/def).
-        if (node.has_struct_init()) {
-            this.walk_expr(node.struct_init);
-        }
     }
 
     walk_cast(mut &this, e: ExpressionNode*, node: CastExpr*) -> void {
@@ -4457,6 +4485,7 @@ implement trait Walk for struct NameResolver {
         // A literal a C import wrote names a record of its own, answered
         // where the record is declared.
         if (!this.answered_before_walk(e.id, Option::None, false)) { this.answer_struct_literal(e, node); }
+        this.stamp_path_arguments(&node.type_path);
         this.stamp_type_argument_list(&node.generic_args);
 
         // Visit field initializer expressions

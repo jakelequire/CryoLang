@@ -88,6 +88,8 @@ implement struct TypeResolver {
         const named: AssocProjectionType* = this.arena.lookup(projection).as_assoc_projection();
         const declared_in: DefId = this.decl_index.def_of(named.owning_trait, this.arena);
         if (!declared_in.is_valid()) { return TypeRef::invalid(); }
+        // The future of an `async` method has no name a bound could write.
+        if (this.recorded_trait(declared_in).method_of_future(named.slot).is_some()) { return TypeRef::invalid(); }
         const position: i64 = this.trait_parameter_count(declared_in) + named.slot;
         for (mut i: i64 = 0; i < bounds.length(); i++) {
             const bound: &HeadBound = &bounds[i];
@@ -173,15 +175,39 @@ implement struct TypeResolver {
     /// parameter or no recorded implementation answers, the projection that
     /// stands for it.
     project_recorded(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef]) -> TypeRef {
+        return this.project_future(base, named, trait_arguments, &[]);
+    }
+
+    /// `project_recorded` of the future of an `async` method called at the
+    /// type arguments `method_arguments` of its own.
+    project_future(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef], method_arguments: &[TypeRef]) -> TypeRef {
         const base_type: Type* = this.arena.lookup(base);
         const declared: TraitType* = this.recorded_trait(named.declared_in);
         if (base_type == null || declared == null) { return TypeRef::invalid(); }
         if (base_type.kind != TypeKind::GenericParam && base_type.kind != TypeKind::AssocProjection) {
             const bound: TypeRef = this.recorded_member(base, named, trait_arguments);
-            if (bound.is_valid()) { return bound; }
+            if (bound.is_valid()) { return this.future_at(bound, method_arguments); }
         }
         return this.arena.create_assoc_projection(base, declared.assoc_type_names[named.slot],
-            this.decl_index.type_of_def(named.declared_in), trait_arguments, named.slot);
+            this.decl_index.type_of_def(named.declared_in), trait_arguments, named.slot, method_arguments);
+    }
+
+    /// `future`, which an implementation or a bound gives for an `async`
+    /// method, where the method's own type parameters, the last of the
+    /// future's, are `method_arguments`.
+    future_at(&this, future: TypeRef, method_arguments: &[TypeRef]) -> TypeRef {
+        if (!method_arguments.is_empty() && this.arena.kind_of(future) == TypeKind::AssocProjection) {
+            const named: AssocProjectionType* = this.arena.lookup(future).as_assoc_projection();
+            return this.arena.create_assoc_projection(named.base, named.member, named.owning_trait, &named.trait_args, named.slot, method_arguments);
+        }
+        const count: i64 = this.arena.inst_type_arg_count(future);
+        if (method_arguments.is_empty() || count < method_arguments.length() || !this.generic_registry.futures.is_future(this.arena, future)) {
+            return future;
+        }
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < count - method_arguments.length(); i++) { arguments.push(this.arena.inst_type_arg_at(future, i)); }
+        arguments.append(method_arguments);
+        return this.arena.create_instantiation(this.arena.inst_generic_base(future), &arguments);
     }
 
     /// The type `base`'s recorded implementation of the trait at
@@ -198,11 +224,11 @@ implement struct TypeResolver {
 
     /// What the recorded implementation of `trait_def` for `base` at
     /// `trait_arguments` gives the trait, the first whose head is for them;
-    /// none when no head filed under `base`'s declaration is, and when the
-    /// question may not be asked (`GenericRegistry::open_question`).  A type
-    /// parameter has no implementation: its associated types are its
-    /// projections and its trait's arguments are not known.  An object's own
-    /// arguments say both.
+    /// none when no head filed under `base`'s declaration or written for every
+    /// type is, and when the question may not be asked
+    /// (`GenericRegistry::open_question`).  A type parameter has no
+    /// implementation: its associated types are its projections and its
+    /// trait's arguments are not known.  An object's own arguments say both.
     selected_head(&this, base: TypeRef, trait_def: DefId, trait_arguments: &[TypeRef]) -> Option<SelectedHead> {
         if (this.arena.kind_of(base) == TypeKind::GenericParam || this.arena.kind_of(base) == TypeKind::AssocProjection) {
             const declared: TraitType* = this.recorded_trait(trait_def);
@@ -228,9 +254,9 @@ implement struct TypeResolver {
         }
         if (!this.generic_registry.open_question(base, trait_def, trait_arguments, BOUND_STEP_BUDGET)) { return Option::None; }
         mut selected: Option<SelectedHead> = Option::None;
-        const heads: [i64] = this.generic_registry.head_positions(trait_def, this.generic_registry.impl_target_of(base));
+        const heads: [const TraitImplHead*] = this.generic_registry.recorded_candidates(trait_def, base);
         for (mut i: i64 = 0; i < heads.length() && selected.is_none(); i++) {
-            const terms: &HeadTerms = &this.generic_registry.trait_heads[heads[i]].terms;
+            const terms: &HeadTerms = &heads[i].terms;
             selected = this.head_selected_for(terms, base, trait_arguments);
         }
         this.generic_registry.close_question();
