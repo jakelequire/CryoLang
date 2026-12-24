@@ -209,36 +209,40 @@ implement struct BodyChecker {
     // ---- Struct literals ----
 
     /// Check the literal `id` of the struct or union `path` names, with the
-    /// fields `values`.  A generic struct whose arguments are not all written
-    /// is the instance its expected type names, or the one its fields bind.
+    /// fields `values`.  One whose type arguments are not all written is the
+    /// instance its expected type names, or the one its fields bind.
     struct_literal(mut &this, id: HirExpressionId, path: &HirPath, values: &[HirFieldValue], expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
         const named: TypeRef = match (path.base) {
             ResBase::Def(definition) => { this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_def(definition)) }
-            _                        => { TypeRef::invalid() }
+            _                        => { this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope) }
         };
         const declared: StructShape = match (StructShape::of(this.ctx, named)) {
             Option::Some(shape) => { shape }
             Option::None        => {
-                if (this.ctx.type_arena.kind_of(named) != TypeKind::Enum) { return this.wait(id, "struct literal"); }
-                this.aggregates().literal_of_enum(named, span);
+                const t: Type* = this.ctx.type_arena.lookup(named);
+                if (t == null || t.is_error()) { return this.wait(id, "struct literal"); }
+                match (t.kind) {
+                    TypeKind::Enum  => { this.aggregates().literal_of_enum(named, span); }
+                    TypeKind::Trait => { this.aggregates().value_of_trait(named, span); }
+                    _               => { this.aggregates().literal_of_no_struct(named, span); }
+                }
                 return TypeRef::invalid();
             }
         };
         mut positions: [i64] = [];
-        for (mut i: i64 = 0; i < values.length(); i++) { positions.push(this.field_named(&values[i], &declared)); }
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            const at: i64 = this.field_named(&values[i], &declared);
+            if (at >= 0 && positions.contains(&at)) { this.aggregates().field_set_twice(values[i].name, values[i].span); }
+            positions.push(at);
+        }
         const built: TypeRef = this.literal_type(id, path, named, values, &positions, &declared, expected);
         if (!built.is_valid()) { return built; }
         if (this.ctx.generic_registry.is_template(built)) { this.undecided.push(id); }
         match (StructShape::of(this.ctx, built)) {
             Option::Some(shape) => {
-                if (shape.is_union) {
-                    // Where every type argument is written, the fields past
-                    // the first are stored over it.
-                    if (values.is_empty() || (values.length() > 1 && !this.writes_every(&path.arguments))) {
-                        this.aggregates().union_arity(built, values.length(), span);
-                    }
-                } else { this.omitted_fields(id, built, &shape, values, &positions); }
+                if (!shape.is_union) { this.omitted_fields(id, built, &shape, values, &positions); }
+                else if (values.length() != 1) { this.aggregates().union_arity(built, values.length(), span); }
             }
             Option::None => { }
         }
@@ -324,8 +328,8 @@ implement struct BodyChecker {
         if (this.writes_every(&path.arguments)) {
             built = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
             if (!built.is_valid()) { return this.wait(id, "struct literal"); }
-        } else if (template != null && template.kind == TemplateKind::Struct) {
-            built = this.expected_instance(named, &written, this.value_behind(expected));
+        } else if (template != null) {
+            built = this.expected_instance(named, &written, expected);
             if (!built.is_valid()) { return this.inferred_literal(id, named, template, &written, values, positions, declared); }
         } else { built = this.ctx.type_resolver.written_bare_template(this.program, named); }
         this.field_values(values, positions, built);
@@ -333,7 +337,7 @@ implement struct BodyChecker {
     }
 
     /// `ty`, or the value it is an address of, seen through aliases.
-    private value_behind(&this, ty: TypeRef) -> TypeRef {
+    value_behind(&this, ty: TypeRef) -> TypeRef {
         mut reached: TypeRef = this.ctx.type_arena.follow_alias(ty);
         for (mut inner: TypeRef = this.checker.peel_indirection(reached); inner.is_valid(); inner = this.checker.peel_indirection(reached)) {
             reached = this.ctx.type_arena.follow_alias(inner);
@@ -341,11 +345,11 @@ implement struct BodyChecker {
         return reached;
     }
 
-    /// The instance of the template `named` that `expected` is, where it
-    /// keeps the arguments `written`; invalid where it is none.
+    /// The instance of the template `named` that `expected` is or refers to,
+    /// where it keeps the arguments `written`; invalid where it is none.
     expected_instance(&this, named: TypeRef, written: &[TypeRef], expected: TypeRef) -> TypeRef {
         const arena: TypeArena* = this.ctx.type_arena;
-        const wanted: TypeRef = arena.follow_alias(expected);
+        const wanted: TypeRef = this.value_behind(expected);
         if (!wanted.is_valid() || arena.inst_generic_base(wanted) != named) { return TypeRef::invalid(); }
         if (!this.is_open && arena.contains_generic_param(wanted)) { return TypeRef::invalid(); }
         mut arguments: [TypeRef] = [];
@@ -369,7 +373,10 @@ implement struct BodyChecker {
             this.aggregates().unknown_field(value.name, this.field_names(shape), built, value.span);
         }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const undecided: i64 = this.undecided.length();
         const given: TypeRef = this.expression(value.value, wanted);
+        // A field with no type known may be what says the value's.
+        if (!wanted.is_valid()) { this.leave_undecided(undecided); }
         if (this.ctx.diagnostics.errors_since(before) == 0) { this.give_field(value, given, wanted, built); }
     }
 
@@ -384,8 +391,8 @@ implement struct BodyChecker {
         });
     }
 
-    /// The instance of `template`, the generic struct `named`, that the
-    /// literal `id` builds: the arguments `written` (invalid at each `_`),
+    /// The instance of `template`, the generic struct or union `named`, that
+    /// the literal `id` builds: the arguments `written` (invalid at each `_`),
     /// then what each field's value binds, then what a callable bound says
     /// of those, then the defaults, where every parameter has one.
     ///
@@ -567,9 +574,33 @@ implement struct BodyChecker {
         }
         match (&made.path) {
             Option::Some(path) => {
-                const placed: TypeRef = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, &path, &this.scope);
+                mut placed: TypeRef = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, &path, &this.scope);
                 if (!placed.is_valid()) { return this.wait(id, "new"); }
-                if (!path.relative.is_empty() && !this.is_variant(id, placed, path.relative[0].name)) { return TypeRef::invalid(); }
+                const span: SourceSpan = this.owner.expression(id).span;
+                const kind: TypeKind = this.ctx.type_arena.kind_of(this.template_or_own(placed));
+                const names_variant: boolean = !path.relative.is_empty();
+                if (kind == TypeKind::Trait) {
+                    this.aggregates().value_of_trait(placed, span);
+                    return TypeRef::invalid();
+                }
+                if (!names_variant && kind == TypeKind::Enum) {
+                    match (made.content) {
+                        HirNewContent::Default => {
+                            this.aggregates().new_of_no_variant(placed, span);
+                            return TypeRef::invalid();
+                        }
+                        _ => { }
+                    }
+                }
+                if (names_variant && !this.is_variant(id, placed, path.relative[0].name)) { return TypeRef::invalid(); }
+                if (this.ctx.generic_registry.is_template(placed)) {
+                    const instance: TypeRef = this.expected_instance(placed, &[], this.ctx.type_arena.pointer_pointee_of(expected));
+                    if (!instance.is_valid()) {
+                        this.aggregates().untyped_new(placed, if (names_variant) { f"::{this.ctx.resolve_str(path.relative[0].name)}".into_raw() } else { "" }, span);
+                        return TypeRef::invalid();
+                    }
+                    placed = instance;
+                }
                 return this.ctx.type_arena.get_pointer_to(placed);
             }
             Option::None => { return TypeRef::invalid(); }
@@ -579,8 +610,7 @@ implement struct BodyChecker {
     /// Whether `variant` is one of the enum `placed`, which the `new` at
     /// `id` places, recorded for what builds it; refused where it is not.
     private is_variant(mut &this, id: HirExpressionId, placed: TypeRef, variant: SymbolStr) -> boolean {
-        const base: TypeRef = this.ctx.type_arena.inst_generic_base(placed);
-        const named: TypeRef = if (base.is_valid()) { base } else { placed };
+        const named: TypeRef = this.template_or_own(placed);
         const owner: string = this.ctx.type_resolver.message_display(named);
         const member: string = this.ctx.resolve_str(variant);
         const span: SourceSpan = this.owner.expression(id).span;
@@ -592,6 +622,11 @@ implement struct BodyChecker {
         const at: i64 = t.as_enum().variant_index(variant);
         if (at < 0) {
             this.aggregates().unknown_variant(owner, member, t.as_enum(), span, SourceSpan::none());
+            return false;
+        }
+        const held: i64 = t.as_enum().variants[at].payload_types.length();
+        if (held > 0) {
+            this.aggregates().variant_without_payload(member, held, span);
             return false;
         }
         this.results.members.insert(id.index, MemberAnswer::Variant(at));

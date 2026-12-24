@@ -33,6 +33,9 @@ type struct PatternPart {
     keeper:  Option<TypeRef>;
     /// Whether the `match` is used as a value.
     yields:  boolean;
+    /// Whether it lies behind a pointer or a reference, so what that leads
+    /// to still releases it.
+    lent:    boolean;
 }
 
 /// A field of a local that is no pattern's name.
@@ -156,18 +159,18 @@ type struct MoveOutCheck {
             ThirExpressionKind::Match(chosen) => {
                 this.walk(chosen.subject, region);
                 this.moved(chosen.subject, region, true);
-                const yields: boolean = this.ctx.type_arena.kind_of(node.value_type) != TypeKind::Void;
+                const matched: PatternPart = this.matched_part(chosen.subject, this.ctx.type_arena.kind_of(node.value_type) != TypeKind::Void);
                 for (mut a: i64 = 0; a < chosen.arms.length(); a++) {
                     const arm: i64 = this.region(region, false);
-                    for (mut p: i64 = 0; p < chosen.arms[a].patterns.length(); p++) {
-                        this.bind(chosen.arms[a].patterns[p], PatternPart { subject: chosen.subject, keeper: Option::None, yields: yields }, arm);
-                    }
+                    for (mut p: i64 = 0; p < chosen.arms[a].patterns.length(); p++) { this.bind(chosen.arms[a].patterns[p], matched, arm); }
                     match (chosen.arms[a].guard) {
                         Option::Some(guard) => { this.walk(guard, arm); }
                         Option::None        => { }
                     }
                     this.walk(chosen.arms[a].body, arm);
-                    if (!chosen.arms[a].given.is_empty() && chosen.arms[a].patterns.length() > 1) { this.alternatives(&chosen.arms[a].patterns); }
+                    if (!matched.lent && !chosen.arms[a].given.is_empty() && chosen.arms[a].patterns.length() > 1) {
+                        this.alternatives(&chosen.arms[a].patterns);
+                    }
                 }
             }
             ThirExpressionKind::Loop(repeated) => {
@@ -252,6 +255,23 @@ type struct MoveOutCheck {
         }
     }
 
+    /// What the patterns of a `match` on `subject`, used as a value where it
+    /// `yields`, take apart.  A name a pattern gave is the part that pattern
+    /// found, whichever `match` takes it apart next.
+    private matched_part(&this, subject: ExpressionId, yields: boolean) -> PatternPart {
+        const lent: boolean = match (&this.source.expression(subject).kind) {
+            ThirExpressionKind::Local(local) => {
+                match (this.parts[local.index as i64]) {
+                    Option::Some(part) => { return part; }
+                    Option::None       => { false }
+                }
+            }
+            ThirExpressionKind::Dereference(_, _) => { true }
+            _                                     => { false }
+        };
+        return PatternPart { subject: subject, keeper: Option::None, yields: yields, lent: lent };
+    }
+
     /// The names of `pattern`, which matches the part `matched` says.
     private bind(mut &this, pattern: PatternId, matched: PatternPart, region: i64) -> void {
         const inside: PatternPart = PatternPart {
@@ -260,8 +280,12 @@ type struct MoveOutCheck {
                 Option::Some(this.source.pattern(pattern).matched_type)
             } else { matched.keeper },
             yields: matched.yields,
+            lent: matched.lent,
         };
         match (&this.source.pattern(pattern).kind) {
+            ThirPatternKind::Behind(led_to)    => {
+                this.bind(led_to, PatternPart { subject: matched.subject, keeper: Option::None, yields: matched.yields, lent: true }, region);
+            }
             ThirPatternKind::Binding(local, _) => {
                 this.declared[local.index as i64] = region;
                 this.parts[local.index as i64] = Option::Some(matched);
@@ -380,6 +404,14 @@ type struct MoveOutCheck {
     /// E0453: the part of a subject a pattern names, given away.
     private part(mut &this, place: ExpressionId, part: &PatternPart) -> void {
         const span: SourceSpan = this.span_of(place);
+        if (part.lent) {
+            if (!this.owns(place)) { return; }
+            const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, "cannot move a payload out through a pointer or reference")
+                .at_with_label(span, "giving this away makes a second owner of it; the value matched is only borrowed, and what owns that still releases it (double free)")
+                .help("borrow the payload or clone it; or match on the value itself, which the arms may take apart");
+            this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+            return;
+        }
         match (part.keeper) {
             Option::Some(keeper) => {
                 const owner: string = this.ctx.type_resolver.message_display(keeper);

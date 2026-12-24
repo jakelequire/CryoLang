@@ -249,12 +249,25 @@ type struct ResolveSession {
     unpacked: [String];
     /// What this walk needs from the registry.
     needs: RegistryNeeds;
+    /// The project's lock is there and was refused, so nothing is resolved.
+    lock_refused: boolean;
 
     /// The session of a resolution in `mode`, with `lock_path` the project's
-    /// lock.  An update ignores what the lock pins.  A fetch whose lock has
-    /// no registry packages takes those of the `cryopkg.lock` beside it.
+    /// lock.  An update ignores what the lock pins, and so writes one that
+    /// cannot be read anew.  A fetch whose lock has no registry packages
+    /// takes those of the `cryopkg.lock` beside it.
     static open(top_config: const ProjectConfig*, mode: ResolveMode, lock_path: Path) -> ResolveSession {
-        mut on_disk: Lockfile = Lockfile::read(lock_path);
+        mut lock_refused: boolean = false;
+        mut on_disk: Lockfile = match (Lockfile::read(lock_path)) {
+            Result::Ok(lock)    => { lock }
+            Result::Err(reason) => {
+                if (mode != ResolveMode::Update) {
+                    Lockfile::refuse(lock_path, reason.as_str());
+                    lock_refused = true;
+                }
+                Lockfile::empty()
+            }
+        };
         mut took_cryopkg_lock: boolean = false;
         if (mode != ResolveMode::Build && on_disk.registry.length() == 0) {
             took_cryopkg_lock = on_disk.take_cryopkg_lock(Path::from(top_config.project_root).join("cryopkg.lock").as_path());
@@ -269,6 +282,7 @@ type struct ResolveSession {
             selected:          [],
             unpacked:          [],
             needs:             RegistryNeeds::none(),
+            lock_refused:      lock_refused,
         };
     }
 
@@ -384,6 +398,10 @@ type struct DepResolver {
         // The request whose version each library is built at.
         mut chosen: [LibraryRequest] = [];
         mut outcome: ResolveOutcome = ResolveOutcome::empty();
+        if (session.lock_refused) {
+            outcome.failed = true;
+            return outcome;
+        }
         mut new_lock: Lockfile = Lockfile::empty();
 
         // A build holds one version of each library, and the version chosen
@@ -409,7 +427,7 @@ type struct DepResolver {
                 if (!outcome.failed && !session.needs.is_empty()) { break; }
                 // The requests a failed walk did make are settled too, so every
                 // refusal is reported at once.
-                match (DepResolver::choose(&outcome.requests)) {
+                match (DepResolver::choose(&outcome.requests, session)) {
                     Option::Some(choice) => { chosen = choice; }
                     Option::None         => { outcome.failed = true; }
                 }
@@ -448,7 +466,7 @@ type struct DepResolver {
             // `vendor` and `native` are recorded by others - a build, and
             // what resolves the packages' native libraries - so the on-disk
             // sections are carried over.
-            const disk: Lockfile = Lockfile::read(lock_path);
+            const disk: Lockfile = Lockfile::read(lock_path).unwrap_or(Lockfile::empty());
             for (mut ni: i64 = 0; ni < disk.native.length(); ni++) {
                 new_lock.native.push(disk.native[ni].clone());
             }
@@ -1162,7 +1180,7 @@ type struct DepResolver {
 
     /// The request each library is built at, one per library, in the order
     /// the walk first reached it; `None` once every failure is reported.
-    static choose(requests: &[LibraryRequest]) -> Option<[LibraryRequest]> {
+    static choose(requests: &[LibraryRequest], session: const ResolveSession*) -> Option<[LibraryRequest]> {
         mut choice: [LibraryRequest] = [];
         mut failed: boolean = false;
         for (mut i: i64 = 0; i < requests.length(); i++) {
@@ -1175,7 +1193,7 @@ type struct DepResolver {
             for (mut j: i64 = i; j < requests.length(); j++) {
                 if (requests[j].library == requests[i].library) { group.push(requests[j].clone()); }
             }
-            match (DepResolver::choose_version(&group)) {
+            match (DepResolver::choose_version(&group, session)) {
                 Option::Some(chosen) => { choice.push(chosen); }
                 Option::None         => { failed = true; }
             }
@@ -1191,7 +1209,7 @@ type struct DepResolver {
     /// meet its own requirement.  Of the versions the requests name, the
     /// newest that every requirement accepts is chosen: the first request
     /// naming it, when two commits say one version.
-    static choose_version(group: &[LibraryRequest]) -> Option<LibraryRequest> {
+    static choose_version(group: &[LibraryRequest], session: const ResolveSession*) -> Option<LibraryRequest> {
         // The newest version a request names, which a refusal's help moves
         // the others to.
         mut newest: i64 = 0;
@@ -1209,14 +1227,21 @@ type struct DepResolver {
                 return Option::None;
             }
         }
+        // A version taken from what the registry lists was chosen for every
+        // requirement, so one it does not meet is one no version meets with
+        // the others.
+        const is_listed: boolean = group[0].is_registry() && session.index.find(group[0].name.as_str()) != null;
         mut refused: boolean = false;
         for (mut k: i64 = 0; k < group.length(); k++) {
             if (!DepResolver::accepts(group[k].requirement.as_str(), group[k].version.as_str())) {
-                DepResolver::report_unaccepted(&group[k]);
+                if (!is_listed) { DepResolver::report_unaccepted(&group[k]); }
                 refused = true;
             }
         }
-        if (refused) { return Option::None; }
+        if (refused) {
+            if (is_listed) { DepResolver::report_no_listed_version(group, session); }
+            return Option::None;
+        }
         mut best: i64 = -1;
         for (mut k: i64 = 0; k < group.length(); k++) {
             mut accepted_by_all: boolean = true;
@@ -1308,6 +1333,17 @@ type struct DepResolver {
                 DepResolver::report_move(&group[k], target);
             }
         }
+    }
+
+    /// Refuse `group`, the requests for one registry package, no published
+    /// version of which every requirement accepts.
+    static report_no_listed_version(group: &[LibraryRequest], session: const ResolveSession*) -> void {
+        const name: str::Str = group[0].name.as_str();
+        fmt::eprintln(f"error: the registry has no version of `{name}` that meets every requirement on it");
+        for (request in group.iterate_references()) {
+            fmt::eprintln(f"  note: {request.requester} requires {request.requirement}: {request.config} writes `{DepResolver::written_entry(request)}`");
+        }
+        DepResolver::report_published(name, session);
     }
 
     /// Refuse `request`, whose own version does not meet its own requirement.
