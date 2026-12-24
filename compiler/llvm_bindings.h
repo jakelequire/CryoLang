@@ -213,6 +213,7 @@ char          *LLVMPrintValueToString(LLVMValueRef Val);
 void           LLVMSetLinkage(LLVMValueRef Global, int Linkage);
 int            LLVMGetLinkage(LLVMValueRef Global);
 /* Object-file section placement (drives `![section("name")]`). */
+const char    *LLVMGetSection(LLVMValueRef Global);
 void           LLVMSetSection(LLVMValueRef Global, const char *Section);
 
 /* COMDAT - required for linkonce_odr / weak_odr to dedupe on COFF.

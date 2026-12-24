@@ -13,8 +13,8 @@ import compiler::link::{ ToolCommand };
 
 /// The answers `LinkerConfig` gets about the C toolchain, kept for the life
 /// of the process: which driver a target's default resolves to (a `PATH`
-/// search), and whether that driver unwinds through libgcc (the driver's
-/// own answer, kept on disk across builds by `DriverFacts`).  Neither can
+/// search), and what that driver says of its toolchain (kept on disk across
+/// builds by `DriverFacts`).  Neither can
 /// change while the process runs.  One target's answers are held; a link
 /// for a target with another default driver finds them again.
 ///
@@ -27,12 +27,12 @@ type struct ToolchainProbe {
     default_driver:       string;
     /// The launchable driver found for it; "" until something asks.
     launchable_driver:    string;
-    libgcc_probed:        boolean;
-    unwinds_with_libgcc:  boolean;
+    /// What it answered; none until something asks.
+    facts:                Option<DriverFacts>;
 }
 
 mut g_toolchain_probe: ToolchainProbe = ToolchainProbe {
-    default_driver: "", launchable_driver: "", libgcc_probed: false, unwinds_with_libgcc: false,
+    default_driver: "", launchable_driver: "", facts: Option::None,
 };
 
 /// What the link pass needs to know about the active target's
@@ -124,39 +124,49 @@ type struct LinkerConfig {
         return g_toolchain_probe.launchable_driver;
     }
 
-    /// Whether the link driver's toolchain takes its unwinder from libgcc:
-    /// the driver resolves `libgcc_eh.a` to a path (`-print-file-name` echoes
-    /// the bare name back when the file is not in its search dirs).  A
-    /// toolchain without it unwinds through LLVM's libunwind instead.  Asked
-    /// once per process (`ToolchainProbe`), and of the driver only when
-    /// `facts_directory` holds no answer it gave for the program it starts
-    /// now (`DriverFacts`); the answer it gives is kept there.  The probe's
-    /// output goes to `log_path`, which is removed afterwards.
-    unwinds_with_libgcc(&this, facts_directory: string, log_path: Path) -> boolean {
+    /// What the link driver's toolchain is.  Asked once per process
+    /// (`ToolchainProbe`), and of the driver only when `facts_directory` holds
+    /// no answer it gave for the program it starts now (`DriverFacts`); the
+    /// answer it gives is kept there.  What the driver prints goes to
+    /// `log_path`, which is removed afterwards.
+    driver_facts(&this, facts_directory: string, log_path: Path) -> DriverFacts {
         const driver: string = this.link_driver();
         this.hold_probe();
-        if (g_toolchain_probe.libgcc_probed) { return g_toolchain_probe.unwinds_with_libgcc; }
-        match (DriverFacts::read(facts_directory, driver)) {
-            Option::Some(facts) => {
-                Log::debug(LogArea::Link, f"`{driver}` unwinds through libgcc: {facts.unwinds_with_libgcc}, as it answered before");
-                g_toolchain_probe.unwinds_with_libgcc = facts.unwinds_with_libgcc;
-            }
-            Option::None => {
-                Log::debug(LogArea::Link, f"launching `{driver} -print-file-name=libgcc_eh.a` to find the unwinder");
-                mut out: string = "";
-                const rc: i32 = ToolCommand::capture_tool(
-                    f"{driver} -print-file-name=libgcc_eh.a".as_str(), log_path, &out);
-                ToolCommand::remove_tool_file(log_path);
-                const answer: string = out;
-                const facts: DriverFacts = DriverFacts {
-                    unwinds_with_libgcc: rc == 0 && (Str::new(answer).contains("/") || Str::new(answer).contains("\\")),
-                };
-                if (rc == 0) { facts.write(facts_directory, driver); }
-                g_toolchain_probe.unwinds_with_libgcc = facts.unwinds_with_libgcc;
-            }
+        match (&g_toolchain_probe.facts) {
+            Option::Some(facts) => { return facts; }
+            Option::None        => { }
         }
-        g_toolchain_probe.libgcc_probed = true;
-        return g_toolchain_probe.unwinds_with_libgcc;
+        const facts: DriverFacts = match (DriverFacts::read(facts_directory, driver)) {
+            Option::Some(kept) => {
+                Log::debug(LogArea::Link, f"`{driver}` answered before: unwinds through libgcc {kept.unwinds_with_libgcc}, links with GNU ld {kept.links_with_gnu_ld}");
+                kept
+            }
+            Option::None => { LinkerConfig::ask_driver(facts_directory, driver, log_path) }
+        };
+        g_toolchain_probe.facts = Option::Some(facts);
+        return facts;
+    }
+
+    /// Launch `driver` to find out what its toolchain is, and keep what it
+    /// answers.
+    ///
+    /// It unwinds through libgcc when it resolves `libgcc_eh.a` to a path:
+    /// `-print-file-name` echoes the bare name back when the file is not in
+    /// its search directories, and such a toolchain unwinds through LLVM's
+    /// libunwind.  Its linker names itself when asked for its version.
+    private static ask_driver(facts_directory: string, driver: string, log_path: Path) -> DriverFacts {
+        Log::debug(LogArea::Link, f"launching `{driver}` to find its unwinder and its linker");
+        mut library: string = "";
+        const library_code: i32 = ToolCommand::capture_tool(f"{driver} -print-file-name=libgcc_eh.a".as_str(), log_path, &library);
+        mut version: string = "";
+        const version_code: i32 = ToolCommand::capture_tool(f"{driver} -Wl,--version".as_str(), log_path, &version);
+        ToolCommand::remove_tool_file(log_path);
+        const facts: DriverFacts = DriverFacts {
+            unwinds_with_libgcc: library_code == 0 && (Str::new(library).contains("/") || Str::new(library).contains("\\")),
+            links_with_gnu_ld:   version_code == 0 && Str::new(version).contains("GNU ld"),
+        };
+        if (library_code == 0 && version_code == 0) { facts.write(facts_directory, driver); }
+        return facts;
     }
 
     /// Make the process's `ToolchainProbe` the one for this target's default
@@ -164,10 +174,9 @@ type struct LinkerConfig {
     hold_probe(&this) -> void {
         if (g_toolchain_probe.default_driver == this.default_driver) { return; }
         g_toolchain_probe = ToolchainProbe {
-            default_driver:      this.default_driver,
-            launchable_driver:   "",
-            libgcc_probed:       false,
-            unwinds_with_libgcc: false,
+            default_driver:    this.default_driver,
+            launchable_driver: "",
+            facts:             Option::None,
         };
     }
 
