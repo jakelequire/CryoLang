@@ -11,12 +11,14 @@ import compiler::diag::{ SourceSpan };
 import compiler::hir::{ HirExpressionId, HirItemKind };
 import compiler::names::{ DefId, LangItem };
 import compiler::types::{ FamilyOwner, HeadTerms, HeadUnifier, OverloadId, TraitImplHead, TypeArena, TypeRef };
-import compiler::typeck::{ BodyChecker, CalledFunction, EarlyReturn, MethodCandidate, MethodHeads, TraitAnswer, TryRefusals };
+import compiler::typeck::{ BodyChecker, CalledFunction, EarlyReturn, MethodCandidate, MethodHeads, NamedMethods, TraitAnswer, TryRefusals };
 
 /// What builds a function's return type from what a `?` stops with.
 type enum ResidualMethod {
     /// By the method `from_residual` of an implementation.
     By(OverloadId);
+    /// By this method, which a bound on the type gives.
+    ByBound(MethodCandidate);
     /// Something not decided here says it.
     Waits;
     /// No implementation is for the two types.
@@ -28,12 +30,11 @@ implement struct BodyChecker {
     /// `expected` is expected.
     attempt(mut &this, id: HirExpressionId, operand: HirExpressionId, expected: TypeRef) -> TypeRef {
         const waiting: i64 = this.results.waiting.length();
-        const given: TypeRef = this.expression(operand, TypeRef::invalid());
+        const given: TypeRef = this.as_bounds_give(this.expression(operand, TypeRef::invalid()));
         if (!given.is_valid()) { return if (this.results.waiting.length() > waiting) { this.wait(id, "try") } else { given }; }
         const refusals: TryRefusals = TryRefusals { ctx: this.ctx };
         const span: SourceSpan = this.owner.expression(id).span;
         const value: TypeRef = this.checker.behind_indirections(given);
-        if (this.is_bounded_subject(value)) { return this.wait(id, "try"); }
         const branch: MethodCandidate = match (this.method_of_item(LangItem::TryBranch, value, &[], &[], &[])) {
             TraitAnswer::Method(method) => { method }
             TraitAnswer::Waits | TraitAnswer::Unfit(_) => { return this.wait(id, "try"); }
@@ -47,22 +48,22 @@ implement struct BodyChecker {
         // goes on with.
         const arena: TypeArena* = this.ctx.type_arena;
         const flow: TypeRef = this.signature_rules().function(branch.signature).return_type;
-        const residual: TypeRef = arena.inst_type_arg_at(flow, 0);
-        const goes_on: TypeRef = arena.inst_type_arg_at(flow, 1);
+        const residual: TypeRef = this.as_bounds_give(arena.inst_type_arg_at(flow, 0));
+        const goes_on: TypeRef = this.as_bounds_give(arena.inst_type_arg_at(flow, 1));
         if (residual.is_valid() && !this.in_lambda && !this.is_of_function()) {
             refusals.in_no_function(residual, span);
             return TypeRef::invalid();
         }
-        if (!residual.is_valid() || !goes_on.is_valid() || !this.returned.is_valid() || this.is_bounded_subject(this.returned)
-                || arena.contains_projection(residual) || arena.contains_projection(this.returned)) {
-            return this.wait(id, "try");
-        }
+        if (!residual.is_valid() || !goes_on.is_valid() || !this.returned.is_valid()) { return this.wait(id, "try"); }
         match (this.residual_method(residual)) {
             ResidualMethod::By(method) => {
                 if (!this.is_early_return_held(method, value, residual, span)) { return TypeRef::invalid(); }
                 this.results.early_returns.insert(id.index, EarlyReturn {
                     split_into: flow, returned_by: CalledFunction::Declared(method), lent: this.residual_lent(method, residual),
                 });
+            }
+            ResidualMethod::ByBound(method) => {
+                this.results.early_returns.insert(id.index, EarlyReturn { split_into: flow, returned_by: method.called, lent: method.lent_types(arena) });
             }
             ResidualMethod::Waits => { return this.wait(id, "try"); }
             ResidualMethod::None  => {
@@ -108,6 +109,11 @@ implement struct BodyChecker {
         const builds: DefId = this.ctx.declared.wellknown(LangItem::FromResidual);
         const method: DefId = this.ctx.declared.wellknown(LangItem::FromResidualFromResidual);
         if (!builds.is_valid() || !method.is_valid()) { return ResidualMethod::Waits; }
+        if (this.is_bounded_subject(this.returned)) {
+            const named: NamedMethods = this.bounded_methods(this.returned, this.ctx.defs.leaf_of(method).spelling(), builds, &[residual], true);
+            if (named.given.length() == 1) { return ResidualMethod::ByBound(named.given[0]); }
+            return if (named.is_partial || !named.given.is_empty()) { ResidualMethod::Waits } else { ResidualMethod::None };
+        }
         mut is_built: boolean = false;
         const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(builds, this.returned);
         for (mut i: i64 = 0; i < heads.length(); i++) {
