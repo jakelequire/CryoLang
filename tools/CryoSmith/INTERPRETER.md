@@ -203,9 +203,13 @@ Every read and write checks, and reports a violation (section 7) on:
 - `free` of an address that is not the start of a live heap block, or of
   one already freed.
 
-At exit every heap block must have been freed. A block still live is a
-**leak** and a violation: this is how the interpreter judges the standard
-library's reference counting without trusting it (section 6).
+At exit every heap block must have been freed, but for those a module-level
+variable leads to: the language never releases such a variable, so a block
+it holds, directly or through other blocks, is still in use. Any other block
+still live is a **leak** and a violation: this is how the interpreter judges
+the standard library's reference counting without trusting it (section 6).
+A variable leads to a block by an address into it, or by an integer that is
+one, whole at a multiple of eight bytes.
 
 ### 4.1 Memory of C's
 

@@ -413,13 +413,47 @@ type struct Memory {
         return Result::Ok(Str::from_raw(held.data, count));
     }
 
-    /// Every heap block still live: what a run leaked.
+    /// How many heap blocks a run leaked: those still live that no
+    /// module-level variable leads to, itself or through what it leads to.
+    /// Such a variable is never released, so what it holds is not lost.
     leaked(&this) -> i64 {
         mut count: i64 = 0;
+        mut unread: [i64] = [];
+        mut reached: [boolean] = [];
+        reached.resize(this.places.length(), false);
         for (mut i: i64 = 0; i < this.places.length(); i++) {
+            if (!this.places[i].live) { continue; }
             match (this.places[i].kind) {
-                AllocationKind::Heap => { if (this.places[i].live) { count = count + 1; } }
-                _ => { }
+                AllocationKind::Heap   => { count += 1; }
+                AllocationKind::Global => {
+                    reached[i] = true;
+                    unread.push(i);
+                }
+                _                      => { }
+            }
+        }
+        while (count > 0) {
+            const place: i64 = match (unread.pop()) {
+                Option::Some(next) => { next }
+                Option::None       => { break; }
+            };
+            const held: &Allocation = &this.places[place];
+            const run: ByteRun = this.region.run(held.start);
+            for (mut at: i64 = 0; at + 8 <= held.bytes; at++) {
+                // An address lies anywhere; an integer that is one, which
+                // a cast gives back, where an integer lies.
+                if (at % 8 != 0 && run.marks[at] != ByteRun::ADDRESS_START) { continue; }
+                const target: i64 = match (run.from(at).read(ScalarForm::Pointer)) {
+                    Result::Ok(Scalar::Pointer(address)) => { this.settled(address).allocation }
+                    _                                    => { Address::NO_ALLOCATION }
+                };
+                if (!this.is_live(target) || reached[target & Memory::PLACE]) { continue; }
+                reached[target & Memory::PLACE] = true;
+                unread.push(target & Memory::PLACE);
+                match (this.places[target & Memory::PLACE].kind) {
+                    AllocationKind::Heap => { count -= 1; }
+                    _                    => { }
+                }
             }
         }
         return count;
