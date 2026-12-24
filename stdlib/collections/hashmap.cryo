@@ -9,10 +9,11 @@
 ///! FnvHasher>`; `with_hasher` builds a map around a given hasher, for
 ///! a fixed key or a reproducible layout.
 ///!
-///! Chaining was chosen over open addressing because it sidesteps the
-///! problem of storing uninitialised key/value slots. The cost is one
-///! heap allocation per entry; a flat Robin-Hood table is a potential
-///! future optimisation.
+///! Chaining was chosen over open addressing because an entry then never
+///! moves: a reference to a value stays good while the map grows. Entries
+///! are taken from blocks the map owns, each twice as large as all before
+///! it, and a removed entry's place is used again by a later one; the
+///! blocks go back to the allocator with the map.
 
 namespace std::collections::hashmap;
 
@@ -26,6 +27,7 @@ import std::core::drop::{ Drop };
 import std::core::clone::{ Clone };
 import std::core::default::{ Default };
 import std::core::iter::{ FromIterator, Iterable, Iterator };
+import std::core::mem;
 import std::core::pointer;
 import std::core::pointer::{ NonNull };
 import std::collections::array::{ Array, ArrayIterator };
@@ -37,6 +39,7 @@ import std::ffi::libc;
 import std::math;
 
 private const INITIAL_BUCKETS: u64 = 8;
+private const FIRST_BLOCK_ENTRIES: i64 = 4;
 
 // Per-process seed generator for the keys of default `SipHasher`s.
 //
@@ -88,6 +91,85 @@ internal type struct Entry<K, V> {
     public next: mut Entry<K, V>*;
 }
 
+/// Where a map's entries live. A block is an array of entries whose first is
+/// its header, never a key's: `hash` is the block's length and `next` the
+/// block before it. `released` chains the entries that were given back, and
+/// the `unused` entries from `fresh` on have not been handed out yet.
+private type struct EntryPool<K, V> {
+    blocks: mut Entry<K, V>*;
+    released: mut Entry<K, V>*;
+    fresh: mut Entry<K, V>*;
+    unused: i64;
+    /// How many entries the blocks hold in all.
+    capacity: i64;
+
+    static new() -> EntryPool<K, V> {
+        return EntryPool::<K, V> { blocks: null, released: null, fresh: null, unused: 0, capacity: 0 };
+    }
+
+    /// An entry holding nothing yet.
+    ![inline]
+    take<A>(mut &this, alloc: mut &A) -> Result<mut Entry<K, V>*, AllocationError>
+    where A: Allocator {
+        if (this.released != null) {
+            const entry: mut Entry<K, V>* = this.released;
+            this.released = entry.next;
+            return Result::Ok(entry);
+        }
+        if (this.unused == 0) {
+            this.add_block(alloc, if (this.capacity == 0) { FIRST_BLOCK_ENTRIES } else { this.capacity })?;
+        }
+        const entry: mut Entry<K, V>* = this.fresh;
+        this.fresh = mem::offset(entry, 1);
+        this.unused = this.unused - 1;
+        return Result::Ok(entry);
+    }
+
+    /// Take back an entry whose key and value are released or moved out.
+    ![inline]
+    give_back(mut &this, entry: mut Entry<K, V>*) -> void {
+        entry.next = this.released;
+        this.released = entry;
+    }
+
+    /// Allocate a block of `count` entries to hand out next. Only for a pool
+    /// with none unused.
+    add_block<A>(mut &this, alloc: mut &A, count: i64) -> Result<(), AllocationError>
+    where A: Allocator {
+        const layout: Layout = match (Layout::try_array::<Entry<K, V>>(count + 1)) {
+            Option::Some(l) => { l }
+            Option::None    => {
+                return Result::Err(AllocationError::new(
+                    AllocationErrorKind::OutOfMemory, Layout::of::<Entry<K, V>>()));
+            }
+        };
+        const raw: NonNull<u8> = alloc.allocate(layout)?;
+        const block: mut Entry<K, V>* = raw.as_pointer() as mut Entry<K, V>*;
+        block.hash = (count + 1) as u64;
+        block.next = this.blocks;
+        this.blocks = block;
+        this.fresh = mem::offset(block, 1);
+        this.unused = count;
+        this.capacity = this.capacity + count;
+        return Result::Ok(());
+    }
+
+    /// Give every block back to `alloc`, once no entry holds anything.
+    release_blocks<A>(mut &this, alloc: mut &A) -> void
+    where A: Allocator {
+        while (this.blocks != null) {
+            const block: mut Entry<K, V>* = this.blocks;
+            this.blocks = block.next;
+            const layout: Layout = Layout::array::<Entry<K, V>>(block.hash as i64);
+            alloc.deallocate(NonNull::new(block as mut u8*), layout);
+        }
+        this.released = null;
+        this.fresh = null;
+        this.unused = 0;
+        this.capacity = 0;
+    }
+}
+
 /// A map from keys to values, found by the key's hash. Keys need `Hash`
 /// and `Eq`. `H` is the hasher: `SipHasher` by default, which resists
 /// keys chosen to collide; `FnvHasher` is faster for trusted keys.
@@ -104,6 +186,7 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
     private buckets: mut (mut Entry<K, V>*)*;
     private bucket_count: u64;
     private length: i64;
+    private pool: EntryPool<K, V>;
     private alloc: A;
     /// The hasher every key's hash starts from: copied, fed the key, and
     /// finished, so one map hashes every key the same way.
@@ -134,6 +217,7 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
             buckets: null,
             bucket_count: 0,
             length: 0,
+            pool: EntryPool::<K, V>::new(),
             alloc: alloc,
             hasher: hasher
         };
@@ -147,8 +231,8 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
     }
 
     /// Preallocate for at least `capacity` entries at the default load
-    /// factor. The actual bucket count is the smallest power of two
-    /// that keeps the load factor below 1.0.
+    /// factor: that many inserts allocate nothing. The actual bucket count
+    /// is the smallest power of two that keeps the load factor below 1.0.
     public static with_capacity(capacity: i64) -> HashMap<K, V, GlobalAllocator, H>
     where H: Default {
         mut map: HashMap<K, V, GlobalAllocator, H> = HashMap::<K, V, GlobalAllocator, H>::new();
@@ -157,6 +241,12 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
             // whose allocation then fails loudly.
             const count: u64 = math::next_power_of_two(capacity as u64);
             match (map.resize_buckets(count)) {
+                Result::Ok(_) => { }
+                Result::Err(_) => {
+                    panic("HashMap::with_capacity: allocation failed", intrinsics::location());
+                }
+            }
+            match (map.pool.add_block(&map.alloc, capacity)) {
                 Result::Ok(_) => { }
                 Result::Err(_) => {
                     panic("HashMap::with_capacity: allocation failed", intrinsics::location());
@@ -331,8 +421,7 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
     ///
     /// The returned reference is valid until the next mutation that
     /// removes this key or drops the map.  `resize_buckets` is safe;
-    /// it relinks bucket heads but never relocates entry storage,
-    /// because each entry is its own heap allocation.
+    /// it relinks bucket heads but never relocates entry storage.
     public get_reference<Q>(&this, key: Q) -> Option<&V>
     where K: Hash + Eq + Borrow<Q>, Q: Hash + Eq, H: Hasher + Copy {
         if (this.bucket_count == 0) {
@@ -463,12 +552,6 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
             }
             node = node.next;
         }
-        // Mirror try_insert: call the generic `alloc_entry` via `?`. (The
-        // `match`-on-generic-free-fn form also resolves now that the
-        // monomorphizer recurses into match/if expressions during call
-        // discovery, but stdlib is built by the *pinned* compiler, which
-        // predates that fix - so keep the `?` form here until the pin is
-        // refreshed. The fix is exercised by a stage-2-compiled test.)
         const fresh: mut Entry<K, V>* = alloc_entry(this, h, key, default)?;
         fresh.next = this.buckets[index];
         this.buckets[index] = fresh;
@@ -479,8 +562,8 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
     /// Remove the entry with matching key. Returns the removed
     /// value, or `None` if the key wasn't present.
     ///
-    /// The stored key is released in place before the entry node is
-    /// freed; ownership of `V` is transferred to the caller (who is
+    /// The stored key is released in place before the entry node goes back
+    /// to the pool; ownership of `V` is transferred to the caller (who is
     /// responsible for dropping it when done).
     ///
     /// Implementation: indirect-pointer (cursor) traversal so both the
@@ -507,17 +590,17 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
             if (node == null) { break; }
             if (node.hash == h && node.key.borrow().equals(&key)) {
                 *cursor = node.next;               // unlink: single store
-                // Move the value out (see `insert`): the node is freed just
+                // Move the value out (see `insert`): the node is given back
                 // below without running the slot's destructor, so `removed`
                 // becomes the sole owner of the buffer.
                 const slot: V* = &node.value;
                 mut removed: V;
-                // Sound because `free_entry` below releases the node without
+                // Sound because the node goes back to the pool without
                 // running the slot's destructor, so `removed` becomes the sole
                 // owner of what the slot held.
                 unsafe { removed = pointer::read(slot); }
                 pointer::drop_in_place::<K>(&node.key);
-                free_entry(this, node);
+                this.pool.give_back(node);
                 this.length = this.length - 1;
                 return Option::Some(removed);
             }
@@ -527,11 +610,11 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
     }
 
 
-    /// Drop every entry. Retains the bucket array so subsequent
-    /// inserts don't re-pay the allocation.
+    /// Drop every entry. Retains the bucket array and the entries' storage
+    /// so subsequent inserts don't re-pay the allocation.
     ///
     /// Releases each discarded entry's key and value in place before
-    /// freeing the entry node.
+    /// giving the entry node back to the pool.
     public clear(mut &this) -> void {
         if (this.buckets == null) { return; }
         mut i: u64 = 0;
@@ -542,7 +625,7 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
                 const next: mut Entry<K, V>* = node.next;
                 pointer::drop_in_place::<K>(&node.key);
                 pointer::drop_in_place::<V>(&node.value);
-                free_entry(this, node);
+                this.pool.give_back(node);
                 node = next;
             }
             this.buckets[i] = null;
@@ -814,6 +897,7 @@ implement<K, V> trait Iterator<mut &V> for struct ValuesMutableIterator<K, V> {
 
 // Hashing helper
 
+![inline]
 private function hash_key<K, H>(key: &K, start: H) -> u64
 where K: Hash, H: Hasher {
     mut hasher: H = start;
@@ -845,14 +929,13 @@ public function hash_integer(value: u64) -> u64 {
 
 // Entry allocation
 
+![inline]
 private function alloc_entry<K, V, A, H>(map: mut &HashMap<K, V, A, H>,
                               h: u64,
                               key: K,
                               value: V) -> Result<mut Entry<K, V>*, AllocationError>
 where A: Allocator {
-    const block: Layout = Layout::of::<Entry<K, V>>();
-    const raw: NonNull<u8> = map.alloc.allocate(block)?;
-    const entry: mut Entry<K, V>* = raw.as_pointer() as mut Entry<K, V>*;
+    const entry: mut Entry<K, V>* = map.pool.take(&map.alloc)?;
     entry.hash = h;
     entry.key = key;
     entry.value = value;
@@ -860,14 +943,8 @@ where A: Allocator {
     return Result::Ok(entry);
 }
 
-private function free_entry<K, V, A, H>(map: mut &HashMap<K, V, A, H>, entry: mut Entry<K, V>*) -> void
-where A: Allocator {
-    const block: Layout = Layout::of::<Entry<K, V>>();
-    map.alloc.deallocate(NonNull::new(entry as mut u8*), block);
-}
-
-/// Release every entry and the bucket array.  Releases every entry's key
-/// and value in place before reclaiming its node, so
+/// Release every entry, the blocks they stood in and the bucket array.
+/// Releases every entry's key and value in place first, so
 /// `HashMap<String, String>` and similar owning shapes don't leak.
 /// Ownership obligation: every HashMap must have `drop` called before
 /// going out of scope.
@@ -875,6 +952,7 @@ implement<K, V, A, H> trait Drop for struct HashMap<K, V, A, H>
 where A: Allocator {
     drop(mut &this) -> void {
         this.clear();
+        this.pool.release_blocks(&this.alloc);
         if (this.buckets != null) {
             this.alloc.deallocate(
                 NonNull::new(this.buckets as mut u8*),
