@@ -30,7 +30,6 @@ import std::core::option;
 import std::core::result::{ Result };
 import std::collections::array::{ Array };
 import std::io::error::{ IoError, IoOperation };
-import std::encoding::utf16::{ Utf16 };
 import std::ffi::libc;
 import std::sys::syscall;
 import std::sys::syscall::{ FILETIME };
@@ -42,6 +41,8 @@ import std::fmt::display::{ Debug, Formatter };
 import std::fmt::error::{ FormatError };
 
 // `struct stat` field byte-offsets on Linux x86_64 / glibc, and its size.
+private const STAT_OFF_DEVICE:    u64 = 0;
+private const STAT_OFF_INODE:     u64 = 8;
 private const STAT_OFF_MODE:      u64 = 24;
 private const STAT_OFF_SIZE:      u64 = 48;
 private const STAT_OFF_MTIME_SEC: u64 = 88;
@@ -66,6 +67,9 @@ private const BHFI_OFF_ATTRS:     u64 = 0;
 private const BHFI_OFF_WTIME:     u64 = 20;
 private const BHFI_OFF_SIZE_HIGH: u64 = 32;
 private const BHFI_OFF_SIZE_LOW:  u64 = 36;
+private const BHFI_OFF_VOLUME:    u64 = 28;
+private const BHFI_OFF_INDEX_HIGH: u64 = 44;
+private const BHFI_OFF_INDEX_LOW: u64 = 48;
 
 // Synthesized POSIX permission bits for Windows entries.
 private const WIN_PERM_READ:    u32 = libc::S_IRUSR | libc::S_IRGRP | libc::S_IROTH;
@@ -101,6 +105,10 @@ public type struct Metadata {
     private raw_mode:   u32;
     private byte_size:  u64;
     private mtime_sec:  i64;
+    // Which file it is: the volume holding it, and its number there.  Both 0
+    // where the entry was read without opening it (`of_link` on Windows).
+    private volume:     u64;
+    private number:     u64;
 
     /// What kind of entry this is: a file, a directory, a symbolic link,
     /// or another kind.
@@ -145,6 +153,13 @@ public type struct Metadata {
     /// Last-modification time in whole seconds since the Unix epoch.
     public modified_seconds(&this) -> i64 {
         return this.mtime_sec;
+    }
+
+    /// Whether this and `other` describe one file, whatever names they were
+    /// read by: a path spelled two ways, two hard links, a symlink and what
+    /// it leads to.  False where either does not say which file it is.
+    internal is_same_file(&this, other: &Metadata) -> boolean {
+        return this.number != 0 && this.number == other.number && this.volume == other.volume;
     }
 
     /// Metadata for `path`, following a final symlink (`stat(2)`).  A
@@ -192,7 +207,10 @@ public type struct Metadata {
         const mode: u32 = *((buffer + STAT_OFF_MODE) as u32*);
         const size: u64 = *((buffer + STAT_OFF_SIZE) as u64*);
         const mtime: i64 = *((buffer + STAT_OFF_MTIME_SEC) as i64*);
-        return Metadata { raw_mode: mode, byte_size: size, mtime_sec: mtime };
+        return Metadata {
+            raw_mode: mode, byte_size: size, mtime_sec: mtime,
+            volume: *((buffer + STAT_OFF_DEVICE) as u64*), number: *((buffer + STAT_OFF_INODE) as u64*),
+        };
     }
 
     /// Metadata for `path`, following a final symlink.  Opens an
@@ -203,7 +221,7 @@ public type struct Metadata {
     /// `path`.
     ![target(windows)]
     internal static of(path: Path) -> Result<Metadata, IoError> {
-        const wide: Array<u16> = Utf16::encode(path.as_str());
+        const wide: Array<u16> = path.system_text();
         const share: u32 = syscall::FILE_SHARE_READ
             | syscall::FILE_SHARE_WRITE
             | syscall::FILE_SHARE_DELETE;
@@ -240,7 +258,7 @@ public type struct Metadata {
     /// `lstat(2)` does.
     ![target(windows)]
     internal static of_link(path: Path) -> Result<Metadata, IoError> {
-        const wide: Array<u16> = Utf16::encode(path.as_str());
+        const wide: Array<u16> = path.system_text();
         mut buffer: [u8; 36] = [0; 36];
         const ok: i32 = syscall::GetFileAttributesExW(
             wide.as_pointer(), syscall::GetFileExInfoStandard, &buffer[0]);
@@ -257,6 +275,8 @@ public type struct Metadata {
             raw_mode:  Metadata::mode_from_attributes(attributes, is_link),
             byte_size: ((size_high as u64) << 32) | (size_low as u64),
             mtime_sec: Metadata::filetime_unix_seconds(at + WFAD_OFF_WTIME),
+            volume:    0,
+            number:    0,
         });
     }
 
@@ -281,10 +301,14 @@ public type struct Metadata {
         const attributes: u32 = *((at + BHFI_OFF_ATTRS) as u32*);
         const size_high:  u32 = *((at + BHFI_OFF_SIZE_HIGH) as u32*);
         const size_low:   u32 = *((at + BHFI_OFF_SIZE_LOW) as u32*);
+        const index_high: u32 = *((at + BHFI_OFF_INDEX_HIGH) as u32*);
+        const index_low:  u32 = *((at + BHFI_OFF_INDEX_LOW) as u32*);
         return Result::Ok(Metadata {
             raw_mode:  Metadata::mode_from_attributes(attributes, false),
             byte_size: ((size_high as u64) << 32) | (size_low as u64),
             mtime_sec: Metadata::filetime_unix_seconds(at + BHFI_OFF_WTIME),
+            volume:    *((at + BHFI_OFF_VOLUME) as u32*) as u64,
+            number:    ((index_high as u64) << 32) | (index_low as u64),
         });
     }
 

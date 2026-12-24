@@ -57,6 +57,14 @@ private const BACKSLASH:     u8 = 0x5C;  // '\'
 private const COLON:         u8 = 0x3A;  // ':'
 private const DOT:           u8 = 0x2E;  // '.'
 
+// What opens a verbatim path, which Windows reads exactly as written.
+private const VERBATIM: Str = "\\\\?\\";
+
+// The most units, the NUL among them, a Windows path has that every file
+// call takes as it is written.  Making a directory leaves room for a file's
+// name of the oldest form below it, so it takes twelve fewer than the others.
+private const PLAIN_UNITS: i64 = 248;
+
 // Room a path's storage starts with on its first byte.
 private const INITIAL_CAPACITY: i64 = 8;
 
@@ -383,7 +391,7 @@ public type struct Path {
     /// even when `link` is a symbolic link to another directory.
     /// `canonicalize` is the call that asks the filesystem.
     public normalize(&this) -> PathBuf {
-        if (WINDOWS_SYNTAX && this.inner.starts_with("\\\\?\\")) {
+        if (WINDOWS_SYNTAX && this.inner.starts_with(VERBATIM)) {
             return PathBuf::from(this.inner);
         }
         mut native: u8 = if (WINDOWS_SYNTAX) { BACKSLASH } else { SEPARATOR };
@@ -492,8 +500,8 @@ public type struct Path {
     /// there (`MoveFileExW`); as the copy above.
     ![target(windows)]
     public rename_to(&this, target: Path) -> Result<(), IoError> {
-        const wide_from: Array<u16> = Utf16::encode(this.inner);
-        const wide_to: Array<u16> = Utf16::encode(target.inner);
+        const wide_from: Array<u16> = this.system_text();
+        const wide_to: Array<u16> = target.system_text();
         if (syscall::MoveFileExW(wide_from.as_pointer(), wide_to.as_pointer(),
                 syscall::MOVEFILE_REPLACE_EXISTING) == 0) {
             return Result::Err(IoError::last_os_error().with_context(IoOperation::Rename, *this));
@@ -525,23 +533,68 @@ public type struct Path {
     /// written `/`; see the copy above for how Windows differs.
     ![target(windows)]
     public canonicalize(&this) -> Result<PathBuf, IoError> {
-        const wide: Array<u16> = Utf16::encode(this.inner);
-        mut buffer: [u16; 4096] = [0; 4096];
-        const count: u32 = syscall::GetFullPathNameW(wide.as_pointer(), 4096, &buffer[0], null);
-        if (count == 0 || count >= 4096) {
+        mut full: Array<u16> = Path::full_text(&this.system_text());
+        if (full.is_empty()) {
             return Result::Err(IoError::last_os_error().with_context(IoOperation::Canonicalize, *this));
         }
-        for (mut i: i64 = 0; i < (count as i64); i++) {
-            if (buffer[i] == (BACKSLASH as u16)) { buffer[i] = SEPARATOR as u16; }
-        }
-        match (Utf16::decode(Slice::<u16>::from_raw(&buffer[0], count as i64))) {
+        full.pop();
+        match (Utf16::decode(full.as_slice())) {
             Result::Ok(text) => {
-                return Result::Ok(PathBuf::from(text.as_str()));
+                // A verbatim path is one only while it is written with `\`.
+                const written: Str = text.as_str();
+                if (this.inner.starts_with(VERBATIM)) { return Result::Ok(PathBuf::from(written)); }
+                const plain: String = match (written.strip_prefix("\\\\?\\UNC\\")) {
+                    Option::Some(share) => { f"\\\\{share}" }
+                    Option::None        => { String::from_str(written.strip_prefix(VERBATIM).unwrap_or(written)) }
+                };
+                return Result::Ok(PathBuf::from(plain.as_str().replace("\\", "/").as_str()));
             }
             Result::Err(_) => {
                 return Result::Err(IoError::new(IoErrorKind::InvalidData, 0).with_context(IoOperation::Canonicalize, *this));
             }
         }
+    }
+
+    /// This path as the Windows file calls take it, in UTF-16 with a NUL at
+    /// its end.  They refuse one of `MAX_PATH` units or more unless it is
+    /// verbatim, which is absolute and has no `/`, `.` or `..` to read: a
+    /// path that long is made one, and in one already verbatim each `/`,
+    /// as `join` writes it, becomes `\`.
+    ![target(windows)]
+    internal system_text(&this) -> Array<u16> {
+        mut text: Array<u16> = Utf16::encode(this.inner);
+        if (this.inner.starts_with(VERBATIM)) {
+            for (mut i: i64 = 0; i < text.length(); i++) {
+                if (text[i] == (SEPARATOR as u16)) { text[i] = BACKSLASH as u16; }
+            }
+            return text;
+        }
+        // Asked for no units, it answers how many the absolute path has.
+        if ((syscall::GetFullPathNameW(text.as_pointer(), 0, null, null) as i64) <= PLAIN_UNITS) { return text; }
+        const full: Array<u16> = Path::full_text(&text);
+        const back: u16 = BACKSLASH as u16;
+        if (full.is_empty()) { return text; }
+        const is_shared: boolean = full[0] == back && full[1] == back;
+        // `\\?\` and `\\.\` name what they name already.
+        if (is_shared && (full[2] == ('?' as u16) || full[2] == (DOT as u16))) { return full; }
+        mut verbatim: Array<u16> = Utf16::encode(if (is_shared) { Str::new("\\\\?\\UNC") } else { VERBATIM });
+        verbatim.pop();
+        // `\\server\share` goes on from its second `\`.
+        verbatim.append(full.as_slice().subslice(if (is_shared) { 1 } else { 0 }, full.length()));
+        return verbatim;
+    }
+
+    /// The absolute path `text` names, `.` and `..` resolved in the text
+    /// alone, both with a NUL at their end; empty where Windows refuses it.
+    ![target(windows)]
+    private static full_text(text: &Array<u16>) -> Array<u16> {
+        const needed: u32 = syscall::GetFullPathNameW(text.as_pointer(), 0, null, null);
+        if (needed == 0) { return []; }
+        mut full: Array<u16> = [0; needed as u64];
+        const count: u32 = syscall::GetFullPathNameW(text.as_pointer(), needed, &full[0], null);
+        if (count == 0 || count >= needed) { return []; }
+        full.truncate(count as i64 + 1);
+        return full;
     }
 }
 
