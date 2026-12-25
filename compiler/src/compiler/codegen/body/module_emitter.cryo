@@ -7,10 +7,10 @@ import compiler::codegen::{
 };
 import compiler::codegen::body::{ BodyEmitter, PendingFunction, PendingFunctions, PendingOrigin };
 import compiler::mir::{ MirInstance, ObjectTable, TableMethod };
-import compiler::codegen::ops::{ AssemblyEmitter, StartedGlobal };
+import compiler::codegen::ops::{ AssemblyEmitter, FunctionCopy, StartedGlobal };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ InlineBody, MangledName, OverloadId, TypeArena, TypeRef };
+import compiler::types::{ MangledName, OverloadId, TypeArena, TypeRef };
 import compiler::names::{ DefId, SymbolStr };
 import std::fmt;
 import std::collections::str::{ Str };
@@ -25,7 +25,7 @@ type struct ModuleEmitter {
     private cg:      mut CodegenContext*;
     private ctx:     mut CompilationContext*;
     private pending: PendingFunctions;
-    /// How many of the inline copies the module calls for are written.
+    /// How many of the copies the module calls for are written.
     private copied:  i64;
 
     /// Write every function and global of the active module, which holds
@@ -49,7 +49,7 @@ type struct ModuleEmitter {
     private finish(mut &this, functions: &[NamedFunction]) -> void {
         for (mut i: i64 = 0; i < functions.length(); i++) {
             const entry: OverloadId = functions[i].function_.entry;
-            if (this.ctx.decl_index.inline_body(entry).is_none()) { this.cg.code.mir.bodies.finish(entry); }
+            if (this.ctx.decl_index.copied_body(entry).is_none()) { this.cg.code.mir.bodies.finish(entry); }
         }
     }
 
@@ -196,35 +196,34 @@ type struct ModuleEmitter {
     // ---- What the functions written call for ----
 
     /// Write what the module's functions refer to and nothing else defines
-    /// for them, and what that refers to in turn.
+    /// for them, and what that refers to in turn.  What a copy calls for is
+    /// written before the next copy is.
     private rest(mut &this) -> void {
         while (true) {
-            while (this.copied < this.cg.resolver.inline_copies.length()) {
-                const entry: OverloadId = this.cg.resolver.inline_copies[this.copied];
-                this.copied++;
-                match (this.ctx.decl_index.inline_body(entry)) {
-                    Option::Some(held) => { this.inline_copy(&held); }
-                    Option::None       => { }
-                }
-            }
             match (this.pending.take()) {
-                Option::Some(waiting) => { this.pending_function(&waiting); }
-                Option::None          => { return; }
+                Option::Some(waiting) => { this.pending_function(&waiting); continue; }
+                Option::None          => { }
             }
+            if (this.copied == this.cg.resolver.copies.length()) { return; }
+            const copy: FunctionCopy = this.cg.resolver.copies[this.copied];
+            this.copied++;
+            this.cg.resolver.most_copied = copy.most_below;
+            this.copy_of(&copy);
         }
     }
 
-    /// This module's copy of an `![inline]` function another defines: the
-    /// optimizer inlines it and discards it, and the other module's
-    /// definition answers any call left.
-    private inline_copy(mut &this, held: &InlineBody) -> void {
-        const function_: LValue = match (&this.cg.code.contents[held.module_index].declarations[held.position]) {
+    /// This module's copy of a function another defines: the optimizer
+    /// inlines it where that pays, or everywhere for one marked
+    /// `![inline]`, and discards it, and the other module's definition
+    /// answers any call left.
+    private copy_of(mut &this, copy: &FunctionCopy) -> void {
+        const function_: LValue = match (&this.cg.code.contents[copy.body.module_index].declarations[copy.body.position]) {
             ModuleDeclaration::Function(written) => { this.function_(&written) }
             ModuleDeclaration::Global(_)         => { return; }
         };
         if (!function_.is_valid()) { return; }
         function_.set_linkage(LLinkage::AvailableExternally);
-        this.cg.abi.apply_inline_attribute(function_);
+        if (copy.body.is_asked) { this.cg.abi.apply_inline_attribute(function_); }
     }
 
     private pending_function(mut &this, waiting: &PendingFunction) -> void {

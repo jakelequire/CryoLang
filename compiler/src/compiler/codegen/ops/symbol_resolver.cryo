@@ -22,11 +22,19 @@
 namespace compiler::codegen::ops::symbol_resolver;
 
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ DeclarationIndex, FunctionType, GlobalEntry, MangledName, OverloadId, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ CopiedBody, DeclarationIndex, FunctionType, GlobalEntry, MangledName, OverloadId, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, InternTable, SymbolStr };
-import compiler::codegen::{ AbiAttr, AbiClassifier, ArgClass, LModule, LType, LValue, ParamPlan, SignaturePlan, TypeMapper };
+import compiler::codegen::{ AbiAttr, AbiClassifier, ArgClass, CopyWeight, LModule, LType, LValue, ParamPlan, SignaturePlan, TypeMapper };
 import compiler::codegen::state::{ FunctionRegistry, GlobalRegistry };
 
+
+/// A function a module emits a copy of.
+type struct FunctionCopy {
+    entry:      OverloadId;
+    body:       CopiedBody;
+    /// The most what it calls may weigh to be copied too.
+    most_below: i64;
+}
 
 type struct SymbolResolver {
     // Back-pointers (set by wire()).
@@ -37,10 +45,13 @@ type struct SymbolResolver {
     globals:     mut GlobalRegistry*;
     ctx:         CompilationContext*;
 
-    /// The `![inline]` functions another module defines that this module
-    /// calls, in the order first called: each was declared here, and its
-    /// body is emitted here after the module's own.
-    inline_copies: [OverloadId];
+    /// The functions defined elsewhere that this module emits a copy of, in
+    /// the order first called: each was declared here, and its body is
+    /// emitted here after the module's own.
+    copies: [FunctionCopy];
+    /// The most a function called by what is being emitted may weigh to be
+    /// one of them.
+    most_copied: i64;
 
     static null() -> SymbolResolver {
         return SymbolResolver {
@@ -50,7 +61,8 @@ type struct SymbolResolver {
             functions:   null,
             globals:     null,
             ctx:         null,
-            inline_copies: [],
+            copies: [],
+            most_copied: CopyWeight::most(),
         };
     }
 
@@ -157,9 +169,9 @@ type struct SymbolResolver {
 
     /// A function by DECLARATION.  The entry gives both the symbol and the
     /// signature: held by this module under that symbol, else declared
-    /// extern at that signature - and, for an `![inline]` body, queued for
-    /// this module's copy of it.  Null for an invalid id or a signature
-    /// that does not lower.
+    /// extern at that signature - and, where its body is small enough or
+    /// marked `![inline]`, queued for this module's copy of it.  Null for an
+    /// invalid id or a signature that does not lower.
     resolve_decl(mut &this, id: OverloadId) -> LValue {
         const di: mut DeclarationIndex* = this.ctx.decl_index;
         const sym: SymbolStr = di.entry_symbol(id).spelling();
@@ -167,8 +179,14 @@ type struct SymbolResolver {
         const v: LValue = this.held_symbol(sym);
         if (v.is_valid()) { return v; }
         const declared: LValue = this.declare_extern_function_as(di.call_signature(id, this.ctx.type_arena), sym);
-        if (declared.is_valid() && di.inline_body(id).is_some()) {
-            this.inline_copies.push(id);
+        if (!declared.is_valid()) { return declared; }
+        match (di.copied_body(id)) {
+            Option::Some(body) if (body.is_asked || body.weight <= this.most_copied) => {
+                // One inlined for certain is as good as part of its caller.
+                const below: i64 = if (body.is_asked) { this.most_copied } else { CopyWeight::most_below(this.most_copied) };
+                this.copies.push(FunctionCopy { entry: id, body: body, most_below: below });
+            }
+            _                                                                        => { }
         }
         return declared;
     }

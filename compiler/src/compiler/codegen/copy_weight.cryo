@@ -1,0 +1,66 @@
+/// How much code a function's body stands for, which decides whether a module
+/// that calls the function is given a copy of it for the optimizer to inline.
+/// Counted at the types it runs at, in the optimizer's own proportions: a
+/// call is worth several plain operations, and the release of a value, which
+/// walks what the value owns, the most.  One too large to be inlined is only
+/// worked over again in every module that calls it.
+
+namespace compiler::codegen::copy_weight;
+
+import compiler::mir::{ MirBlock, MirCallee, MirInstance, MirRvalue, MirStatementKind, MirTerminatorKind };
+import compiler::names::{ IntrinsicKind };
+
+/// The most a function that a module's own code calls may weigh.
+const MOST_COPIED: i64 = 50;
+
+const CALL:    i64 = 7;
+const RELEASE: i64 = 20;
+
+type struct CopyWeight {
+    static most() -> i64 { return MOST_COPIED; }
+
+    /// The most what a copy calls may weigh, where the copy could weigh
+    /// `most`: what is reached through one call after another is less and
+    /// less likely to end up in the function that began.
+    static most_below(most: i64) -> i64 { return most * 3 / 5; }
+
+    /// What the body `instance` runs weighs; none for one heavier than any
+    /// copy may be, or that has no place in another module.  What only a
+    /// panic goes through counts for nothing: it is kept out of the way of
+    /// the rest.
+    static of(instance: MirInstance*) -> Option<i64> {
+        // A lambda written in it would be written again beside each copy.
+        if (instance.body.variadic.is_some() || !instance.body.nested.is_empty()) { return Option::None; }
+        mut weight: i64 = 0;
+        mut returns: boolean = false;
+        for (mut b: i64 = 0; b < instance.body.blocks.length(); b++) {
+            const block: &MirBlock = &instance.body.blocks[b];
+            if (block.cleanup || !instance.runs(b)) { continue; }
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                match (&block.statements[s].kind) {
+                    MirStatementKind::StorageLive(_) | MirStatementKind::StorageDead(_) | MirStatementKind::Nop => { }
+                    // What these do is told by the function they are in.
+                    MirStatementKind::Assembly(_)
+                    | MirStatementKind::Assign(_, MirRvalue::Intrinsic(IntrinsicKind::FrameAddress, _, _))
+                    | MirStatementKind::Assign(_, MirRvalue::Intrinsic(IntrinsicKind::ReturnAddress, _, _)) => { return Option::None; }
+                    _ => { weight += 1; }
+                }
+            }
+            match (&block.terminator.kind) {
+                MirTerminatorKind::Call(call)                                         => {
+                    match (&call.callee) {
+                        MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { return Option::None; }
+                        _                                                => { weight += CALL + call.arguments.length(); }
+                    }
+                }
+                MirTerminatorKind::Drop(drop) if (instance.needs_release(&drop.place)) => { weight += RELEASE; }
+                MirTerminatorKind::Return                                              => { returns = true; }
+                MirTerminatorKind::Suspend(_) | MirTerminatorKind::Cancelled           => { return Option::None; }
+                _                                                                      => { }
+            }
+            if (weight > MOST_COPIED) { return Option::None; }
+        }
+        // One that never returns is called on the way to a panic.
+        return if (returns) { Option::Some(weight) } else { Option::None };
+    }
+}

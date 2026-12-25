@@ -7202,12 +7202,16 @@ debug info on regardless of profile.
 
 The level decides what runs over each module's IR before its object is
 emitted.  At `O1`..`O3` that is LLVM's full optimization pipeline at that
-level.  At `O0` it is one light pass that keeps local variables in registers
+level, and a module is given a copy of each small function it calls from
+another module or from the standard library, which the pipeline inlines where
+that pays and then discards.  At `O0` nothing is copied but `![inline]`
+functions, and it is one light pass that keeps local variables in registers
 instead of in memory and otherwise leaves the code as written, so a debug
 build stays quick to compile and steps line by line.  `![inline]` functions
 are inlined at every level, `O0` included.  The `.ll` a build writes when
 asked (`emit_llvm`, `--emit-llvm`) is each module's IR as generated, with
-`![inline]` calls inlined and before this optimization.  A single-file
+`![inline]` calls inlined and before this optimization; at `O1`..`O3` the
+copies are in it, marked `available_externally`.  A single-file
 build's `-o <file>.ll` is the module after it, as its object would be
 emitted, so it shows what the level does to the code.
 

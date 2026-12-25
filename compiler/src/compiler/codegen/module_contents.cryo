@@ -8,7 +8,7 @@ import compiler::mir::{ ObjectTable };
 import compiler::declarations::{ FunctionEffects, Inlining };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ DeclarationIndex, InlineBody, OverloadId, StaticData, TypeRef };
+import compiler::types::{ CopiedBody, DeclarationIndex, OverloadId, StaticData, TypeRef };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::thir::{ AssemblyPiece };
 
@@ -17,6 +17,10 @@ type enum FunctionForm {
     Written;
     /// An instance, defined by every module that is given it.
     Instance;
+    /// Defined by the standard library's archive, which the program links.
+    /// The module declares it only where its own code calls it, as any other
+    /// module does; its body is here for those given a copy.
+    Archived;
     /// Defined outside the program, or by another module.
     Declared;
     /// `Declared`, under the name it is written with.
@@ -39,8 +43,15 @@ type struct ModuleFunction {
     /// Whether this module gives it a body.
     is_defined(&this) -> boolean {
         return match (this.form) {
-            FunctionForm::Written | FunctionForm::Instance   => { true }
-            FunctionForm::Declared | FunctionForm::Intrinsic => { false }
+            FunctionForm::Written | FunctionForm::Instance                            => { true }
+            FunctionForm::Archived | FunctionForm::Declared | FunctionForm::Intrinsic => { false }
+        };
+    }
+
+    is_archived(&this) -> boolean {
+        return match (this.form) {
+            FunctionForm::Archived => { true }
+            _                      => { false }
         };
     }
 }
@@ -80,18 +91,22 @@ type struct ModuleContents {
     static empty() -> ModuleContents { return ModuleContents { types: [], declarations: [], tables: [], assembly: [], size: 0 }; }
 
     /// Add `function_` to those of the module `module_index`, and keep where
-    /// it stands when the modules calling it may each have a copy.  One no
-    /// module is to define is left out, and so is the program's `main` from
-    /// a test build, which has a `main` of its own.
-    add_function(mut &this, ctx: mut CompilationContext*, module_index: i64, function_: ModuleFunction) -> void {
+    /// it stands when the modules calling it may each have a copy: one marked
+    /// `![inline]`, and one with a `weight` as a copy.  One no module is to
+    /// define is left out, and so is the program's `main` from a test build,
+    /// which has a `main` of its own.
+    add_function(mut &this, ctx: mut CompilationContext*, module_index: i64, function_: ModuleFunction, weight: Option<i64>) -> void {
         const index: mut DeclarationIndex* = ctx.decl_index;
         if (!index.emits_definition(function_.entry)) { return; }
         if (ctx.options.mode.skip_user_main() && ctx.names.is_entry_function(function_.definition)) { return; }
-        match (function_.effects.inlining) {
-            Inlining::Always if (function_.is_defined()) => {
-                index.record_inline_body(function_.entry, InlineBody { module_index: module_index, position: this.declarations.length() });
-            }
-            _ => { }
+        const is_asked: boolean = match (function_.effects.inlining) {
+            Inlining::Always                    => { function_.is_defined() || function_.is_archived() }
+            Inlining::Never | Inlining::Unasked => { false }
+        };
+        if (is_asked || weight.is_some()) {
+            index.record_copied_body(function_.entry, CopiedBody {
+                module_index: module_index, position: this.declarations.length(), is_asked: is_asked, weight: weight.unwrap_or(0),
+            });
         }
         this.declarations.push(ModuleDeclaration::Function(function_));
     }
