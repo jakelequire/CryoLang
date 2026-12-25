@@ -7,7 +7,8 @@ import std::env;
 import std::collections::str::{ Str };
 import std::fs::file;
 
-import compiler::diag::{ DiagnosticSnapshot, PassResult, SourceSpan };
+import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
+import compiler::modules::{ ModuleInfo };
 import compiler::codegen::{ CodegenContext, IROutput, llvm, LTargetMachine, LType, ProgramCode };
 import compiler::types::{ FieldInfo, StructType, Type, TypeArena, TypeKind };
 import compiler::typeck::{ CompilationContext };
@@ -159,9 +160,10 @@ type struct CodegenPasses {
         libc::fflush(null);
     }
 
-    /// IRGeneration pass.  Creates an LLVM module, walks the AST, and
-    /// produces LLVM IR.  Stores the result in `code`.
-    static run_ir_generation(ctx: mut CompilationContext*, code: mut ProgramCode*) -> PassResult {
+    /// The LLVM module of the program's module at `module_index`, made in
+    /// the context this thread builds in; empty where it could not be made,
+    /// which is reported.
+    static run_ir_generation(ctx: mut CompilationContext*, code: ProgramCode*, module_index: i64) -> IROutput {
         // If an earlier pass (name resolution, the type check, the move check, ...) already
         // reported an error, the program is ill-typed and any IR we produce is
         // unsound - e.g. a wrong-arity call lowers to an LLVM `call` with the
@@ -172,15 +174,13 @@ type struct CodegenPasses {
         // `!diagnostics.has_errors()`), so no unsound binary is emitted.
         if (ctx.diagnostics.has_errors()) {
             Log::debug(LogArea::Codegen, "skipping ir generation: earlier passes reported errors");
-            return PassResult::ok();
+            return IROutput::empty();
         }
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
 
         // Resolve module name.
-        mut module_name: string = "main";
-        if (ctx.names.has_namespace()) {
-            module_name = ctx.names.namespace_display();
-        }
+        const info: ModuleInfo* = &ctx.module_graph.modules[module_index];
+        const module_name: string = if (info.declares_namespace()) { ctx.intern_table.shown(info.path().decl_name()) } else { "main" };
 
         if (Log::enabled(LogArea::Codegen, LogLevel::Debug)) {
             Log::debug(LogArea::Codegen, f"ir generation for module {module_name}");
@@ -192,8 +192,8 @@ type struct CodegenPasses {
         // Create per-module codegen context on the heap to avoid stack overflow.
         // CompilationContext is already large on the stack, and CodegenContext
         // adds ~400+ bytes of arrays and maps per module.
-        const _box_cg: Box<CodegenContext> = Box::<CodegenContext>::new(CodegenContext::new(ctx, code, module_name));
-        const cg: mut CodegenContext* = _box_cg.into_raw();
+        mut _box_cg: Box<CodegenContext> = Box::<CodegenContext>::new(CodegenContext::new(ctx, code, module_index, module_name));
+        const cg: mut CodegenContext* = _box_cg.get_mutable();
         // Two-phase init step 2: wire back-pointers on sub-components now
         // that `cg` is at its stable heap address.  Wiring before the move
         // into the Box would leave back-pointers dangling at the source.
@@ -224,7 +224,7 @@ type struct CodegenPasses {
         // DWARF debug-info scaffolding (no-op unless `-g`/--debug-info).
         // Must run before function-body emission so each prologue can
         // attach a DISubprogram + source location to its function.
-        CodegenPasses::setup_debug_info(ctx, cg);
+        CodegenPasses::setup_debug_info(ctx, cg, info.file_path);
 
         // Cross-module externs are declared lazily by `resolve_symbol` /
         // `resolve_family` / `resolve_global` on first reference
@@ -236,14 +236,14 @@ type struct CodegenPasses {
         // `emit_panic_call`), and formatting is `fmt::format`, an ordinary
         // stdlib function resolved and linked like any other.
 
-        ModuleEmitter::emit(cg, &code.contents[ctx.source.active_module_index]);
+        ModuleEmitter::emit(cg, &code.contents[module_index]);
 
         // What it could not write is reported, and nothing is made of it.
         if (ctx.diagnostics.errors_since(snap) > 0) {
             cg.dispose_builder();
             cg.llvm_module.dispose();
             tm.dispose();
-            return PassResult::from_snapshot(ctx.diagnostics, snap);
+            return IROutput::empty();
         }
 
         if (cg.abi.is_win64()) { cg.llvm_module.separate_functions(); }
@@ -300,7 +300,7 @@ type struct CodegenPasses {
         }
 
         // The module is verified by its emission job, as it will be emitted
-        // (`EmitJob.verify_and_key`); one with a corrupt function type is not.
+        // (`ModuleOutput.write`); one with a corrupt function type is not.
         if (has_corrupt) {
             Log::error(LogArea::Codegen, f"skipping verification of module {module_name}: corrupt function types");
         }
@@ -317,22 +317,23 @@ type struct CodegenPasses {
         if (ai_rc != 0) {
             ctx.ice_at(f"LLVM failed to inline in module `{module_name}` (error {ai_rc})", SourceSpan::none());
             cg.dispose_builder();
+            cg.llvm_module.dispose();
             tm.dispose();
-            return PassResult::failure(1);
+            return IROutput::empty();
         }
 
-        // Store the LLVM module in artifacts.  The module is now owned by
-        // artifacts; do NOT dispose it here.
-        code.artifacts.ir = IROutput {
+        // The module is the caller's to dispose from here on.
+        const generated: IROutput = IROutput {
             llvm_module: cg.llvm_module.raw,
             module_name: module_name,
             verifiable: !has_corrupt,
+            startup: cg.decl.startup,
         };
 
         cg.dispose_builder();
         tm.dispose();
 
-        return PassResult::from_snapshot(ctx.diagnostics, snap);
+        return generated;
     }
 
     /// Create the per-module DWARF scaffolding when `ctx.options.debug_info` is
@@ -342,7 +343,7 @@ type struct CodegenPasses {
     /// The handles go on `cg.debug_info` for the function prologue to attach
     /// per-function DISubprograms; `LLVMDIBuilderFinalize` must be called
     /// before verification. No-op when debug info is off.
-    static setup_debug_info(ctx: CompilationContext*, cg: mut CodegenContext*) -> void {
+    static setup_debug_info(ctx: CompilationContext*, cg: mut CodegenContext*, source_file: string) -> void {
         if (!ctx.options.debug_info) { return; }
         const module_raw: mut void* = cg.llvm_module.raw;
 
@@ -350,7 +351,7 @@ type struct CodegenPasses {
 
         // DIFile: the module's source file as the program names it, and "."
         // as the directory; debuggers join the two.
-        const src: string = ctx.program_file_names.name_of(ctx.source.source_file);
+        const src: string = ctx.program_file_names.name_of(source_file);
         const file: mut void* = llvm::LLVMDIBuilderCreateFile(
             dib, src, src.length() as u64, ".", 1);
         cg.debug_info = DebugInfoState { builder: dib, file: file };

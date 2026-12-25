@@ -44,6 +44,8 @@ type struct SymbolResolver {
     functions:   mut FunctionRegistry*;
     globals:     mut GlobalRegistry*;
     ctx:         CompilationContext*;
+    /// The file of the module being generated.
+    source_file: string;
 
     /// The functions defined elsewhere that this module emits a copy of, in
     /// the order first called: each was declared here, and its body is
@@ -61,6 +63,7 @@ type struct SymbolResolver {
             functions:   null,
             globals:     null,
             ctx:         null,
+            source_file: "",
             copies: [],
             most_copied: CopyWeight::most(),
         };
@@ -69,56 +72,53 @@ type struct SymbolResolver {
     wire(mut &this, llvm_module: LModule*, type_mapper: mut TypeMapper*,
          abi: mut AbiClassifier*,
          functions: mut FunctionRegistry*, globals: mut GlobalRegistry*,
-         ctx: CompilationContext*) -> void {
+         ctx: CompilationContext*, source_file: string) -> void {
         this.llvm_module = llvm_module;
         this.type_mapper = type_mapper;
         this.abi         = abi;
         this.functions   = functions;
         this.globals     = globals;
         this.ctx         = ctx;
+        this.source_file = source_file;
     }
 
 
-    // Function-type construction
+    // How a function is called
 
-    /// Build an LLVM function type from a Cryo `FunctionType*`, routing
-    /// through the ABI seam so cross-module extern declarations agree
-    /// with the defining module's lowering (sret / byval / ...).
-    /// Returns `LType::null()` if classification fails (e.g. an
-    /// un-lowered struct or an invalid TypeRef in `ft`).
-    build_function_ltype(mut &this, ft: FunctionType*) -> LType {
-        const plan: SignaturePlan = this.build_function_plan(ft);
-        return plan.llvm_fn_type;
+    /// How a function of type `signature` is called: with its own arguments,
+    /// followed by the caller's location where `takes_location`.  Its
+    /// `llvm_fn_type` is invalid when a type in it does not lower.
+    plan_of(mut &this, signature: FunctionType*, takes_location: boolean) -> SignaturePlan {
+        if (!takes_location) { return this.abi.classify_signature(signature.param_types, signature.return_type, signature.is_variadic); }
+        mut taken: [TypeRef] = [];
+        taken.append(&signature.param_types);
+        taken.push(DeclarationIndex::caller_location_type(this.ctx.type_arena));
+        return this.abi.classify_signature(&taken, signature.return_type, signature.is_variadic);
     }
 
-    /// Full SignaturePlan for a Cryo `FunctionType*`.  Returned to the
-    /// extern-declare path so it can attach the same `sret(%T)` /
-    /// `byval(%T)` attributes the defining module attached, without
-    /// re-running classification.
-    build_function_plan(mut &this, ft: FunctionType*) -> SignaturePlan {
-        return this.abi.classify_signature(
-            ft.param_types, ft.return_type, ft.is_variadic);
+    /// How the function `entry` is called.
+    plan_of_entry(mut &this, entry: OverloadId) -> SignaturePlan {
+        const index: DeclarationIndex* = this.ctx.decl_index;
+        const arena: TypeArena* = this.ctx.type_arena;
+        return this.plan_of(arena.lookup(arena.concrete(index.entry_signature(entry))).as_function(), index.takes_location(entry));
     }
 
 
     // Cross-module extern declaration
 
-    /// Declare the cross-module extern `symbol` at `func_type_ref`'s
-    /// signature and register it under that symbol.  An LLVM function already
-    /// so named is reused.  Null when the signature cannot be lowered.
-    declare_extern_function_as(mut &this, func_type_ref: TypeRef, symbol: SymbolStr) -> LValue {
-        const arena: TypeArena* = this.ctx.type_arena;
-        const ft_ptr: Type* = arena.lookup(func_type_ref);
-        if (ft_ptr == null || ft_ptr.kind != TypeKind::Function) { return LValue::null(); }
-        const ft: FunctionType* = ft_ptr.as_function();
-
-        const fn_type: LType = this.build_function_ltype(ft);
-        if (!fn_type.is_valid()) { return LValue::null(); }
+    /// Declare the function `entry`, which another module defines, under its
+    /// `symbol`, and hold it.  An LLVM function already so named is reused.
+    /// Null when its signature does not lower.
+    private declare_extern(mut &this, entry: OverloadId, symbol: SymbolStr) -> LValue {
+        const signature: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.entry_signature(entry));
+        if (signature == null || signature.kind != TypeKind::Function) { return LValue::null(); }
+        const xplan: SignaturePlan = this.plan_of_entry(entry);
+        if (!xplan.llvm_fn_type.is_valid()) { return LValue::null(); }
 
         const ir_name: string = this.ctx.intern_table.resolve(symbol);
         mut fn_val: LValue = this.llvm_module.get_named_function(MangledName::new(ir_name));
         if (!fn_val.is_valid()) {
-            fn_val = this.llvm_module.add_function(MangledName::new(ir_name), fn_type);
+            fn_val = this.llvm_module.add_function(MangledName::new(ir_name), xplan.llvm_fn_type);
             // Cross-module extern must carry the same `sret(%T)` /
             // `byval(%T)` attributes the defining module attached;
             // otherwise call sites and the callee disagree on whether
@@ -126,7 +126,6 @@ type struct SymbolResolver {
             // Only attach on the first declaration - a pre-existing
             // symbol already carries whatever attributes the defining
             // module attached.
-            const xplan: SignaturePlan = this.build_function_plan(ft);
             if (xplan.sret_slot && xplan.return_plan.pointee_ty.is_valid()) {
                 this.abi.apply_sret_attribute(fn_val, xplan.return_plan.pointee_ty);
             }
@@ -146,13 +145,11 @@ type struct SymbolResolver {
     }
 
 
-    /// Whether `source_file` is the file of the module being compiled.  A
+    /// Whether `source_file` is the file of the module being generated.  A
     /// global the module itself defines is read from its own registry; an
     /// extern declared for it would clobber the definition.
     owned_by_current_module(&this, source_file: SymbolStr) -> boolean {
-        if (!source_file.is_valid()) { return false; }
-        const current: SymbolStr = this.ctx.intern_table.intern(this.ctx.source.source_file);
-        return source_file == current;
+        return source_file.is_valid() && this.ctx.intern_table.resolve(source_file) == this.source_file;
     }
 
 
@@ -178,7 +175,7 @@ type struct SymbolResolver {
         if (!sym.is_valid()) { return LValue::null(); }
         const v: LValue = this.held_symbol(sym);
         if (v.is_valid()) { return v; }
-        const declared: LValue = this.declare_extern_function_as(di.call_signature(id, this.ctx.type_arena), sym);
+        const declared: LValue = this.declare_extern(id, sym);
         if (!declared.is_valid()) { return declared; }
         match (di.copied_body(id)) {
             Option::Some(body) if (body.is_asked || body.weight <= this.most_copied) => {

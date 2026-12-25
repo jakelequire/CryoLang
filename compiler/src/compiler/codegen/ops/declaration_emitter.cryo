@@ -17,16 +17,16 @@ namespace compiler::codegen::ops::declaration_emitter;
 
 import compiler::codegen::{
     AbiClassifier, FunctionForm, LBasicBlock, LBuilder, LContext, LLinkage, llvm, LModule, LType, LTypeKind, LValue, ModuleContents, ModuleDeclaration,
-    ModuleFunction, ModuleGlobal, PhaseArtifacts, SignaturePlan, StartingValue, TypeMapper,
+    ModuleFunction, ModuleGlobal, SignaturePlan, StartingValue, TypeMapper,
 };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{
     DeclarationIndex, FunctionType, GlobalEntry, MangledName, MethodInfo, ObjectType, StaticData, StaticForm, Type, TypeArena, TypeKind, TypeRef,
 };
-import compiler::modules::{ ModuleInfo };
+import compiler::modules::{ ModulePath };
 import compiler::project::{ PrebuiltStdlib };
 import std::core::pair::{ Pair };
-import compiler::names::{ DefId, InternTable, LangItem, SymbolStr };
+import compiler::names::{ DefId, InternTable, LangItem, QualifiedName, SymbolStr };
 import std::ffi::libc;
 import compiler::ast::{ DeclarationNode };
 import compiler::codegen::ops::{ ExprOps, IntrinsicEmitter, IRFlowEmitter, SymbolResolver };
@@ -82,8 +82,10 @@ type struct DeclarationEmitter {
     intrinsics:  mut IntrinsicEmitter*;
     debug_info:  DebugInfoState*;
     ctx:         mut CompilationContext*;
-    /// Where the startup function of a module is recorded for the link.
-    artifacts:   mut PhaseArtifacts*;
+    /// The module being generated, by its index.
+    module_index: i64;
+    /// The priority the module's startup function runs at, once it has one.
+    startup:     Option<u32>;
     /// In the order they are declared.
     started:     [StartedGlobal];
 
@@ -117,7 +119,8 @@ type struct DeclarationEmitter {
             intrinsics:  null,
             debug_info:  null,
             ctx:         null,
-            artifacts:   null,
+            module_index: -1,
+            startup:     Option::None,
         };
     }
 
@@ -129,7 +132,7 @@ type struct DeclarationEmitter {
          flow: mut IRFlowEmitter*, resolver: mut SymbolResolver*,
          expr_ops: mut ExprOps*, intrinsics: mut IntrinsicEmitter*,
          debug_info: DebugInfoState*,
-         ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> void {
+         ctx: mut CompilationContext*, module_index: i64) -> void {
         this.llvm_module = llvm_module;
         this.builder     = builder;
         this.type_mapper = type_mapper;
@@ -143,7 +146,7 @@ type struct DeclarationEmitter {
         this.intrinsics  = intrinsics;
         this.debug_info  = debug_info;
         this.ctx         = ctx;
-        this.artifacts   = artifacts;
+        this.module_index = module_index;
     }
 
 
@@ -210,7 +213,7 @@ type struct DeclarationEmitter {
     declare_function(mut &this, function_: &ModuleFunction) -> void {
         const index: mut DeclarationIndex* = this.ctx.decl_index;
         const symbol: SymbolStr = index.entry_symbol(function_.entry).spelling();
-        const called: Type* = this.arena_type(index.call_signature(function_.entry, this.get_arena()));
+        const called: Type* = this.arena_type(index.entry_signature(function_.entry));
         if (!symbol.is_valid() || called == null || called.kind != TypeKind::Function) { return; }
         const signature: FunctionType* = called.as_function();
         const is_main: boolean = this.ctx.names.is_entry_function(function_.definition);
@@ -235,6 +238,7 @@ type struct DeclarationEmitter {
             taken = [this.get_arena().get_i32(), words, words];
         } else {
             taken.append(&signature.param_types);
+            if (index.takes_location(function_.entry)) { taken.push(DeclarationIndex::caller_location_type(this.get_arena())); }
         }
         const plan: SignaturePlan = this.abi.classify_signature(taken, returned, signature.is_variadic);
         if (!plan.llvm_fn_type.is_valid()) {
@@ -405,10 +409,8 @@ type struct DeclarationEmitter {
     finish_global_initializer(mut &this, fn_val: LValue) -> void {
         this.builder.build_ret_void();
         const priority: u32 = PrebuiltStdlib::startup_priority(
-            this.ctx.module_graph.builds_standard_library, this.ctx.source.active_order_position);
-        const info: ModuleInfo* = &this.ctx.module_graph.modules[this.ctx.source.active_module_index];
-        this.artifacts.record_startup(
-            this.ctx.intern_table.shown(info.path().decl_name()), priority);
+            this.ctx.module_graph.builds_standard_library, this.ctx.module_graph.order_position(this.module_index));
+        this.startup = Option::Some(priority);
         const ptr_ty: LType = LType::pointer_to(LType::i8());
         const fields: mut void* = libc::malloc(3 * 8);
         const field_tys: mut (mut void*)* = fields as mut (mut void*)*;
@@ -432,6 +434,18 @@ type struct DeclarationEmitter {
         libc::free(fields);
         libc::free(vals);
         libc::free(one);
+    }
+
+    /// The name a debugger shows `function_` by: its own below the module
+    /// it is written in, which for an instance is its template's, so that
+    /// functions of one name are told apart in a backtrace.  One that is
+    /// named with its path keeps that.
+    private debug_name(&this, function_: &ModuleFunction) -> String {
+        const written: string = this.resolve(function_.name);
+        if (QualifiedName::segment_count(written) > 1) { return String::from_string(written); }
+        mut home: ModulePath = this.ctx.names.module_of_file(function_.span.file);
+        if (!home.is_valid()) { home = this.ctx.module_graph.modules[this.module_index].namespace_path(); }
+        return if (home.is_valid()) { f"{this.ctx.intern_table.shown(home.decl_name())}::{written}" } else { String::from_string(written) };
     }
 
     /// Attach a DWARF DISubprogram to `fn_val` and set the builder's
@@ -467,13 +481,7 @@ type struct DeclarationEmitter {
             const subroutine_ty: mut void* = llvm::LLVMDIBuilderCreateSubroutineType(
                 dib, file, null, 0, 0);
 
-            // DW_AT_name: the function's declaration key (e.g.
-            // "compiler::codegen::state::function_registry::get") so same-named
-            // methods are distinguishable in a backtrace, rather than the bare
-            // leaf name - and the module the linkage name below mangles, which
-            // for a specialization is the template's, not the one emitting it.
-            const disp_sym: SymbolStr = ctx_ptr.decl_fn_key(function_.name, function_.span.file);
-            const name: string = this.resolve(disp_sym);
+            const name: String = this.debug_name(function_);
             const name_len: u64 = name.length() as u64;
 
             // DW_AT_linkage_name: the function's actual ELF symbol (the mangled
@@ -491,7 +499,7 @@ type struct DeclarationEmitter {
             if (ctx_ptr.options.opt_level > 0) { is_opt = 1; }
 
             sp = llvm::LLVMDIBuilderCreateFunction(
-                dib, file, name, name_len, linkage, link_len, file, line,
+                dib, file, name.as_c_string() as string, name_len, linkage, link_len, file, line,
                 subroutine_ty,
                 0,        // IsLocalToUnit
                 1,        // IsDefinition

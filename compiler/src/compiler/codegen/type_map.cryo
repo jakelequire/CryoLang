@@ -22,34 +22,10 @@ import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
 
-// Cross-module shared type cache
-//
-// Why this is a module-level singleton:
-// One CodegenContext (and one TypeMapper) is constructed per Cryo module.
-// `map_struct` / `forward_declare_struct` all call
-// `LLVMStructCreateNamed(global_ctx, mangled_name)`.  LLVM's global context
-// is process-wide, and creating a second named struct with the same name in
-// it auto-renames the second to `<name>.N`.  So without sharing, module A
-// emits `%C$3CLI.7Command` while module B emits `%C$3CLI.7Command.1`; and
-// the linker can't merge them back together.
-//
-// The fix: every TypeMapper across every module reads/writes the SAME
-// cache.  The first module that maps `MyStruct` calls LLVMStructCreateNamed
-// once and stashes the handle here; every subsequent module hits the cache
-// and references the existing handle, so all per-module IR uses the same
-// `%MyStruct` identifier.
-//
-// Cryo compilation is single-threaded, so no synchronization is needed.
-// Stored as a heap-allocated TypeMapperCache* rather than two raw arrays
-// to sidestep the question of whether module-level dynamic-array globals
-// initialize reliably (a known historical wart).
-
+/// The LLVM type each type of the program was mapped to.  A named struct is
+/// made once and referred to from here on: LLVM renames a second one of the
+/// same name in a context.
 type struct TypeMapperCache {
-    // O(1) (TypeRef.id -> LLVMTypeRef) map.  A flat
-    // `[Pair<u64, void*>]` linear-scanned on every lookup/store would
-    // make `map_type` one of the hottest frontend functions (~5% self-time),
-    // since every call scans the whole cache; hashed lookup avoids the
-    // scan.  Same idea as `FunctionRegistry`.
     cache: HashMap<u64, mut void*, GlobalAllocator, FnvHasher>;
 
     static new() -> TypeMapperCache {
@@ -67,30 +43,11 @@ type struct TypeMapperCache {
         this.cache.insert(id, ty.raw);
     }
 
-    /// Lazy-init accessor for the cross-module type cache.  Idempotent;
-    /// every call after the first returns the same handle.
-    static get_shared_type_cache() -> mut TypeMapperCache* {
-        if (g_shared_type_cache == null) {
-            const _box: Box<TypeMapperCache> = Box::<TypeMapperCache>::new(TypeMapperCache::new());
-            g_shared_type_cache = _box.into_raw();
-        }
-        return g_shared_type_cache;
-    }
-
-    /// Drop the shared type cache so the next codegen pass starts with an
-    /// empty (TypeRef.id -> LLVMTypeRef) map.  Required when running
-    /// multiple project compiles in the same process; TypeArena.next_id
-    /// resets to 1 per compile, so cached entries from a prior compile
-    /// would otherwise be returned for unrelated types in the new compile.
-    static reset_shared_type_cache() -> void {
-        g_shared_type_cache = null;
-    }
 }
-
-mut g_shared_type_cache: mut TypeMapperCache* = null;
 
 
 type struct TypeMapper {
+    cache:  TypeMapperCache;
     arena:  TypeArena*;
     intern: InternTable*;
     // Where a field whose type LLVM has none for is reported, which fails the
@@ -107,6 +64,7 @@ type struct TypeMapper {
 
     static new(arena: TypeArena*, intern: InternTable*, diag: mut DiagnosticSink*) -> TypeMapper {
         return TypeMapper {
+            cache:  TypeMapperCache::new(),
             arena:  arena,
             intern: intern,
             diag:   diag,
@@ -709,16 +667,11 @@ type struct TypeMapper {
 
     // Cache
 
-    /// Cache reads / writes go through the module-level shared cache so
-    /// every module's TypeMapper participates in one cross-module dedup
-    /// pool.
     lookup_cache(&this, id: u64) -> LType {
-        const cache: TypeMapperCache* = TypeMapperCache::get_shared_type_cache();
-        return cache.lookup(id);
+        return this.cache.lookup(id);
     }
 
     store_cache(mut &this, id: u64, ty: LType) -> void {
-        const cache: mut TypeMapperCache* = TypeMapperCache::get_shared_type_cache();
-        cache.store(id, ty);
+        this.cache.store(id, ty);
     }
 }

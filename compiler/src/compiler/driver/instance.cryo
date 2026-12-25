@@ -10,11 +10,10 @@
 
 namespace compiler::driver::instance;
 
-import compiler::link::{ codegen_emit_job, EmitJob, EmitTarget, Linker, ObjectOutput, ToolCommand };
+import compiler::link::{ Linker, ModuleOutput, ObjectOutput, ToolCommand };
 import compiler::command_line::{ ArgumentParser, ParsedArgs };
 import compiler::codegen::{
-    clear_codegen_context_ptr, CodegenPasses, ctx_audit_module, current_codegen_context, dispose_codegen_context, IROutput, llvm, llvm_types, LModule,
-    LTargetMachine, passes, ProgramCode, ProgramContents, set_codegen_context_new, set_codegen_context_new_keep_prior, type_map, TypeMapperCache,
+    dispose_codegen_context, llvm_types, ProgramCode, ProgramContents, set_codegen_context_new,
 };
 import compiler::mir::{ GlobalValues, MirBuilding, MirProgram };
 import compiler::typeck::{ BodyChecker, CheckedProgram, CompilationContext, TypeckResults, TypesPrinter };
@@ -38,14 +37,12 @@ import compiler::declarations::{
 import compiler::lints::{ UncalledFunctions };
 import compiler::names::{ DefId, InternTable, LangModule };
 import compiler::thir::{ ItemBody, ThirBuilding, ThirProgram };
-import compiler::utils::{ Keyword, Log, LogArea, LogLevel, TimeTrace, WorkerPool };
+import compiler::utils::{ Keyword, Log, LogArea, LogLevel, TimeTrace };
 import std::fmt;
 import std::fs::path::{ Path, PathBuf };
 import std::env;
-import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::thread;
-import std::time::duration::{ Duration };
-import std::time::clock::{ Instant, sleep };
+import std::time::clock::{ Instant };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::core::cmp::{ Ordering };
@@ -862,10 +859,7 @@ type struct CompilerInstance {
         };
 
         // Multi-target projects ([lib] and/or [[bin]]) build each output
-        // in sequence in this process.  CodegenContext, TypeArena, and
-        // the codegen-side g_shared_type_cache are reset between
-        // targets so state from the prior compile doesn't leak into
-        // the next.
+        // in sequence in this process.
         if (config.is_multi_target()) {
             return this.compile_project_multi(config);
         }
@@ -878,12 +872,7 @@ type struct CompilerInstance {
     /// the trailing executable.
     compile_project_multi(&this, base: ProjectConfig) -> CompilationResult {
         // In-process iteration: each target gets its own
-        // CompilationContext, and the codegen-side `g_shared_type_cache`
-        // is cleared at the top of compile_project_with_config.  That
-        // cache is the only meaningful process-global state with a
-        // TypeRef.id key; without resetting it, the second target gets
-        // back the first target's stale LLVMTypeRef and crashes during
-        // IRGen on the first generic instantiation it tries to map.
+        // CompilationContext.
         mut last_output: PathBuf = PathBuf::new();
         mut every_up_to_date: boolean = true;
 
@@ -1114,11 +1103,6 @@ type struct CompilerInstance {
     run_project(&this, build: mut &ProjectBuild,
                 mut config: ProjectConfig) -> CompilationResult {
         const ctx: mut CompilationContext* = build.ctx;
-        // Drop any cached (TypeRef.id -> LLVMTypeRef) entries from a prior
-        // compile in this process.  TypeArena.next_id resets to 1 every
-        // compile, so without this every fresh TypeRef would alias a
-        // stale cache entry from the previous run.
-        compiler::codegen::type_map::TypeMapperCache::reset_shared_type_cache();
         // Reclaim the previous target's AST nodes (parse trees) in bulk.  Each target uses its own heap-leaked
         // CompilationContext, so the prior target's node-pointer arrays
         // are never read again - only the arena memory needs
@@ -1161,7 +1145,6 @@ type struct CompilerInstance {
         mut tm_codegen_end:    i64 = 0;
         mut tm_link_end:       i64 = 0;
         // Main-thread time generating IR, inside "codegen and objects".
-        mut tm_ir_generation:  i64 = 0;
 
         const root_path: string = config.discovery_root_path();
         const stdlib_root: string = ctx.options.stdlib_root;
@@ -2037,324 +2020,25 @@ type struct CompilerInstance {
                 fmt::printf(" module(s)\n");
             }
 
-            // Per-module LLVM IR (`.ll`) output dir is computed PER MODULE at
-            // the write site below, grouped by origin under the per-profile
-            // cache (`<output_dir>/target/<profile>/<origin>/ir`). The linker's
-            // combined-IR dump (`run_linking`) globs `<profile>/*/ir/*.ll`
-            // across all origins, and selfhost-check's stage-3/stage-4
-            // byte-identity gate reads the resulting `<name>.ll`. Keep these
-            // paths in lockstep with `ProjectConfig::ir_dir_for()`.
-
-            // Parallel per-module object emission.
-            // The per-module pipeline now
-            // runs IR generation ONLY; object emission is split off so it can
-            // run on a worker pool.  IR generation stays SERIAL - it reads
-            // shared compiler state (arena, intern table, lazily-declared
-            // cross-module externs) - while each module's LLVM module + context
-            // is self-contained and emits independently.
-            const cg_threads: u32 = if (ctx.options.threads > n) { n } else { ctx.options.threads };
-
-            // Object emission runs the per-module LLVM backend (SelectionDAG /
-            // regalloc at O2) - the build's single most expensive phase - across
-            // `cg_threads` workers.  Default mode is IN-PROCESS THREADED: each
-            // module has its own `LLVMContext` + target machine, so a
-            // thread-enabled libLLVM emits them concurrently with no shared
-            // mutable state.  `cg_threads == 1` is serial.
-            // The threaded path hands each module to a pool of `cg_threads`
-            // workers as soon as its IR exists, and goes on generating the
-            // next module while they emit; `serial` mode (or a 1-thread build)
-            // emits each module on this thread before generating the next.
-            // Live modules are capped so the whole target's modules never sit
-            // in memory at once: the main thread waits for one to finish
-            // before generating past the cap.
-            const cg_threaded: boolean = cg_threads > 1;
-            const cg_live_cap: u32 = cg_threads + 2;
-
-            // The per-TARGET codegen context (published before the frontend) is
-            // superseded by per-MODULE contexts below; dispose it up front so
-            // the first `set_codegen_context_new_keep_prior` doesn't orphan it.
-            compiler::codegen::llvm_types::dispose_codegen_context();
-
-            // Per-topo-position object path to hand the linker ("" = nothing to
-            // register: a cached hit records its own path, an IRText/Asm/-o
-            // artifact isn't relinked, or the module failed).  Registering AFTER
-            // the whole loop, in topo order, keeps the linker's input order
-            // identical regardless of the order objects finish emitting.
-            mut cg_obj: [string] = [];
-            for (mut r: u32 = 0; r < n; r++) { cg_obj.push(""); }
-
-            // In-process emit jobs on the threaded path.  The table is sized
-            // before a worker starts (see `WorkerPool`): two slots a module,
-            // since a module whose reusable object turns out stale is handed
-            // back once (`retire_finished_jobs`).  Slot `cg_filled` is the next
-            // to fill; `cg_final_slot[p]` is the slot holding the module at
-            // topo position `p` last, -1 for none.
-            mut cg_jobs: [EmitJob] = [];
-            mut cg_done: [Atomic<u32>] = [];
-            mut cg_final_slot: [i64] = [];
-            mut cg_filled: u64 = 0;
-            mut cg_live:   u32 = 0;
-            mut cg_emit_failed: boolean = false;
-            // 64 MiB worker stacks: LLVM's SelectionDAG recurses deep and
-            // overflows the ~1 MiB default thread stack.
-            mut cg_pool: WorkerPool<EmitJob> = WorkerPool::<EmitJob>::new(64 * 1024 * 1024);
-            if (cg_threaded) {
-                for (mut r: u32 = 0; r < 2 * n; r++) {
-                    cg_jobs.push(EmitJob::unfilled());
-                    cg_done.push(Atomic::<u32>::new(0));
-                }
-                for (mut r: u32 = 0; r < n; r++) {
-                    cg_final_slot.push(-1);
-                }
-                cg_pool.start(cg_jobs.as_mutable_pointer(), cg_done.as_pointer(), cg_threads,
-                              codegen_emit_job);
-            }
-
-            const largest_first: [u32] = CompilerInstance::largest_first(&code, order, n);
-            for (i in largest_first) {
-                // An error reported while generating an earlier module fails
-                // the build and says why.  Every later module would skip IR
-                // generation on that error and come back empty, so going on
-                // reports each of them as a codegen failure of its own - a
-                // line per module, none of them true, printed ahead of the
-                // one error that is.  A module the pool failed to emit stops
-                // the loop the same way; its report is made with the others,
-                // in topo order, after the pool has finished.
-                if (ctx.diagnostics.has_errors() || cg_emit_failed) {
-                    break;
-                }
-                const _mi: ModuleInfo* = &ctx.module_graph.modules[order[i]];
-                const _mn: string = ctx.intern_table.shown(_mi.path().decl_name());
-                if (Log::enabled(LogArea::Driver, LogLevel::Debug)) {
-                    Log::debug(LogArea::Driver, f"generating module {i} of {n}: {_mn}");
-                }
-                // Fresh per-module LLVM context - KEPT alive: its emit job owns
-                // it and disposes it after `emit_to_file`, so it must not be
-                // freed here (a concurrent worker may still be reading it).  The
-                // context-bound TypeRef->LLVMTypeRef cache is reset in lockstep
-                // (a ref minted in one context is invalid in the next).  Each
-                // `.o` is self-contained (types re-declared per module), so
-                // per-module contexts leave objects byte-identical - the
-                // selfhost byte-identity gate is the arbiter.
-                compiler::codegen::llvm_types::set_codegen_context_new_keep_prior();
-                compiler::codegen::type_map::TypeMapperCache::reset_shared_type_cache();
-
-                CompilerInstance::load_module(
-                    ctx, ctx.intern_table, ast_buf, order[i], n);
-                const tm_ir_start: i64 = Instant::now().as_nanoseconds();
-                CodegenPasses::run_ir_generation(ctx, &code);
-                tm_ir_generation = tm_ir_generation + (Instant::now().as_nanoseconds() - tm_ir_start);
-                TimeTrace::span("pass", Str::new("IRGeneration"), Str::new(ctx.source.source_file), tm_ir_start);
-
-                const mod_info: ModuleInfo* = &ctx.module_graph.modules[order[i]];
-                const mod_name: string = ctx.intern_table.shown(mod_info.path().decl_name());
-
-                if (!code.artifacts.ir.is_valid()) {
-                    // IR generation failed for this module.  The fresh context
-                    // has no module to emit; reclaim it now.  An error this
-                    // module reported already names the failure; a module that
-                    // came back empty without one is the compiler's own fault.
-                    if (!ctx.diagnostics.has_errors()) {
-                        ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                            fmt::format("generating the IR of module %s failed without reporting why",
-                                CompilerInstance::codegen_module_name(ctx, i)));
-                    }
-                    compiler::codegen::llvm_types::dispose_codegen_context();
-                    continue;
-                }
-
-                // Invariant guard (gated by CRYO_CTX_AUDIT): every module must be
-                // self-contained in its own context for the zero-copy threaded
-                // emitter to be safe.  Off by default; zero cost when unset.
-                match (env::var(Str::new("CRYO_CTX_AUDIT"))) {
-                    Option::Some(_) => {
-                        compiler::codegen::passes::ctx_audit_module(
-                            code.artifacts.ir.llvm_module, mod_name);
-                    }
-                    Option::None => { }
-                }
-
-                // A stdlib module of a program linking the stdlib archive keeps
-                // only what the archive does not define; one left with nothing
-                // has no object.
-                const is_stdlib_module: boolean = match (mod_info.origin) {
-                    ModuleOrigin::Stdlib => { true }
-                    _ => { false }
-                };
-                const keeps_object: boolean = ctx.prebuilt_stdlib == null || !is_stdlib_module
-                    || ctx.prebuilt_stdlib.strip(LModule { raw: code.artifacts.ir.llvm_module }, mod_name);
-
-                // Write the `.ll` text dump while the module is still on the main
-                // thread (before it is handed to a worker), when --emit-llvm is
-                // set via CLI flag or cryoconfig args.
-                if (ctx.options.emit_llvm) {
-                    CompilerInstance::write_module_ir(
-                        ctx, mod_info, mod_name, code.artifacts.ir.llvm_module);
-                }
-
-                if (!keeps_object) {
-                    // An object an earlier build left would be linked as this
-                    // build's; the module cache records that there is none.
-                    ObjectOutput::remove_previous_output(ObjectOutput::resolve_emit_target(ctx, code.artifacts.ir.module_name).emit_path);
-                    mut emptied: LModule = LModule { raw: code.artifacts.ir.llvm_module };
-                    emptied.dispose();
-                    code.artifacts.ir = IROutput::empty();
-                    compiler::codegen::llvm_types::dispose_codegen_context();
-                    continue;
-                }
-
-                // Resolve WHERE/HOW to emit on the MAIN thread (needs ctx + the
-                // module graph).
-                const tgt: EmitTarget = ObjectOutput::resolve_emit_target(ctx, code.artifacts.ir.module_name);
-                if (tgt.is_ir_text || !tgt.should_register) {
-                    // An IR text dump, or an explicit `-o` Asm/Object artifact
-                    // for the entry module - rare, entry-only, never fanned out.
-                    // Emit in-process now and reclaim this module + context.
-                    ObjectOutput::run_object_emission(ctx, &code.artifacts);
-                    mut lmod0: LModule = LModule { raw: code.artifacts.ir.llvm_module };
-                    lmod0.dispose();
-                    code.artifacts.ir = IROutput::empty();
-                    compiler::codegen::llvm_types::dispose_codegen_context();
-                    continue;
-                }
-
-                // The job emitting this module.  Verifying it, taking its key
-                // and deciding whether the object an earlier build emitted
-                // from this very bitcode is this build's object are the job's
-                // (`EmitJob.verify_and_key`), so they run on a worker.
-                mut cg_job: EmitJob = EmitJob::unfilled();
-                cg_job.llvm_module = code.artifacts.ir.llvm_module;
-                cg_job.llvm_context = compiler::codegen::llvm_types::current_codegen_context();
-                cg_job.module_name = mod_name;
-                cg_job.position = i;
-                cg_job.emit_path = tgt.emit_path;
-                cg_job.emit_type = tgt.emit_type;
-                cg_job.opt_level = ctx.options.opt_level;
-                cg_job.should_register = tgt.should_register;
-                cg_job.verifiable = code.artifacts.ir.verifiable;
-                if (module_cache.active) {
-                    cg_job.keyed = true;
-                    cg_job.key_hasher = module_cache.key_hasher();
-                    match (module_cache.prior.lookup(mod_name)) {
-                        Option::Some(prior) => {
-                            // The object at the path is the one the key
-                            // describes only while it has the digest the
-                            // last build recorded: a project sharing the
-                            // build directory may have written its own.
-                            cg_job.prior_key = prior.key;
-                            cg_job.reusable = compiler::project::build_manifest::Manifest::file_digest(
-                                Path::from(tgt.emit_path)) == prior.object;
-                        }
-                        Option::None => { }
-                    }
-                }
-
-                // An earlier build's object is removed before this one is
-                // emitted: an emit that writes nothing then leaves nothing,
-                // and is refused, instead of leaving the old object to link.
-                // One the job may reuse is removed only once the job's key
-                // differs from it (`clear_for_emission`).
-                if (!cg_job.reusable) {
-                    ObjectOutput::remove_previous_output(tgt.emit_path);
-                }
-
-                // The stdlib's own build records what each module's object
-                // defines, for the manifest beside its archive.
-                if (ctx.module_graph.builds_standard_library) {
-                    mut shared: [string] = [];
-                    for (symbol in code.contents[order[i]].shared.iter()) { shared.push(ctx.resolve_str(symbol)); }
-                    code.artifacts.record_archived(PrebuiltStdlib::archived_module(
-                        LModule { raw: code.artifacts.ir.llvm_module }, mod_name, i, tgt.emit_path, &shared));
-                }
-
-                // In-process emit (ZERO-COPY).  Hand the job the LIVE module in
-                // its own context, plus a target machine built HERE on the main
-                // thread (LLVM target setup is single-threaded, and this keeps
-                // the worker allocation-free).  The module + context stay alive -
-                // owned by the job - until the job is done and this thread
-                // disposes it; `set_codegen_context_new_keep_prior` (next
-                // iteration) mints a fresh context without touching this one.
-                // Every module is fully self-contained in its own context, so
-                // a worker's emit shares no LLVM state with the IR this thread
-                // generates meanwhile, and each object is the same whichever
-                // worker emits it, or when.
-                const cg_tri: string = ObjectOutput::effective_triple(ctx);
-                mut cg_tm: LTargetMachine = match (LTargetMachine::create_target_machine_with_opt(
-                        cg_tri, ctx.options.opt_level as i32)) {
-                    Result::Ok(machine) => { machine }
-                    Result::Err(reason) => {
-                        // Reported once: the next module stops on the error.
-                        ObjectOutput::report_missing_target(ctx, cg_tri, reason);
-                        mut unemitted: LModule = LModule { raw: code.artifacts.ir.llvm_module };
-                        unemitted.dispose();
-                        code.artifacts.ir = IROutput::empty();
-                        compiler::codegen::llvm_types::dispose_codegen_context();
-                        continue;
-                    }
-                };
-                cg_job.tm = cg_tm.raw;
-                cg_job.triple = cg_tri;
-                // Detach the module from ctx (the job owns it now); do NOT
-                // dispose the context here - the job holds it until it is done.
-                code.artifacts.ir = IROutput::empty();
-
-                if (!cg_threaded) {
-                    codegen_emit_job(&cg_job, 0);
-                    if (cg_job.awaits_emission) {
-                        CompilerInstance::clear_for_emission(&cg_job);
-                        codegen_emit_job(&cg_job, 0);
-                    }
-                    CompilerInstance::record_emitted_job(ctx, &cg_job, &cg_obj, &module_cache);
-                    continue;
-                }
-
-                cg_jobs[cg_filled] = cg_job;
-                cg_final_slot[i as i64] = cg_filled as i64;
-                cg_filled = cg_filled + 1;
-                cg_live = cg_live + 1;
-                cg_pool.publish(cg_filled);
-                // Retire every job the pool has finished, then wait while the
-                // live modules are at the cap.  A failed job stops the loop at
-                // its next iteration; it is reported below with the rest.
-                loop {
-                    cg_live = cg_live - CompilerInstance::retire_finished_jobs(
-                        &cg_jobs, &cg_done, &cg_filled, &cg_final_slot, &cg_pool, &cg_emit_failed);
-                    if (cg_live < cg_live_cap) { break; }
-                    sleep(Duration::from_milliseconds(1));
-                }
-            }
-
-            // Wait for every module to be retired - one handed back is
-            // published again - and close the pool; then every module's
-            // object is recorded (and every failure reported) in topo order.
-            if (cg_threaded) {
-                while (cg_live > 0) {
-                    cg_live = cg_live - CompilerInstance::retire_finished_jobs(
-                        &cg_jobs, &cg_done, &cg_filled, &cg_final_slot, &cg_pool, &cg_emit_failed);
-                    if (cg_live > 0) { sleep(Duration::from_milliseconds(1)); }
-                }
-                cg_pool.close();
-                for (mut p: i64 = 0; p < cg_final_slot.length(); p++) {
-                    if (cg_final_slot[p] >= 0) {
-                        CompilerInstance::record_emitted_job(ctx, &cg_jobs[cg_final_slot[p]], &cg_obj, &module_cache);
-                    }
-                }
-            }
-
-            // The last per-module context was disposed above; NULL the global
-            // (do not dispose) before the target-end teardown, or it double-frees.
-            compiler::codegen::llvm_types::clear_codegen_context_ptr();
+            // Each module's code is generated and its object written by one job,
+            // the module with the most code first (`largest_first`); what came
+            // of them is recorded in build order, so the link is given the
+            // objects in the same order whichever was done first.
+            //
+            // The arena is no thread's but this one's, and what a job makes it
+            // lets go of.
+            compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
+            mut outputs: [ModuleOutput] = [];
+            for (i in CompilerInstance::largest_first(&code, order, n)) { outputs.push(ModuleOutput::of(ctx, order[i] as i64)); }
+            ModuleOutput::make_all(&outputs, ctx, &code, &module_cache);
+            outputs.sort_by((a: &ModuleOutput, b: &ModuleOutput) -> Ordering {
+                return ctx.module_graph.order_position(a.module_index).compare(&ctx.module_graph.order_position(b.module_index));
+            });
+            for (mut i: i64 = 0; i < outputs.length(); i++) { outputs[i].record(ctx, &code.artifacts, &module_cache); }
+            compiler::ast::node_arena::cryo_alloc_arena_set_active(true);
 
             if (module_cache.reused > 0 && !ctx.options.mode.skip_user_main()) {
                 fmt::println(f"  reusing {module_cache.reused} cached object(s), recompiling {module_cache.emitted}");
-            }
-
-            // Register every module's object in topo order - link-stable
-            // regardless of the order objects finished emitting.
-            for (mut i: u32 = 0; i < n; i++) {
-                if (cg_obj[i as i64].length() > 0) {
-                    code.artifacts.register_object_file(cg_obj[i as i64]);
-                }
             }
 
             tm_codegen_end = Instant::now().as_nanoseconds();
@@ -2520,7 +2204,6 @@ type struct CompilerInstance {
             Log::info(LogArea::Time, CompilerInstance::timing_line("MIR and lints", tm_mir_end - tm_frontend_end, total));
             if (tm_codegen_end > 0) {
                 Log::info(LogArea::Time, CompilerInstance::timing_line("codegen and objects", tm_codegen_end - tm_mir_end, total));
-                Log::info(LogArea::Time, CompilerInstance::timing_line("  of which IR generation", tm_ir_generation, total));
             }
             if (tm_link_end > 0) {
                 Log::info(LogArea::Time, CompilerInstance::timing_line("link", tm_link_end - tm_codegen_end, total));
@@ -3284,55 +2967,9 @@ type struct CompilerInstance {
         return thread::available_parallelism();
     }
 
-    /// Remove the earlier object a job found stale (`awaits_emission`), so
-    /// an emit that writes nothing leaves nothing, and set the job to emit.
-    /// On the main thread: removing a file allocates.
-    static clear_for_emission(job: mut EmitJob*) -> void {
-        ObjectOutput::remove_previous_output((*job).emit_path);
-        (*job).awaits_emission = false;
-        (*job).emitting = true;
-    }
-
-    /// Retire every job in `jobs[0..*filled]` the pool has finished and
-    /// this thread has not yet seen, and answer how many modules that
-    /// retires.  A job stopped on a stale earlier object is handed back: its
-    /// module moves to the next free slot, cleared for emission, and is
-    /// published again, so it stays live.  A retired job that did not
-    /// succeed sets `*failed`.  A job that panicked is never finished, so a
-    /// worker it stopped closes the pool here, which panics.
-    static retire_finished_jobs(jobs: mut [EmitJob]*, done: [Atomic<u32>]*, filled: mut u64*,
-                                final_slot: mut [i64]*, pool: mut WorkerPool<EmitJob>*,
-                                failed: mut boolean*) -> u32 {
-        (*pool).close_on_a_stopped_worker();
-        mut retired: u32 = 0;
-        const seen_up_to: u64 = *filled;
-        for (mut d: u64 = 0; d < seen_up_to; d++) {
-            const job: mut EmitJob* = &(*jobs)[d];
-            if ((*job).handled || (*done)[d].load(MemoryOrder::Acquire) == 0) { continue; }
-            (*job).handled = true;
-            if ((*job).awaits_emission) {
-                mut handed_back: EmitJob = *job;
-                (*job).llvm_module = null;
-                (*job).llvm_context = null;
-                (*job).tm = null;
-                CompilerInstance::clear_for_emission(&handed_back);
-                handed_back.handled = false;
-                (*jobs)[*filled] = handed_back;
-                (*final_slot)[handed_back.position as i64] = *filled as i64;
-                *filled = *filled + 1;
-                (*pool).publish(*filled);
-                continue;
-            }
-            if (!(*job).ok) { *failed = true; }
-            retired += 1;
-        }
-        return retired;
-    }
-
     /// The positions in `order` of the `n` modules, the one with the most
-    /// code first and equal ones as `order` has them.  Workers emit modules
-    /// as they are generated, so a large one taken last would be emitted
-    /// alone after every other is done.
+    /// code first and equal ones as `order` has them: a large one taken last
+    /// would be made alone after every other is done.
     static largest_first(code: ProgramCode*, order: &[u32], n: u32) -> [u32] {
         mut positions: [u32] = [];
         for (mut i: u32 = 0; i < n; i++) { positions.push(i); }
@@ -3340,92 +2977,5 @@ type struct CompilerInstance {
             return code.contents[order[*b]].size.compare(&code.contents[order[*a]].size);
         });
         return positions;
-    }
-
-    /// The name of the module sitting at `pos` in the topological codegen
-    /// order, for a failure message.
-    ///
-    /// A bare index names nothing the reader can open, and it indexes the
-    /// ORDER rather than the module graph, so it does not agree with any
-    /// numbering the build prints elsewhere - which sends the reader looking
-    /// through whichever module happens to carry that id, usually somebody
-    /// else's. Returns a placeholder rather than failing: this runs only on a
-    /// path that is already reporting an error.
-    static codegen_module_name(ctx: CompilationContext*, pos: u32) -> string {
-        if (ctx == null) { return "<unknown>"; }
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        if (pos as i64 >= order.length()) { return "<unknown>"; }
-        const mi: u32 = order[pos as i64];
-        if (mi as i64 >= ctx.module_graph.modules.length()) { return "<unknown>"; }
-        const info: ModuleInfo* = &ctx.module_graph.modules[mi as i64];
-        return ctx.intern_table.shown(info.path().decl_name());
-    }
-
-    /// Write one module's IR text to its `module_text_path`.
-    static write_module_ir(ctx: CompilationContext*, mod_info: ModuleInfo*,
-                           mod_name: string, llvm_module: mut void*) -> void {
-        const ll_path: string = ctx.module_text_path(
-            ModuleInfo::origin_subdir(mod_info.origin, mod_info.origin_name.as_str()).as_str(),
-            mod_name, "ll").into_raw();
-        ProjectConfig::mkdir_p(Path::from(ll_path).parent().unwrap_or(Path::from(".")));
-        mut ll_err: i8* = null;
-        const ll_rc: i32 = llvm::LLVMPrintModuleToFile(llvm_module, ll_path, &ll_err as mut void*);
-        if (ll_rc != 0 && ll_err != null) {
-            fmt::eprintln(f"warning: failed to write {ll_path}: {ll_err as string}");
-            llvm::LLVMDisposeMessage(ll_err as mut void*);
-        }
-    }
-
-    /// Record what a job's `verify_and_key` settled for its module: its key
-    /// in `cache`, the verifier's refusal as an error, or the earlier object
-    /// it reused at the module's topo position in `objects`.
-    static record_settled_module(ctx: mut CompilationContext*, job: EmitJob*,
-                                 objects: mut [string]*, cache: mut ModuleObjectCache*) -> void {
-        if (job.verify_failed) {
-            ObjectOutput::report_verification_failure(ctx, job.module_name, job.verify_message);
-            return;
-        }
-        if (job.keyed) {
-            (*cache).record(job.module_name, job.key, job.emit_path, job.reused);
-        }
-        if (job.reused) {
-            (*objects)[job.position as i64] = job.emit_path;
-            if (Log::enabled(LogArea::Driver, LogLevel::Debug)) {
-                Log::debug(LogArea::Driver, f"reused the cached object {job.emit_path}");
-            }
-        }
-    }
-
-    /// Record a finished in-process job: what its verification and key
-    /// settled, then, for a module it emitted, its object at the module's
-    /// topo position in `objects`, or the failure to emit it.
-    static record_emitted_job(ctx: mut CompilationContext*, job: EmitJob*,
-                              objects: mut [string]*, cache: mut ModuleObjectCache*) -> void {
-        if (TimeTrace::enabled()) {
-            const object_name: Str = Str::new(job.emit_path);
-            TimeTrace::span_between("codegen", Str::new("verify and key"), object_name,
-                job.verify_start_ns, job.optimize_start_ns, job.thread);
-            if (job.emitting) {
-                TimeTrace::span_between("codegen", Str::new("optimize"), object_name,
-                    job.optimize_start_ns, job.emit_start_ns, job.thread);
-                TimeTrace::span_between("codegen", Str::new("emit object"), object_name,
-                    job.emit_start_ns, job.end_ns, job.thread);
-            }
-        }
-        CompilerInstance::record_settled_module(ctx, job, objects, cache);
-        if (!job.emitting) { return; }
-        const reason: String = LTargetMachine::take_message(job.err_msg as i8*);
-        if (job.optimization_failed) {
-            ObjectOutput::report_optimization_failure(ctx, job.emit_path);
-        } else if (!job.ok) {
-            ObjectOutput::report_emit_failure(ctx, job.emit_path, reason);
-        } else if (!Path::from(job.emit_path).exists()) {
-            // The object was removed before the emit, so an emit that
-            // reported success and wrote nothing is seen here.
-            ObjectOutput::report_emit_failure(ctx, job.emit_path,
-                String::from("LLVM reported success and wrote no file"));
-        } else {
-            (*objects)[job.position as i64] = job.emit_path;
-        }
     }
 }

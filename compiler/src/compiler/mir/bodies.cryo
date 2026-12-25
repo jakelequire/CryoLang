@@ -11,16 +11,10 @@ import compiler::names::{ DefId, DefKey, DefTable, SymbolStr };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
 
-/// A body, and how many of the instances kept are of it.
+/// A body, and whether an instance is kept of it.
 type struct HeldBody {
     body:      Box<MirBody>;
-    instances: i64;
-}
-
-/// An instance, and the position of the body it is of.
-type struct KeptInstance {
-    instance: Box<MirInstance>;
-    held:     i64;
+    is_used:   boolean;
 }
 
 /// A constant of the program, and the number it is once the passes have run
@@ -63,9 +57,8 @@ type struct MirBodies {
     private defs:      DefTable*;
     private index:     mut DeclarationIndex*;
     private thir:      mut ThirProgram*;
-    /// None where the instance was let go.
-    private kept:      [Option<KeptInstance>];
-    /// None where the last instance of the body was let go.
+    private kept:      [Box<MirInstance>];
+    /// None where a body no instance is of was let go.
     private held:      [Option<HeldBody>];
     /// The bodies the program is written with, by where the THIR each is
     /// built from lies, while instances of them are being made.
@@ -97,7 +90,7 @@ type struct MirBodies {
     }
 
     private hold(mut &this, body: MirBody) -> i64 {
-        this.held.push(Option::Some(HeldBody { body: Box::new(body), instances: 0 }));
+        this.held.push(Option::Some(HeldBody { body: Box::new(body), is_used: false }));
         return this.held.length() - 1;
     }
 
@@ -165,10 +158,7 @@ type struct MirBodies {
     by_body(mut &this) -> HashMap<u64, [mut MirInstance*]> {
         mut found: HashMap<u64, [mut MirInstance*]> = HashMap::<u64, [mut MirInstance*]>::new();
         for (mut i: i64 = 0; i < this.kept.length(); i++) {
-            match (&this.kept[i]) {
-                Option::Some(whole) => { MirBodies::file(whole.instance.get_mutable(), &found); }
-                Option::None        => { }
-            }
+            MirBodies::file(this.kept[i].get_mutable(), &found);
         }
         return found;
     }
@@ -186,7 +176,7 @@ type struct MirBodies {
     let_go_unused(mut &this) -> void {
         for (mut i: i64 = 0; i < this.held.length(); i++) {
             match (&this.held[i]) {
-                Option::Some(whole) if (whole.instances == 0) => { }
+                Option::Some(whole) if (!whole.is_used) => { }
                 _                                             => { continue; }
             }
             this.held[i] = Option::None;
@@ -200,25 +190,12 @@ type struct MirBodies {
             BodyOwner::Release(released) => { this.releases.insert(released.table_key(), position); }
             BodyOwner::Function(_) | BodyOwner::TraitDefault(_) | BodyOwner::Lambda | BodyOwner::Closure(_) | BodyOwner::Poll(_) => { }
         }
-        mut whole: KeptInstance = KeptInstance { instance: Box::new(instance), held: held };
-        const at: mut MirInstance* = whole.instance.get_mutable();
-        this.kept.push(Option::Some(whole));
-        this.count(held, 1);
-        return at;
-    }
-
-    /// Add `change` to how many instances are of the body at `held`, which is
-    /// let go with the last.
-    private count(mut &this, held: i64, change: i64) -> void {
-        mut left: i64 = 0;
+        this.kept.push(Box::new(instance));
         match (&this.held[held]) {
-            Option::Some(whole) => {
-                whole.instances += change;
-                left = whole.instances;
-            }
+            Option::Some(whole) => { whole.is_used = true; }
             Option::None        => { }
         }
-        if (left == 0) { this.held[held] = Option::None; }
+        return this.kept[position].get_mutable();
     }
 
     /// Find each function by the symbol it is linked under, now that every
@@ -226,7 +203,6 @@ type struct MirBodies {
     link(mut &this) -> void {
         for (mut i: i64 = 0; i < this.kept.length(); i++) {
             const instance: MirInstance* = this.at(i);
-            if (instance == null) { continue; }
             match (instance.owner) {
                 BodyOwner::Function(entry) => {
                     const symbol: u32 = this.index.entry_symbol(entry).spelling().id;
@@ -242,7 +218,6 @@ type struct MirBodies {
     add_releases(mut &this, ctx: mut CompilationContext*) -> void {
         for (mut i: i64 = 0; i < this.kept.length(); i++) {
             const instance: MirInstance* = this.at(i);
-            if (instance == null) { continue; }
             mut released: [TypeRef] = [];
             MirBodies::find_released(instance, &released);
             for (t in released) {
@@ -287,16 +262,11 @@ type struct MirBodies {
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { MirBodies::find_released(instance.lambda(i), released); }
     }
 
-    /// How many instances were ever kept.
+    /// How many instances are kept.
     count_kept(&this) -> i64 { return this.kept.length(); }
 
-    /// The instance at `position`, or null for one that was let go.
-    at(&this, position: i64) -> MirInstance* {
-        return match (&this.kept[position]) {
-            Option::Some(whole) => { whole.instance.as_pointer() }
-            Option::None        => { null }
-        };
-    }
+    /// The instance at `position`.
+    at(&this, position: i64) -> MirInstance* { return this.kept[position].as_pointer(); }
 
     /// The body that releases a value of type `released`, or null for one
     /// no body releases.
@@ -317,21 +287,6 @@ type struct MirBodies {
         match (this.functions.get(&symbol.id)) {
             Option::Some(position) => { return this.at(position); }
             Option::None           => { return null; }
-        }
-    }
-
-    /// Let go of the body of `entry`, which nothing asks for again.
-    finish(mut &this, entry: OverloadId) -> void {
-        match (this.functions.remove(&this.index.entry_symbol(entry).spelling().id)) {
-            Option::Some(position) => {
-                const held: i64 = match (&this.kept[position]) {
-                    Option::Some(whole) => { whole.held }
-                    Option::None        => { return; }
-                };
-                this.kept[position] = Option::None;
-                this.count(held, -1);
-            }
-            Option::None           => { }
         }
     }
 

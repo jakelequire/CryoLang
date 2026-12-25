@@ -5,6 +5,7 @@ namespace compiler::utils::ordered_jobs;
 
 import compiler::utils::worker_pool::{ WorkerPool };
 import std::alloc::allocator::{ GlobalAllocator };
+import std::core::intrinsics;
 import std::sync::atomic::{ Atomic };
 import std::sync::condition_variable::{ ConditionVariable };
 import std::sync::mutex::{ Mutex, MutexGuard };
@@ -14,10 +15,12 @@ type struct RunningJob {
     among:    OrderedJobs*;
     number:   i64;
     has_turn: boolean;
+    /// Which thread it runs on, from 1.
+    thread:   u32;
 }
 
 ![thread_local]
-private mut g_running: RunningJob = RunningJob { among: null, number: 0, has_turn: false };
+private mut g_running: RunningJob = RunningJob { among: null, number: 0, has_turn: false, thread: 0 };
 
 /// How far the jobs have come.
 type struct JobProgress {
@@ -52,8 +55,8 @@ type struct OrderedJobs {
     private progress: Mutex<JobProgress, GlobalAllocator>;
     private changed:  ConditionVariable;
 
-    /// Run `run` over each of `jobs` on `threads` threads whose stacks are of
-    /// `stack_bytes`, and return once every one has ended; on this thread
+    /// Run `run` over each of `jobs` on up to `threads` threads whose stacks
+    /// are of `stack_bytes`, and return once every one has ended; on this thread
     /// where that is one.
     static run<J, R>(jobs: mut &[J], threads: u32, stack_bytes: u64, run: R) -> void where R: (mut J*) -> void + Copy + Send {
         if (threads <= 1 || jobs.length() <= 1) {
@@ -73,8 +76,9 @@ type struct OrderedJobs {
         const among: OrderedJobs* = &ordered;
         const table: mut J* = jobs.as_mutable_pointer();
         mut pool: WorkerPool<i64> = WorkerPool::<i64>::new(stack_bytes);
-        pool.start(numbers.as_mutable_pointer(), done.as_pointer(), threads, move (number: mut i64*, worker: u32) -> void {
-            const _started: StartedJob = StartedJob::start(among, *number);
+        const useful: u32 = if (jobs.length() < threads as i64) { jobs.length() as u32 } else { threads };
+        pool.start(numbers.as_mutable_pointer(), done.as_pointer(), useful, move (number: mut i64*, worker: u32) -> void {
+            const _started: StartedJob = StartedJob::start(among, *number, worker);
             run(&table[*number]);
         });
         pool.publish(jobs.length() as u64);
@@ -86,6 +90,7 @@ type struct OrderedJobs {
     /// missing.  Whatever changes something that jobs share asks for it first;
     /// outside a job there is none to wait for.
     static take_turn() -> boolean {
+        if (g_running.among == null && g_running.thread > 0) { panic("a job changes what others share after it left them", intrinsics::location()); }
         if (g_running.among == null || g_running.has_turn) { return false; }
         g_running.among.wait_for_turn(g_running.number);
         g_running.has_turn = true;
@@ -97,6 +102,19 @@ type struct OrderedJobs {
     static wait_for(number: i64) -> void {
         if (g_running.among != null && !g_running.has_turn) { g_running.among.wait_for_end(number); }
     }
+
+    /// The job this thread runs reads and changes nothing the others share
+    /// from here on: to them it has ended.
+    static leave() -> void {
+        if (g_running.among == null) { return; }
+        const left: RunningJob = g_running;
+        g_running = RunningJob { among: null, number: 0, has_turn: false, thread: left.thread };
+        left.among.end(left.number);
+    }
+
+    /// The thread this is asked on, from 1, where it runs one of several
+    /// jobs; else 0.
+    static thread() -> u32 { return g_running.thread; }
 
     private wait_for_end(&this, job: i64) -> void {
         mut held: MutexGuard<JobProgress, GlobalAllocator> = this.progress.lock();
@@ -150,19 +168,16 @@ type struct OrderedJobs {
 /// The job this thread runs, which ends when this goes: one that panics ends
 /// too, and those that wait for it go on.
 type struct StartedJob {
-    private among:  OrderedJobs*;
-    private number: i64;
-
-    static start(among: OrderedJobs*, number: i64) -> StartedJob {
+    static start(among: OrderedJobs*, number: i64, thread: u32) -> StartedJob {
         among.begin();
-        g_running = RunningJob { among: among, number: number, has_turn: false };
-        return StartedJob { among: among, number: number };
+        g_running = RunningJob { among: among, number: number, has_turn: false, thread: thread };
+        return StartedJob { };
     }
 }
 
 implement trait Drop for struct StartedJob {
     drop(mut &this) -> void {
-        g_running = RunningJob { among: null, number: 0, has_turn: false };
-        this.among.end(this.number);
+        OrderedJobs::leave();
+        g_running.thread = 0;
     }
 }
