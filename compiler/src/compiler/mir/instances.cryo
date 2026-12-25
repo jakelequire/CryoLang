@@ -25,6 +25,7 @@ import compiler::thir::{
 };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
+import std::collections::str::{ Str };
 import std::core::intrinsics;
 
 /// The function `entry`: a body built from `source`, where its type parameters stand
@@ -113,7 +114,7 @@ type struct InstanceSignature {
 
 type struct MirInstances {
     ctx:       mut CompilationContext*;
-    program:   ThirProgram*;
+    program:   mut ThirProgram*;
     bodies:    mut MirBodies*;
     functions: FunctionInstances;
     /// The depth of the instance being built; 0 for a body that is none.
@@ -144,13 +145,15 @@ private:
     asked:     HashSet<u64>;
     /// The copies linked under a name written for them.
     named:     [NamedDefinition];
+    /// The functions of the library archive met so far.
+    reached:   HashSet<OverloadId>;
 
 public:
-    static new(ctx: mut CompilationContext*, program: ThirProgram*, bodies: mut MirBodies*) -> MirInstances {
+    static new(ctx: mut CompilationContext*, program: mut ThirProgram*, bodies: mut MirBodies*) -> MirInstances {
         return MirInstances {
             ctx: ctx, program: program, bodies: bodies, functions: FunctionInstances::new(ctx), depth: 0,
             entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, calls: HashMap::<TypeKey, DefId>::new(), polls: HashMap::<TypeKey, OverloadId>::new(), asked: HashSet::<u64>::new(),
-            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [],
+            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [], reached: HashSet::<OverloadId>::new(),
         };
     }
 
@@ -166,8 +169,8 @@ public:
     /// The entry of the function `used`, at types known where it is written.
     entry_at(mut &this, used: &ThirFunctionUse) -> OverloadId {
         match (used.as_declared()) {
-            Option::Some(entry) if (!this.is_made_where_used(entry)) => { return entry; }
-            _                                                        => { }
+            Option::Some(entry) if (!this.is_made_where_used(entry) && !this.is_copy_reached(entry)) => { return entry; }
+            _                                                                                       => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
             Option::Some(UsedFunction::Function(found))  => { this.entry_of(&found) }
@@ -182,8 +185,8 @@ public:
     /// What `used`, named at `span` in `instance`, is there.
     found_in(mut &this, instance: &MirInstance, used: &ThirFunctionUse, span: SourceSpan) -> UsedCallee {
         match (used.as_declared()) {
-            Option::Some(entry) if (!this.is_made_where_used(entry)) => { return UsedCallee::Entry(entry); }
-            _                                                        => { }
+            Option::Some(entry) if (!this.is_made_where_used(entry) && !this.is_copy_reached(entry)) => { return UsedCallee::Entry(entry); }
+            _                                                                                       => { }
         }
         const chosen: Option<UsedFunction> = this.functions.chosen(used.called, instance.settled(used.owner), &instance.all_settled(&used.trait_arguments),
             &instance.all_settled(&used.arguments), &instance.all_settled(&used.lent));
@@ -229,7 +232,10 @@ public:
         const is_written: boolean = found.arguments.is_empty();
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(definition);
         const is_whole: boolean = is_written && found.bindings.params.is_empty() && declared.is_valid();
-        if (is_whole && !this.is_made_where_used(declared)) { return declared; }
+        if (is_whole && !this.is_made_where_used(declared)) {
+            this.is_copy_reached(declared);
+            return declared;
+        }
         const key: u64 = this.key_of(found);
         match (this.entries.get(&key)) {
             Option::Some(entry) => { return entry; }
@@ -290,6 +296,7 @@ public:
             link_symbol:  "",
             spec_args:    [],
             span:         span,
+            is_made:      false,
         }, &[], ctx.intern_table, ctx.type_arena);
         mut among: InstanceOwner = InstanceOwner::new();
         for (mut i: i64 = 0; i < ctx.type_arena.inst_type_arg_count(owner); i++) { among.consider_type(ctx, ctx.type_arena.inst_type_arg_at(owner, i), 0); }
@@ -314,7 +321,10 @@ public:
         const ctx: mut CompilationContext* = this.ctx;
         const owner: TypeRef = ctx.type_arena.concrete(future);
         match (this.polls.get(&owner.table_key())) {
-            Option::Some(entry) => { return entry; }
+            Option::Some(entry) => {
+                this.reach_poll(owner, entry);
+                return entry;
+            }
             Option::None        => { }
         }
         const made: &AsyncFuture = match (ctx.generic_registry.futures.declaring(ctx.type_arena, owner)) {
@@ -328,6 +338,62 @@ public:
         const waiting: InstanceOfWritten = InstanceOfWritten { entry: entry, source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner) };
         this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition);
         return entry;
+    }
+
+    /// Leave the body of the `poll` `entry` of the library future `owner` to
+    /// be built, the first time it is asked for, where a module may be given
+    /// a copy.
+    private reach_poll(mut &this, owner: TypeRef, entry: OverloadId) -> void {
+        const made: &AsyncFuture = match (this.ctx.generic_registry.futures.declaring(this.ctx.type_arena, owner)) {
+            Option::Some(declaring) => { declaring }
+            Option::None            => { return; }
+        };
+        if (this.is_shared_first(made.function, entry)) { this.wait_written(made.function, entry, MirPart::Poll); }
+    }
+
+    /// Whether `entry`, written as `function_`, is a function of the library
+    /// archive met for the first time, and one whose body a module that calls
+    /// it has a use for.
+    private is_shared_first(mut &this, function_: OwnerId, entry: OverloadId) -> boolean {
+        return this.ctx.is_archived_function(this.program.program.owner(function_)) && this.reached.insert(entry)
+            && this.ctx.prebuilt_stdlib.shares(Str::new(this.ctx.resolve_str(this.ctx.decl_index.entry_symbol(entry).spelling())));
+    }
+
+    /// Leave the `part` of what is built from the body of `function_`, a
+    /// function of the library archive that `entry` runs as it is written, to
+    /// be built.  It is an instance of nothing, so it starts a chain of them.
+    private wait_written(mut &this, function_: OwnerId, entry: OverloadId, part: MirPart) -> void {
+        const source: ThirBody* = this.program.body_of(function_);
+        if (source == null) { return; }
+        this.waiting.push(WaitingInstance {
+            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: source, part: part, bindings: TypeSubstitution::empty() }),
+            emitted_in: this.ctx.names.declaring_module(this.program.program.owner(function_).item.definition), depth: 0,
+        });
+    }
+
+    /// Meet `entry`, which runs as it is written.  The body of a function of
+    /// the library archive that a module may be given a copy of is left to be
+    /// built, the first time.  Whether `entry` is instead the copy a type has
+    /// of such a method of a trait, which is made as any copy is.
+    is_copy_reached(mut &this, entry: OverloadId) -> boolean {
+        if (this.ctx.prebuilt_stdlib == null) { return false; }
+        const program: &HirProgram = this.program.program;
+        const written: OwnerId = match (program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
+            Option::Some(owner) => { owner }
+            Option::None        => { return false; }
+        };
+        if (!this.is_shared_first(written, entry)) { return false; }
+        if (this.functions.trait_declaring(written).is_some()) { return true; }
+        this.wait_written(written, entry, MirPart::Own);
+        return false;
+    }
+
+    /// Meet the functions the code the compiler writes around `main` calls.
+    ask_for_startup(mut &this) -> void {
+        for (item in [LangItem::SetArgs, LangItem::SetEnv]) {
+            const named: DefId = this.ctx.declared.wellknown(item);
+            if (named.is_valid()) { this.is_copy_reached(this.ctx.decl_index.entry_of_def(named)); }
+        }
     }
 
     /// Place the `poll` of the future `made` where it is `owner`; its entry.
@@ -367,6 +433,7 @@ public:
             link_symbol:  "",
             spec_args:    [],
             span:         source.scopes[0].span,
+            is_made:      true,
         }, &[], ctx.intern_table, ctx.type_arena);
     }
 
@@ -631,6 +698,7 @@ private:
             link_symbol:  linked_as,
             spec_args:    arguments,
             span:         item.span,
+            is_made:      true,
         }, &given, ctx.intern_table, ctx.type_arena);
         ctx.decl_index.record_copy(entry, item.definition, EntryCopy { name: name, arguments: named_with, is_function: false, leaves_out: has_own && !in_symbol });
         if (linked_as.length() > 0) {

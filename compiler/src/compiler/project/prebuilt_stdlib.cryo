@@ -1,10 +1,13 @@
 ///! The stdlib, compiled once and linked by every program.
 ///!
-///! A program's build still reads and checks the stdlib modules it reaches -
-///! a generic instance is made from their bodies - but generates no code for
-///! what the stdlib's own build already compiled into its archive.  That
+///! A program's build still reads the stdlib modules it reaches and what
+///! they declare, but generates no code for what the stdlib's own build
+///! already compiled into its archive, and analyses the body of a function
+///! there only where the program has a use for it: a generic instance is made
+///! from it, or a module that calls it may be given a copy.  The stdlib's
 ///! build writes a manifest beside the archive: every symbol the archive
-///! defines, and each module's place in the build and whether it has
+///! defines and whether it is that of a function whose body is of use where
+///! it is called, and each module's place in the build and whether it has
 ///! startup code.  A program's build leaves those symbols' bodies out of its
 ///! stdlib modules, keeping only the generic instances the archive lacks,
 ///! and links the archive.
@@ -23,11 +26,11 @@
 namespace compiler::project::prebuilt_stdlib;
 
 import compiler::options::{ BuildOptions };
-import compiler::project::{ ContentHasher, Manifest, PrebuiltCache };
+import compiler::project::{ ContentHasher, Manifest, PrebuiltCache, SourceTexts };
 import compiler::utils::{ TimeTrace };
 import std::fmt;
 import std::core::hash::{ Hasher };
-import std::collections::hashset::{ HashSet };
+import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::core::pair::{ Pair };
@@ -38,7 +41,7 @@ import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
 const MANIFEST_NAME:   string = "stdlib.manifest";
-const MANIFEST_FORMAT: string = "cryo-stdlib-manifest 2";
+const MANIFEST_FORMAT: string = "cryo-stdlib-manifest 3";
 const ARCHIVE_NAME:    string = "libcryo.a";
 
 /// Startup code runs lowest priority first; LLVM reserves those below 101.
@@ -57,6 +60,14 @@ type struct PrebuiltModule {
     object:         string;
 }
 
+/// A function or datum of the archive that other objects can link against.
+type struct ArchivedSymbol {
+    /// Whether it is a function whose body a program that calls it has a use
+    /// for.
+    is_shared: boolean;
+    name:      String;
+}
+
 /// What the stdlib's own build records of each module for the archive's
 /// manifest: its place in the build, whether it has startup code, its
 /// object, and every symbol the object defines that another object can
@@ -66,14 +77,15 @@ type struct ArchivedModule {
     rank:           u32;
     startup:        boolean;
     object:         string;
-    symbols:        [String];
+    symbols:        [ArchivedSymbol];
 }
 
 type struct PrebuiltStdlib {
     directory: string;
     key:       string;
     modules:   [PrebuiltModule];
-    symbols:   HashSet<String, GlobalAllocator, FnvHasher>;
+    /// Every symbol it defines, and whether it is shared.
+    symbols:   HashMap<String, boolean, GlobalAllocator, FnvHasher>;
 
     /// The priority a module's startup code runs at.  In the stdlib's own
     /// build it is the module's place in that build; in any other build,
@@ -90,8 +102,9 @@ type struct PrebuiltStdlib {
     /// `stdlib_root`: every input that decides the archive's bytes.
     /// The root's own spelling is no input: the archive names every stdlib
     /// file relative to it (`ProgramFileNames`), so one built from a copy of
-    /// the stdlib anywhere is the archive this one would build.
-    static key_of(stdlib_root: string, options: &BuildOptions) -> string {
+    /// the stdlib anywhere is the archive this one would build.  `sources`
+    /// holds the files the build has read.
+    static key_of(stdlib_root: string, options: &BuildOptions, sources: &SourceTexts) -> string {
         mut h: ContentHasher = ContentHasher::new();
         h.fold(MANIFEST_FORMAT);
         const compiler_start: i64 = TimeTrace::now();
@@ -99,7 +112,7 @@ type struct PrebuiltStdlib {
         TimeTrace::span("stage", Str::new("compiler fingerprint"), Str::new(""), compiler_start);
         mut shaped: String = PrebuiltStdlib::shown(options);
         h.fold(shaped.as_c_string() as string);
-        PrebuiltCache::fold_sources(&h, Str::new(stdlib_root), Str::new(""));
+        PrebuiltCache::fold_sources(&h, sources, Path::from(stdlib_root), Str::new(""));
         return Manifest::hex128(h.finish128());
     }
 
@@ -124,7 +137,13 @@ type struct PrebuiltStdlib {
 
     /// Whether the archive defines `name`.
     defines(&this, name: Str) -> boolean {
-        return this.symbols.contains(&String::from_str(name));
+        return this.symbols.contains_key(&String::from_str(name));
+    }
+
+    /// Whether `name` is a function of the archive whose body a program that
+    /// calls it has a use for (`ModuleContents.shared`).
+    shares(&this, name: Str) -> boolean {
+        return this.symbols.get(&String::from_str(name)).unwrap_or(false);
     }
 
     /// The archive's module named `namespace_name`, or -1.
@@ -153,11 +172,15 @@ type struct PrebuiltStdlib {
             directory: directory,
             key:       key,
             modules:   [],
-            symbols:   HashSet::<String, GlobalAllocator, FnvHasher>::with_capacity(lines.length()),
+            symbols:   HashMap::<String, boolean, GlobalAllocator, FnvHasher>::with_capacity(lines.length()),
         };
         for (mut i: i64 = 2; i < lines.length(); i++) {
             match (lines[i].strip_prefix("symbol ")) {
-                Option::Some(symbol) => { found.symbols.insert(String::from_str(symbol)); continue; }
+                Option::Some(symbol) => { found.symbols.insert(String::from_str(symbol), false); continue; }
+                Option::None         => { }
+            }
+            match (lines[i].strip_prefix("shared ")) {
+                Option::Some(symbol) => { found.symbols.insert(String::from_str(symbol), true); continue; }
                 Option::None         => { }
             }
             // module <rank> <startup> <namespace> <object>
@@ -192,11 +215,11 @@ type struct PrebuiltStdlib {
     /// one holding it builds the archive in place, and the archive opens only
     /// once its manifest, published last, is there.  Whether warnings are
     /// errors reaches only an archive this call builds: it is not in the key.
-    static ensure(options: &BuildOptions) -> Result<PrebuiltStdlib, String> {
+    static ensure(options: &BuildOptions, sources: &SourceTexts) -> Result<PrebuiltStdlib, String> {
         const stdlib_root: string = options.stdlib_root;
         const triple: string = options.target_triple;
         const key_start: i64 = TimeTrace::now();
-        const key: string = PrebuiltStdlib::key_of(stdlib_root, options);
+        const key: string = PrebuiltStdlib::key_of(stdlib_root, options, sources);
         TimeTrace::span("stage", Str::new("stdlib archive key"), Str::new(key), key_start);
         const open_start: i64 = TimeTrace::now();
         // A shipped tree's own archive links as it is, and its use is not
@@ -298,8 +321,8 @@ type struct PrebuiltStdlib {
         }
         for (mut i: i64 = 0; i < modules.length(); i++) {
             for (mut s: i64 = 0; s < modules[i].symbols.length(); s++) {
-                text.append(Str::new("symbol "));
-                text.append(modules[i].symbols[s].as_str());
+                text.append(Str::new(if (modules[i].symbols[s].is_shared) { "shared " } else { "symbol " }));
+                text.append(modules[i].symbols[s].name.as_str());
                 text.push_byte(10 as u8);
             }
         }

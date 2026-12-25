@@ -13,7 +13,7 @@ import compiler::modules::{
     RecordedEdge,
 };
 import compiler::lex::{ Lexer, Token, TokenType };
-import compiler::project::{ ProjectConfig, VendorPin };
+import compiler::project::{ DirectoryListing, Manifest, ProjectConfig, SourceText, SourceTexts, VendorPin };
 import compiler::vendor::{ AutoVendor, NativeBindings, VendorRegistry };
 import compiler::deps::{ LockedVendor, NativeCopy };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
@@ -30,26 +30,6 @@ import std::core::pair::{ Pair };
 import std::core::mem;
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
-
-/// The entries of one directory, in the order the directory listed them,
-/// each with the kind the listing reported for it.  `listed` is false for a
-/// directory that could not be listed.
-type struct DirectoryListing {
-    listed:  boolean;
-    entries: [String];
-    kinds:   [FileType];
-
-    /// Whether entry `index`, at `path`, is a directory once links are
-    /// followed: the listing's kind, except that a link's target is the
-    /// operating system's to answer.
-    is_directory(&this, index: i64, path: Path) -> boolean {
-        return match (this.kinds[index]) {
-            FileType::Directory => { true }
-            FileType::Symlink   => { path.is_directory() }
-            _                   => { false }
-        };
-    }
-}
 
 /// The directories one discovery has listed, each listed the first time it
 /// is asked and answered from memory after.  Resolving an import asks a
@@ -82,24 +62,7 @@ type struct DirectoryListings {
             Option::Some(index) => { return index; }
             Option::None => { }
         }
-        mut listing: DirectoryListing = DirectoryListing { listed: false, entries: [], kinds: [] };
-        match (Directory::entries(Path::from(directory))) {
-            Result::Ok(read) => {
-                mut entries: DirectoryEntries = read;
-                listing.listed = true;
-                loop {
-                    match (entries.next()) {
-                        Option::Some(entry) => {
-                            listing.entries.push(String::from_str(entry.name()));
-                            listing.kinds.push(entry.file_type());
-                        }
-                        Option::None => { break; }
-                    }
-                }
-                mem::drop(entries);
-            }
-            Result::Err(_) => { }
-        }
+        const listing: DirectoryListing = DirectoryListing::of(Path::from(directory));
         const index: i64 = this.listings.length();
         this.listings.push(listing);
         this.at.insert(key, index);
@@ -157,12 +120,13 @@ type struct ModuleLoader {
     /// program's own) resolve.
     extra_roots: [string];
 
-    // Circular dependency detection.
-    // loading[i].first is the path; loading[i].second is true while it is being loaded.
-    loading: [Pair<String, boolean>];
+    /// Every module file reached, by its key (`ModuleGraph::module_key`), and
+    /// whether it is still being loaded: one reached again then closes a
+    /// cycle of imports.
+    loading: HashMap<String, boolean, GlobalAllocator, FnvHasher>;
 
-    // Already-loaded file paths (dedup)
-    loaded_paths: [String];
+    /// The source files read, the standard library's each once.
+    sources: SourceTexts;
 
 private:
     // Normalized file path -> declared namespace, recorded as soon as a
@@ -201,6 +165,11 @@ private:
 
     // Every directory discovery has listed, each listed once.
     listings: DirectoryListings;
+
+    // What `search_location` answered for a path below a directory, by the
+    // two.  Most of what is searched for is a name an import lists that is
+    // no module, asked again by every module that imports it.
+    searched: HashMap<String, String, GlobalAllocator, FnvHasher>;
 
     // The index cache of the root `scan_all_project_files` is indexing,
     // when `index_cache_open`.
@@ -273,14 +242,15 @@ public:
             stdlib_root:   stdlib_root,
             no_std:        no_std,
             extra_roots:   extra_roots,
-            loading: [],
-            loaded_paths:  [],
+            loading:       HashMap::<String, boolean, GlobalAllocator, FnvHasher>::new(),
+            sources:       SourceTexts::below(if (no_std) { "" } else { stdlib_root }),
             scanned_ns:    HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             ns_map:        HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             vendor_modules: HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
             module_lines:   [],
             scanned_files:  HashMap::<Str, ScannedFile, GlobalAllocator, FnvHasher>::new(),
             listings:       DirectoryListings::new(),
+            searched:       HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
             index_cache:    NamespaceIndexCache::closed(),
             index_cache_open: false,
             index_cache_directory: PathBuf::new(),
@@ -367,23 +337,20 @@ public:
     /// when the file cannot be read.  On-disk reads are leaked as a
     /// NUL-terminated `string` (via `into_raw`) so token lexemes pointing
     /// into it stay valid for the rest of compilation.
-    source_for(&this, file_path: string) -> Option<string> {
+    source_for(mut &this, file_path: string) -> Option<SourceText> {
         match (SourceOverride::content_for(&this.lsp_overrides, file_path)) {
-            Option::Some(content) => { return Option::Some(content); }
+            Option::Some(content) => { return Option::Some(SourceText::of(String::from_string(content))); }
             Option::None          => { }
         }
-        match (File::read_text(Path::from(file_path))) {
-            Result::Ok(s)  => { return Option::Some(s.into_raw()); }
-            Result::Err(_) => { return Option::None; }
-        }
+        return this.sources.read(Str::new(file_path));
     }
 
 
     /// Read and lex the module file `file_path`.  One that cannot be read
     /// has no tokens, and that failure as its report.
-    private scan_file(&this, intern: mut InternTable*, file_path: string) -> ScannedFile {
+    private scan_file(mut &this, intern: mut InternTable*, file_path: string) -> ScannedFile {
         match (this.source_for(file_path)) {
-            Option::Some(source) => { return ScannedFile::of(intern, file_path, source); }
+            Option::Some(source) => { return ScannedFile::of(intern, file_path, source.text); }
             Option::None         => { }
         }
         mut unread: ScannedFile = ScannedFile::of(intern, file_path, "");
@@ -568,16 +535,16 @@ public:
         // An open buffer needs no file on disk: `source_for` hands the lexer
         // the buffer (the file may be new and unsaved).  An unreadable file
         // declares nothing: it is lexed as empty.
-        const read: Option<string> = this.source_for(file_path);
+        const read: Option<SourceText> = this.source_for(file_path);
         if (read.is_none() && !Path::from(file_path).exists()) { return; }
-        const source: string = read.unwrap_or("");
-        const content: string = NamespaceIndexCache::content_digest(source);
+        const source: SourceText = read.unwrap_or(SourceText::of(String::new()));
+        const content: string = Manifest::hex128(source.digest);
         mut declared: IndexedFile = IndexedFile::none();
         const cached: boolean = this.index_cache_open
             && this.index_cache.read_into(relative, content, &declared);
         if (!cached) {
             const spelled: string = ModuleGraph::module_spelling(file_path).into_raw();
-            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source);
+            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source.text);
             const scan: &ModuleScanResult = &scanned.scan;
             declared.content = String::from_string(content);
             if (scan.namespace_name.is_valid()) {
@@ -1196,14 +1163,15 @@ public:
         const file_path: string = ModuleGraph::module_spelling(written_path).into_raw();
         const norm_path: String = ModuleGraph::module_key(file_path);
 
-        if (this.is_loaded(&norm_path)) { return true; }
+        const reached: Option<boolean> = this.loading.get(&norm_path);
+        if (reached == Option::Some(false)) { return true; }
 
         // Circular dependency: this module is already being loaded
         // (i.e., we are inside its own import subtree).  This is expected
         // for mutually-referencing modules (e.g., ast::Node <-> ast::Expression).
         // During *discovery* we only need to know that the file exists and
         // will be registered; the topological sort handles actual ordering.
-        if (this.is_loading(&norm_path)) {
+        if (reached.is_some()) {
             return true;
         }
 
@@ -1221,7 +1189,7 @@ public:
         }
 
         // Mark as loading (use normalized path for dedup)
-        this.push_loading(&norm_path);
+        this.loading.insert(norm_path.clone(), true);
 
         if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
             Log::trace(LogArea::Loader, f"discovering {file_path}");
@@ -1605,9 +1573,7 @@ public:
         // Register this module in the graph
         graph.add_module(info, intern);
 
-        // Mark as loaded, remove from loading set (use normalized path)
-        this.pop_loading(&norm_path);
-        this.mark_loaded(norm_path);
+        this.loading.insert(norm_path, false);
 
         return success;
     }
@@ -1621,6 +1587,17 @@ public:
     /// first variation, and the path's spelling becomes the file name of
     /// every span in the module.
     search_location(mut &this, base_dir: string, fs_path: string) -> String {
+        const asked: String = f"{base_dir}\n{fs_path}";
+        match (this.searched.get_reference(&asked)) {
+            Option::Some(found) => { return found.clone(); }
+            Option::None        => { }
+        }
+        const found: String = this.search_directory(base_dir, fs_path);
+        this.searched.insert(asked, found.clone());
+        return found;
+    }
+
+    private search_directory(mut &this, base_dir: string, fs_path: string) -> String {
         // 1. Directory module: base_dir/fs_path/_module.cryo
         const dir_module: PathBuf = Path::from(fs_path).join("_module.cryo");
         if (this.exists_under(base_dir, dir_module.as_path().as_str())) {
@@ -1690,38 +1667,6 @@ public:
         return String::from_str(spelled.as_path().as_str());
     }
 
-
-    // Loading set management
-
-    is_loading(&this, path: &String) -> boolean {
-        for (mut i: i64 = 0; i < this.loading.length(); i++) {
-            if (this.loading[i].second && this.loading[i].first == *path) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    push_loading(mut &this, path: &String) -> void {
-        this.loading.push(Pair::new(path.clone(), true));
-    }
-
-    pop_loading(mut &this, path: &String) -> void {
-        for (mut i: i64 = 0; i < this.loading.length(); i++) {
-            if (this.loading[i].second && this.loading[i].first == *path) {
-                this.loading[i].second = false;
-                return;
-            }
-        }
-    }
-
-    is_loaded(&this, path: &String) -> boolean {
-        return this.loaded_paths.contains(path);
-    }
-
-    mark_loaded(mut &this, path: String) -> void {
-        this.loaded_paths.push(path);
-    }
 
     /// Scan a token stream for `namespace` and `import` declarations.
     /// Does NOT build an AST; just extracts the module-level metadata

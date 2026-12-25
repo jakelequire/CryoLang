@@ -331,11 +331,19 @@ A root-namespace global with no enclosing namespace takes the bare `C$<name>` fo
 `main`.
 
 A closure has no data symbol of its own.  It is lowered to a synthesized type
-`<namespace>::__Closure_<N>` (N counting closures in the module) whose body is
+`<namespace>::__Closure_<N>` (its lambda the Nth written in the module, from 0,
+whether or not those before it capture anything) whose body is
 its `__call__` method, and both mangle as any type and method do:
 `C$4Main.11__Closure_0-8__call__$F$s_i$Ri`.  A generic function called with a
 closure argument is specialized over the closure TYPE like any other argument:
 `apply<Main::__Closure_0>` is `C$4Main.345apply$LN$L4Main.11__Closure_0$G$G$F…`.
+The name says only where the lambda is written, so a program and the library
+archive it links give one closure one name whichever bodies each checks.  One
+lambda makes a closure type each time its body is checked: in a form of a
+function given closures the number is followed by `_` and a letter for each
+parameter (`d` as declared, `c` a closure that is `Copy`, `o` one that is not),
+and each check after the first, as an arm of a `static match` has, adds `_1`,
+`_2`, and so on.
 
 ---
 

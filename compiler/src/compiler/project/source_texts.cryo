@@ -1,0 +1,106 @@
+///! The text of the source files a build reads, and what tells a file's
+///! content from another's.
+
+namespace compiler::project::source_texts;
+
+import compiler::project::{ Manifest };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::{ Directory, DirectoryEntries, File, FileType, Path };
+import std::core::hash::{ FnvHasher };
+import std::alloc::allocator::{ GlobalAllocator };
+
+/// The entries of one directory, in the order the directory listed them,
+/// each with the kind the listing reported for it.  `listed` is false for a
+/// directory that could not be listed.
+type struct DirectoryListing {
+    listed:  boolean;
+    entries: [String];
+    kinds:   [FileType];
+
+    static of(directory: Path) -> DirectoryListing {
+        mut listing: DirectoryListing = DirectoryListing { listed: false, entries: [], kinds: [] };
+        match (Directory::entries(directory)) {
+            Result::Ok(read) => {
+                mut entries: DirectoryEntries = read;
+                listing.listed = true;
+                loop {
+                    match (entries.next()) {
+                        Option::Some(entry) => {
+                            listing.entries.push(String::from_str(entry.name()));
+                            listing.kinds.push(entry.file_type());
+                        }
+                        Option::None => { break; }
+                    }
+                }
+            }
+            Result::Err(_) => { }
+        }
+        return listing;
+    }
+
+    /// Whether entry `index`, at `path`, is a directory once links are
+    /// followed: the listing's kind, except that a link's target is the
+    /// operating system's to answer.
+    is_directory(&this, index: i64, path: Path) -> boolean {
+        return match (this.kinds[index]) {
+            FileType::Directory => { true }
+            FileType::Symlink   => { path.is_directory() }
+            _                   => { false }
+        };
+    }
+}
+
+/// The text of a source file, and the digest of its bytes
+/// (`Manifest::bytes_digest`).
+type struct SourceText {
+    text:   string;
+    digest: u128;
+
+    static of(text: String) -> SourceText {
+        const digest: u128 = Manifest::bytes_digest(text.as_bytes());
+        return SourceText { text: text.into_raw(), digest: digest };
+    }
+}
+
+implement trait Copy for struct SourceText { }
+
+/// The source files read from disk below one root whose files do not change
+/// while the build runs, the standard library's, each read once: the
+/// namespace index, the module that is the file and the key of the library's
+/// archive all ask for it.  Any other file is read each time it is asked
+/// for, since a build writes some (the bindings of a C library).
+type struct SourceTexts {
+    private root: string;
+    private kept: HashMap<String, SourceText, GlobalAllocator, FnvHasher>;
+
+    /// Those below `root`; an empty `root` keeps none.
+    static below(root: string) -> SourceTexts {
+        return SourceTexts { root: root, kept: HashMap::<String, SourceText, GlobalAllocator, FnvHasher>::new() };
+    }
+
+    /// The file at `path`; none for one that cannot be read.
+    read(mut &this, path: Str) -> Option<SourceText> {
+        const key: String = String::from_str(path);
+        match (this.kept.get(&key)) {
+            Option::Some(source) => { return Option::Some(source); }
+            Option::None         => { }
+        }
+        const source: SourceText = match (File::read_text(Path::from(path))) {
+            Result::Ok(text) => { SourceText::of(text) }
+            Result::Err(_)   => { return Option::None; }
+        };
+        if (this.root.length() > 0 && path.starts_with(this.root)) { this.kept.insert(key, source); }
+        return Option::Some(source);
+    }
+
+    /// The digest of the bytes of the file at `path`, read now unless it is
+    /// kept.
+    digest_of(&this, path: Str) -> u128 {
+        return match (this.kept.get(&String::from_str(path))) {
+            Option::Some(source) => { source.digest }
+            Option::None         => { Manifest::file_digest(Path::from(path)) }
+        };
+    }
+}

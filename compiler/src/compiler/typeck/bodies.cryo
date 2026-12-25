@@ -85,6 +85,9 @@ type struct BodyChecker {
     pieces: [HirExpressionId];
     /// The members read to be called, `(value.member)(x)`.
     called_members: [HirExpressionId];
+    /// The form of its function it is, one that takes closures; none for the
+    /// function as it is written.
+    form:     Option<u32>;
     /// The number the first local of the lambda being checked has; 0 outside
     /// one.  A local numbered before it is captured.
     first_local: u32;
@@ -93,8 +96,9 @@ type struct BodyChecker {
     /// Whether a type of the owner holds a `typeof`.
     measures:  boolean;
 
-    /// Check every body of `program`; what was decided about each, in the
-    /// order of the modules and of their items.
+    /// Check every body of `program` but those left to the library archive;
+    /// what was decided about each, in the order of the modules and of their
+    /// items.
     static run(ctx: mut CompilationContext*, program: &HirProgram) -> [TypeckResults] {
         mut checked: [TypeckResults] = [];
         const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
@@ -133,9 +137,9 @@ type struct BodyChecker {
         for (mut i: i64 = 0; i < module_.items.length(); i++) {
             const id: OwnerId = module_.items[i];
             const members: &Slice<OwnerId> = program.owner(id).item.members();
-            if (BodyChecker::checked_when(ctx, program.owner(id)) == when) { chosen.push(id); }
+            if (BodyChecker::is_checked_at(ctx, program.owner(id), when)) { chosen.push(id); }
             for (mut k: i64 = 0; k < members.length(); k++) {
-                if (BodyChecker::checked_when(ctx, program.owner(members[k])) == when) { chosen.push(members[k]); }
+                if (BodyChecker::is_checked_at(ctx, program.owner(members[k]), when)) { chosen.push(members[k]); }
             }
         }
         if (when == CheckedWhen::Results) { chosen = ResultOrder::of(program, &chosen); }
@@ -158,6 +162,19 @@ type struct BodyChecker {
             if (result.is_valid()) { SignatureDeclarations::decide(ctx, program, item, chosen[i], result); }
             else { SignatureDeclarations::refuse(ctx, program, item, chosen[i]); }
         }
+    }
+
+    private static is_checked_at(ctx: CompilationContext*, owner: &HirOwner, when: CheckedWhen) -> boolean {
+        return BodyChecker::checked_when(ctx, owner) == when && !ctx.leaves_unchecked(owner);
+    }
+
+    /// The check of the body of `id`, one that was left (`leaves_unchecked`),
+    /// now that something needs it.
+    static left(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> TypeckResults {
+        mut checked: [TypeckResults] = [];
+        BodyChecker::check(ctx, program, &TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), id,
+            &ItemScope::within(ctx, program, program.holder_of(id).unwrap_or(id)), &checked);
+        return checked.pop().unwrap();
     }
 
     private static checked_when(ctx: CompilationContext*, owner: &HirOwner) -> CheckedWhen {
@@ -185,7 +202,7 @@ type struct BodyChecker {
             returned_as: Option::None, checker: checker, literals: LiteralRules { ctx: ctx },
             refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
             receiver: ReceiverForm::NotReceiver, reached: true, has_undecided_end: false, left: left, continued: continued, written_through: written_through, undecided: [], decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [], called_members: [],
-            first_local: 0, in_lambda: false,
+            form: Option::None, first_local: 0, in_lambda: false,
             measures: owner.types.iterate_references().any((written: &HirType) -> boolean {
                 return match (&written.kind) {
                     HirTypeKind::TypeOf(_) => { true }
@@ -237,14 +254,15 @@ type struct BodyChecker {
         mut check: BodyChecker = BodyChecker::of(ctx, program, checker, id, scope);
         check.returned_as = signature.result;
         check.receiver = signature.receiver;
-        check.function(signature, body, form);
+        check.form = form;
+        check.function(signature, body);
         check.opaque_result(signature);
         check.results.returned = check.returned;
         check.results.is_refused = ctx.diagnostics.errors_since(before) > 0;
         return check.results;
     }
 
-    private function(mut &this, signature: &HirSignature, body: HirExpressionId, form: Option<u32>) -> void {
+    private function(mut &this, signature: &HirSignature, body: HirExpressionId) -> void {
         this.ctx.type_resolver.bind_written_generics(&signature.generics, &this.scope);
         this.returned = match (signature.result) {
             Option::Some(_) if (OpaqueResult::is_written(this.owner, signature)) => {
@@ -259,9 +277,9 @@ type struct BodyChecker {
             this.results.locals[parameter.local.index as i64] =
                 this.parameter_type(parameter, signature.is_variadic && i == signature.parameters.length() - 1);
         }
-        if (form.is_some()) { this.take_closures(signature, form.unwrap()); }
+        if (this.form.is_some()) { this.take_closures(signature, this.form.unwrap()); }
         this.read_scope();
-        if (form.is_some()) { this.bound_copied_closures(form.unwrap()); }
+        if (this.form.is_some()) { this.bound_copied_closures(this.form.unwrap()); }
         const completes: boolean = this.comes_out(body);
         this.refuse_undecided();
         if (!completes || this.has_undecided_end) { return; }

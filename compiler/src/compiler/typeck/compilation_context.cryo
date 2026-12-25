@@ -5,10 +5,10 @@
 
 namespace compiler::typeck::compilation_context;
 
-import compiler::declarations::{ InstanceTypes, RecordedHead };
-import compiler::hir::{ HirProgram };
+import compiler::declarations::{ InstanceTypes, OpaqueResult, RecordedHead };
+import compiler::hir::{ HirItemKind, HirOwner, HirProgram };
 import compiler::resolver::{ Declared, NameContext, Resolutions, Resolver };
-import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleKey, ModulePath, SourceContext };
+import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleOrigin, ModulePath, SourceContext };
 import compiler::typeck::{ CheckedProgram, ClosureForms };
 import compiler::options::{ BuildOptions };
 import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, ProgramFileNames, Severity, SourceSpan };
@@ -38,9 +38,9 @@ public:
     /// What the name layer and the lowering to HIR share.
     names:             mut NameContext*;
     options:           mut BuildOptions*;
-    /// How many closures the check on HIR has given a definition, in each
-    /// module: a closure is numbered within its module.
-    closure_counts:    HashMap<ModuleKey, u32, GlobalAllocator, FnvHasher>;
+    /// How many closures the check on HIR has given a definition under each
+    /// name: a lambda written once may make one in each check of its body.
+    closure_counts:    HashMap<u32, u32, GlobalAllocator, FnvHasher>;
 
     diagnostics:   mut DiagnosticSink*;
 
@@ -140,7 +140,7 @@ public:
             source:            source,
             names:             names,
             options:           &source.options,
-            closure_counts:    HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
+            closure_counts:    HashMap::<u32, u32, GlobalAllocator, FnvHasher>::new(),
 
             diagnostics:   source.diagnostics,
             module_graph:  graph,
@@ -251,6 +251,32 @@ public:
             QualifiedName::from_symbol(this.defs.path_of(owner).spelling())).as_string());
     }
 
+    /// Whether `owner` is a function whose code the library archive this
+    /// program links holds.  The archive's own build checked its body and
+    /// found nothing wrong, so this build needs the body only where the
+    /// program uses it: to make an instance of it, or to give a module a copy.
+    /// A build asked for the text of what it analyses writes every body, and
+    /// leaves none.
+    is_archived_function(&this, owner: &HirOwner) -> boolean {
+        if (this.prebuilt_stdlib == null || owner.body.is_none() || this.options.emitted_form.extension().is_some()) { return false; }
+        const index: i64 = this.module_graph.find_module_index(this.names.declaring_module(owner.item.definition));
+        return index >= 0 && this.module_graph.modules[index].origin == ModuleOrigin::Stdlib;
+    }
+
+    /// Whether the check of the body of `owner` is left until something needs
+    /// the body.  What the body of an `async` function holds decides the
+    /// fields of its future, and that of one whose result is written
+    /// `implement Trait` what a caller is given, so those are checked with
+    /// the program's.
+    leaves_unchecked(&this, owner: &HirOwner) -> boolean {
+        return match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                !signature.is_async && this.is_archived_function(owner) && !OpaqueResult::is_decided_by_body(&this, owner, &signature)
+            }
+            _                                => { false }
+        };
+    }
+
     /// The future whose `poll` is `entry`; none for any other function.
     future_polled_by(&this, entry: OverloadId) -> Option<TypeRef> {
         return match (this.decl_index.entry_owner(entry)) {
@@ -344,13 +370,19 @@ public:
         return home.qualified(sym, this.intern_table);
     }
 
-    /// Register the closure written at `span`, in the module being compiled,
-    /// as a type no program names.
-    register_closure(mut &this, span: SourceSpan) -> DefId {
-        const count: mut &u32 = this.closure_counts.get_or_insert(this.source.unit_module.table_key(), 0);
-        const leaf: SymbolStr = this.intern(f"__Closure_{*count}".as_str());
+    /// Register the closure the lambda `number` of the module being compiled,
+    /// written at `span`, makes, as a type no program names.  Its name says
+    /// where it is written and in which form of its function, `form`, so it is
+    /// the same whichever bodies are checked and in whatever order: a program
+    /// calls it in a library's archive by the name the library's build gave.
+    register_closure(mut &this, number: u32, form: String, span: SourceSpan) -> DefId {
+        const module_: ModulePath = this.source.unit_module;
+        mut written: String = f"__Closure_{number}{form}";
+        const count: mut &u32 = this.closure_counts.get_or_insert(module_.qualified(this.intern(written.as_str()), this.intern_table).id, 0);
+        // The arms of a `static match` check one lambda more than once.
+        if (*count > 0) { written.append(f"_{*count}"); }
         *count += 1;
-        return this.names.register_in_module(this.source.unit_module, leaf, DefKind::Type, span);
+        return this.names.register_in_module(module_, this.intern(written.as_str()), DefKind::Type, span);
     }
 
     /// The name of the method a call of a closure runs.

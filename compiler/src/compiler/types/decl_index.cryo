@@ -246,6 +246,9 @@ type struct MethodRegistration {
     link_symbol:  string;
     spec_args:    [TypeRef];
     span:         SourceSpan;
+    /// Whether it is made for the types it is used at, so that no name
+    /// written in a body leads to it.
+    is_made:      boolean;
 }
 
 /// What the method of an entry is written for.
@@ -282,9 +285,6 @@ type struct DeclarationIndex {
     /// The compilation's definitions, for a definition's path.  Borrowed;
     /// set by `CompilationContext`, which owns it.
     defs: mut DefTable*;
-    // Family slot (`family_slot`) -> the last signature registered in it
-    private func_type_refs: HashMap<FamilySlot, TypeRef, GlobalAllocator, FnvHasher>;
-
     // Reverse: a type -> the definition it was registered as, made by the
     // registration; a type's name is read off the definition.
     type_reverse:   HashMap<TypeKey, DefId, GlobalAllocator, FnvHasher>;
@@ -299,8 +299,8 @@ type struct DeclarationIndex {
 
 
     // (owner type << 32 | a method definition's slot in `defs`) -> the
-    // entry of the owner's own instance of that method: an instance's of its
-    // template's method, a type's of a trait's default.
+    // entry the owner declares its copy of that method with: a type's of a
+    // trait's default.  One made for the types it is used at is none.
     copy_entries:   HashMap<CopyKey, OverloadId, GlobalAllocator, FnvHasher>;
 
     // A global definition's slot in `defs` -> its registration slot in the
@@ -368,9 +368,7 @@ type struct DeclarationIndex {
     // Function registry: one entry per (family, signature, alias, symbol),
     // in parallel arrays; an entry's position is its `OverloadId`.  The
     // family is the owner and leaf every signature of a declaration is
-    // registered under; `func_type_refs` above keeps only the last signature
-    // per family, which collapses overloads like `String::new()` and
-    // `String::new(u64)`.
+    // registered under.
     // The symbol is part of the identity: two declarations can share a family
     // and a signature and be two definitions (`Display::fmt` and
     // `Debug::fmt` on one type, an inherent method beside a trait's, two
@@ -428,6 +426,11 @@ type struct DeclarationIndex {
 
     // Family slot (`family_slot`) -> positions in the `overload_func_*` arrays.
     private overload_index:      HashMap<FamilySlot, [u32], GlobalAllocator, FnvHasher>;
+    // The same for the copies of methods made for the types they are used at,
+    // each by the family of what it is a copy of.  They are apart from the
+    // declarations: a body checked once some are made must find by a name
+    // what one checked before does.
+    private made_index:          HashMap<FamilySlot, [u32], GlobalAllocator, FnvHasher>;
 
     // Every `extern "C"` block declaration of a C symbol, in the order
     // registered, for W0011 to compare once all are known.
@@ -498,7 +501,6 @@ public:
         g_overload_index_tags = g_overload_index_tags + 1;
         return DeclarationIndex {
             defs: defs,
-            func_type_refs:      HashMap::<FamilySlot, TypeRef, GlobalAllocator, FnvHasher>::new(),
             type_reverse:        HashMap::<TypeKey, DefId, GlobalAllocator, FnvHasher>::new(),
             def_types:           [],
             def_entries:         [],
@@ -531,6 +533,7 @@ public:
             entry_copies:     HashMap::new(),
             overload_func_intrinsic: [],
             overload_index:     HashMap::<FamilySlot, [u32], GlobalAllocator, FnvHasher>::new(),
+            made_index:         HashMap::<FamilySlot, [u32], GlobalAllocator, FnvHasher>::new(),
             extern_declarations: [],
             copied_bodies:      HashMap::<u32, CopiedBody, GlobalAllocator, FnvHasher>::new(),
             pending_symbols:       HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
@@ -701,30 +704,43 @@ public:
     /// The id is the declaration's identity for every later consumer: the
     /// registrar keeps it, and a call pins it.  `owner_return` is the return
     /// in the owner's parameters (`entry_owner_return`); an entry answered
-    /// again keeps the one it was first registered with.
+    /// again keeps the one it was first registered with.  `is_made` says that
+    /// it is a method made for the types it is used at.
     register_signature(mut &this, owner: FamilyOwner, leaf: SymbolStr, func_type_ref: TypeRef,
                        owner_return: TypeRef, symbol: SymbolStr, trait_sym: DefId,
-                       span: SourceSpan) -> OverloadId {
+                       span: SourceSpan, is_made: boolean) -> OverloadId {
         const slot: FamilySlot = this.family_slot(owner, leaf);
         if (slot.is_none()) { return OverloadId::invalid(); }
-        this.func_type_refs.insert(slot, func_type_ref);
-        match (this.overload_index.get_reference(&slot)) {
-            Option::Some(positions) => {
-                for (mut k: i64 = 0; k < (*positions).length(); k++) {
-                    const pos: u32 = (*positions)[k];
-                    if (this.overload_func_types[pos as i64] != func_type_ref) { continue; }
-                    this.settle_symbol(pos);
-                    if (this.overload_func_mangled[pos as i64] == symbol.id) {
-                        return OverloadId::at_position(pos, this.overload_tag);
-                    }
-                }
-            }
-            Option::None => { }
+        const alike: [u32] = this.entries_of_signature(slot, func_type_ref);
+        for (mut k: i64 = 0; k < alike.length(); k++) {
+            this.settle_symbol(alike[k]);
+            if (this.overload_func_mangled[alike[k] as i64] == symbol.id) { return OverloadId::at_position(alike[k], this.overload_tag); }
         }
         const id: OverloadId = this.file_entry(owner, slot, func_type_ref, owner_return, symbol, trait_sym, span);
-        const positions: mut [u32]* = this.overload_index.get_or_insert(slot, []);
-        (*positions).push(this.slot_of(id) as u32);
+        this.enter_family(slot, id, is_made);
         return id;
+    }
+
+    /// The positions of the entries under `slot` whose signature is
+    /// `func_type_ref`: the declarations', then those of the copies made.
+    private entries_of_signature(&this, slot: FamilySlot, func_type_ref: TypeRef) -> [u32] {
+        mut alike: [u32] = [];
+        for (index in [&this.overload_index, &this.made_index]) {
+            match (index.get_reference(&slot)) {
+                Option::Some(positions) => {
+                    for (mut k: i64 = 0; k < (*positions).length(); k++) {
+                        if (this.overload_func_types[(*positions)[k] as i64] == func_type_ref) { alike.push((*positions)[k]); }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return alike;
+    }
+
+    private enter_family(mut &this, slot: FamilySlot, id: OverloadId, is_made: boolean) -> void {
+        const positions: mut [u32]* = if (is_made) { this.made_index.get_or_insert(slot, []) } else { this.overload_index.get_or_insert(slot, []) };
+        (*positions).push(this.slot_of(id) as u32);
     }
 
     /// `register_signature` for a method whose linker symbol is mangled from
@@ -733,27 +749,14 @@ public:
     /// otherwise the symbol is mangled now and compared as any other.
     register_method_signature(mut &this, owner: FamilyOwner, leaf: SymbolStr, func_type_ref: TypeRef,
                               owner_return: TypeRef, inputs: MethodSymbolInputs, trait_sym: DefId,
-                              span: SourceSpan,
+                              span: SourceSpan, is_made: boolean,
                               intern: mut InternTable*, arena: TypeArena*) -> OverloadId {
         const slot: FamilySlot = this.family_slot(owner, leaf);
         if (slot.is_none()) { return OverloadId::invalid(); }
-        mut holds_signature: boolean = false;
-        match (this.overload_index.get_reference(&slot)) {
-            Option::Some(positions) => {
-                for (mut k: i64 = 0; k < (*positions).length(); k++) {
-                    if (this.overload_func_types[(*positions)[k] as i64] == func_type_ref) {
-                        holds_signature = true;
-                        break;
-                    }
-                }
-            }
-            Option::None => { }
-        }
-        if (holds_signature) {
+        if (!this.entries_of_signature(slot, func_type_ref).is_empty()) {
             return this.register_signature(owner, leaf, func_type_ref, owner_return,
-                inputs.mangle(intern, arena), trait_sym, span);
+                inputs.mangle(intern, arena), trait_sym, span, is_made);
         }
-        this.func_type_refs.insert(slot, func_type_ref);
         const id: OverloadId = this.file_entry(owner, slot, func_type_ref, owner_return, SymbolStr::empty(),
             trait_sym, span);
         const pos: u32 = this.slot_of(id) as u32;
@@ -763,8 +766,7 @@ public:
         this.pending_symbols.insert(pos, at);
         this.pending_symbol_inputs.push(inputs);
         this.pending_symbol_inputs[at].position = pos;
-        const positions: mut [u32]* = this.overload_index.get_or_insert(slot, []);
-        (*positions).push(pos);
+        this.enter_family(slot, id, is_made);
         return id;
     }
 
@@ -816,12 +818,11 @@ public:
         return this.file_entry(home, FamilySlot::none(), func_type_ref, return_type, symbol, DefId::invalid(), span);
     }
 
-    /// Every entry but the retired ones, in the order they were registered.
+    /// Every entry, in the order they were registered.
     every_entry(&this) -> [OverloadId] {
         mut entries: [OverloadId] = [];
         for (mut i: i64 = 0; i < this.overload_func_types.length(); i++) {
-            const entry: OverloadId = OverloadId::at_position(i as u32, this.overload_tag);
-            if (!this.is_retired(entry)) { entries.push(entry); }
+            entries.push(OverloadId::at_position(i as u32, this.overload_tag));
         }
         return entries;
     }
@@ -838,17 +839,6 @@ public:
             if (slot != 0 && slot >> 32 == families && !names.contains(&name)) { names.push(name); }
         }
         return names;
-    }
-
-    /// Whether `retire_entry` took entry `e` out of its family.  An entry
-    /// registered in no family has none to be taken out of.
-    private is_retired(&this, e: OverloadId) -> boolean {
-        const slot: FamilySlot = this.overload_func_family[this.slot_of(e)];
-        if (slot.is_none()) { return false; }
-        return match (this.overload_index.get_reference(&slot)) {
-            Option::Some(positions) => { !(*positions).contains(this.slot_of(e) as u32) }
-            Option::None            => { true }
-        };
     }
 
     /// The trait entry `id`'s declaration implements; invalid for an
@@ -1080,7 +1070,8 @@ public:
         return this.overloads_of(e);
     }
 
-    /// Every entry of the family entry `id` is in, its own among them.
+    /// Every declaration of the family entry `id` is in: its own among them,
+    /// unless it is a copy made for the types it is used at.
     overloads_of(&this, id: OverloadId) -> [OverloadId] {
         return this.entries_in_family(this.overload_func_family[this.slot_of(id)]);
     }
@@ -1100,9 +1091,9 @@ public:
     }
 
     /// The entry of `owner`'s method for the method definition `d`: `d`'s
-    /// own when `d` is declared on `owner`, else the owner's own instance of it -
-    /// an instance's of its template's method, a type's of a trait's
-    /// default.  Invalid when `owner` has neither.  Asked by identity, so a
+    /// own when `d` is declared on `owner`, else the copy `owner` declares of
+    /// it, a type's of a trait's default.  Invalid when `owner` has neither,
+    /// where a copy is made for the types it is used at.  Asked by identity, so a
     /// caller that holds a method's definition never names the method.
     method_entry_on(&this, owner: TypeRef, d: DefId) -> OverloadId {
         if (!d.is_valid()) { return OverloadId::invalid(); }
@@ -1217,12 +1208,13 @@ public:
         };
     }
 
-    /// The registered type `ty` has its methods from: itself, or the
-    /// template it is an instance of; invalid for a type with none.
+    /// The registered type `ty` has its methods from: the template it is an
+    /// instance of, or itself; invalid for a type with none.  An instance is
+    /// registered too once a method is made for it, and declares none.
     method_owner(&this, ty: TypeRef, arena: TypeArena*) -> TypeRef {
-        if (this.registered_def(ty).is_valid()) { return ty; }
         const base: TypeRef = arena.inst_generic_base(ty);
-        return if (this.registered_def(base).is_valid()) { base } else { TypeRef::invalid() };
+        if (this.registered_def(base).is_valid()) { return base; }
+        return if (this.registered_def(ty).is_valid()) { ty } else { TypeRef::invalid() };
     }
 
     /// Register the named type (struct, enum, trait, alias) that the
@@ -1344,7 +1336,7 @@ public:
         mut registered: OverloadId = OverloadId::invalid();
         if (!method.link_symbol.eq("")) {
             registered = this.register_signature(FamilyOwner::Type(owner), method.name, method.signature,
-                method.owner_return, intern.intern(method.link_symbol), method.origin_trait, method.span);
+                method.owner_return, intern.intern(method.link_symbol), method.origin_trait, method.span, method.is_made);
         } else {
             mut trait_arg_copy: [TypeRef] = [];
             trait_arg_copy.append(trait_args);
@@ -1366,11 +1358,11 @@ public:
             };
             registered = this.register_method_signature(FamilyOwner::Type(owner), method.name,
                 method.signature, method.owner_return, inputs, method.origin_trait, method.span,
-                intern, arena);
+                method.is_made, intern, arena);
         }
         const entry: OverloadId = this.keep_def_entry(method.definition, registered);
         if (entry.is_valid() && method.copy_of.is_valid()) {
-            this.copy_entries.insert(this.copy_key(owner, method.copy_of), entry);
+            if (!method.is_made) { this.copy_entries.insert(this.copy_key(owner, method.copy_of), entry); }
             this.overload_func_definition[this.slot_of(entry)] = method.copy_of;
         }
         if (entry.is_valid() && method.origin_trait.is_valid() && !trait_args.is_empty()) {
@@ -1483,7 +1475,7 @@ public:
             this.mangle_function_symbol(owner, leaf, return_type, func_type_ref, intern, arena)
         };
         return this.keep_def_entry(def,
-            this.register_signature(owner, leaf, func_type_ref, return_type, sym, DefId::invalid(), span));
+            this.register_signature(owner, leaf, func_type_ref, return_type, sym, DefId::invalid(), span, false));
     }
 
     /// The Cryo mangling of a function named `leaf` under `owner`, with

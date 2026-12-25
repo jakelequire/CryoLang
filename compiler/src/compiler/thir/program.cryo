@@ -1,13 +1,17 @@
 /// A checked program with the THIR of its bodies, kept for whoever runs it.
+/// A body the check left to the library archive is checked and built the
+/// first time it is asked for.
 
 namespace compiler::thir::program;
 
-import compiler::types::{ FamilyOwner, OverloadId, TypeKey, TypeRef };
-import compiler::typeck::{ CompilationContext };
-import compiler::hir::{ HirProgram, OwnerId };
+import compiler::types::{ FamilyOwner, OverloadId, TypeChecker, TypeKey, TypeRef };
+import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
+import compiler::hir::{ HirOwner, HirProgram, OwnerId };
 import compiler::names::{ DefId };
-import compiler::thir::{ BodyOwner, FunctionInstance, ThirBody };
+import compiler::utils::{ Log, LogArea };
+import compiler::thir::{ BodyOwner, FunctionInstance, LoweringFailure, ThirBody, ThirBuilder };
 import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
 
@@ -28,14 +32,23 @@ type struct ClosureBody {
 }
 
 type struct ThirProgram {
-    ctx:      CompilationContext*;
+    ctx:      mut CompilationContext*;
     program:  &HirProgram;
     /// The globals whose values are computed before `main`, in the order
     /// they are.
     started:  [DefId];
-    /// Module by module, each one's globals before its functions.
-    bodies:   [ItemBody];
 private:
+    /// Module by module, each one's globals before its functions; then those
+    /// that were left, as they were asked for.  Whatever is built from one
+    /// points at it, so none moves when another is added.
+    bodies:   [Box<ItemBody>];
+    /// What was decided about each owner with a body or a value, by its
+    /// number, and the checks of those that were left.
+    decided:  HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
+    left:     [Box<TypeckResults>];
+    /// The position among `bodies` of the item each body is written in, by
+    /// where the body lies.
+    written_in: HashMap<u64, i64, GlobalAllocator, FnvHasher>;
     /// The position among `bodies` of each owner's.
     by_owner: HashMap<u32, i64, GlobalAllocator, FnvHasher>;
     /// That of the body of each form of a function that takes closures.
@@ -45,42 +58,117 @@ private:
     closures: HashMap<TypeKey, ClosureBody, GlobalAllocator, FnvHasher>;
 
 public:
-    static new(ctx: CompilationContext*, bodies: [ItemBody], started: [DefId]) -> ThirProgram {
+    /// The program whose bodies are `bodies`, built from the checks
+    /// `checked`.
+    static new(ctx: mut CompilationContext*, bodies: [ItemBody], checked: &[TypeckResults], started: [DefId]) -> ThirProgram {
         mut made: ThirProgram = ThirProgram {
-            ctx: ctx, program: &ctx.program, started: started, bodies: bodies,
+            ctx: ctx, program: &ctx.program, started: started, bodies: [], decided: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(), left: [],
+            written_in: HashMap::<u64, i64, GlobalAllocator, FnvHasher>::new(),
             by_owner: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(), by_form: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
             closures: HashMap::<TypeKey, ClosureBody, GlobalAllocator, FnvHasher>::new(),
         };
-        for (mut i: i64 = 0; i < made.bodies.length(); i++) {
-            match (made.bodies[i].form) {
-                Option::Some(form) => { made.by_form.insert(form, i); }
-                Option::None       => { made.by_owner.insert(made.bodies[i].owner.index, i); }
-            }
-            for (body in made.bodies[i].body.every_body()) {
-                match (body.owner) {
-                    BodyOwner::Closure(called) => { made.closures.insert(made.declaring(called).table_key(), ClosureBody { body: body, made_in: made.bodies[i].owner }); }
-                    _                          => { }
-                }
+        for (mut i: i64 = 0; i < checked.length(); i++) { made.decided.insert(checked[i].owner.index, &checked[i]); }
+        mut taken: [ItemBody] = bodies;
+        taken.reverse();
+        loop {
+            match (taken.pop()) {
+                Option::Some(body) => { made.add(body); }
+                Option::None       => { break; }
             }
         }
         return made;
     }
 
-    /// The body of the item `owner`; null for one that has none.
-    body_of(&this, owner: OwnerId) -> ThirBody* { return this.body_at(this.by_owner.get(&owner.index)); }
-
-    /// The body `found` runs; null for a function that has none.
-    instance_body(&this, found: &FunctionInstance) -> ThirBody* {
-        return match (found.form) {
-            Option::Some(form) => { this.body_at(this.by_form.get(&form)) }
-            Option::None       => { this.body_of(found.function) }
-        };
+    /// Keep `body`, for whoever asks for it by what it is the body of.
+    private add(mut &this, body: ItemBody) -> ItemBody* {
+        const position: i64 = this.bodies.length();
+        this.bodies.push(Box::new(body));
+        const kept: ItemBody* = this.item(position);
+        match (kept.form) {
+            Option::Some(form) => { this.by_form.insert(form, position); }
+            Option::None       => { this.by_owner.insert(kept.owner.index, position); }
+        }
+        for (written in kept.body.every_body()) {
+            this.written_in.insert(written as u64, position);
+            match (written.owner) {
+                BodyOwner::Closure(called) => { this.closures.insert(this.declaring(called).table_key(), ClosureBody { body: written, made_in: kept.owner }); }
+                _                          => { }
+            }
+        }
+        return kept;
     }
 
-    private body_at(&this, position: Option<i64>) -> ThirBody* {
-        return match (position) {
-            Option::Some(at) => { &this.bodies[at].body as ThirBody* }
-            Option::None     => { null }
+    /// How many bodies there are so far.
+    count(&this) -> i64 { return this.bodies.length(); }
+
+    item(&this, position: i64) -> ItemBody* { return this.bodies[position].as_pointer(); }
+
+    /// The position of the item `body`, one of the program's, is written in.
+    position_of(&this, body: ThirBody*) -> i64 { return this.written_in.get(&(body as u64)).unwrap(); }
+
+    /// The body of the item `owner`; null for one that has none.
+    body_of(mut &this, owner: OwnerId) -> ThirBody* {
+        match (this.by_owner.get(&owner.index)) {
+            Option::Some(position) => { return &this.item(position).body; }
+            Option::None           => { }
+        }
+        return if (this.ctx.leaves_unchecked(this.program.owner(owner))) { this.build_left(owner, Option::None) } else { null };
+    }
+
+    /// The body `found` runs; null for a function that has none.
+    instance_body(mut &this, found: &FunctionInstance) -> ThirBody* {
+        const form: u32 = match (found.form) {
+            Option::Some(taken) => { taken }
+            Option::None        => { return this.body_of(found.function); }
+        };
+        match (this.by_form.get(&form)) {
+            Option::Some(position) => { return &this.item(position).body; }
+            Option::None           => { }
+        }
+        return if (this.ctx.leaves_unchecked(this.program.owner(found.function))) { this.build_left(found.function, Option::Some(form)) } else { null };
+    }
+
+    /// Check and build the body of `id`, or that of the form of it that takes
+    /// closures where there is one: a library's, which its archive's build
+    /// found nothing wrong with, so an error in it now is the compiler's.
+    private build_left(mut &this, id: OwnerId, form: Option<u32>) -> ThirBody* {
+        const ctx: mut CompilationContext* = this.ctx;
+        const owner: &HirOwner = this.program.owner(id);
+        const stood_in: i64 = ctx.source.active_module_index;
+        Log::debug(LogArea::Types, f"checking the library's `{ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition))}`, whose body the program needs");
+        const module_index: i64 = ctx.module_graph.find_module_index(ctx.names.declaring_module(owner.item.definition));
+        ctx.names.switch_to_module(module_index);
+        ctx.type_arena.put_open_parts_aside();
+        const results: &TypeckResults = match (form) {
+            Option::Some(taken) => {
+                if (ctx.closure_forms.at(taken).results.is_none()) {
+                    BodyChecker::form(ctx, this.program, &TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), taken);
+                }
+                match (&ctx.closure_forms.at(taken).results) {
+                    Option::Some(decided) => { &decided }
+                    Option::None          => {
+                        ctx.ice(f"no check of the library's `{ctx.resolve_str(owner.item.name)}` for the closures it is given");
+                        return null;
+                    }
+                }
+            }
+            Option::None        => {
+                this.left.push(Box::new(BodyChecker::left(ctx, this.program, id)));
+                const kept: &TypeckResults = this.left[this.left.length() - 1].get_reference();
+                this.decided.insert(id.index, kept);
+                kept
+            }
+        };
+        if (results.is_refused) { ctx.ice(f"the check refused the body of `{ctx.resolve_str(owner.item.name)}`, which the library's own build accepted"); }
+        const made: Result<ThirBody, LoweringFailure> = ThirBuilder::build(ctx, this.program, &this.decided, results);
+        ctx.type_arena.return_open_parts();
+        if (stood_in >= 0) { ctx.names.switch_to_module(stood_in); }
+        return match (made) {
+            Result::Ok(built)   => { &this.add(ItemBody { owner: id, form: form, module_index: module_index as u32, body: built }).body as ThirBody* }
+            Result::Err(failed) => {
+                ctx.ice(f"the check of the library's `{ctx.resolve_str(owner.item.name)}` left something undecided: {failed.reason}");
+                null
+            }
         };
     }
 
