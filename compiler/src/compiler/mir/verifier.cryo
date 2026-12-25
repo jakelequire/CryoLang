@@ -6,14 +6,14 @@ namespace compiler::mir::verifier;
 
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext, Conversion };
-import compiler::thir::{ BinaryOperation, UnaryOperation };
+import compiler::thir::{ BinaryOperation, ThirFunctionUse, UnaryOperation };
 import compiler::mir::{
     Flow, FlowAnalysis, FlowJoin, MirAggregateKind, MirAssemblyValue, MirBlock, MirBody, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue,
     MirFunction, MirLocalId, MirLocalKind, MirOperand, MirOrigin, MirPlace, MirPrinter, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind,
     MirUnwind,
 };
 import compiler::options::{ MirPhase };
-import compiler::types::{ DeclarationIndex, FunctionType, RefMutability, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ DeclarationIndex, FunctionType, Type, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ BitSet, BitSets };
 import std::collections::string::{ String };
 import std::fmt::{ Display };
@@ -22,6 +22,15 @@ import std::fmt::{ Display };
 type struct MirFault {
     reason: String;
     span:   SourceSpan;
+}
+
+/// What a call is given and gives.
+type struct CalledShape {
+    /// The closure called, given where it is ahead of what `signature` takes.
+    closure:    Option<TypeRef>;
+    signature:  TypeRef;
+    /// Whether the caller's location is given after that.
+    is_located: boolean;
 }
 
 /// The locals whose storage is there, of those whose storage starts.
@@ -391,8 +400,10 @@ type struct MirVerifier {
             }
             MirRvalue::Binary(operation, left, right) => { this.binary(operation, this.operand(&left), this.operand(&right), held); }
             MirRvalue::CheckedBinary(operation, left, right) => {
-                const pair: TypeRef = this.arena.get_tuple([this.body.type_of_operand(this.ctx, &left), this.arena.get_bool()]);
-                if (!this.same(held, pair)) { this.refuse(f"a checked operation is put in a `{this.spelled(held)}`"); }
+                const pair: Type* = this.arena.lookup(held);
+                if (pair.kind != TypeKind::Tuple || pair.as_tuple().elements.length() != 2
+                        || !this.same(this.arena.part_type(pair, 0), this.body.type_of_operand(this.ctx, &left))
+                        || !this.same(this.arena.part_type(pair, 1), this.arena.get_bool())) { this.refuse(f"a checked operation is put in a `{this.spelled(held)}`"); }
                 this.binary(operation, this.operand(&left), this.operand(&right), this.body.type_of_operand(this.ctx, &left));
             }
             MirRvalue::Convert(operand, conversion) => {
@@ -430,7 +441,7 @@ type struct MirVerifier {
             MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_) | MirRvalue::StorageSizeOf(_) => {
                 if (this.arena.kind_of(held) != TypeKind::Int) { this.refuse(f"a size is put in a `{this.spelled(held)}`"); }
             }
-            MirRvalue::Intrinsic(_, called, operands) => { this.arguments(&operands, this.signature_of(called), held); }
+            MirRvalue::Intrinsic(_, called, operands) => { this.arguments(&operands, &this.shape_of(called), held); }
         }
     }
 
@@ -611,10 +622,10 @@ type struct MirVerifier {
         }
         match (&call.callee) {
             MirCallee::Function(MirFunction::Closure(held)) if (this.is_bounded(held)) => { this.bounded_call(&call.arguments, held); }
-            MirCallee::Function(called) | MirCallee::Intrinsic(_, called) => { this.arguments(&call.arguments, this.signature_of(called), result); }
+            MirCallee::Function(called) | MirCallee::Intrinsic(_, called) => { this.arguments(&call.arguments, &this.shape_of(called), result); }
             MirCallee::Value(value)        => {
                 match (this.operand(&value)) {
-                    Option::Some(held) => { this.arguments(&call.arguments, held, result); }
+                    Option::Some(held) => { this.arguments(&call.arguments, &CalledShape { closure: Option::None, signature: held, is_located: false }, result); }
                     Option::None       => { }
                 }
             }
@@ -658,42 +669,59 @@ type struct MirVerifier {
         }
         for (mut i: i64 = 0; i < operands.length(); i++) {
             const given: Option<TypeRef> = this.operand(&operands[i]);
-            if (i == 0) { this.expect(given, this.arena.get_reference_to(held, RefMutability::Immutable), "the value called"); }
+            if (i == 0) { this.called_where_it_is(given, held); }
         }
     }
 
-    /// The type a call of `called` has: what it takes and gives.
-    private signature_of(&this, called: MirFunction) -> TypeRef {
+    /// What a call of `called` is given and gives.
+    private shape_of(&this, called: MirFunction) -> CalledShape {
         return match (called) {
-            MirFunction::Declared(entry) => { this.ctx.decl_index.call_signature(entry, this.arena) }
-            MirFunction::At(position)    => { this.body.uses[position as i64].used.type_called(this.ctx) }
-            MirFunction::Closure(held)   => { this.closure_signature(held) }
+            MirFunction::Declared(entry) => {
+                CalledShape { closure: Option::None, signature: this.ctx.decl_index.entry_signature(entry), is_located: this.ctx.decl_index.takes_location(entry) }
+            }
+            MirFunction::At(position)    => {
+                const used: &ThirFunctionUse = &this.body.uses[position as i64].used;
+                CalledShape { closure: Option::None, signature: used.type_in(this.ctx), is_located: used.is_located(this.ctx) }
+            }
+            MirFunction::Closure(held)   => {
+                CalledShape { closure: Option::Some(held), signature: this.ctx.type_resolver.call_signature_of(held), is_located: false }
+            }
         };
     }
 
-    /// The type of a call of the closure `held`: given where it is, then what
-    /// the lambda takes.
-    private closure_signature(&this, held: TypeRef) -> TypeRef {
-        const written: FunctionType* = this.arena.lookup(this.ctx.type_resolver.call_signature_of(held)).as_function();
-        mut taken: [TypeRef] = [this.arena.get_reference_to(held, RefMutability::Immutable)];
-        taken.append(&written.param_types);
-        return this.arena.get_function(written.return_type, taken, false);
+    /// `given` is the address of a value of the type `held`, which is called.
+    private called_where_it_is(mut &this, given: Option<TypeRef>, held: TypeRef) -> void {
+        const address: TypeRef = given.unwrap_or(TypeRef::invalid());
+        if (!address.is_valid()) { return; }
+        const reached: Type* = this.arena.lookup(address);
+        if (reached.kind != TypeKind::Reference || reached.as_reference().is_mutable() || !this.same(this.arena.pointee_of(address), held)) {
+            this.refuse(f"the value called has the type `{this.spelled(address)}`, not that of the address of a `{this.spelled(held)}`");
+        }
     }
 
-    /// `operands` are what a function of type `signature` takes, and `result`
-    /// is what it gives.
-    private arguments(mut &this, operands: &[MirOperand], signature: TypeRef, result: TypeRef) -> void {
-        if (this.arena.kind_of(signature) != TypeKind::Function) {
-            this.refuse(f"a `{this.spelled(signature)}` is called");
+    /// `operands` are what a function of the shape `called` takes, and
+    /// `result` is what it gives.
+    private arguments(mut &this, operands: &[MirOperand], called: &CalledShape, result: TypeRef) -> void {
+        if (this.arena.kind_of(called.signature) != TypeKind::Function) {
+            this.refuse(f"a `{this.spelled(called.signature)}` is called");
             return;
         }
-        const called: FunctionType* = this.arena.lookup(signature).as_function();
+        const signature: FunctionType* = this.arena.lookup(called.signature).as_function();
         mut wanted: [TypeRef] = [];
-        for (mut i: i64 = 0; i < called.param_types.length(); i++) { wanted.push(called.param_types[i]); }
-        this.given(operands, wanted, called.is_variadic);
-        match (this.arena.kind_of(called.return_type)) {
+        match (called.closure) {
+            Option::Some(held) => {
+                const address: Option<TypeRef> = if (operands.is_empty()) { Option::None } else { this.operand(&operands[0]) };
+                this.called_where_it_is(address, held);
+                wanted.push(address.unwrap_or(TypeRef::invalid()));
+            }
+            Option::None       => { }
+        }
+        for (mut i: i64 = 0; i < signature.param_types.length(); i++) { wanted.push(signature.param_types[i]); }
+        if (called.is_located) { wanted.push(DeclarationIndex::caller_location_type(this.arena)); }
+        this.given(operands, wanted, signature.is_variadic);
+        match (this.arena.kind_of(signature.return_type)) {
             TypeKind::Void | TypeKind::Unit | TypeKind::Never => { }
-            _ => { this.expect(Option::Some(result), called.return_type, "the place of the result"); }
+            _ => { this.expect(Option::Some(result), signature.return_type, "the place of the result"); }
         }
     }
 

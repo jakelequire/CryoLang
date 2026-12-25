@@ -58,11 +58,6 @@ import compiler::options::{
 import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, PackageLibrary, PackageRoots, PathLine };
 import compiler::driver::{ PassID, PassRegistry, Provision, ProvisionSet };
 
-// Default codegen worker count: the online CPU count.  Each module is emitted
-// on a worker thread in its own LLVM context (see the codegen loop).
-// `CRYO_CODEGEN_THREADS=N` overrides (1 = serial).
-function codegen_default_threads() -> u32 { return thread::available_parallelism(); }
-
 type struct CompilerConfig {
     show_ast:           boolean;
     emit_llvm:          boolean;
@@ -173,12 +168,11 @@ type struct CompilerConfig {
     /// hash drifts from the lock (or has no lock entry).  The reproducibility
     /// CI gate.  Off => a normal build records/updates the lock in place.
     locked:              boolean;
-    /// `--codegen-threads=N`: worker count for parallel object emission.
-    /// `-1` means "unset" => fall back to cryoconfig `[compiler]
-    /// codegen_threads`, then to the online CPU count.  `1` forces serial
-    /// (single-threaded) codegen.  Takes priority over the cryoconfig value.
-    /// Object bytes are independent of the worker count, so this only trades
-    /// build speed vs. cores - never output.
+    /// `--codegen-threads=N`: how many threads build the bodies and emit the
+    /// objects.  `-1` means "unset" => fall back to cryoconfig `[compiler]
+    /// codegen_threads`, then to the online CPU count.  `1` does it all on
+    /// one thread.  Takes priority over the cryoconfig value.  The objects are
+    /// the same bytes whatever it is.
     codegen_threads_override: i32;
     /// The project's `[compiler] test_plant_unanswered_name`: the name
     /// layer's exit check counts the first slot of the kind it names as
@@ -1103,6 +1097,7 @@ type struct CompilerInstance {
         options.warnings_as_errors = this.config.warnings_as_errors;
         options.promoted_warnings = this.config.promoted_warnings.clone();
         options.source_overrides = overlays;
+        options.threads = this.thread_count(&config);
         options.yield_hook = this.yield_hook;
 
         // An independent clone, so the local `config` stays usable below.
@@ -2057,27 +2052,14 @@ type struct CompilerInstance {
             // shared compiler state (arena, intern table, lazily-declared
             // cross-module externs) - while each module's LLVM module + context
             // is self-contained and emits independently.
-            // Resolve the requested worker count: CLI `--codegen-threads=N`
-            // (CompilerConfig) wins, then cryoconfig `[compiler] codegen_threads`
-            // (ProjectConfig), else -1 (auto = online CPU count).  Never affects
-            // emitted bytes.
-            mut cg_req: i32 = this.config.codegen_threads_override;
-            if (cg_req < 0 && config.codegen_threads >= 0) {
-                cg_req = config.codegen_threads as i32;
-            }
-            if (cg_req < 0 && ctx.project_config != null
-                && ctx.project_config.codegen_threads >= 0) {
-                cg_req = ctx.project_config.codegen_threads as i32;
-            }
-            const cg_threads: u32 = CompilerInstance::codegen_thread_count(n, cg_req);
+            const cg_threads: u32 = if (ctx.options.threads > n) { n } else { ctx.options.threads };
 
             // Object emission runs the per-module LLVM backend (SelectionDAG /
             // regalloc at O2) - the build's single most expensive phase - across
             // `cg_threads` workers.  Default mode is IN-PROCESS THREADED: each
             // module has its own `LLVMContext` + target machine, so a
             // thread-enabled libLLVM emits them concurrently with no shared
-            // mutable state.  `CRYO_CODEGEN_MODE=serial` forces
-            // single-threaded emission; `cg_threads == 1` is serial too.
+            // mutable state.  `cg_threads == 1` is serial.
             // The threaded path hands each module to a pool of `cg_threads`
             // workers as soon as its IR exists, and goes on generating the
             // next module while they emit; `serial` mode (or a 1-thread build)
@@ -2085,7 +2067,7 @@ type struct CompilerInstance {
             // Live modules are capped so the whole target's modules never sit
             // in memory at once: the main thread waits for one to finish
             // before generating past the cap.
-            const cg_threaded: boolean = !CompilerInstance::codegen_forced_serial() && cg_threads > 1;
+            const cg_threaded: boolean = cg_threads > 1;
             const cg_live_cap: u32 = cg_threads + 2;
 
             // The per-TARGET codegen context (published before the frontend) is
@@ -3278,52 +3260,28 @@ type struct CompilerInstance {
         return f"{label}: {ms_x10 / 10}.{ms_x10 % 10} ms ({pct}%)";
     }
 
-    /// Parallel-codegen worker count.  `CRYO_CODEGEN_THREADS` overrides; 0/1
-    /// mean serial (the byte-identical fallback, kept for selfhost-diff
-    /// bisection and `--no-parallel`-style debugging).  The default is the
-    /// online CPU count, clamped to the module count so a small build never
-    /// oversubscribes.  A per-batch cap of `nthreads` in-flight modules is what
-    /// bounds LLVM-side memory (see the codegen loop).
-    static codegen_thread_count(module_count: u32, requested: i32) -> u32 {
-        mut n: u32 = codegen_default_threads();
-        if (requested >= 1) {
-            // Explicit CLI `--codegen-threads` / cryoconfig `codegen_threads`
-            // (1 = serial).  Wins over everything below.
-            n = requested as u32;
-        } else {
-            // Unset: honor a `CRYO_CODEGEN_THREADS` env override (a debugging
-            // escape hatch - the flag / cryoconfig key are the intended UI),
-            // else the online CPU count.
-            match (env::var(Str::new("CRYO_CODEGEN_THREADS"))) {
-                Option::Some(v) => {
-                    // A leading unsigned count; the String drops at the
-                    // arm's end.
-                    match (u64::parse_radix_prefix(v.as_str().as_bytes(), 10)) {
-                        Option::Some(run) => { if (run.first >= 1) { n = run.first as u32; } }
-                        Option::None      => { }
-                    }
-                }
-                Option::None => { }
-            }
-        }
-        if (module_count > 0 && n > module_count) { n = module_count; }
-        if (n < 1) { n = 1; }
-        return n;
-    }
-
-    /// Whether `CRYO_CODEGEN_MODE=serial` asks for every module to be emitted
-    /// on the main thread.  Any other value, or none, leaves emission
-    /// threaded.
-    static codegen_forced_serial() -> boolean {
+    /// How many threads the build's work is divided over: what the command
+    /// line asks for, else the cryoconfig's, else `CRYO_CODEGEN_THREADS`'s,
+    /// else one for each processor.  `CRYO_CODEGEN_MODE=serial` is one,
+    /// whatever else is asked for.
+    private thread_count(&this, config: &ProjectConfig) -> u32 {
         match (env::var(Str::new("CRYO_CODEGEN_MODE"))) {
-            Option::Some(v) => {
-                // The owned String drops at the arm's end, after the compare.
-                const s: String = v;
-                const view: string = s.as_c_string() as string;
-                return view == "serial";
-            }
-            Option::None => { return false; }
+            Option::Some(mode) if (mode.as_str() == Str::new("serial")) => { return 1; }
+            _                                                           => { }
         }
+        if (this.config.codegen_threads_override >= 1) { return this.config.codegen_threads_override as u32; }
+        if (config.codegen_threads >= 1) { return config.codegen_threads as u32; }
+        match (env::var(Str::new("CRYO_CODEGEN_THREADS"))) {
+            Option::Some(asked) => {
+                // A leading unsigned count.
+                match (u64::parse_radix_prefix(asked.as_str().as_bytes(), 10)) {
+                    Option::Some(run) => { if (run.first >= 1) { return run.first as u32; } }
+                    Option::None      => { }
+                }
+            }
+            Option::None        => { }
+        }
+        return thread::available_parallelism();
     }
 
     /// Remove the earlier object a job found stale (`awaits_emission`), so

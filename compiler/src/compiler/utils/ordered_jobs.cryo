@@ -1,0 +1,168 @@
+///! Jobs run on several threads that leave what they share as they would run
+///! one after another.
+
+namespace compiler::utils::ordered_jobs;
+
+import compiler::utils::worker_pool::{ WorkerPool };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::sync::atomic::{ Atomic };
+import std::sync::condition_variable::{ ConditionVariable };
+import std::sync::mutex::{ Mutex, MutexGuard };
+
+/// The job a thread is running, and whether it has its turn.
+type struct RunningJob {
+    among:    OrderedJobs*;
+    number:   i64;
+    has_turn: boolean;
+}
+
+![thread_local]
+private mut g_running: RunningJob = RunningJob { among: null, number: 0, has_turn: false };
+
+/// How far the jobs have come.
+type struct JobProgress {
+    ended:   [boolean];
+    /// Those that ask for their turn, or have it.
+    asked:   [boolean];
+    /// The first that has not ended.
+    first:   i64;
+    /// How many run that wait for no other.
+    running: i64;
+    /// Whether the first has its turn.
+    is_turn: boolean;
+    /// How many threads wait for one of these to change.
+    waiting: i64;
+
+    /// Whether a job that does not have its turn may not go on: one has it,
+    /// or the first asks for it.
+    keeps_waiting(&this) -> boolean { return this.is_turn || this.asked[this.first]; }
+}
+
+/// A table of jobs that read what they share at the same time, and change it
+/// only one at a time and in the order of the table.  A job about to change
+/// something asks for its turn (`take_turn`), which comes once every job
+/// before it has ended and no other is running; from then on it runs alone
+/// until it ends.  So what the jobs make they make in the order they would
+/// one after another, whatever the number of threads.
+///
+/// A job may have read something before another changed it, so what it reads
+/// must say the same before and after, and what it is about to make must be
+/// looked for again once it has its turn: a job before it may have made it.
+type struct OrderedJobs {
+    private progress: Mutex<JobProgress, GlobalAllocator>;
+    private changed:  ConditionVariable;
+
+    /// Run `run` over each of `jobs` on `threads` threads whose stacks are of
+    /// `stack_bytes`, and return once every one has ended; on this thread
+    /// where that is one.
+    static run<J, R>(jobs: mut &[J], threads: u32, stack_bytes: u64, run: R) -> void where R: (mut J*) -> void + Copy + Send {
+        if (threads <= 1 || jobs.length() <= 1) {
+            for (mut i: i64 = 0; i < jobs.length(); i++) { run(&jobs[i]); }
+            return;
+        }
+        mut numbers: [i64] = [];
+        mut done: [Atomic<u32>] = [];
+        mut progress: JobProgress = JobProgress { ended: [], asked: [], first: 0, running: 0, is_turn: false, waiting: 0 };
+        for (mut i: i64 = 0; i < jobs.length(); i++) {
+            numbers.push(i);
+            done.push(Atomic::<u32>::new(0));
+            progress.ended.push(false);
+            progress.asked.push(false);
+        }
+        const ordered: OrderedJobs = OrderedJobs { progress: Mutex::<JobProgress>::new(progress), changed: ConditionVariable::new() };
+        const among: OrderedJobs* = &ordered;
+        const table: mut J* = jobs.as_mutable_pointer();
+        mut pool: WorkerPool<i64> = WorkerPool::<i64>::new(stack_bytes);
+        pool.start(numbers.as_mutable_pointer(), done.as_pointer(), threads, move (number: mut i64*, worker: u32) -> void {
+            const _started: StartedJob = StartedJob::start(among, *number);
+            run(&table[*number]);
+        });
+        pool.publish(jobs.length() as u64);
+        pool.close();
+    }
+
+    /// Wait for the turn of the job this thread runs, unless it has it, and
+    /// say whether it was waited for: others may then have made what was found
+    /// missing.  Whatever changes something that jobs share asks for it first;
+    /// outside a job there is none to wait for.
+    static take_turn() -> boolean {
+        if (g_running.among == null || g_running.has_turn) { return false; }
+        g_running.among.wait_for_turn(g_running.number);
+        g_running.has_turn = true;
+        return true;
+    }
+
+    /// Wait until the job `number`, one before the one this thread runs, has
+    /// ended: what it leaves may then be read.
+    static wait_for(number: i64) -> void {
+        if (g_running.among != null && !g_running.has_turn) { g_running.among.wait_for_end(number); }
+    }
+
+    private wait_for_end(&this, job: i64) -> void {
+        mut held: MutexGuard<JobProgress, GlobalAllocator> = this.progress.lock();
+        const progress: mut JobProgress* = held.as_mutable_pointer();
+        if (progress.ended[job]) { return; }
+        progress.running -= 1;
+        this.tell(progress);
+        while (!progress.ended[job] || progress.keeps_waiting()) { this.wait(progress, &held); }
+        progress.running += 1;
+    }
+
+    private wait_for_turn(&this, job: i64) -> void {
+        mut held: MutexGuard<JobProgress, GlobalAllocator> = this.progress.lock();
+        const progress: mut JobProgress* = held.as_mutable_pointer();
+        progress.asked[job] = true;
+        progress.running -= 1;
+        this.tell(progress);
+        while (progress.first != job || progress.running > 0) { this.wait(progress, &held); }
+        progress.running = 1;
+        progress.is_turn = true;
+    }
+
+    private begin(&this) -> void {
+        mut held: MutexGuard<JobProgress, GlobalAllocator> = this.progress.lock();
+        const progress: mut JobProgress* = held.as_mutable_pointer();
+        while (progress.keeps_waiting()) { this.wait(progress, &held); }
+        progress.running += 1;
+    }
+
+    private end(&this, job: i64) -> void {
+        mut held: MutexGuard<JobProgress, GlobalAllocator> = this.progress.lock();
+        const progress: mut JobProgress* = held.as_mutable_pointer();
+        progress.ended[job] = true;
+        progress.running -= 1;
+        if (progress.asked[job]) { progress.is_turn = false; }
+        while (progress.first < progress.ended.length() && progress.ended[progress.first]) { progress.first += 1; }
+        this.tell(progress);
+    }
+
+    private wait(&this, progress: mut JobProgress*, held: mut &MutexGuard<JobProgress, GlobalAllocator>) -> void {
+        progress.waiting += 1;
+        this.changed.wait(&this.progress, held);
+        progress.waiting -= 1;
+    }
+
+    private tell(&this, progress: JobProgress*) -> void {
+        if (progress.waiting > 0) { this.changed.notify_all(); }
+    }
+}
+
+/// The job this thread runs, which ends when this goes: one that panics ends
+/// too, and those that wait for it go on.
+type struct StartedJob {
+    private among:  OrderedJobs*;
+    private number: i64;
+
+    static start(among: OrderedJobs*, number: i64) -> StartedJob {
+        among.begin();
+        g_running = RunningJob { among: among, number: number, has_turn: false };
+        return StartedJob { among: among, number: number };
+    }
+}
+
+implement trait Drop for struct StartedJob {
+    drop(mut &this) -> void {
+        g_running = RunningJob { among: null, number: 0, has_turn: false };
+        this.among.end(this.number);
+    }
+}

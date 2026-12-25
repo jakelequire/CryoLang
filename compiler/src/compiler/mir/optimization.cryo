@@ -4,14 +4,16 @@
 namespace compiler::mir::optimization;
 
 import compiler::mir::{
-    ForwardedValues, InlinedCalls, KnownConstants, KnownFlags, MirBodies, MirBody, MirCleanup, MirConstantValue, MirInstance, MirOperand, MirPart, MirRvalue,
+    ForwardedValues, InlinedCalls, KnownConstants, KnownFlags, MirBodies, MirBody, MirCleanup, MirConstantValue, MirInstance, MirOperand, MirPart,
+    MirRvalue,
     MirStatement, MirStatementKind, MirVerifier, UnusedLocals,
 };
 import compiler::options::{ BuildOptions, MirPass, MirPhase };
 import compiler::typeck::{ CompilationContext };
+import compiler::utils::{ OrderedJobs };
 import compiler::thir::{ BodyOwner, FunctionInstances, ThirBody, ThirProgram };
+import compiler::names::{ DefKey };
 import std::collections::hashmap::{ HashMap };
-import std::collections::hashset::{ HashSet };
 
 implement enum MirPass {
     /// Whether a build that is not optimized runs it too.
@@ -30,12 +32,31 @@ implement enum MirPass {
     }
 }
 
-/// A body on the way to being optimized, and those it uses, which are
+/// A body on the way to its place in the order, and those it uses, which come
 /// before it.
 type struct OpenBody {
     body:   mut MirBody*;
     used:   [mut MirBody*];
     next:   i64;
+}
+
+/// A body in its place in the order.
+type struct PlacedBody {
+    body: mut MirBody*;
+    used: [mut MirBody*];
+    /// The places of those before it that must be done first: the ones it
+    /// uses, and the ones that use it, which are to find it as it was.
+    after: [i64];
+    /// The places of the globals after it that it reads, or that one put in it
+    /// may.
+    unread: [i64];
+}
+
+/// A body to run the passes over once the jobs at `after` have ended.
+type struct BodyJob {
+    body:     mut MirBody*;
+    position: i64;
+    after:    [i64];
 }
 
 type struct MirOptimization {
@@ -46,33 +67,54 @@ type struct MirOptimization {
     private passes:    [MirPass];
     /// The instances of each body.
     private instances: HashMap<u64, [mut MirInstance*]>;
-    /// The bodies met so far.
-    private met:       HashSet<u64>;
+    /// The bodies of the globals.
+    private globals:   HashMap<DefKey, mut MirBody*>;
+    /// The bodies in the order the passes run over them, each after those it
+    /// uses but for ones that use it in turn.
+    private order:     [PlacedBody];
+    /// The place of each in it, by where the body is; -1 for one on the way.
+    private positions: HashMap<u64, i64>;
 
     /// Run them over every body built from one of `program` that is still held.  One
     /// over type parameters is made smaller for all its instances at once,
     /// so what a pass does to it must hold at any types.
     static run(ctx: mut CompilationContext*, functions: FunctionInstances*, bodies: mut MirBodies*, program: ThirProgram*) -> void {
         mut optimization: MirOptimization = MirOptimization {
-            ctx: ctx, functions: functions, bodies: bodies, passes: MirPass::every(), instances: bodies.by_body(), met: HashSet::<u64>::new(),
+            ctx: ctx, functions: functions, bodies: bodies, passes: MirPass::every(), instances: bodies.by_body(), globals: HashMap::<DefKey, mut MirBody*>::new(), order: [], positions: HashMap::<u64, i64>::new(),
         };
         optimization.passes.retain((pass: &MirPass) -> boolean { return pass.runs(&*ctx.options); });
+        for (mut i: i64 = 0; i < program.count(); i++) { optimization.global(&program.item(i).body); }
         for (mut i: i64 = 0; i < program.count(); i++) { optimization.item(&program.item(i).body); }
+        optimization.find_dependencies();
+        mut jobs: [BodyJob] = optimization.jobs();
+        const shared: MirOptimization* = &optimization;
+        OrderedJobs::run(&jobs, ctx.options.threads, 0, move (job: mut BodyJob*) -> void { shared.optimize(job); });
+    }
+
+    /// Know the body built from `written`, where it is a global's.
+    private global(mut &this, written: ThirBody*) -> void {
+        match (written.owner) {
+            BodyOwner::Global(definition) => {
+                const body: mut MirBody* = this.bodies.written_body(written, MirPart::Own);
+                if (body != null) { this.globals.insert(this.ctx.defs.table_key(definition), body); }
+            }
+            _                             => { }
+        }
     }
 
     private item(mut &this, written: ThirBody*) -> void {
         for (source in written.every_body()) {
             for (part in MirPart::every()) {
                 const body: mut MirBody* = this.bodies.written_body(source, part);
-                if (body != null) { this.with_used(body); }
+                if (body != null) { this.place(body); }
             }
         }
     }
 
-    /// Run over `body`, and before it over each it uses: one it calls may then
-    /// be put in it as the passes left it, and a constant it reads is known
-    /// by its number.
-    private with_used(mut &this, body: mut MirBody*) -> void {
+    /// Give `body` its place in the order, after each it uses: one it calls may
+    /// then be put in it as the passes left it, and a constant it reads is
+    /// known by its number.
+    private place(mut &this, body: mut MirBody*) -> void {
         mut path: [OpenBody] = [];
         this.open(body, &path);
         while (!path.is_empty()) {
@@ -83,14 +125,80 @@ type struct MirOptimization {
                 this.open(next, &path);
                 continue;
             }
-            const done: mut MirBody* = path[top].body;
-            path.truncate(top);
-            this.body(done);
-            // What is put in another body is read through these.
-            for (instance in this.instances_of(done)) { instance.read_again(); }
-            this.bodies.note_constant(done);
-            MirVerifier::check(this.ctx, done);
+            const { body: done, used, next: _ }: OpenBody = path.pop().unwrap();
+            this.positions.insert(done as u64, this.order.length());
+            this.bodies.place_constant(done, this.order.length());
+            this.order.push(PlacedBody { body: done, used: used, after: [], unread: [] });
         }
+    }
+
+    /// Find which bodies each must come after for the passes to leave it as
+    /// they would going over them one by one in the order.
+    private find_dependencies(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.order.length(); i++) {
+            for (mut u: i64 = 0; u < this.order[i].used.length(); u++) {
+                const used: i64 = this.positions.get(&(this.order[i].used[u] as u64)).unwrap_or(-1);
+                if (used < 0 || used == i) { continue; }
+                if (used > i) {
+                    this.order[used].after.push(i);
+                    if (this.is_global(used)) { this.order[i].unread.push(used); }
+                    continue;
+                }
+                this.order[i].after.push(used);
+                // What is put in this one may read a global that came too late
+                // for it.
+                for (mut g: i64 = 0; g < this.order[used].unread.length(); g++) {
+                    const global: i64 = this.order[used].unread[g];
+                    if (global < i) { this.order[i].after.push(global); } else { if (global > i) { this.order[i].unread.push(global); } }
+                }
+            }
+        }
+    }
+
+    private is_global(&this, position: i64) -> boolean {
+        return match (this.order[position].body.owner) {
+            BodyOwner::Global(_) => { true }
+            _                    => { false }
+        };
+    }
+
+    /// A job for each body, those that must come after no other first, then
+    /// those that must come after only these, and so on.
+    private jobs(&this) -> [BodyJob] {
+        mut depths: [i64] = [];
+        mut layers: [[i64]] = [];
+        for (mut i: i64 = 0; i < this.order.length(); i++) {
+            mut depth: i64 = 0;
+            for (mut a: i64 = 0; a < this.order[i].after.length(); a++) {
+                const least: i64 = depths[this.order[i].after[a]] + 1;
+                if (least > depth) { depth = least; }
+            }
+            depths.push(depth);
+            while (layers.length() <= depth) { layers.push([]); }
+            layers[depth].push(i);
+        }
+        mut numbers: [i64] = [];
+        numbers.resize(this.order.length(), 0);
+        mut jobs: [BodyJob] = [];
+        for (mut d: i64 = 0; d < layers.length(); d++) {
+            for (mut k: i64 = 0; k < layers[d].length(); k++) {
+                const position: i64 = layers[d][k];
+                mut after: [i64] = [];
+                for (mut a: i64 = 0; a < this.order[position].after.length(); a++) { after.push(numbers[this.order[position].after[a]]); }
+                numbers[position] = jobs.length();
+                jobs.push(BodyJob { body: this.order[position].body, position: position, after: after });
+            }
+        }
+        return jobs;
+    }
+
+    private optimize(&this, job: BodyJob*) -> void {
+        for (mut i: i64 = 0; i < job.after.length(); i++) { OrderedJobs::wait_for(job.after[i]); }
+        this.body(job.body, job.position);
+        // What is put in another body is read through these.
+        for (instance in this.instances_of(job.body)) { instance.read_again(); }
+        this.bodies.note_constant(job.body);
+        MirVerifier::check(this.ctx, job.body);
     }
 
     private open(mut &this, body: mut MirBody*, path: mut &[OpenBody]) -> void {
@@ -98,7 +206,8 @@ type struct MirOptimization {
             BodyOwner::Release(_) => { false }
             _                     => { true }
         };
-        if (!is_function || !this.met.insert(body as u64)) { return; }
+        if (!is_function || this.positions.contains_key(&(body as u64))) { return; }
+        this.positions.insert(body as u64, -1);
         mut used: [mut MirBody*] = [];
         if (this.passes.contains(&MirPass::KnownConstants)) { this.find_constants(body, &used); }
         if (this.passes.contains(&MirPass::InlinedCalls)) { this.find_called(body, &used); }
@@ -114,8 +223,10 @@ type struct MirOptimization {
                     MirStatementKind::Assign(_, MirRvalue::Use(MirOperand::Constant(constant))) => {
                         match (constant.value) {
                             MirConstantValue::Global(definition) => {
-                                const given: MirInstance* = this.bodies.global_body(definition);
-                                if (given != null) { read.push(given.body as mut MirBody*); }
+                                match (this.globals.get(&this.ctx.defs.table_key(definition))) {
+                                    Option::Some(given) => { read.push(given); }
+                                    Option::None        => { }
+                                }
                             }
                             _                                    => { }
                         }
@@ -141,21 +252,22 @@ type struct MirOptimization {
         return found;
     }
 
-    /// Run over `body` and the lambdas written in it.
-    private body(&this, body: mut MirBody*) -> void {
+    /// Run over `body`, at `position` in the order, and the lambdas written in
+    /// it.
+    private body(&this, body: mut MirBody*, position: i64) -> void {
         for (mut i: i64 = 0; i < this.passes.length(); i++) {
-            if (this.pass(this.passes[i], body)) { MirCleanup::run(body); }
+            if (this.pass(this.passes[i], body, position)) { MirCleanup::run(body); }
         }
         body.phase = MirPhase::Optimized;
-        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.body(&body.nested[i]); }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.body(&body.nested[i], position); }
     }
 
     /// Run `pass` over `body`; whether it left blocks to tidy up.
-    private pass(&this, pass: MirPass, body: mut MirBody*) -> boolean {
+    private pass(&this, pass: MirPass, body: mut MirBody*, position: i64) -> boolean {
         return match (pass) {
             MirPass::InlinedCalls    => { InlinedCalls::put(this.ctx, this.functions, this.bodies, body, &this.instances_of(body)) }
             MirPass::KnownFlags      => { KnownFlags::answer(body) }
-            MirPass::KnownConstants  => { KnownConstants::fold(this.ctx, this.bodies, body) }
+            MirPass::KnownConstants  => { KnownConstants::fold(this.ctx, this.bodies, body, position) }
             MirPass::ForwardedValues => {
                 ForwardedValues::forward(body);
                 false

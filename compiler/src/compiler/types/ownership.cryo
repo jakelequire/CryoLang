@@ -33,6 +33,8 @@ import compiler::types::{
     TypeAliasType, TypeArena, TypeKind, TypeRef, TypeSubstitution,
 };
 import compiler::names::{ DefId, InternTable, LangItem, SymbolID };
+import compiler::utils::{ OrderedJobs };
+import std::sync::atomic::{ Atomic, MemoryOrder };
 
 
 /// What owning says of each type asked about so far.  Kept from when every
@@ -43,8 +45,9 @@ type struct OwnershipAnswers {
     private intern:   mut InternTable*;
     /// By `TypeRef::key`: 0 for one not asked about, else 1, with 2 added
     /// for a `Copy` type, 4 for one with something to release and 8 for one
-    /// that names a type parameter, of which neither is known.
-    private answers:  [u8];
+    /// that names a type parameter, of which neither is known.  Jobs that ask
+    /// about one type at the same time each find the same.
+    private answers:  [Atomic<u8>];
 
     static new(arena: mut TypeArena*, registry: GenericRegistry*, intern: mut InternTable*) -> OwnershipAnswers {
         return OwnershipAnswers { arena: arena, registry: registry, intern: intern, answers: [] };
@@ -59,15 +62,20 @@ type struct OwnershipAnswers {
 
     private of(mut &this, t: TypeRef) -> u8 {
         const at: i64 = t.key() as i64;
-        if (at >= this.answers.length()) { this.answers.resize(at + at / 2 + 1, 0); }
-        if (this.answers[at] == 0) {
-            mut answer: u8 = 1;
+        if (at >= this.answers.length()) {
+            OrderedJobs::take_turn();
+            const needed: i64 = at + at / 2 + 1;
+            while (this.answers.length() < needed) { this.answers.push(Atomic::<u8>::new(0)); }
+        }
+        mut answer: u8 = this.answers[at].load(MemoryOrder::Relaxed);
+        if (answer == 0) {
+            answer = 1;
             if (OwnershipQuery::is_copy(this.arena, this.registry, this.intern, t)) { answer |= 2; }
             if (OwnershipQuery::needs_drop(this.arena, this.registry, this.intern, t)) { answer |= 4; }
             if (this.arena.contains_generic_param(t)) { answer |= 8; }
-            this.answers[at] = answer;
+            this.answers[at].store(answer, MemoryOrder::Relaxed);
         }
-        return this.answers[at];
+        return answer;
     }
 }
 

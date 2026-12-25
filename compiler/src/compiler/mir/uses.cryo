@@ -8,6 +8,7 @@
 namespace compiler::mir::uses;
 
 import compiler::names::{ DefId, IntrinsicKind };
+import compiler::diag::{ SourceSpan };
 import compiler::ast::{ DeclarationNode, FunctionDecl, TraitDecl };
 import compiler::hir::{ OwnerId };
 import compiler::mir::{
@@ -18,6 +19,76 @@ import compiler::types::{ FunctionType, HeadTerms, ObjectType, OverloadId, Trait
 import compiler::thir::{ ThirBody };
 import compiler::typeck::{ Conversion };
 import std::collections::str::{ Str };
+
+/// What a body uses in the blocks that run in an instance of it, as they are
+/// before its releases are decided: deciding them takes out blocks no
+/// control comes to, and what those use is asked for all the same.
+type struct NotedUses {
+    /// Whether each function the body uses at types is used.
+    functions: [boolean];
+    /// The types it makes values of from their parts, closures among them.
+    made:      [TypeRef];
+    /// Where it catches a panic.
+    caught:    [SourceSpan];
+    /// What the lambdas written in it use.
+    lambdas:   [NotedUses];
+
+    static of(instance: MirInstance*) -> NotedUses {
+        const body: MirBody* = instance.body;
+        mut noted: NotedUses = NotedUses { functions: [], made: [], caught: [], lambdas: [] };
+        for (mut i: i64 = 0; i < body.uses.length(); i++) { noted.functions.push(false); }
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
+            const block: &MirBlock = &body.blocks[b];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                noted.values(&block.statements[s].kind.operands());
+                match (&block.statements[s].kind) {
+                    MirStatementKind::Assign(_, MirRvalue::Intrinsic(_, named, _))                    => { noted.function_(named); }
+                    MirStatementKind::Assign(place, MirRvalue::Aggregate(MirAggregateKind::Whole, _)) => { noted.made.push(instance.type_of_place(&place)); }
+                    _                                                                                 => { }
+                }
+            }
+            noted.values(&block.terminator.kind.operands());
+            match (&block.terminator.kind) {
+                MirTerminatorKind::Call(call) => {
+                    match (&call.callee) {
+                        MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { noted.caught.push(block.terminator.origin.span); }
+                        _                                                => { }
+                    }
+                    match (&call.callee) {
+                        MirCallee::Function(named) | MirCallee::Intrinsic(_, named) => { noted.function_(named); }
+                        _                                                           => { }
+                    }
+                }
+                _                             => { }
+            }
+        }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { noted.lambdas.push(NotedUses::of(instance.lambda(i))); }
+        return noted;
+    }
+
+    /// Note each function that is a value among `read`.
+    private values(mut &this, read: &MirOperands) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Function(named) => { this.function_(named); }
+                        _                                 => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private function_(mut &this, named: MirFunction) -> void {
+        match (named) {
+            MirFunction::At(position) => { this.functions[position as i64] = true; }
+            _                         => { }
+        }
+    }
+}
 
 implement struct MirInstances {
     /// Ask for the methods each type with no type parameters takes from the
@@ -73,71 +144,40 @@ implement struct MirInstances {
     /// use is at its types, and refuse what these types do not have.
     /// `source` is what the body is built from, null for one no source
     /// writes.
-    find_uses(mut &this, instance: mut MirInstance*, source: ThirBody*) -> void {
+    find_uses(mut &this, instance: mut MirInstance*, source: ThirBody*, noted: &NotedUses) -> void {
         const body: MirBody* = instance.body;
+        for (mut i: i64 = 0; i < noted.made.length(); i++) {
+            if (this.program.closure_body(noted.made[i]) != null) { this.entry_of_closure(noted.made[i]); }
+        }
+        for (mut i: i64 = 0; i < noted.caught.length(); i++) { InstanceRefusals { ctx: this.ctx }.catching(noted.caught[i]); }
+        // A body that names no type parameter leaves nothing to its types.
+        if (!instance.is_as_written()) { this.judge_choices(instance, source); }
+        for (mut i: i64 = 0; i < noted.functions.length(); i++) {
+            if (noted.functions[i]) { instance.set_callee(i as u32, this.found_in(instance, &body.uses[i].used, body.uses[i].span)); }
+        }
+        // Only a body the source writes has lambdas.
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.find_uses(instance.lambda_mutable(i), &source.nested[i], &noted.lambdas[i]); }
+    }
+
+    /// Refuse what the body of `instance` leaves to its types and they do not
+    /// have.
+    private judge_choices(&this, instance: MirInstance*, source: ThirBody*) -> void {
         const refusals: InstanceRefusals = InstanceRefusals { ctx: this.ctx };
-        // Whether each function is used in a block that runs.
-        mut used: [boolean] = [];
-        for (mut i: i64 = 0; i < body.uses.length(); i++) { used.push(false); }
-        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+        for (mut b: i64 = 0; b < instance.body.blocks.length(); b++) {
             if (!instance.runs(b)) { continue; }
-            const block: &MirBlock = &body.blocks[b];
+            const block: &MirBlock = &instance.body.blocks[b];
             for (mut s: i64 = 0; s < block.statements.length(); s++) {
-                MirInstances::note_functions(&block.statements[s].kind.operands(), &used);
                 match (&block.statements[s].kind) {
-                    MirStatementKind::Assign(_, MirRvalue::Intrinsic(_, named, _))                             => { MirInstances::note_function(named, &used); }
-                    MirStatementKind::Assign(place, MirRvalue::Aggregate(MirAggregateKind::Whole, _))   => {
-                        const made: TypeRef = instance.type_of_place(&place);
-                        if (this.program.closure_body(made) != null) { this.entry_of_closure(made); }
-                    }
                     MirStatementKind::Assign(place, MirRvalue::Convert(value, Conversion::OfParameter)) => {
                         refusals.cast(instance, source, &value, &place, block.statements[s].origin.span);
                     }
                     _                                                                                   => { }
                 }
             }
-            MirInstances::note_functions(&block.terminator.kind.operands(), &used);
             match (&block.terminator.kind) {
-                MirTerminatorKind::Call(call) => {
-                    match (&call.callee) {
-                        MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { refusals.catching(block.terminator.origin.span); }
-                        _                                                => { }
-                    }
-                    match (&call.callee) {
-                        MirCallee::Function(named) | MirCallee::Intrinsic(_, named) => { MirInstances::note_function(named, &used); }
-                        _                                                           => { }
-                    }
-                }
                 MirTerminatorKind::StaticSwitch(choice) => { refusals.static_choice(instance, &choice, block.terminator.origin.span); }
                 _                                       => { }
             }
-        }
-        for (mut i: i64 = 0; i < used.length(); i++) {
-            if (used[i]) { instance.set_callee(i as u32, this.found_in(instance, &body.uses[i].used, body.uses[i].span)); }
-        }
-        // Only a body the source writes has lambdas.
-        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.find_uses(instance.lambda_mutable(i), &source.nested[i]); }
-    }
-
-    /// Note each function that is a value among `read`.
-    private static note_functions(read: &MirOperands, used: mut &[boolean]) -> void {
-        for (mut i: i64 = 0; i < read.length(); i++) {
-            match (read.at(i)) {
-                MirOperand::Constant(constant) => {
-                    match (constant.value) {
-                        MirConstantValue::Function(named) => { MirInstances::note_function(named, used); }
-                        _                                 => { }
-                    }
-                }
-                _ => { }
-            }
-        }
-    }
-
-    private static note_function(named: MirFunction, used: mut &[boolean]) -> void {
-        match (named) {
-            MirFunction::At(position) => { used[position as i64] = true; }
-            _                         => { }
         }
     }
 
@@ -214,7 +254,7 @@ implement struct MirInstances {
         const release: mut MirInstance* = this.bodies.add_release(this.ctx, released);
         // The release of a future whose body is refused has nothing to run.
         if (release == null) { return; }
-        this.find_uses(release, null);
+        this.find_uses(release, null, &NotedUses::of(release));
         this.ask_for_uses(release);
     }
 }

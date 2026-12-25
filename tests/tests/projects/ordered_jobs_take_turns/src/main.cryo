@@ -1,0 +1,152 @@
+///! `OrderedJobs` runs jobs on several threads that change what they share in
+///! the order of their table, each while no other runs, and that may wait for
+///! a job before them.  A job that panics in its turn must give it up: the
+///! jobs after it would wait forever otherwise, so that one runs in a child
+///! process under a deadline.
+
+namespace main;
+
+import std::fmt;
+import std::env;
+import std::core::intrinsics;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::process::command::{ Command };
+import std::process::child::{ Child };
+import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::time::duration::{ Duration };
+import std::time::clock::{ sleep };
+import compiler::utils::ordered_jobs::{ OrderedJobs };
+
+const ROLE_VARIABLE: string = "ORDERED_JOBS_TEST_ROLE";
+const JOB_COUNT: i64 = 300;
+
+/// What the jobs share, changed only by one that has its turn.
+type struct Shared {
+    /// The jobs that changed it, in the order they did.
+    order:   [i64];
+    /// How many jobs run that have not asked for their turn.
+    reading: Atomic<i64>;
+    /// How many turns came while another job ran.
+    crowded: i64;
+    /// How many jobs went on before the one they waited for had ended.
+    early:   Atomic<i64>;
+
+    static new() -> Shared {
+        return Shared { order: [], reading: Atomic::<i64>::new(0), crowded: 0, early: Atomic::<i64>::new(0) };
+    }
+}
+
+type struct Job {
+    number: i64;
+    shared: mut Shared*;
+    ended:  Atomic<u32>;
+    jobs:   Job*;
+
+    /// Every third job changes nothing, and every fifth waits for the one
+    /// three before it.  The earlier of two neighbours takes longer, so jobs
+    /// that did not wait would end out of order.
+    run(mut &this) -> void {
+        this.shared.reading.fetch_add(1, MemoryOrder::SeqCst);
+        if (this.number % 4 == 0) { sleep(Duration::from_milliseconds(1)); }
+        if (this.number % 5 == 4) {
+            this.shared.reading.fetch_add(-1, MemoryOrder::SeqCst);
+            OrderedJobs::wait_for(this.number - 3);
+            this.shared.reading.fetch_add(1, MemoryOrder::SeqCst);
+            if (this.jobs[this.number - 3].ended.load(MemoryOrder::SeqCst) == 0) {
+                this.shared.early.fetch_add(1, MemoryOrder::SeqCst);
+            }
+        }
+        this.shared.reading.fetch_add(-1, MemoryOrder::SeqCst);
+        if (this.number % 3 != 0) {
+            OrderedJobs::take_turn();
+            if (this.shared.reading.load(MemoryOrder::SeqCst) != 0) { this.shared.crowded += 1; }
+            this.shared.order.push(this.number);
+            // It has its turn until it ends.
+            if (OrderedJobs::take_turn()) { this.shared.crowded += 1; }
+        }
+        this.ended.store(1, MemoryOrder::SeqCst);
+    }
+}
+
+type struct Checks {
+    failed: i32;
+
+    check(mut &this, what: string, got: i64, want: i64) -> void {
+        if (got != want) {
+            fmt::printf("FAIL %s: got %lld, want %lld\n", what, got, want);
+            this.failed += 1;
+        }
+    }
+
+    /// Run the jobs on `threads` threads.
+    on_threads(mut &this, threads: u32) -> void {
+        mut shared: Shared = Shared::new();
+        mut jobs: [Job] = [];
+        for (mut i: i64 = 0; i < JOB_COUNT; i++) {
+            jobs.push(Job { number: i, shared: &shared, ended: Atomic::<u32>::new(0), jobs: null });
+        }
+        for (mut i: i64 = 0; i < JOB_COUNT; i++) { jobs[i].jobs = jobs.as_pointer(); }
+        OrderedJobs::run(&jobs, threads, 0, (job: mut Job*) -> void { job.run(); });
+
+        mut wanted: i64 = 0;
+        mut misplaced: i64 = 0;
+        for (mut i: i64 = 0; i < JOB_COUNT; i++) {
+            if (i % 3 == 0) { continue; }
+            if (wanted >= shared.order.length() || shared.order[wanted] != i) { misplaced += 1; }
+            wanted += 1;
+        }
+        fmt::printf("%u threads\n", threads);
+        this.check("changes made", shared.order.length(), wanted);
+        this.check("changes made out of order", misplaced, 0);
+        this.check("turns that came while another job ran", shared.crowded, 0);
+        this.check("jobs that did not wait for the one they named", shared.early.load(MemoryOrder::SeqCst), 0);
+    }
+}
+
+/// The child's role: the second job panics once it has its turn, and those
+/// after it ask for theirs.
+function job_panics() -> int {
+    mut numbers: [i64] = [0, 1, 2, 3, 4, 5, 6, 7];
+    OrderedJobs::run(&numbers, 4, 0, (number: mut i64*) -> void {
+        OrderedJobs::take_turn();
+        if (*number == 1) { panic("a job panicked in its turn", intrinsics::location()); }
+    });
+    return 0;
+}
+
+function main() -> int {
+    if (env::var(Str::new(ROLE_VARIABLE)).is_some()) { return job_panics(); }
+
+    mut checks: Checks = Checks { failed: 0 };
+    checks.check("a turn waited for outside a job", if (OrderedJobs::take_turn()) { 1 } else { 0 }, 0);
+    checks.on_threads(1);
+    checks.on_threads(2);
+    checks.on_threads(8);
+
+    const exe: String = match (env::current_executable()) {
+        Option::Some(path) => { path }
+        Option::None       => { fmt::printf("cannot find this executable\n"); return 2; }
+    };
+    mut command: Command = Command::new(exe.as_str());
+    command.env(Str::new(ROLE_VARIABLE), Str::new("panics"));
+    mut child: Child = match (command.spawn()) {
+        Result::Ok(started) => { started }
+        Result::Err(_)      => { fmt::printf("cannot start the child process\n"); return 2; }
+    };
+    match (child.wait_timeout(Duration::from_seconds(60))) {
+        Result::Ok(Option::Some(status)) => {
+            checks.check("exit code after a job panicked", status.exit_code().unwrap_or(-1) as i64, 101);
+        }
+        Result::Ok(Option::None) => {
+            checks.check("processes that hung after a job panicked", 1, 0);
+            // The failure is recorded above; this only cleans up.
+            match (child.kill()) { Result::Ok(_) => { } Result::Err(_) => { } }
+            match (child.wait()) { Result::Ok(_) => { } Result::Err(_) => { } }
+        }
+        Result::Err(_) => { checks.check("child processes that cannot be waited for", 1, 0); }
+    }
+
+    fmt::printf("ordered jobs checks: %d failed\n", checks.failed);
+    return if (checks.failed == 0) { 0 } else { 1 };
+}
