@@ -1,0 +1,302 @@
+/// Where each local of a body lives as it is interpreted: in registers, where
+/// its value can be reached by nothing but its name and every use of it is
+/// known to be sound before the body runs, else in memory, whose checks then
+/// judge each use.
+
+namespace compiler::interpret::homes;
+
+import compiler::interpret::{ Layout, ValueShape };
+import compiler::mir::{
+    Flow, FlowAnalysis, FlowJoin, MirBody, MirInstance, MirLocalId, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind,
+    PlaceVisitor,
+};
+import compiler::types::{ TypeKind, TypeRef };
+import compiler::utils::{ BitSet };
+
+/// How a local is held.
+type enum LocalHome with [Eq] {
+    /// Its value in registers.
+    Register;
+    /// The result of checked arithmetic, a tuple whose two parts are each in
+    /// registers.
+    Pair;
+    /// In storage of its own, whose address is in registers.
+    Memory;
+}
+
+type struct Homes {
+    private homes: [LocalHome];
+    private uses:  LocalUses;
+    private flow:  Flow;
+    /// The locals used where they may have no storage.
+    private unstarted: BitSet;
+    /// Those whose storage no instruction starts, which have it throughout.
+    private started:   BitSet;
+
+    static of(instance: MirInstance*, layout: Layout*) -> Homes {
+        const body: MirBody* = instance.body;
+        const count: i64 = body.locals.length();
+        mut candidates: Candidates = Candidates { instance: instance, layout: layout, refused: BitSet::empty(count), pairs: BitSet::empty(count) };
+        mut started: BitSet = BitSet::empty(count);
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::StorageLive(local) => { started.insert(local.index as i64); }
+                    _                                    => { }
+                }
+            }
+            if (instance.runs(b)) { candidates.find_in(b); }
+        }
+        const uses: LocalUses = LocalUses { instance: instance, layout: layout, count: count, started: started.copy() };
+        const flow: Flow = Flow::solve(body, &uses);
+        mut faults: LocalFaults = LocalFaults { unheld: BitSet::empty(count), unstarted: BitSet::empty(count) };
+        mut held: BitSet = uses.entry();
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b) || !flow.start(b, &held)) { continue; }
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) { uses.pass(&held, &body.blocks[b].statements[s].kind, &faults); }
+            uses.pass_end(&held, &body.blocks[b].terminator.kind, &faults);
+        }
+        mut homes: [LocalHome] = [];
+        for (mut i: i64 = 0; i < count; i++) {
+            const t: TypeRef = instance.local_type(MirLocalId { index: i as u32 });
+            const is_refused: boolean = candidates.refused.contains(i) || faults.unheld.contains(i) || faults.unstarted.contains(i);
+            homes.push(match (layout.shape(t)) {
+                _ if (is_refused)                                                                              => { LocalHome::Memory }
+                ValueShape::Whole(_) if (i > body.argument_count as i64 && candidates.pairs.contains(i) && layout.kind_of(t) == TypeKind::Tuple) => { LocalHome::Pair }
+                ValueShape::Whole(_)                                                                           => { LocalHome::Memory }
+                _                                                                                              => { LocalHome::Register }
+            });
+        }
+        return Homes { homes: homes, uses: uses, flow: flow, unstarted: faults.unstarted, started: started };
+    }
+
+    at(&this, local: MirLocalId) -> LocalHome { return this.homes[local.index as i64]; }
+
+    is_in_memory(&this, local: MirLocalId) -> boolean { return this.at(local) == LocalHome::Memory; }
+
+    /// Whether a use of `local`, which is in memory, has to ask whether it
+    /// has storage.
+    is_asked_for(&this, local: MirLocalId) -> boolean { return this.unstarted.contains(local.index as i64); }
+
+    /// Whether `local` has its storage throughout.
+    is_standing(&this, local: MirLocalId) -> boolean { return !this.started.contains(local.index as i64); }
+
+    /// Whether control can come to `block`.
+    reaches(&this, block: i64) -> boolean { return this.flow.reached.contains(block); }
+
+    /// The locals known to have no storage where `block` ends.
+    ended_after(&this, block: i64) -> BitSet {
+        mut held: BitSet = this.uses.entry();
+        this.flow.start(block, &held);
+        for (mut s: i64 = 0; s < this.uses.instance.body.blocks[block].statements.length(); s++) { this.uses.statement(&held, block, s); }
+        mut ended: BitSet = BitSet::empty(this.uses.count);
+        for (mut i: i64 = 0; i < this.uses.count; i++) { if (held.contains(this.uses.absent(i))) { ended.insert(i); } }
+        return ended;
+    }
+}
+
+// ---- What only memory can do ----
+
+/// Finds the locals that have to be in memory for what is done with them,
+/// and those checked arithmetic gives a value.
+type struct Candidates {
+    instance: MirInstance*;
+    layout:   Layout*;
+    refused:  BitSet;
+    pairs:    BitSet;
+
+    find_in(mut &this, block: i64) -> void {
+        const body: MirBody* = this.instance.body;
+        for (mut s: i64 = 0; s < body.blocks[block].statements.length(); s++) {
+            const statement: &MirStatementKind = &body.blocks[block].statements[s].kind;
+            this.visit_statement(statement);
+            match (statement) {
+                MirStatementKind::Assign(place, value) if (place.is_local()) => {
+                    match (&value) {
+                        MirRvalue::CheckedBinary(_, _, _) => { this.pairs.insert(place.local.index as i64); }
+                        MirRvalue::Discriminant(tested)   => { this.refuse(&tested); }
+                        _                                 => { this.refuse_pair(&place); }
+                    }
+                }
+                MirStatementKind::Assign(_, MirRvalue::Discriminant(tested)) => { this.refuse(&tested); }
+                MirStatementKind::Displace(local, place) => {
+                    this.refused.insert(local.index as i64);
+                    this.refuse(&place);
+                }
+                MirStatementKind::BeginArguments(list) | MirStatementKind::EndArguments(list) => { this.refused.insert(list.index as i64); }
+                _ => { }
+            }
+        }
+        const terminator: &MirTerminatorKind = &body.blocks[block].terminator.kind;
+        this.visit_terminator(terminator);
+        match (terminator) {
+            MirTerminatorKind::Drop(drop) if (this.instance.needs_release(&drop.place)) => { this.refuse(&drop.place); }
+            MirTerminatorKind::Call(call) if (call.destination.is_local())              => { this.refuse_pair(&call.destination); }
+            _                                                                           => { }
+        }
+    }
+
+    /// `place` is something an address leads to.
+    private refuse(mut &this, place: &MirPlace) -> void { if (!Candidates::starts_behind_address(place)) { this.refused.insert(place.local.index as i64); } }
+
+    /// Whether the first step from the local is through an address it holds.
+    static starts_behind_address(place: &MirPlace) -> boolean { return !place.is_local() && place.projections[0] == MirProjection::Dereference; }
+
+    /// `place`, a local, is given a value that checked arithmetic does not
+    /// make: a tuple is then the bytes of its parts.
+    private refuse_pair(mut &this, place: &MirPlace) -> void { if (this.is_whole(place.local)) { this.refused.insert(place.local.index as i64); } }
+
+    /// Whether the value of `local` is the bytes of its parts.
+    private is_whole(&this, local: MirLocalId) -> boolean {
+        return match (this.layout.shape(this.instance.local_type(local))) {
+            ValueShape::Whole(_) => { true }
+            _                    => { false }
+        };
+    }
+}
+
+implement trait PlaceVisitor for Candidates {
+    /// A part of a tuple is read by itself; any other local that is no
+    /// address is read whole.
+    read(mut &this, place: &MirPlace) -> void {
+        if (Candidates::starts_behind_address(place)) { return; }
+        const is_part: boolean = place.projections.length() == 1 && match (place.projections[0]) {
+            MirProjection::Field(_) => { true }
+            _                       => { false }
+        };
+        if (if (this.is_whole(place.local)) { !is_part } else { !place.is_local() }) { this.refused.insert(place.local.index as i64); }
+    }
+
+    given(mut &this, place: &MirPlace) -> void { if (!place.is_local()) { this.refuse(place); } }
+
+    addressed(mut &this, place: &MirPlace) -> void { this.refuse(place); }
+}
+
+// ---- What each use finds ----
+
+/// The locals some use of which is not known to be sound.
+type struct LocalFaults {
+    /// Those read where they may hold nothing.
+    unheld:    BitSet;
+    /// Those used where they may have no storage.
+    unstarted: BitSet;
+}
+
+/// Which locals are sure to have storage, to have none, and to hold a value,
+/// at each point.
+type struct LocalUses {
+    instance: MirInstance*;
+    layout:   Layout*;
+    count:    i64;
+    /// Those whose storage an instruction starts.
+    started:  BitSet;
+
+    private present(&this, local: i64) -> i64 { return local; }
+
+    absent(&this, local: i64) -> i64 { return this.count + local; }
+
+    private holding(&this, local: i64) -> i64 { return 2 * this.count + local; }
+
+    /// The local is used, with storage, and with a value where `is_read`.
+    private used(&this, held: mut &BitSet, local: MirLocalId, is_read: boolean, faults: mut LocalFaults*) -> void {
+        if (faults == null) { return; }
+        const index: i64 = local.index as i64;
+        if (!held.contains(this.present(index))) { faults.unstarted.insert(index); }
+        if (is_read && !held.contains(this.holding(index)) && this.layout.bytes(this.instance.local_type(local)) > 0) { faults.unheld.insert(index); }
+    }
+
+    /// The way to `place` is gone; what it leads to is read where `is_read`.
+    private reached(&this, held: mut &BitSet, place: &MirPlace, is_read: boolean, faults: mut LocalFaults*) -> void {
+        this.used(held, place.local, is_read || !place.is_local(), faults);
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Index(index) => { this.used(held, index, true, faults); }
+                _                           => { }
+            }
+        }
+    }
+
+    private read_all(&this, held: mut &BitSet, operands: MirOperands, faults: mut LocalFaults*) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands.at(i)) {
+                MirOperand::Copy(place) => { this.reached(held, &place, true, faults); }
+                MirOperand::Move(place) | MirOperand::Take(place) => {
+                    this.reached(held, &place, true, faults);
+                    if (!Candidates::starts_behind_address(&place)) { held.remove(this.holding(place.local.index as i64)); }
+                }
+                MirOperand::Constant(_) => { }
+            }
+        }
+    }
+
+    private give(&this, held: mut &BitSet, place: &MirPlace) -> void { if (place.is_local()) { held.insert(this.holding(place.local.index as i64)); } }
+
+    pass(&this, held: mut &BitSet, statement: &MirStatementKind, faults: mut LocalFaults*) -> void {
+        match (statement) {
+            MirStatementKind::Assign(place, value) => {
+                this.reached(held, &place, false, faults);
+                match (&value) {
+                    MirRvalue::AddressOf(borrowed)  => { this.reached(held, &borrowed, false, faults); }
+                    MirRvalue::Discriminant(tested) => { this.reached(held, &tested, true, faults); }
+                    _                               => { }
+                }
+                this.read_all(held, value.operands(), faults);
+                this.give(held, &place);
+            }
+            MirStatementKind::Displace(local, place) => {
+                this.used(held, local, false, faults);
+                this.reached(held, &place, false, faults);
+            }
+            MirStatementKind::StorageLive(local)     => {
+                const index: i64 = local.index as i64;
+                if (faults != null && !held.contains(this.absent(index))) { faults.unstarted.insert(index); }
+                held.insert(this.present(index));
+                held.remove(this.absent(index));
+                held.remove(this.holding(index));
+            }
+            MirStatementKind::StorageDead(local)     => {
+                const index: i64 = local.index as i64;
+                this.used(held, local, false, faults);
+                held.remove(this.present(index));
+                held.insert(this.absent(index));
+                held.remove(this.holding(index));
+            }
+            MirStatementKind::BeginArguments(list) | MirStatementKind::EndArguments(list) => { this.used(held, list, false, faults); }
+            MirStatementKind::Assembly(_) | MirStatementKind::Nop => { }
+        }
+    }
+
+    pass_end(&this, held: mut &BitSet, terminator: &MirTerminatorKind, faults: mut LocalFaults*) -> void {
+        match (terminator) {
+            MirTerminatorKind::Call(call) => { this.reached(held, &call.destination, false, faults); }
+            MirTerminatorKind::Drop(drop) => { this.reached(held, &drop.place, false, faults); }
+            MirTerminatorKind::Return     => { this.used(held, MirLocalId::result(), true, faults); }
+            _                             => { }
+        }
+        this.read_all(held, terminator.operands(), faults);
+    }
+}
+
+implement trait FlowAnalysis for LocalUses {
+    join(&this) -> FlowJoin { return FlowJoin::Every; }
+
+    entry(&this) -> BitSet {
+        mut held: BitSet = BitSet::empty(3 * this.count);
+        for (mut i: i64 = 0; i < this.count; i++) {
+            held.insert(if (this.started.contains(i)) { this.absent(i) } else { this.present(i) });
+            if (i > 0 && i <= this.instance.body.argument_count as i64) { held.insert(this.holding(i)); }
+        }
+        return held;
+    }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void { this.pass(held, &this.instance.body.blocks[block].statements[position].kind, null); }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { this.pass_end(held, &this.instance.body.blocks[block].terminator.kind, null); }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void {
+        match (&this.instance.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Call(call) => { this.give(held, &call.destination); }
+            _                             => { }
+        }
+    }
+}

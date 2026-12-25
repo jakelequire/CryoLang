@@ -5,7 +5,7 @@
 namespace compiler::interpret::memory;
 
 import compiler::types::{ OverloadId, TypeRef };
-import compiler::interpret::{ AccessFault, Address, ByteRun, Bytes, CodeTarget, HostMemory, Region, Scalar, ScalarForm };
+import compiler::interpret::{ AccessFault, Address, ByteRun, CodeTarget, HostMemory, Region, Scalar, ScalarForm };
 import compiler::mir::{ MirInstance };
 import std::collections::str::{ Str };
 import std::core::drop::{ Drop };
@@ -47,9 +47,15 @@ type struct Allocation {
     start:   u64;
     /// How many bytes were asked for.
     bytes:   i64;
-    live:    boolean;
-    kind:    AllocationKind;
-    meaning: Meaning;
+    /// How many of them may be written: none of what is read-only.
+    writable: i64;
+    live:     boolean;
+    kind:     AllocationKind;
+    meaning:  Meaning;
+    /// The bytes of its piece of the region, and which size of all of its
+    /// kind those are.
+    piece:    u64;
+    size:     i64;
 }
 
 /// What a page of the region is divided into.
@@ -86,6 +92,39 @@ type struct PieceSize {
     }
 }
 
+/// What storage for a number of bytes takes: worked out once for storage
+/// that is made again and again.
+type struct StorageSize {
+    bytes: i64;
+    /// The bytes of a piece that holds them, and which size those are; no
+    /// bytes for storage of whole pages.
+    piece: u64;
+    size:  i64;
+    /// Whether the region can hold it.
+    fits:  boolean;
+
+    /// The size of storage for `bytes` bytes at a multiple of `alignment`.
+    /// The byte past those asked for is no allocation's, so that the address
+    /// of their end is no other allocation's start.
+    static of(bytes: i64, alignment: i64) -> StorageSize {
+        if (alignment as u64 > Region::PAGE || bytes as u64 >= Region::SPAN) { return StorageSize { bytes: bytes, piece: 0, size: 0, fits: false }; }
+        const units: u64 = bytes as u64 / Memory::UNIT + 1;
+        const aligned: u64 = alignment as u64 / Memory::UNIT;
+        mut size: PieceSize = PieceSize::of(if (units < aligned) { aligned } else { units });
+        if (aligned > 1 && size.units % aligned != 0) { size = PieceSize::of(StorageSize::doubled_past(size.units)); }
+        const piece: u64 = size.units * Memory::UNIT;
+        if (piece < Region::PAGE) { return StorageSize { bytes: bytes, piece: piece, size: size.index, fits: true }; }
+        return StorageSize { bytes: bytes, piece: 0, size: PieceSize::of(bytes as u64 / Region::PAGE + 1).index, fits: true };
+    }
+
+    /// The least power of two that is no less than `count`.
+    private static doubled_past(count: u64) -> u64 {
+        mut power: u64 = 1;
+        while (power < count) { power = power * 2; }
+        return power;
+    }
+}
+
 /// The allocations of one run.
 type struct Memory {
     private region: Region;
@@ -93,7 +132,9 @@ type struct Memory {
     /// take.  A place is a piece of the region for good.  An allocation's
     /// number holds its place in the low half, and above it how many the
     /// place held before.
-    private places: [Allocation];
+    places:  [Allocation];
+    /// Where the first of them is.
+    table:   mut Allocation*;
     /// The pages of the region that have been divided.
     private pages:  [Page];
     /// The free places of each size below a page, then those of whole pages.
@@ -108,22 +149,26 @@ type struct Memory {
     exhausted: boolean;
 
     /// The part of an allocation's number that is its place.
-    private const PLACE: i64 = (1 << 32) - 1;
+    const PLACE: i64 = (1 << 32) - 1;
 
     /// The bytes sizes below a page are counted in, which is how aligned
     /// every allocation is.
-    private const UNIT: u64 = 16;
+    const UNIT: u64 = 16;
 
-    static new() -> Memory { return Memory { region: Region::reserve(), places: [], pages: [], small: [], large: [], code: [], c: HostMemory::unseen(), exhausted: false }; }
+    static new() -> Memory { return Memory { region: Region::reserve(), places: [], table: null, pages: [], small: [], large: [], code: [], c: HostMemory::unseen(), exhausted: false }; }
 
     // ---- Allocations ----
 
     /// `bytes` uninitialised bytes at a multiple of `alignment`, or null
     /// where the host has no memory for them.
-    allocate(mut &this, bytes: i64, alignment: i64, kind: AllocationKind) -> Address {
-        const place: i64 = match (this.free_place(bytes as u64, alignment as u64)) {
-            Option::Some(found) => { found }
-            Option::None        => {
+    allocate(mut &this, bytes: i64, alignment: i64, kind: AllocationKind) -> Address { return this.allocate_sized(&StorageSize::of(bytes, alignment), kind); }
+
+    /// `allocate` for storage whose size is worked out.
+    allocate_sized(mut &this, size: &StorageSize, kind: AllocationKind) -> Address {
+        const found: Option<i64> = if (size.piece != 0) { this.small_place(size) } else { this.large_place(size) };
+        const place: i64 = match (found) {
+            Option::Some(free) => { free }
+            Option::None       => {
                 match (kind) {
                     AllocationKind::Heap => { }
                     _                    => { this.exhausted = true; }
@@ -134,29 +179,12 @@ type struct Memory {
         const made: mut &Allocation = &this.places[place];
         made.live = true;
         made.kind = kind;
-        made.bytes = bytes;
+        made.bytes = size.bytes;
+        made.writable = match (kind) {
+            AllocationKind::Literal => { 0 }
+            _                       => { size.bytes }
+        };
         return Address { allocation: made.number, at: made.start };
-    }
-
-    /// A free place of more than `bytes` bytes, which hold nothing, at a
-    /// multiple of `alignment`.  The byte past those asked for is no
-    /// allocation's, so that the address of their end is no other
-    /// allocation's start.
-    private free_place(mut &this, bytes: u64, alignment: u64) -> Option<i64> {
-        if (alignment > Region::PAGE || bytes >= Region::SPAN) { return Option::None; }
-        const units: u64 = bytes / Memory::UNIT + 1;
-        const aligned: u64 = alignment / Memory::UNIT;
-        mut size: PieceSize = PieceSize::of(if (units < aligned) { aligned } else { units });
-        if (aligned > 1 && size.units % aligned != 0) { size = PieceSize::of(Memory::doubled_past(size.units)); }
-        const piece: u64 = size.units * Memory::UNIT;
-        return if (piece < Region::PAGE) { this.small_place(size, piece) } else { this.large_place(bytes) };
-    }
-
-    /// The least power of two that is no less than `count`.
-    private static doubled_past(count: u64) -> u64 {
-        mut power: u64 = 1;
-        while (power < count) { power = power * 2; }
-        return power;
     }
 
     /// An address that stands for `meaning` and never ends.
@@ -172,7 +200,7 @@ type struct Memory {
     standing_for_code(mut &this, meaning: Meaning, target: CodeTarget) -> Address {
         if (this.code.is_empty()) {
             const count: u64 = Region::PAGE / CodeTarget::BYTES;
-            const first: i64 = match (this.divide(1, CodeTarget::BYTES, count)) {
+            const first: i64 = match (this.divide(1, CodeTarget::BYTES, count, 0)) {
                 Option::Some(made) => { made }
                 Option::None       => {
                     this.exhausted = true;
@@ -188,29 +216,32 @@ type struct Memory {
         made.live = true;
         made.kind = AllocationKind::Literal;
         made.bytes = 0;
+        made.writable = 0;
         made.meaning = meaning;
         target.write_at(made.start);
         return Address { allocation: made.number, at: made.start };
     }
 
-    /// A free piece of `piece` bytes, the size `size`, whose bytes hold
-    /// nothing.
-    private small_place(mut &this, size: PieceSize, piece: u64) -> Option<i64> {
-        while (this.small.length() <= size.index) { this.small.push([]); }
-        if (this.small[size.index].is_empty()) {
-            const count: u64 = Region::PAGE / piece;
-            const first: i64 = this.divide(1, piece, count)?;
+    /// A free piece of the size `size`, whose bytes hold nothing.
+    private small_place(mut &this, size: &StorageSize) -> Option<i64> {
+        while (this.small.length() <= size.size) { this.small.push([]); }
+        const free: mut &[i64] = &this.small[size.size];
+        if (free.is_empty()) {
+            const count: u64 = Region::PAGE / size.piece;
+            const first: i64 = this.divide(1, size.piece, count, size.size)?;
             // The first pieces are taken first.
-            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { this.small[size.index].push(first + i); }
+            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { free.push(first + i); }
         }
-        const place: i64 = this.small[size.index].pop()?;
-        libc::memset(this.region.run(this.places[place].start).marks, 0, piece);
+        const place: i64 = free.pop()?;
+        libc::memset((this.places[place].start + Region::SPAN) as mut u8*, 0, size.piece);
         return Option::Some(place);
     }
 
-    /// Whole pages for `bytes` bytes, which hold nothing.
-    private large_place(mut &this, bytes: u64) -> Option<i64> {
-        const size: PieceSize = PieceSize::of(bytes / Region::PAGE + 1);
+    /// Whole pages for storage of the size `asked`, which hold nothing; none
+    /// where the region cannot hold it.
+    private large_place(mut &this, asked: &StorageSize) -> Option<i64> {
+        if (!asked.fits) { return Option::None; }
+        const size: PieceSize = PieceSize::of(asked.bytes as u64 / Region::PAGE + 1);
         while (this.large.length() <= size.index) { this.large.push([]); }
         const piece: u64 = size.units * Region::PAGE;
         return match (this.large[size.index].pop()) {
@@ -219,14 +250,14 @@ type struct Memory {
                 this.large[size.index].push(place);
                 Option::None
             }
-            Option::None        => { this.divide(size.units, piece, 1) }
+            Option::None        => { this.divide(size.units, piece, 1, size.index) }
         };
     }
 
     /// Give memory to the next `pages` pages of the region, divided into
-    /// `count` pieces of `piece` bytes: the first one's place, or none where
-    /// the host has no memory or the region no room.
-    private divide(mut &this, pages: u64, piece: u64, count: u64) -> Option<i64> {
+    /// `count` pieces of `piece` bytes, the size `size`: the first one's
+    /// place, or none where the host has no memory or the region no room.
+    private divide(mut &this, pages: u64, piece: u64, count: u64, size: i64) -> Option<i64> {
         const before: u64 = this.pages.length() as u64;
         const start: u64 = this.region.start + before * Region::PAGE;
         if (before + pages > Region::SPAN / Region::PAGE || !this.region.commit(start, pages * Region::PAGE)) { return Option::None; }
@@ -234,9 +265,11 @@ type struct Memory {
         for (mut i: u64 = 0; i < pages; i++) { this.pages.push(Page { start: start, piece: piece, first: first, count: count }); }
         for (mut i: u64 = 0; i < count; i++) {
             this.places.push(Allocation {
-                number: first + i as i64, start: start + i * piece, bytes: 0, live: false, kind: AllocationKind::Stack, meaning: Meaning::Storage,
+                number: first + i as i64, start: start + i * piece, bytes: 0, writable: 0, live: false, kind: AllocationKind::Stack, meaning: Meaning::Storage,
+                piece: piece, size: size,
             });
         }
+        this.table = this.places.as_mutable_pointer();
         return Option::Some(first);
     }
 
@@ -249,17 +282,20 @@ type struct Memory {
         ended.live = false;
         ended.number += Memory::PLACE + 1;
         ended.meaning = Meaning::Storage;
-        const piece: u64 = this.page_of(ended.start).piece;
-        if (piece < Region::PAGE) {
-            this.small[PieceSize::of(piece / Memory::UNIT).index].push(place);
+        if (ended.piece < Region::PAGE) {
+            this.small[ended.size].push(place);
         } else {
-            this.region.withdraw(ended.start, piece);
-            this.large[PieceSize::of(piece / Region::PAGE).index].push(place);
+            this.region.withdraw(ended.start, ended.piece);
+            this.large[ended.size].push(place);
         }
     }
 
     /// Make `allocation` read-only, as a string literal's bytes are.
-    seal(mut &this, allocation: i64) -> void { this.places[allocation & Memory::PLACE].kind = AllocationKind::Literal; }
+    seal(mut &this, allocation: i64) -> void {
+        const sealed: mut &Allocation = &this.places[allocation & Memory::PLACE];
+        sealed.kind = AllocationKind::Literal;
+        sealed.writable = 0;
+    }
 
     /// Whether `allocation` has not ended.
     is_live(&this, allocation: i64) -> boolean {
@@ -352,25 +388,6 @@ type struct Memory {
         const fault: AccessFault = this.check_writable(address, value.form().bytes());
         if (fault.is_none()) { this.run(address).write(value); }
         return fault;
-    }
-
-    /// The `count` bytes from `address`, as they stand.
-    taken(&this, address: Address, count: i64) -> Result<Bytes, AccessFault> {
-        const fault: AccessFault = this.check(address, count);
-        if (!fault.is_none()) { return Result::Err(fault); }
-        const found: Bytes = Bytes::new(count);
-        const source: ByteRun = this.run(address);
-        found.run().copy_from(&source, count);
-        return Result::Ok(found);
-    }
-
-    /// Put `value` at `address`, as it stands.
-    put(mut &this, address: Address, value: &Bytes) -> AccessFault {
-        const fault: AccessFault = this.check_writable(address, value.count);
-        if (!fault.is_none()) { return fault; }
-        const source: ByteRun = value.run();
-        this.run(address).copy_from(&source, value.count);
-        return AccessFault::None;
     }
 
     /// Put the bytes of `text` at `address`, and a zero byte after them.

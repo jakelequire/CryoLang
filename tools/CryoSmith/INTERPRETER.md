@@ -28,8 +28,7 @@ the interpreter then do the same wrong thing. A pinned corpus is what sees
 that (section 9): the hash and the releases written beside each seed are the
 program's meaning, whatever the compiler makes of it now.
 
-It is slow - two orders of magnitude behind a compiled build - which suits
-the small programs CryoSmith writes.
+It is many times slower than a compiled build, since every access is checked.
 
 ## 1. Where it lives
 
@@ -55,7 +54,10 @@ operators, the casts and the functions of section 6. `threads.cryo` runs the
 program's threads by turns and keeps its clock, `locks.cryo` its locks, and
 `system.cryo` is the operating system it calls. `mir_interpreter.cryo`
 finds the body a call runs, a global's first value and a release's
-destructor, and `mir_frame.cryo` does what each MIR instruction says.
+destructor. `translation.cryo` turns a body into the **code** of section 5
+(`code.cryo`) the first time it is called, `homes.cryo` says which of its
+locals need memory, and `execution.cryo` runs the code on the calls of
+`call_stack.cryo`.
 
 A generic body runs at the types a use of it gives: each set of them is an
 instance of its own (`MirInstance`), as it is in a build.
@@ -168,7 +170,8 @@ Every value lives in a tracked **place**. A place is a slot in an
 **allocation**:
 
 - each local and parameter of a running call is an allocation of its own,
-  made when the declaration runs and ended when its scope ends;
+  made when the declaration runs and ended when its scope ends, but for one
+  no address can lead to, which needs none (section 5);
 - each module-level variable is an allocation made, and initialised in
   declaration order, before `main` runs; one of the standard library's is
   made when it is first reached, and a second thread that reaches it then
@@ -267,7 +270,29 @@ is a violation; any other has it throughout. The blocks run from the first,
 each instruction reading its operands before it writes its result, until one
 returns or a panic leaves the frame, whose storage then ends. Calls nested
 more than 4096 deep are a violation, so a recursion that does not end stops
-the run before it uses up the interpreter's own stack.
+the run.
+
+**Code.** A body of MIR is translated once at the types it runs at, when it
+is first called, into a row of instructions of one size over **registers**:
+what the body alone decides - where a member lies, how a value is read, which
+function is called, what a constant is - is decided then. MIR is what is
+translated, at whichever phase is run, and nothing is made faster by leaving
+a check of the memory out. Each instruction the program runs often is done
+whole in one loop where nothing is wrong, on registers and on memory it
+checks itself; whatever else it meets, a fault among them, it leaves to one
+function that does the instruction by the rules of the machine.
+
+A number, a truth or an address held in a local that nothing takes the
+address of, and that every path gives a value before it reads it, is in a
+register. Any other local, every aggregate among them, is in memory. A read
+of a local that may not hold a value is therefore always a read of memory,
+which refuses it.
+
+**Calls.** The registers of a thread's calls lie one after another in a stack
+of their own, where a call writes its arguments where the called body reads
+them, so a call the program makes takes nothing of the host's stack. Only a
+call that no instruction makes does: C's calls back, the first value of a
+global, a thread's start, a signal's function.
 
 Before `main` the library is told of the program's arguments - its own name,
 the path of its source, and those given after `--` - and of the environment
@@ -336,7 +361,7 @@ the program must free what it allocated.
 **One runs at a time.** Each thread of the program has a thread of the host,
 for its stack, and exactly one of them runs. Its turn passes to the next in
 line where it waits, where it gives way (`thread::yield_now`), and after 10
-000 steps. The order depends on nothing outside the program, so a run goes
+000 steps, at the next place where steps are counted. The order depends on nothing outside the program, so a run goes
 the same way every time, on every host, unless it draws random bytes
 (`--fixed-random` holds those too): a program that comes out right only in
 some orders is seen in one of them, and always the same one. A statement of
@@ -349,6 +374,11 @@ after its storage ended, or before it was made, is a violation as any other
 access is; so are a lock taken again by the thread that holds it, and one
 let go of by a thread that does not. Where every thread waits and none for a
 time, the program would wait for good: a violation, `a deadlock`.
+
+**Steps** are the statements of MIR and what ends its blocks. They are counted
+before they are taken, for a block and those only it leads to at once, so the
+step limit stops a run at the start of such a stretch; a check that fails
+gives back the steps after it.
 
 **The clock is the run's own.** A step takes ten nanoseconds of it, and
 where every thread waits it goes at once to the first time one of them waits

@@ -786,6 +786,17 @@ void LLVMAddModuleFlag(LLVMModuleRef M, unsigned Behavior,
  * =================================================================== */
 
 typedef void *LLVMExecutionEngineRef;
+typedef void *LLVMMCJITMemoryManagerRef;
+
+/* The four callbacks, each a function of the C calling convention:
+ *   uint8_t *AllocateCodeSection(void *Opaque, uintptr_t Size, unsigned Alignment,
+ *                                unsigned SectionID, const char *SectionName)
+ *   uint8_t *AllocateDataSection(the same, then LLVMBool IsReadOnly)
+ *   LLVMBool FinalizeMemory(void *Opaque, char **ErrMsg), 0 when it is done
+ *   void     Destroy(void *Opaque), when the engine is disposed of */
+LLVMMCJITMemoryManagerRef LLVMCreateSimpleMCJITMemoryManager(void *Opaque,
+    void *AllocateCodeSection, void *AllocateDataSection, void *FinalizeMemory, void *Destroy);
+void     LLVMInitializeMCJITCompilerOptions(void *Options, size_t SizeOfOptions);
 
 void     LLVMLinkInMCJIT(void);
 LLVMBool LLVMCreateMCJITCompilerForModule(LLVMExecutionEngineRef *OutJIT, LLVMModuleRef M,

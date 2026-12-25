@@ -19,8 +19,8 @@ import std::ffi::libc;
 /// the null address, and for one no allocation of the program is known to
 /// hold.
 type struct Address {
-    allocation: i64;
     at:         u64;
+    allocation: i64;
 
     /// The allocation of an address made from none.
     const NO_ALLOCATION: i64 = -1;
@@ -65,10 +65,41 @@ implement enum Scalar {
             Scalar::Object(_, _)     => { ScalarForm::Object }
         };
     }
+
+    /// Put the value in the registers from `words` on.
+    put_in(&this, words: mut u64*) -> void {
+        match (this) {
+            Scalar::Integer(bits, _)       => {
+                words[0] = bits as u64;
+                words[1] = (bits >> 64) as u64;
+            }
+            Scalar::Float(number, kind)    => { words[0] = FloatValue::to_bits(number, kind) as u64; }
+            Scalar::Boolean(truth)         => { words[0] = truth as u64; }
+            Scalar::Pointer(address)       => { *(words as mut Address*) = address; }
+            Scalar::Object(address, table) => {
+                *(words as mut Address*) = address;
+                *((words + 2) as mut Address*) = table;
+            }
+        }
+    }
+
+    /// The value of `form` in the registers from `words` on.
+    static held_in(words: u64*, form: ScalarForm) -> Scalar {
+        return match (form) {
+            ScalarForm::Integer(kind) => {
+                const high: u128 = if (kind.width > 64) { (words[1] as u128) << 64 } else { 0 };
+                Scalar::Integer(kind.reduce(high | words[0] as u128), kind)
+            }
+            ScalarForm::Float(kind)   => { Scalar::Float(FloatValue::from_bits(words[0] as u128, kind), kind) }
+            ScalarForm::Boolean       => { Scalar::Boolean(words[0] != 0) }
+            ScalarForm::Pointer       => { Scalar::Pointer(*(words as Address*)) }
+            ScalarForm::Object        => { Scalar::Object(*(words as Address*), *((words + 2) as Address*)) }
+        };
+    }
 }
 
 /// How the bytes of a scalar are read.
-type enum ScalarForm {
+type enum ScalarForm with [Eq] {
     Integer(IntegerKind);
     Float(FloatKind);
     Boolean;
@@ -148,11 +179,11 @@ type struct ByteRun {
     const ADDRESS_START: u8 = 5;
 
     // The marks of eight bytes at once.
-    private const EACH_STATE: u64        = 0x0303030303030303;
-    private const EACH_HOLDING: u64      = 0x0101010101010101;
-    private const EACH_ADDRESS: u64      = 0x0404040404040404;
+    const EACH_STATE: u64           = 0x0303030303030303;
+    const EACH_HOLDING: u64         = 0x0101010101010101;
+    private const EACH_ADDRESS: u64 = 0x0404040404040404;
     /// The marks of a whole address: each byte's place in it, in order.
-    private const WHOLE_ADDRESS: u64     = 0x3D352D251D150D05;
+    const WHOLE_ADDRESS: u64        = 0x3D352D251D150D05;
 
     /// The bytes at `data`, of which nothing is known.
     static unmarked(data: mut u8*) -> ByteRun { return ByteRun { data: data, marks: null, origins: null, skew: 0 }; }
@@ -210,11 +241,24 @@ type struct ByteRun {
     /// it an address.
     mark_holding(&this, count: i64) -> void { if (this.marks != null) { libc::memset(this.marks, ByteRun::HOLDING as i32, count as u64); } }
 
+    /// Say that the first `count` bytes hold nothing.
+    mark_empty(&this, count: i64) -> void { if (this.marks != null) { libc::memset(this.marks, 0, count as u64); } }
+
     /// Say that what the first `count` bytes held was moved out.
     mark_moved(&this, count: i64) -> void {
         if (this.marks == null) { return; }
-        for (mut i: i64 = 0; i < count; i++) {
+        mut i: i64 = 0;
+        while (count - i >= 8) {
+            const word: u64 = this.marks_at(i);
+            const held: u64 = word & ByteRun::EACH_HOLDING;
+            // Each byte that holds something has all of its mark replaced.
+            const moved: u64 = (word & ~(held * 255)) | held * (ByteRun::MOVED as u64);
+            libc::memcpy(this.marks + i, &moved, 8);
+            i += 8;
+        }
+        while (i < count) {
             if ((this.marks[i] & ByteRun::HOLDING) != 0) { this.marks[i] = ByteRun::MOVED; }
+            i += 1;
         }
     }
 
@@ -313,27 +357,5 @@ type struct ByteRun {
         }
         libc::memmove(this.data, source.data, count as u64);
         libc::memmove(this.marks, source.marks, count as u64);
-    }
-}
-
-/// The bytes of a value that lies nowhere in the program's memory: an
-/// aggregate read from where it was, or being made.
-type struct Bytes {
-    count: i64;
-    /// The bytes, then their marks, then their origins, each in as many
-    /// words as the bytes take.
-    private words: [u64];
-
-    /// `count` bytes that hold nothing.
-    static new(count: i64) -> Bytes {
-        mut words: [u64] = [];
-        words.resize((count + 7) / 8 * 3, 0);
-        return Bytes { count: count, words: words };
-    }
-
-    run(&this) -> ByteRun {
-        const each: i64 = this.words.length() / 3;
-        const start: mut u64* = this.words.as_pointer() as mut u64*;
-        return ByteRun { data: start as mut u8*, marks: (start + each) as mut u8*, origins: (start + 2 * each) as mut i64*, skew: 0 };
     }
 }

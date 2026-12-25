@@ -1,0 +1,558 @@
+/// The code the interpreter runs: a body of MIR as a row of instructions of
+/// one size, each saying by its operation exactly what it does to which
+/// registers.
+///
+/// A call's registers are words of its thread's stack, numbered from the
+/// first of the call's own.  A value takes two: a number, a truth or a float
+/// its bits in the first, an integer below 64 bits carried to them as its
+/// type is signed; an integer of 128 bits its low half, then its high one;
+/// an address where it points, then the allocation it was made from.  A trait
+/// object is two addresses.  An aggregate lies in memory, and its address is
+/// in registers.
+///
+/// First come the words the caller shares: where the result goes, then the
+/// arguments.  An aggregate's are the address of an allocation, which the
+/// function called ends, as the caller ends that of a result.
+
+namespace compiler::interpret::code;
+
+import compiler::diag::{ SourceSpan };
+import compiler::mir::{ MirInstance };
+import compiler::names::{ DefId, IntrinsicKind };
+import compiler::thir::{ BinaryOperation, IntegerKind, UnaryOperation };
+import compiler::types::{ TypeRef };
+import compiler::interpret::{ Address, ScalarForm, StorageSize };
+import std::collections::string::{ String };
+
+/// What an instruction does with its operands `a` to `d`.  Where it says
+/// nothing else, `a` is the register it gives a value, and `b` and `c` are
+/// those it reads.  What is "at" a register lies `d` bytes from the address
+/// there.  A table's entry is said by its number, or, for what runs often, by
+/// where it is, which is what `d` then holds.
+type enum Operation with [Eq] {
+    // ---- Where control goes ----
+
+    /// Count `d` steps.
+    Steps;
+    /// Go on at `d`.
+    Goto;
+    /// Go on at `c` where `b` is zero, else at `d`.
+    JumpZero;
+    /// Go on at `d` where the comparison of `b` and `c` holds, else at `a`.
+    JumpEqual;
+    JumpLessSigned;
+    JumpLessUnsigned;
+    JumpAtMostSigned;
+    JumpAtMostUnsigned;
+    /// Go on where the table at `d` says for `b`.
+    Switch;
+    /// Return, ending the storage whose addresses the `c` registers named at
+    /// `d` hold.
+    Return;
+    /// Go on unwinding in the caller.
+    Resume;
+    /// Panic as the check `c` says, `d` of the steps counted not being taken.
+    Panic;
+    /// Stop the run as the refusal `c` says.
+    Refuse;
+
+    // ---- Storage ----
+
+    /// Start storage of the size at `d` whose address `a` is to hold.  Where `b`
+    /// is 0, `a` says whether there is some already.
+    Storage;
+    /// End the storage whose address `a` holds.
+    End;
+    /// Refuse a local without storage: `b` holds no address.
+    RequireStorage;
+    /// Refuse the null address in `b`.
+    RequireAddress;
+    /// Refuse `c` bytes at `b` of which none holds anything.
+    RequireHeld;
+    /// What the `c` bytes at `b` held was moved out.
+    MarkMoved;
+
+    // ---- Values ----
+
+    Copy;
+    CopyObject;
+    /// The address `d` made from the allocation whose low half is `b` and
+    /// whose high one is `c`.
+    Constant;
+    /// The address of the module-level variable `c`.
+    Global;
+    /// `b` at the width and the sign `d` packs.
+    Narrow;
+    /// The address of the number `b`.
+    AddressOf;
+    /// The address `d` bytes from `b`; the second refuses the null address.
+    Offset;
+    OffsetChecked;
+    /// The address `c` times `d` bytes from `b`; the second refuses the null
+    /// address.
+    Advance;
+    Index;
+    Equal;
+    NotEqual;
+    LessSigned;
+    LessUnsigned;
+    AtMostSigned;
+    AtMostUnsigned;
+    /// Arithmetic that wraps, at 64 bits, and at the width `d` packs.
+    Add;
+    Subtract;
+    Multiply;
+    AddNarrow;
+    SubtractNarrow;
+    MultiplyNarrow;
+    /// Arithmetic that goes on at the low half of `d` where the result does
+    /// not fit, with nothing given: signed and unsigned at 64 bits, and at
+    /// the width the high half packs.
+    AddSigned;
+    AddUnsigned;
+    AddFitting;
+    SubtractSigned;
+    SubtractUnsigned;
+    SubtractFitting;
+    MultiplySigned;
+    MultiplyUnsigned;
+    MultiplyFitting;
+    And;
+    Or;
+    Xor;
+    ComplementNarrow;
+    /// The low half of `d` packs the width, and the high one is the
+    /// computation that says what is wrong where there is no result.
+    ShiftLeft;
+    ShiftRightSigned;
+    ShiftRightUnsigned;
+    /// `d` is that computation.
+    DivideSigned;
+    DivideUnsigned;
+    RemainderSigned;
+    RemainderUnsigned;
+    RotateLeft32;
+    RotateLeft64;
+    AddFloat;
+    SubtractFloat;
+    MultiplyFloat;
+    DivideFloat;
+    NegateFloat;
+    EqualFloat;
+    NotEqualFloat;
+    LessFloat;
+    AtMostFloat;
+    SignedToFloat;
+    /// The computation `d`, which the machine does.
+    Compute;
+
+    // ---- Memory ----
+
+    /// What is at `b`.
+    LoadBoolean;
+    LoadSigned8;
+    LoadSigned16;
+    LoadSigned32;
+    LoadUnsigned8;
+    LoadUnsigned16;
+    LoadUnsigned32;
+    Load64;
+    Load128;
+    LoadAddress;
+    LoadObject;
+    /// Put `b` at `a`.
+    Store8;
+    Store16;
+    Store32;
+    Store64;
+    Store128;
+    StoreAddress;
+    StoreObject;
+    /// Have the `c` bytes at `a` hold nothing, to be written.
+    Begin;
+    /// Copy bytes from the address in `b` to that in `a` as the copying at
+    /// `d` says.
+    CopyBytes;
+    /// Move what bytes from the address in `b` hold, if they hold anything,
+    /// to that in `a`.
+    Displace;
+    /// Give `a` storage of its own that holds what bytes from the address in
+    /// `b` do.
+    Pass;
+    /// Copy the bytes of the storage `b` from the address in `a` on, and end
+    /// it.
+    Take;
+    /// Fill the array at `a` with the value `b` as `c` says.
+    Repeat;
+
+    // ---- Enums ----
+
+    /// Refuse an enum at `b` that does not hold the variant `c` says.
+    RequireVariant;
+    /// The tag of the enum at `b`, as `c` says.
+    Discriminant;
+    /// Make what is at `a` the enum whose tag is `b`, as `c` says.
+    EnumOf;
+
+    // ---- Calls ----
+
+    /// Call the body, the value `b` or the method of the trait object `b`
+    /// that the site at `d` names.
+    Call;
+    CallValue;
+    CallObject;
+    /// Do as the machine's rule for the site at `d` says.
+    CallRule;
+    /// Release the value at `b` as `c` says; the second, whatever of it is
+    /// there.
+    Release;
+    ReleaseHeld;
+    /// Keep in the list at `b` the arguments past the parameters.
+    BeginArguments;
+    EndArguments;
+}
+
+type struct Instruction {
+    operation: Operation;
+    a:         u32;
+    b:         u32;
+    c:         u32;
+    d:         i64;
+
+    /// The integers of `kind`, of at most 64 bits, as an instruction names
+    /// them: how many of a register's bits are not theirs, and whether those
+    /// are the sign's.
+    static packed(kind: IntegerKind) -> i64 { return ((64 - kind.width) | (if (kind.signed) { Instruction::SIGNED } else { 0 })) as i64; }
+
+    const SIGNED: u32 = 256;
+}
+
+/// How a register's number tells, until a body is translated whole, which of
+/// the parts of a call's registers it is in: how many each takes is known
+/// only then.
+type enum RegisterArea {
+    /// The result and the parameters, whose places are known.
+    Window;
+    /// The constants.
+    Pool;
+    /// The addresses of the locals in memory.
+    Homes;
+    /// The locals that are registers, and what is computed on the way.
+    Values;
+    /// What a call the body makes shares with it.
+    Outgoing;
+}
+
+implement enum RegisterArea {
+    private const SHIFT: u32 = 28;
+
+    private number(&this) -> u32 {
+        return match (this) {
+            RegisterArea::Window   => { 0 }
+            RegisterArea::Pool     => { 1 }
+            RegisterArea::Homes    => { 2 }
+            RegisterArea::Values   => { 3 }
+            RegisterArea::Outgoing => { 4 }
+        };
+    }
+
+    /// The register `position` words into the area.
+    register(&this, position: i64) -> u32 { return (this.number() << RegisterArea::SHIFT) | (position as u32); }
+
+    /// The register `written` stands for, where the areas start at `starts`.
+    static settled(written: u32, starts: &[i64; 5]) -> u32 {
+        const one: u32 = 1;
+        const position: i64 = (written & ((one << RegisterArea::SHIFT) - 1)) as i64;
+        return (starts[(written >> RegisterArea::SHIFT) as i64] + position) as u32;
+    }
+}
+
+/// How a value is held in registers.
+type enum ValueShape with [Eq] {
+    /// It takes no room.
+    Empty;
+    One(ScalarForm);
+    /// The address of this many bytes.
+    Whole(i64);
+}
+
+implement enum ValueShape {
+    /// The registers a value of the shape takes.
+    words(&this) -> i64 {
+        return match (this) {
+            ValueShape::Empty                   => { 0 }
+            ValueShape::One(ScalarForm::Object) => { 4 }
+            _                                   => { 2 }
+        };
+    }
+
+    bytes(&this) -> i64 {
+        return match (this) {
+            ValueShape::Empty        => { 0 }
+            ValueShape::One(form)    => { form.bytes() }
+            ValueShape::Whole(bytes) => { bytes }
+        };
+    }
+}
+
+/// What a function with no body to run is run by.
+type enum MachineRule {
+    Intrinsic(IntrinsicKind);
+    /// The machine's rule for the C function of this name, or that function.
+    Foreign(string);
+    /// The C function at this address.
+    OfC(u64);
+    /// Storage from the allocator, of the size given, and its return.
+    Allocate;
+    Deallocate;
+}
+
+/// The caller's location, as a method found through a table takes it.
+type enum PassedLocation {
+    /// It takes none.
+    Nothing;
+    /// The one in this register.
+    Held(u32);
+    /// This one, where the method is declared.
+    Declared(Address);
+}
+
+/// What a call calls, as far as the code says.
+type enum Called {
+    Body(MirInstance*);
+    Rule(MachineRule);
+    /// The value in a register.
+    Value;
+    /// The method at a slot of a trait, of an object of a type.
+    Method(TypeRef, DefId, i64);
+}
+
+type struct CallSite {
+    called:    Called;
+    /// The types of the arguments, and how they are held.
+    types:     [TypeRef];
+    shapes:    [ValueShape];
+    result:    TypeRef;
+    shape:     ValueShape;
+    /// The register that holds the caller's location, for a method that turns
+    /// out to take one.
+    location:  Option<u32>;
+    /// The code it runs, once that is found: for the value or the table at
+    /// `found_for`, where the call says neither itself.  Null too for a call
+    /// that has to do more than go there.
+    code:      mut Code*;
+    found_for: u64;
+    /// What it is given after its arguments, at this word.
+    located:     PassedLocation;
+    location_at: i64;
+
+    static of(called: Called, result: TypeRef, shape: ValueShape) -> CallSite {
+        return CallSite { called: called, types: [], shapes: [], result: result, shape: shape, location: Option::None, code: null, found_for: 0, located: PassedLocation::Nothing, location_at: 0 };
+    }
+
+    add(mut &this, given: TypeRef, shape: ValueShape) -> void {
+        this.types.push(given);
+        this.shapes.push(shape);
+    }
+
+    /// How many words the result and the arguments take.
+    words(&this) -> i64 {
+        mut count: i64 = Code::RESULT_WORDS;
+        for (mut i: i64 = 0; i < this.shapes.length(); i++) { count += this.shapes[i].words(); }
+        return count;
+    }
+}
+
+/// Where a panic of an instruction goes.
+type enum Unwinding {
+    /// To the caller, there being nothing to release here.
+    Leaves;
+    /// To the instruction at this position.
+    Cleanup(i64);
+    /// Nowhere: it ends the program.
+    Ends;
+    /// To the instruction at this position, caught.
+    Caught(i64);
+}
+
+type struct UnwindingAt {
+    instruction: i64;
+    unwinding:   Unwinding;
+}
+
+/// Where a switch goes: for the values from 0 on, one after another, then
+/// for those in no order.
+type struct SwitchTable {
+    /// Whether the value has 128 bits.
+    is_wide:   boolean;
+    direct:    [i64];
+    others:    [SwitchCase];
+    otherwise: i64;
+}
+
+type struct SwitchCase {
+    low:    u64;
+    high:   u64;
+    target: i64;
+}
+
+type enum ComputationKind {
+    Binary(BinaryOperation);
+    Unary(UnaryOperation);
+    Cast;
+}
+
+/// An operation the machine does, on operands of these forms and types.
+type struct Computation {
+    kind:      ComputationKind;
+    left:      ScalarForm;
+    left_type: TypeRef;
+    right:     ScalarForm;
+    result:    TypeRef;
+    /// The register told whether the true result does not fit.
+    overflow:  Option<u32>;
+}
+
+/// What becomes of bytes that are copied.
+type enum CopyKind {
+    /// They stay.
+    Copied;
+    /// They are moved out, and have to hold something.
+    Moved;
+    /// They are moved out, whatever they hold.
+    Taken;
+}
+
+/// Bytes to copy: how many, from how far after one address to how far after
+/// another, and what storage they take.
+type struct Copying {
+    bytes: i64;
+    from:  i64;
+    to:    i64;
+    kind:  CopyKind;
+    size:  StorageSize;
+}
+
+type struct Repeated {
+    shape: ValueShape;
+    /// The bytes of the array.
+    bytes: i64;
+}
+
+/// What an instruction does with the tag of an enum.
+type struct TagUse {
+    owner:   TypeRef;
+    tag:     IntegerKind;
+    /// The variant asked for, and its tag's bits.
+    variant: i64;
+    bits:    u64;
+    /// How many variants there are, where the tag of each is its own number;
+    /// else 0.
+    dense:   u64;
+    /// The type of the number given or taken.
+    number:  TypeRef;
+
+    /// What a tag that could not be read is told apart by.
+    const UNREAD: u64 = u64::MAX;
+}
+
+/// A value the code releases.
+type struct Released {
+    held:   TypeRef;
+    /// The call of the body that releases it; none for a value that is only
+    /// there in part, whose parts are found as it runs.
+    site:   u32;
+    bytes:  i64;
+    /// Whether the type has a destructor, which the trace tells of.
+    traced: boolean;
+}
+
+/// A number a check reports: the register that holds it, and its kind.
+type struct Reported {
+    register: u32;
+    form:     ScalarForm;
+}
+
+/// What a check that failed says.
+type enum FailedCheck {
+    Text(string);
+    /// An index, and the length it is not below.
+    Bounds(Reported, Reported);
+    /// An amount, and the width it is not below.
+    ShiftAmount(Reported, u128);
+}
+
+/// Why the run stops at an instruction.
+type struct Refusal {
+    text:       String;
+    is_covered: boolean;
+}
+
+/// A body translated.
+type struct Code {
+    instance:     MirInstance*;
+    instructions: [Instruction];
+    /// Where in the source each comes from.
+    spans:        [SourceSpan*];
+    /// How the caller gives it its parameters, and it gives its result.
+    parameters:   [ValueShape];
+    result:       ValueShape;
+    is_variadic:  boolean;
+    /// Whether it releases a value, which counts as done where the program
+    /// says to.
+    is_release:   boolean;
+    /// The line `--trace-releases` has it write when it starts; empty for
+    /// none.
+    entered:      String;
+    /// The constants, then zeros for the addresses of the locals in memory,
+    /// and the register they start at.
+    pool:         [u64];
+    pool_start:   i64;
+    /// Where the first instruction is, and the first word of the pool.
+    first:        mut Instruction*;
+    constants:    u64*;
+    pool_words:   i64;
+    /// Where the registers of a function it calls start, and how many words
+    /// it takes with what those share.
+    window:       i64;
+    words:        i64;
+    /// The registers that hold the addresses of the locals in memory.
+    homes:        [u32];
+    /// Those that may have storage where the body returns, one return after
+    /// another.
+    endings:      [u32];
+    unwindings:   [UnwindingAt];
+    sites:        [CallSite];
+    switches:     [SwitchTable];
+    computations: [Computation];
+    copyings:     [Copying];
+    sizes:        [StorageSize];
+    repeats:      [Repeated];
+    tags:         [TagUse];
+    releases:     [Released];
+    checks:       [FailedCheck];
+    refusals:     [Refusal];
+    globals:      [DefId];
+
+    /// The words a call's result has before its arguments.
+    const RESULT_WORDS: i64 = 4;
+
+    static new(instance: MirInstance*) -> Code {
+        return Code {
+            instance: instance, instructions: [], spans: [], parameters: [], result: ValueShape::Empty, is_variadic: false,
+            is_release: false, entered: String::new(), pool: [], pool_start: 0, first: null, constants: null, pool_words: 0, window: 0, words: 0, homes: [], endings: [], unwindings: [], sites: [], switches: [],
+            computations: [], copyings: [], sizes: [], repeats: [], tags: [], releases: [], checks: [], refusals: [], globals: [],
+        };
+    }
+
+    /// Whether a call of it is written to the trace.
+    is_traced(&this) -> boolean { return !this.entered.is_empty(); }
+
+    /// Where a panic of the instruction at `position` goes.
+    unwinding_at(&this, position: i64) -> Unwinding {
+        for (mut i: i64 = 0; i < this.unwindings.length(); i++) {
+            if (this.unwindings[i].instruction == position) { return this.unwindings[i].unwinding; }
+        }
+        return Unwinding::Leaves;
+    }
+}

@@ -8,13 +8,68 @@ namespace compiler::codegen::host_code;
 
 import compiler::codegen::{ AbiClassifier, ArgClass, LBasicBlock, LBuilder, LContext, LIntPredicate, llvm, LModule, LTargetMachine, LType, LValue, ParamPlan, SignaturePlan, TypeMapper };
 import compiler::host_llvm::{ HostLlvm };
-import compiler::interpret::{ NativeCode };
+import compiler::interpret::{ GrowingSpace, NativeCode };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{ MangledName, TypeArena, TypeRef };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 import std::core::drop::{ Drop };
+
+/// LLVM's `LLVMMCJITCompilerOptions`, laid out as C lays it out.
+type struct EngineOptions {
+    optimization:        u32;
+    code_model:          i32;
+    keeps_frame_pointer: i32;
+    selects_fast:        i32;
+    memory:              mut void*;
+}
+
+/// Where the code lies.  Parts of it name each other by their distance in 32
+/// bits, so all of it is in one range: where the host finds room for each
+/// part may be too far from the rest.
+type struct CodeSpace {
+    private space: GrowingSpace;
+    private next:  u64;
+
+    static new() -> CodeSpace { return CodeSpace { space: GrowingSpace::none(), next: 0 }; }
+
+    /// Room for `count` bytes from a multiple of `alignment`; 0 when there is
+    /// none.
+    place(mut &this, count: u64, alignment: u64) -> u64 {
+        if (this.next == 0) {
+            this.space.take();
+            this.next = this.space.start;
+        }
+        const at: u64 = (this.next + alignment - 1) / alignment * alignment;
+        if (!this.space.reaches(at + count)) { return 0; }
+        this.next = at + count;
+        return at;
+    }
+
+    /// Room for code: the same, and the host runs what is put there.
+    place_code(mut &this, count: u64, alignment: u64) -> u64 {
+        const at: u64 = this.place(count, alignment);
+        if (at != 0) { this.space.let_run(at, at + count); }
+        return at;
+    }
+}
+
+// LLVM asks for the room, by the C calling convention.
+
+private function place_code_for_llvm(space: mut CodeSpace*, count: u64, alignment: u32, _section: u32, _name: string) -> u64 {
+    return space.place_code(count, alignment as u64);
+}
+
+private function place_data_for_llvm(space: mut CodeSpace*, count: u64, alignment: u32, _section: u32, _name: string, _is_read_only: i32) -> u64 {
+    return space.place(count, alignment as u64);
+}
+
+/// The code runs from where it was placed as soon as it is written.
+private function finish_for_llvm(_space: mut CodeSpace*, _message: mut i8**) -> i32 { return 0; }
+
+/// The space goes with the `HostCode` that holds it, after the engine.
+private function end_for_llvm(_space: mut CodeSpace*) -> void { }
 
 type struct HostCode {
     private arena:       TypeArena*;
@@ -27,6 +82,7 @@ type struct HostCode {
     private builder:     LBuilder;
     /// Holds every module made so far; null before the first.
     private engine:      mut void*;
+    private space:       CodeSpace;
     /// The address of the code for each signature, by the name it has.
     private made:        HashMap<String, u64>;
 
@@ -41,7 +97,7 @@ type struct HostCode {
         llvm::LLVMLinkInMCJIT();
         mut code: Box<HostCode> = Box::new(HostCode {
             arena: ctx.type_arena, type_mapper: TypeMapper::new(ctx.type_arena, ctx.intern_table, ctx.diagnostics), abi: AbiClassifier::for_triple(triple),
-            triple: triple, data_layout: data_layout, filled: LModule { raw: null }, builder: LBuilder::create(), engine: null, made: HashMap::<String, u64>::new(),
+            triple: triple, data_layout: data_layout, filled: LModule { raw: null }, builder: LBuilder::create(), engine: null, space: CodeSpace::new(), made: HashMap::<String, u64>::new(),
         });
         code.get_mutable().wire();
         return Result::Ok(code);
@@ -74,8 +130,17 @@ type struct HostCode {
         const refused: string = this.filled.verification_failure();
         if (refused != null) { return Result::Err(LTargetMachine::take_message(refused as i8*)); }
         if (this.engine == null) {
+            const places_code: (mut CodeSpace*, u64, u32, u32, string) -> u64 = place_code_for_llvm;
+            const places_data: (mut CodeSpace*, u64, u32, u32, string, i32) -> u64 = place_data_for_llvm;
+            const finishes: (mut CodeSpace*, mut i8**) -> i32 = finish_for_llvm;
+            const ends: (mut CodeSpace*) -> void = end_for_llvm;
+            mut options: EngineOptions = EngineOptions { optimization: 0, code_model: 0, keeps_frame_pointer: 0, selects_fast: 0, memory: null };
+            const size: u64 = sizeof(EngineOptions) as u64;
+            llvm::LLVMInitializeMCJITCompilerOptions(&options as mut void*, size);
+            options.memory = llvm::LLVMCreateSimpleMCJITMemoryManager(
+                &this.space as mut void*, places_code as mut void*, places_data as mut void*, finishes as mut void*, ends as mut void*);
             mut message: i8* = null;
-            if (llvm::LLVMCreateMCJITCompilerForModule(&this.engine as mut void*, this.filled.raw, null, 0, &message as mut void*) != 0) {
+            if (llvm::LLVMCreateMCJITCompilerForModule(&this.engine as mut void*, this.filled.raw, &options as mut void*, size, &message as mut void*) != 0) {
                 return Result::Err(LTargetMachine::take_message(message));
             }
         } else {

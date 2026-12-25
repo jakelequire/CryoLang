@@ -14,7 +14,7 @@ namespace compiler::interpret::foreign;
 
 import compiler::diag::{ SourceSpan };
 import compiler::interpret::{
-    Address, Allocation, AllocationKind, ByteRun, Bytes, Machine, MachineArgument, Meaning, MirArgument, MirInterpreter, MirValue, ProgramThread, Scalar, ScalarForm, Stop,
+    Address, Allocation, AllocationKind, ByteRun, Machine, MachineArgument, Meaning, MirInterpreter, ProgramThread, Scalar, ScalarForm, Stop,
 };
 import compiler::mir::{ MirInstance, MirLocalId };
 import compiler::types::{ FunctionType, OverloadId, Type, TypeKind, TypeRef };
@@ -471,32 +471,37 @@ implement struct MirInterpreter {
     private answered(mut &this, place: Address, arguments: u64*, into: mut u8*) -> Result<(), Stop> {
         const signature: CalledSignature = this.signature_at(place)?;
         const span: SourceSpan = SourceSpan::none();
-        mut given: [MirArgument] = [];
+        mut given: [MachineArgument] = [];
         for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
             const held: TypeRef = signature.parameters[i];
             const passed: ByteRun = ByteRun::unmarked(arguments[i] as mut u8*);
-            const value: MirValue = match (this.machine.layout.form(held)) {
+            const value: Scalar = match (this.machine.layout.form(held)) {
                 Option::Some(form) => {
                     match (passed.read(form)) {
-                        Result::Ok(read)   => { MirValue::One(read) }
+                        Result::Ok(read)   => { read }
                         Result::Err(fault) => { return Result::Err(Machine::fault(fault, span)); }
                     }
                 }
                 Option::None       => {
-                    const whole: Bytes = Bytes::new(this.machine.layout.bytes(held));
-                    whole.run().copy_from(&passed, whole.count);
-                    MirValue::Run(whole)
+                    const bytes: i64 = this.machine.layout.bytes(held);
+                    // One that takes no room is not passed.
+                    if (bytes == 0) { continue; }
+                    const whole: Address = this.machine.allocate(held, AllocationKind::Stack);
+                    this.machine.has_storage(span)?;
+                    this.machine.memory.run(whole).copy_from(&passed, bytes);
+                    Scalar::Pointer(whole)
                 }
             };
-            given.push(MirArgument { value: value, argument_type: held });
+            given.push(MachineArgument { value: value, argument_type: held });
         }
-        match (this.call_value(Scalar::Pointer(place), given, signature.result, span)?) {
-            MirValue::Nothing    => { }
-            MirValue::One(value) => { ByteRun::unmarked(into).write(value); }
-            MirValue::Run(whole) => {
-                const made: ByteRun = whole.run();
-                ByteRun::unmarked(into).copy_from(&made, whole.count);
+        match (this.call_value(Scalar::Pointer(place), &given, signature.result, span)?) {
+            Option::Some(Scalar::Pointer(made)) if (this.machine.layout.is_aggregate(signature.result)) => {
+                const whole: ByteRun = this.machine.memory.run(made);
+                ByteRun::unmarked(into).copy_from(&whole, this.machine.layout.bytes(signature.result));
+                this.machine.memory.end(made.allocation);
             }
+            Option::Some(value) => { ByteRun::unmarked(into).write(value); }
+            Option::None        => { }
         }
         return Result::Ok(());
     }

@@ -1,0 +1,2026 @@
+/// Translates a body of MIR, at the types it runs at, into the code the
+/// interpreter runs.  What the body alone decides is decided here, once: where
+/// each value lies, how it is read, which function a call names, what a
+/// constant is.
+
+namespace compiler::interpret::translation;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{
+    Address, Called, CallSite, Code, Computation, ComputationKind, CopyKind, Copying, FailedCheck, FloatValue, Homes, Instruction, Layout, LocalHome, Machine, MachineRule,
+    MirInterpreter, Operation, Refusal, RegisterArea, Released, Repeated, Reported, Scalar, ScalarForm, Stop, StorageSize, SwitchCase, SwitchTable, TagUse, UnwindingAt, Unwinding,
+    ValueShape,
+};
+import compiler::mir::{
+    AddressedLocals, ConversionStep, MirAggregateKind, MirAssert, MirBlock, MirBlockId, MirBody, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirDrop, MirInstance,
+    MirLocalId, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind, PlaceVisitor, UsedCallee,
+};
+import compiler::names::{ DefId, IntrinsicKind };
+import compiler::thir::{ BinaryOperation, BodyOwner, IntegerKind, IntegerOperation, UnaryOperation };
+import compiler::typeck::{ Conversion };
+import compiler::types::{ EnumType, FloatKind, OverloadId, Type, TypeKind, TypeRef };
+import compiler::utils::{ BitSet };
+import std::collections::string::{ String };
+import std::core::mem;
+
+/// Where a place lies.
+type enum Found {
+    /// Nowhere, taking no room.
+    Nothing;
+    /// In registers from this one on.
+    Held(u32);
+    /// This many bytes from the address in a register, and whether that is
+    /// known not to be null.
+    At(u32, i64, boolean);
+}
+
+type struct FoundPlace {
+    lies: Found;
+    held: TypeRef;
+}
+
+/// A value in registers.
+type struct Made {
+    register: u32;
+    form:     ScalarForm;
+}
+
+/// How an instruction does an operation on two values.
+type struct Chosen {
+    operation:  Operation;
+    /// Whether it takes the second first.
+    is_swapped: boolean;
+    d:          i64;
+
+    static of(operation: Operation) -> Chosen { return Chosen { operation: operation, is_swapped: false, d: 0 }; }
+
+    static swapped(operation: Operation) -> Chosen { return Chosen { operation: operation, is_swapped: true, d: 0 }; }
+}
+
+/// Which operand of an instruction says where it goes.
+type enum JumpField {
+    A;
+    C;
+    D;
+    LowOfD;
+}
+
+/// An instruction that goes to a block, whose position is not known yet.
+type struct Jump {
+    instruction: i64;
+    field:       JumpField;
+    block:       i64;
+}
+
+/// An instruction that goes to where a check that failed panics, which is
+/// written after all blocks.
+type struct Failure {
+    instruction: i64;
+    field:       JumpField;
+    check:       MirAssert*;
+    span:        SourceSpan*;
+    /// The instruction that counted its steps, and how many those were.
+    counting:    i64;
+    counted:     i64;
+}
+
+/// How control goes on from a block to the next one written.
+type enum Onward {
+    /// It falls there from the last instruction, in one run of steps.
+    Falls;
+    /// It falls there after a call.
+    Returns;
+    /// It is sent there, in one run of steps.
+    Sent;
+    /// It is sent there, or elsewhere.
+    Chosen;
+}
+
+/// How often the blocks that run read each local.
+type struct ReadCounts {
+    values: [i64];
+    /// How often they read whether checked arithmetic fit.
+    flags:  [i64];
+    /// The locals they name at all.
+    named:  BitSet;
+
+    static of(instance: MirInstance*) -> ReadCounts {
+        const body: MirBody* = instance.body;
+        mut counts: ReadCounts = ReadCounts { values: [], flags: [], named: BitSet::empty(body.locals.length()) };
+        counts.values.resize(body.locals.length(), 0);
+        counts.flags.resize(body.locals.length(), 0);
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) { counts.visit_statement(&body.blocks[b].statements[s].kind); }
+            counts.visit_terminator(&body.blocks[b].terminator.kind);
+        }
+        return counts;
+    }
+}
+
+implement trait PlaceVisitor for ReadCounts {
+    read(mut &this, place: &MirPlace) -> void {
+        const local: i64 = place.local.index as i64;
+        this.named.insert(local);
+        if (place.projections.length() == 1 && place.projections[0] == MirProjection::Field(1)) { this.flags[local] += 1; } else { this.values[local] += 1; }
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Index(index) => {
+                    this.values[index.index as i64] += 1;
+                    this.named.insert(index.index as i64);
+                }
+                _                           => { }
+            }
+        }
+    }
+
+    given(mut &this, place: &MirPlace) -> void { if (place.is_local()) { this.named.insert(place.local.index as i64); } else { this.read(place); } }
+
+    addressed(mut &this, place: &MirPlace) -> void { this.read(place); }
+}
+
+type struct Translation {
+    private interpreter: mut MirInterpreter*;
+    private machine:     mut Machine*;
+    private layout:      Layout*;
+    private instance:    MirInstance*;
+    private body:        MirBody*;
+    private homes:       Homes;
+    private addressed:   BitSet;
+    private reads:       ReadCounts;
+    private code:        Code;
+    /// The register of each local's value, or of its address.
+    private registers:   [u32];
+    /// Where each block starts; below zero for one not written yet.
+    private starts:      [i64];
+    /// How many ways lead into each block.
+    private arrivals:    [i64];
+    private pending:     [i64];
+    private jumps:       [Jump];
+    private failures:    [Failure];
+    /// Where what is being translated comes from.
+    private span:        SourceSpan*;
+    /// The instruction that counts the steps of what is being translated.
+    private counting:    i64;
+    /// The last instruction, where all it does is give a register a value;
+    /// below zero for another.
+    private defined:     i64;
+    private onward:      Onward;
+    /// How many words of each area are in use, and of the values how many are
+    /// the locals'.
+    private window:      i64;
+    private kept:        i64;
+    private locals:      i64;
+    private values:      i64;
+    private most_values: i64;
+    private outgoing:    i64;
+
+    /// The code of `instance`, for `interpreter` to run.
+    static of(interpreter: mut MirInterpreter*, instance: MirInstance*) -> Code {
+        const body: MirBody* = instance.body;
+        const layout: Layout* = &interpreter.machine.layout;
+        mut made: Translation = Translation {
+            interpreter: interpreter, machine: &interpreter.machine, layout: layout, instance: instance, body: body, homes: Homes::of(instance, layout),
+            addressed: AddressedLocals::of(body), reads: ReadCounts::of(instance), code: Code::new(instance), registers: [], starts: [], arrivals: [], pending: [],
+            jumps: [], failures: [], span: &body.source_scopes[0].span, counting: 0, defined: -1, onward: Onward::Chosen, window: 0, kept: 0, locals: 0, values: 0,
+            most_values: 0, outgoing: 0,
+        };
+        made.starts.resize(body.blocks.length(), -1);
+        made.arrivals.resize(body.blocks.length(), 0);
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
+            const next: [MirBlockId] = instance.following(b);
+            for (mut i: i64 = 0; i < next.length(); i++) { made.arrivals[next[i].index as i64] += 1; }
+        }
+        made.place_locals();
+        made.enter();
+        made.write_from(0);
+        loop {
+            match (made.pending.pop()) {
+                Option::Some(block) => {
+                    made.write_from(block);
+                    continue;
+                }
+                Option::None        => { }
+            }
+            match (made.failures.pop()) {
+                Option::Some(failure) => { made.write_failure(&failure); }
+                Option::None          => { break; }
+            }
+        }
+        return made.settle();
+    }
+
+    // ---- Registers ----
+
+    private place_locals(mut &this) -> void {
+        this.window = Code::RESULT_WORDS;
+        this.code.result = this.layout.shape(this.instance.local_type(MirLocalId::result()));
+        this.code.is_variadic = this.body.variadic.is_some();
+        match (this.body.owner) {
+            BodyOwner::Release(_) => { this.code.is_release = true; }
+            _                     => { }
+        }
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            const local: MirLocalId = MirLocalId { index: i as u32 };
+            const shape: ValueShape = this.layout.shape(this.instance.local_type(local));
+            const is_parameter: boolean = i > 0 && i <= this.body.argument_count as i64;
+            const given: u32 = RegisterArea::Window.register(if (is_parameter) { this.window } else { 0 });
+            if (is_parameter) {
+                this.code.parameters.push(shape);
+                this.window += shape.words();
+            }
+            const is_shared: boolean = is_parameter || (i == 0 && this.homes.is_standing(local));
+            this.registers.push(match (this.homes.at(local)) {
+                LocalHome::Memory if (is_shared && Translation::is_whole(&shape)) => {
+                    this.code.homes.push(given);
+                    given
+                }
+                LocalHome::Memory                             => { this.new_home() }
+                LocalHome::Register if (is_parameter || i == 0) => { given }
+                LocalHome::Register                           => { this.new_value(shape.words()) }
+                LocalHome::Pair                                => { this.new_value(Translation::PAIR_WORDS) }
+            });
+        }
+        this.locals = this.values;
+    }
+
+    /// The words the result of checked arithmetic takes: its value's, then
+    /// whether that does not fit.
+    private const PAIR_WORDS: i64 = 4;
+
+    private static is_whole(shape: &ValueShape) -> boolean {
+        return match (shape) {
+            ValueShape::Whole(_) => { true }
+            _                    => { false }
+        };
+    }
+
+    /// Registers for the address of storage that ends with the call.
+    private new_home(mut &this) -> u32 {
+        const made: u32 = RegisterArea::Homes.register(this.kept);
+        this.kept += 2;
+        this.code.homes.push(made);
+        return made;
+    }
+
+    /// Registers for a value until the next instruction of the body.
+    private new_value(mut &this, words: i64) -> u32 {
+        const made: u32 = RegisterArea::Values.register(this.values);
+        this.values += words;
+        if (this.values > this.most_values) { this.most_values = this.values; }
+        return made;
+    }
+
+    /// The register that holds a constant.
+    private pooled(mut &this, value: Scalar) -> u32 {
+        mut words: [u64; 4] = [0; 4];
+        value.put_in(&words as mut u64*);
+        const count: i64 = ValueShape::One(value.form()).words();
+        const pool: mut &[u64] = &this.code.pool;
+        for (mut i: i64 = 0; i + count <= pool.length(); i += 2) {
+            mut is_same: boolean = true;
+            for (mut w: i64 = 0; w < count; w++) { is_same = is_same && pool[i + w] == words[w]; }
+            if (is_same) { return RegisterArea::Pool.register(i); }
+        }
+        const made: u32 = RegisterArea::Pool.register(pool.length());
+        for (mut w: i64 = 0; w < count; w++) { pool.push(words[w]); }
+        return made;
+    }
+
+    private pooled_number(mut &this, number: u64) -> u32 { return this.pooled(Scalar::Integer(number as u128, IntegerKind::new(64, false))); }
+
+    // ---- Instructions ----
+
+    private emit(mut &this, operation: Operation, a: u32, b: u32, c: u32, d: i64) -> i64 {
+        this.code.instructions.push(Instruction { operation: operation, a: a, b: b, c: c, d: d });
+        this.code.spans.push(this.span);
+        this.defined = -1;
+        return this.code.instructions.length() - 1;
+    }
+
+    /// `emit` for an instruction that gives `a` a value and does nothing
+    /// else.
+    private define(mut &this, operation: Operation, a: u32, b: u32, c: u32, d: i64) -> void { this.defined = this.emit(operation, a, b, c, d); }
+
+    private here(&this) -> i64 { return this.code.instructions.length(); }
+
+    /// Whether `register` holds a local's value that is read in one place.
+    private is_read_once(&this, register: u32) -> boolean {
+        // Locals that take no room come before the one whose register it is.
+        for (mut i: i64 = this.registers.length() - 1; i >= 0; i--) {
+            if (this.registers[i] == register) { return !this.homes.is_in_memory(MirLocalId { index: i as u32 }) && this.reads.values[i] == 1 && i > this.body.argument_count as i64; }
+        }
+        return false;
+    }
+
+    /// Whether the last instruction only gives `register` a value nothing but
+    /// what comes next reads.
+    private is_just_made(&this, register: u32) -> boolean {
+        return this.defined >= 0 && this.code.instructions[this.defined].a == register && this.is_read_once(register);
+    }
+
+    /// Give `into` the value of `form` in `from`.
+    private copy_value(mut &this, into: u32, from: u32, form: ScalarForm) -> void {
+        if (into == from) { return; }
+        if (this.is_just_made(from)) {
+            this.code.instructions[this.defined].a = into;
+            return;
+        }
+        this.define(if (form == ScalarForm::Object) { Operation::CopyObject } else { Operation::Copy }, into, from, 0, 0);
+    }
+
+    private jump_to(mut &this, instruction: i64, field: JumpField, block: MirBlockId) -> void {
+        this.jumps.push(Jump { instruction: instruction, field: field, block: block.index as i64 });
+        this.refer(block.index as i64);
+    }
+
+    /// Something goes to `block`, which has to be written.
+    private refer(mut &this, block: i64) -> void { if (this.starts[block] < 0) { this.pending.push(block); } }
+
+    private unwind_from(mut &this, instruction: i64, unwind: MirUnwind) -> void {
+        const unwinding: Unwinding = match (this.instance.unwinding(unwind)) {
+            MirUnwind::Continue                           => { return; }
+            MirUnwind::Cleanup(block)                     => {
+                this.refer(block.index as i64);
+                Unwinding::Cleanup(block.index as i64)
+            }
+            MirUnwind::Unreachable | MirUnwind::Terminate => { Unwinding::Ends }
+        };
+        this.code.unwindings.push(UnwindingAt { instruction: instruction, unwinding: unwinding });
+    }
+
+    /// Stop the run here for the reason `stop` gives.
+    private refuse(mut &this, stop: &Stop) -> void {
+        this.code.refusals.push(Refusal { text: stop.message.clone(), is_covered: !stop.is_not_covered() });
+        this.emit(Operation::Refuse, 0, 0, (this.code.refusals.length() - 1) as u32, 0);
+    }
+
+    private violation(&this, text: string) -> Stop { return Machine::violation(text, *this.span); }
+
+    private not_covered(&this, text: string) -> Stop { return Machine::not_covered(text, *this.span); }
+
+    // ---- Blocks ----
+
+    /// Give the storage the body has throughout to its locals, and put there
+    /// the arguments that lie in it.
+    private enter(mut &this) -> void {
+        match (this.instance.owner) {
+            BodyOwner::Function(entry) if (this.machine.trace.covers(*this.span)) => {
+                this.code.entered = this.machine.trace.entered(this.interpreter.name_of(entry), *this.span);
+            }
+            _ => { }
+        }
+        for (mut i: i64 = 0; i < this.registers.length(); i++) {
+            const local: MirLocalId = MirLocalId { index: i as u32 };
+            const is_parameter: boolean = i > 0 && i <= this.body.argument_count as i64;
+            if (!this.homes.is_in_memory(local) || !this.homes.is_standing(local)) { continue; }
+            const held: TypeRef = this.instance.local_type(local);
+            const shape: ValueShape = this.layout.shape(held);
+            if (is_parameter && Translation::is_whole(&shape)) { continue; }
+            if (i > 0 && !this.reads.named.contains(i)) { continue; }
+            this.start_storage(this.registers[i], held, true);
+            if (!is_parameter) { continue; }
+            mut at: i64 = Code::RESULT_WORDS;
+            for (mut before: i64 = 0; before < i - 1; before++) { at += this.code.parameters[before].words(); }
+            match (shape) {
+                ValueShape::One(form) => { this.store(this.registers[i], 0, RegisterArea::Window.register(at), form); }
+                _                     => { }
+            }
+        }
+    }
+
+    private start_storage(mut &this, home: u32, held: TypeRef, is_new: boolean) -> void {
+        this.code.sizes.push(this.size_of(held));
+        this.emit(Operation::Storage, home, if (is_new) { 1 } else { 0 }, (this.code.sizes.length() - 1) as u32, 0);
+    }
+
+    private size_of(&this, held: TypeRef) -> StorageSize { return StorageSize::of(this.layout.bytes(held), this.layout.alignment(held)); }
+
+    /// Write the block `first` and those that follow it, up to one written
+    /// already.
+    private write_from(mut &this, first: i64) -> void {
+        mut block: i64 = first;
+        this.onward = Onward::Chosen;
+        this.defined = -1;
+        loop {
+            const is_written: boolean = this.starts[block] >= 0;
+            const is_only_way: boolean = this.arrivals[block] == 1 && block > 0;
+            const goes_on: boolean = match (this.onward) {
+                Onward::Falls | Onward::Sent     => { true }
+                Onward::Returns | Onward::Chosen => { false }
+            };
+            if (is_written) {
+                match (this.onward) {
+                    Onward::Falls if (this.is_short(block)) => { this.defined = -1; }
+                    Onward::Falls | Onward::Returns         => {
+                        const jump: i64 = this.emit(Operation::Goto, 0, 0, 0, 0);
+                        this.jump_to(jump, JumpField::D, MirBlockId { index: block as u32 });
+                        return;
+                    }
+                    Onward::Sent | Onward::Chosen           => { return; }
+                }
+            } else {
+                this.starts[block] = this.here();
+                if (!goes_on || !is_only_way) {
+                    const last: i64 = if (is_only_way) { this.defined } else { -1 };
+                    this.span = &this.body.blocks[block].terminator.origin.span;
+                    this.counting = this.emit(Operation::Steps, 0, 0, 0, 0);
+                    this.defined = last;
+                }
+            }
+            match (this.write_block(block)) {
+                Option::Some(next) => { block = next; }
+                Option::None       => { return; }
+            }
+        }
+    }
+
+    /// Whether `block` only chooses where to go: it is then written again
+    /// where control falls into it, as the head of a loop is at its end.
+    private is_short(&this, block: i64) -> boolean {
+        return this.body.blocks[block].statements.length() <= Translation::SHORT && match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Switch(_) => { true }
+            _                            => { false }
+        };
+    }
+
+    private const SHORT: i64 = 4;
+
+    /// Write `block`: the one to write after it.
+    private write_block(mut &this, block: i64) -> Option<i64> {
+        const written: &MirBlock = &this.body.blocks[block];
+        const count: i64 = written.statements.length();
+        this.code.instructions[this.counting].d += count + 1;
+        mut is_checked: boolean = false;
+        for (mut i: i64 = 0; i < count; i++) {
+            this.values = this.locals;
+            this.span = &written.statements[i].origin.span;
+            const made: Result<(), Stop> = match (&written.statements[i].kind) {
+                MirStatementKind::Assign(place, MirRvalue::CheckedBinary(operation, left, right)) => {
+                    const check: MirAssert* = if (i == count - 1) { this.checking(&place, &written.terminator.kind) } else { null };
+                    match (this.checked_arithmetic(&place, operation, &left, &right, check, &written.terminator.origin.span)) {
+                        Result::Ok(fused) => {
+                            is_checked = fused;
+                            Result::Ok(())
+                        }
+                        Result::Err(stop) => { Result::Err(stop) }
+                    }
+                }
+                _                                                                                 => { this.statement(&written.statements[i].kind) }
+            };
+            match (made) {
+                Result::Ok(_)     => { }
+                Result::Err(stop) => {
+                    this.refuse(&stop);
+                    return Option::None;
+                }
+            }
+        }
+        this.values = this.locals;
+        this.span = &written.terminator.origin.span;
+        const next: Result<Option<MirBlockId>, Stop> = match (&written.terminator.kind) {
+            MirTerminatorKind::Assert(made) if (is_checked) => {
+                this.onward = Onward::Falls;
+                Result::Ok(Option::Some(made.target))
+            }
+            _                                               => { this.terminator(&written.terminator.kind, block) }
+        };
+        return match (next) {
+            Result::Ok(Option::Some(following)) => { Option::Some(following.index as i64) }
+            Result::Ok(Option::None)            => { Option::None }
+            Result::Err(stop)                   => {
+                this.refuse(&stop);
+                Option::None
+            }
+        };
+    }
+
+    /// The check that ends a block, where all it asks is whether the
+    /// arithmetic that gave `place` its value fit, and nothing else does.
+    private checking(&this, place: &MirPlace, terminator: &MirTerminatorKind) -> MirAssert* {
+        const local: i64 = place.local.index as i64;
+        if (!place.is_local() || this.homes.at(place.local) != LocalHome::Pair || this.reads.flags[local] != 1) { return null; }
+        match (terminator) {
+            MirTerminatorKind::Assert(made) if (!made.expected) => {
+                match (&made.condition) {
+                    MirOperand::Copy(asked) | MirOperand::Move(asked) | MirOperand::Take(asked) => {
+                        if (asked.local == place.local && !asked.is_local()) { return &made; }
+                    }
+                    MirOperand::Constant(_) => { }
+                }
+            }
+            _ => { }
+        }
+        return null;
+    }
+
+    // ---- Places ----
+
+    /// Find `place`, going through the addresses on the way to it.
+    private place(mut &this, place: &MirPlace) -> Result<FoundPlace, Stop> {
+        mut held: TypeRef = this.instance.type_at(place, 0);
+        mut base: u32 = this.registers[place.local.index as i64];
+        mut offset: i64 = 0;
+        mut is_known: boolean = true;
+        mut variant: Option<i64> = Option::None;
+        mut first: i64 = 0;
+        match (this.homes.at(place.local)) {
+            LocalHome::Pair     => {
+                if (place.is_local()) { return Result::Err(this.violation("an aggregate where one number or address is read")); }
+                const part: i64 = match (place.projections[0]) {
+                    MirProjection::Field(index) => { index }
+                    _                           => { return Result::Err(this.violation("an aggregate where one number or address is read")); }
+                };
+                return Result::Ok(FoundPlace { lies: Found::Held(base + 2 * (part as u32)), held: this.layout.field_type(held, part) });
+            }
+            LocalHome::Register => {
+                if (place.is_local() || place.projections[0] != MirProjection::Dereference) {
+                    const whole: TypeRef = this.instance.type_of_place(place);
+                    return Result::Ok(FoundPlace { lies: if (this.layout.bytes(whole) == 0) { Found::Nothing } else { Found::Held(base) }, held: whole });
+                }
+                held = this.layout.arena.pointee_of(held);
+                is_known = false;
+                first = 1;
+            }
+            LocalHome::Memory   => { base = this.home(place.local); }
+        }
+        for (mut i: i64 = first; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Field(field)     => {
+                    match (variant) {
+                        Option::Some(chosen) => {
+                            offset += this.layout.payload_offset(held, chosen, field);
+                            held = this.layout.payload_type(held, chosen, field);
+                        }
+                        Option::None         => {
+                            offset += this.layout.field_offset(held, field);
+                            held = this.layout.field_type(held, field);
+                        }
+                    }
+                    variant = Option::None;
+                }
+                MirProjection::Downcast(chosen) => {
+                    this.emit(Operation::RequireVariant, 0, base, this.tag_use(held, chosen, held)?, offset);
+                    is_known = true;
+                    variant = Option::Some(chosen);
+                }
+                MirProjection::Dereference      => {
+                    const target: TypeRef = this.layout.arena.pointee_of(held);
+                    // A slice's reference is laid out as the slice itself.
+                    if (!this.layout.is_slice_reference(held)) {
+                        const address: u32 = this.new_value(2);
+                        this.define(Operation::LoadAddress, address, base, 0, offset);
+                        base = address;
+                        offset = 0;
+                        is_known = false;
+                    }
+                    held = target;
+                }
+                MirProjection::Index(index)     => {
+                    held = this.layout.type_of(held).as_array().element;
+                    const position: u32 = this.scalar(&MirOperand::Copy(MirPlace::of(index)), Option::None)?;
+                    const address: u32 = this.new_value(2);
+                    this.define(Operation::Index, address, base, position, this.layout.bytes(held));
+                    base = address;
+                    is_known = true;
+                }
+                MirProjection::ConstantIndex(index) => {
+                    held = this.layout.type_of(held).as_array().element;
+                    offset += index as i64 * this.layout.bytes(held);
+                }
+            }
+        }
+        return Result::Ok(FoundPlace { lies: Found::At(base, offset, is_known), held: held });
+    }
+
+    /// The register that holds the address of `local`, which is in memory.
+    private home(mut &this, local: MirLocalId) -> u32 {
+        const home: u32 = this.registers[local.index as i64];
+        if (this.homes.is_asked_for(local)) { this.emit(Operation::RequireStorage, 0, home, 0, 0); }
+        return home;
+    }
+
+    /// Refuse to go on where `found` is reached through the null address.
+    private reach(mut &this, found: &FoundPlace) -> void {
+        match (found.lies) {
+            Found::At(base, _, is_known) if (!is_known) => { this.emit(Operation::RequireAddress, 0, base, 0, 0); }
+            _                                           => { }
+        }
+    }
+
+    /// What an instruction does with the tag of the enum type `owner`: ask
+    /// for `variant`, or give or take the tag as a number of type `number`.
+    private tag_use(mut &this, owner: TypeRef, variant: i64, number: TypeRef) -> Result<u32, Stop> {
+        const declared: EnumType* = this.layout.type_of(owner).as_enum();
+        const tag: TypeRef = this.layout.arena.enum_tag_type(declared);
+        const count: i64 = declared.variants.length();
+        mut is_dense: boolean = true;
+        for (mut i: i64 = 0; i < count; i++) { is_dense = is_dense && declared.variants[i].tag_value as i64 == i; }
+        this.code.tags.push(TagUse {
+            owner: owner, tag: this.machine.integer_of(tag, *this.span)?, variant: variant, bits: this.tag_bits(owner, variant)?, dense: if (is_dense) { count as u64 } else { 0 },
+            number: number,
+        });
+        return Result::Ok((this.code.tags.length() - 1) as u32);
+    }
+
+    /// The bits of that tag, with nothing above them.
+    private tag_bits(&this, owner: TypeRef, variant: i64) -> Result<u64, Stop> {
+        return match (this.tag_of(owner, variant)?) {
+            Scalar::Integer(bits, kind) => { Result::Ok((bits & kind.mask()) as u64) }
+            _                           => { Result::Err(this.violation("a number that is no integer")) }
+        };
+    }
+
+    /// The tag of `variant` as an enum of type `owner` holds it.
+    private tag_of(&this, owner: TypeRef, variant: i64) -> Result<Scalar, Stop> {
+        return this.machine.tag(variant, owner, this.layout.arena.enum_tag_type(this.layout.type_of(owner).as_enum()), *this.span);
+    }
+
+    // ---- Memory ----
+
+    /// Give `into` the value of `form` that lies `offset` bytes from `base`.
+    private load(mut &this, into: u32, base: u32, offset: i64, form: ScalarForm) -> void {
+        const operation: Operation = match (form) {
+            ScalarForm::Integer(kind)         => {
+                match (kind.width) {
+                    8   => { kind.signed ? Operation::LoadSigned8 : Operation::LoadUnsigned8 }
+                    16  => { kind.signed ? Operation::LoadSigned16 : Operation::LoadUnsigned16 }
+                    32  => { kind.signed ? Operation::LoadSigned32 : Operation::LoadUnsigned32 }
+                    64  => { Operation::Load64 }
+                    _   => { Operation::Load128 }
+                }
+            }
+            ScalarForm::Float(FloatKind::F32) => { Operation::LoadUnsigned32 }
+            ScalarForm::Float(FloatKind::F64) => { Operation::Load64 }
+            ScalarForm::Boolean               => { Operation::LoadBoolean }
+            ScalarForm::Pointer               => { Operation::LoadAddress }
+            ScalarForm::Object                => { Operation::LoadObject }
+        };
+        this.define(operation, into, base, 0, offset);
+    }
+
+    /// Put the value of `form` in `from` at `offset` bytes from `base`.
+    private store(mut &this, base: u32, offset: i64, from: u32, form: ScalarForm) -> void {
+        const operation: Operation = match (form) {
+            ScalarForm::Pointer => { Operation::StoreAddress }
+            ScalarForm::Object  => { Operation::StoreObject }
+            _                   => {
+                match (form.bytes()) {
+                    1 => { Operation::Store8 }
+                    2 => { Operation::Store16 }
+                    4 => { Operation::Store32 }
+                    8 => { Operation::Store64 }
+                    _ => { Operation::Store128 }
+                }
+            }
+        };
+        this.emit(operation, base, from, 0, offset);
+    }
+
+    /// Do `operation` to `bytes` bytes, `offset` from `base`, which is the
+    /// operand `a` of one that writes and `b` of the others.
+    private over_bytes(mut &this, operation: Operation, base: u32, offset: i64, bytes: i64) -> Result<(), Stop> {
+        if (bytes == 0) { return Result::Ok(()); }
+        if (bytes as u64 > u32::MAX as u64) { return Result::Err(this.not_covered("a value of four gigabytes or more")); }
+        const writes: boolean = operation == Operation::Begin;
+        this.emit(operation, if (writes) { base } else { 0 }, if (writes) { 0 } else { base }, bytes as u32, offset);
+        return Result::Ok(());
+    }
+
+    private copying(mut &this, bytes: i64, from: i64, to: i64, kind: CopyKind, size: StorageSize) -> u32 {
+        this.code.copyings.push(Copying { bytes: bytes, from: from, to: to, kind: kind, size: size });
+        return (this.code.copyings.length() - 1) as u32;
+    }
+
+    /// The value of the form `from` in `register` as one of the form `to`,
+    /// which is as many bytes: what those bytes are read as.
+    private read_as(mut &this, register: u32, from: ScalarForm, to: ScalarForm) -> Result<u32, Stop> {
+        if (from == to) { return Result::Ok(register); }
+        if (from.bytes() != to.bytes()) { return Result::Err(this.violation("a value of another size than the place it is written to")); }
+        const home: u32 = this.new_home();
+        this.code.sizes.push(StorageSize::of(from.bytes(), from.bytes()));
+        this.emit(Operation::Storage, home, 1, (this.code.sizes.length() - 1) as u32, 0);
+        this.store(home, 0, register, from);
+        const made: u32 = this.new_value(ValueShape::One(to).words());
+        this.load(made, home, 0, to);
+        this.emit(Operation::End, home, 0, 0, 0);
+        return Result::Ok(made);
+    }
+
+    // ---- Operands ----
+
+    private shape_of(&this, operand: &MirOperand) -> ValueShape { return this.layout.shape(this.instance.type_of_operand(operand)); }
+
+    private form_of(&this, operand: &MirOperand) -> Result<ScalarForm, Stop> {
+        return match (this.shape_of(operand)) {
+            ValueShape::One(form) => { Result::Ok(form) }
+            _                     => { Result::Err(this.violation("an aggregate where one number or address is read")) }
+        };
+    }
+
+    /// The register that holds the value of `operand`: `into`, where one is
+    /// asked for.
+    private scalar(mut &this, operand: &MirOperand, into: Option<u32>) -> Result<u32, Stop> {
+        const form: ScalarForm = this.form_of(operand)?;
+        const from: MirPlace* = match (operand) {
+            MirOperand::Constant(constant) => {
+                match (constant.value) {
+                    MirConstantValue::Global(definition) => {
+                        this.code.globals.push(definition);
+                        const made: u32 = this.wanted(into, form);
+                        this.define(Operation::Global, made, 0, (this.code.globals.length() - 1) as u32, 0);
+                        return Result::Ok(made);
+                    }
+                    _ => { }
+                }
+                return Result::Ok(this.moved_into(this.pooled(this.constant(&constant)?), into, form));
+            }
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { &place }
+        };
+        const found: FoundPlace = this.place(from)?;
+        match (found.lies) {
+            Found::Held(register)      => { return Result::Ok(this.moved_into(register, into, form)); }
+            Found::At(base, offset, _) => {
+                const made: u32 = this.wanted(into, form);
+                this.load(made, base, offset, form);
+                if (this.moves(operand, found.held)) { this.over_bytes(Operation::MarkMoved, base, offset, form.bytes())?; }
+                return Result::Ok(made);
+            }
+            Found::Nothing             => { return Result::Err(this.violation("an aggregate where one number or address is read")); }
+        }
+    }
+
+    private wanted(mut &this, into: Option<u32>, form: ScalarForm) -> u32 {
+        return match (into) {
+            Option::Some(register) => { register }
+            Option::None           => { this.new_value(ValueShape::One(form).words()) }
+        };
+    }
+
+    private moved_into(mut &this, register: u32, into: Option<u32>, form: ScalarForm) -> u32 {
+        return match (into) {
+            Option::Some(wanted) => {
+                this.copy_value(wanted, register, form);
+                wanted
+            }
+            Option::None         => { register }
+        };
+    }
+
+    /// Whether reading `operand`, of type `held`, leaves its place moved-from.
+    private moves(&this, operand: &MirOperand, held: TypeRef) -> boolean {
+        return match (operand) {
+            MirOperand::Move(_)                        => { true }
+            MirOperand::Take(_)                        => { !this.machine.ctx.is_copy(held) }
+            MirOperand::Copy(_) | MirOperand::Constant(_) => { false }
+        };
+    }
+
+    private kind_of_copy(&this, operand: &MirOperand, held: TypeRef) -> CopyKind {
+        if (!this.moves(operand, held)) { return CopyKind::Copied; }
+        return match (operand) {
+            MirOperand::Move(_) => { CopyKind::Moved }
+            _                   => { CopyKind::Taken }
+        };
+    }
+
+    private constant(&this, constant: &MirConstant) -> Result<Scalar, Stop> {
+        const held: TypeRef = this.instance.settled(constant.constant_type);
+        const span: SourceSpan = *this.span;
+        return match (constant.value) {
+            MirConstantValue::Integer(_) | MirConstantValue::Least | MirConstantValue::Width(_) => {
+                const kind: IntegerKind = this.machine.integer_of(held, span)?;
+                Result::Ok(Scalar::Integer(kind.reduce(this.instance.integer_bits(constant)), kind))
+            }
+            MirConstantValue::Float(number)        => {
+                match (this.layout.float_kind(held)) {
+                    Option::Some(width) => { Result::Ok(Scalar::Float(FloatValue::at(number, width), width)) }
+                    Option::None        => { Result::Err(this.violation("a float constant whose type is no float")) }
+                }
+            }
+            MirConstantValue::Boolean(truth)       => { Result::Ok(Scalar::Boolean(truth)) }
+            MirConstantValue::Character(code)      => { Result::Ok(Scalar::Integer(code as u128, this.machine.integer_of(held, span)?)) }
+            MirConstantValue::String(text, length) => { Result::Ok(Scalar::Pointer(this.machine.literal(text, length))) }
+            MirConstantValue::Null if (this.layout.kind_of(held) == TypeKind::Object) => { Result::Ok(Scalar::Object(Address::null(), Address::null())) }
+            MirConstantValue::Null                 => { Result::Ok(Scalar::Pointer(Address::null())) }
+            MirConstantValue::Function(named)      => { Result::Ok(Scalar::Pointer(this.machine.function_address(this.instance.entry(named)))) }
+            MirConstantValue::Lambda(nested)       => { Result::Ok(Scalar::Pointer(this.machine.lambda_address(this.instance.lambda(nested.index as i64)))) }
+            MirConstantValue::Location(at)         => { Result::Ok(Scalar::Pointer(this.machine.location(at.span(), at.inside, span)?)) }
+            MirConstantValue::Unit | MirConstantValue::Global(_) => { Result::Err(this.violation("an aggregate where one number or address is read")) }
+        };
+    }
+
+    /// Read `operand` for nothing but what reading it does.
+    private read_only(mut &this, operand: &MirOperand) -> Result<(), Stop> {
+        match (this.shape_of(operand)) {
+            ValueShape::One(_) => { this.scalar(operand, Option::None)?; }
+            shape              => {
+                match (operand) {
+                    MirOperand::Constant(_) => { }
+                    MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => {
+                        const found: FoundPlace = this.place(&place)?;
+                        this.reach(&found);
+                        match (found.lies) {
+                            Found::At(base, offset, _) if (this.moves(operand, found.held)) => { this.over_bytes(Operation::MarkMoved, base, offset, shape.bytes())?; }
+                            _                                                               => { }
+                        }
+                    }
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Where the aggregate `operand` lies.
+    private whole(mut &this, operand: &MirOperand) -> Result<FoundPlace, Stop> {
+        return match (operand) {
+            MirOperand::Constant(_) => { Result::Err(this.violation("a constant that is an aggregate")) }
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.place(&place) }
+        };
+    }
+
+    // ---- Statements ----
+
+    private statement(mut &this, kind: &MirStatementKind) -> Result<(), Stop> {
+        match (kind) {
+            MirStatementKind::Assign(place, value)   => { return this.assign(&place, &value); }
+            MirStatementKind::Displace(local, place) => {
+                const from: FoundPlace = this.place(&place)?;
+                const bytes: i64 = this.layout.bytes(from.held);
+                match (from.lies) {
+                    Found::At(base, offset, _) if (bytes > 0) => {
+                        this.emit(Operation::Displace, this.home(local), base, this.copying(bytes, offset, 0, CopyKind::Moved, this.size_of(from.held)), 0);
+                    }
+                    _                                         => { this.reach(&from); }
+                }
+            }
+            MirStatementKind::StorageLive(local)     => {
+                if (this.homes.is_in_memory(local)) { this.start_storage(this.registers[local.index as i64], this.instance.local_type(local), false); }
+            }
+            MirStatementKind::StorageDead(local)     => { if (this.homes.is_in_memory(local)) { this.emit(Operation::End, this.home(local), 0, 0, 0); } }
+            MirStatementKind::BeginArguments(list)   => { this.emit(Operation::BeginArguments, 0, this.home(list), 0, 0); }
+            MirStatementKind::EndArguments(list)     => { this.emit(Operation::EndArguments, 0, this.home(list), 0, 0); }
+            MirStatementKind::Assembly(_)            => { return Result::Err(this.not_covered("inline assembly")); }
+            MirStatementKind::Nop                    => { }
+        }
+        return Result::Ok(());
+    }
+
+    private assign(mut &this, place: &MirPlace, value: &MirRvalue) -> Result<(), Stop> {
+        const target: FoundPlace = this.place(place)?;
+        match (value) {
+            MirRvalue::Intrinsic(kind, called, operands) => { return this.intrinsic(&target, kind, this.instance.entry(called), &operands); }
+            _                                            => { }
+        }
+        const shape: ValueShape = this.layout.shape(target.held);
+        match (shape) {
+            ValueShape::Empty => {
+                this.reach(&target);
+                const operands: MirOperands = value.operands();
+                for (mut i: i64 = 0; i < operands.length(); i++) { this.read_only(operands.at(i))?; }
+                return Result::Ok(());
+            }
+            ValueShape::Whole(bytes) => {
+                match (target.lies) {
+                    Found::At(base, offset, _) => { if (this.fill(place, base, offset, bytes, value, target.held)?) { return Result::Ok(()); } }
+                    _                          => { }
+                }
+            }
+            ValueShape::One(form) => {
+                // A value held as an aggregate is its bytes, read as they lie.
+                match (value) {
+                    MirRvalue::Use(operand) if (Translation::is_whole(&this.shape_of(&operand))) => {
+                        const from: FoundPlace = this.whole(&operand)?;
+                        match (from.lies) {
+                            Found::At(base, offset, _) if (this.layout.bytes(from.held) == form.bytes()) => {
+                                const read: u32 = this.new_value(ValueShape::One(form).words());
+                                this.load(read, base, offset, form);
+                                if (this.moves(&operand, from.held)) { this.over_bytes(Operation::MarkMoved, base, offset, form.bytes())?; }
+                                return this.put(&target, Made { register: read, form: form });
+                            }
+                            _ => { }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        return this.put(&target, this.made(value, target.held, this.held_in(&target))?);
+    }
+
+    /// The registers `target` is.
+    private held_in(&this, target: &FoundPlace) -> Option<u32> {
+        return match (target.lies) {
+            Found::Held(register) => { Option::Some(register) }
+            _                     => { Option::None }
+        };
+    }
+
+    /// Give `target` the value `made`.
+    private put(mut &this, target: &FoundPlace, made: Made) -> Result<(), Stop> {
+        if (this.layout.bytes(target.held) != made.form.bytes()) { return Result::Err(this.violation("a value of another size than the place it is written to")); }
+        match (target.lies) {
+            Found::At(base, offset, _) => { this.store(base, offset, made.register, made.form); }
+            Found::Held(register)      => {
+                match (this.layout.shape(target.held)) {
+                    ValueShape::One(form) => { this.copy_value(register, this.read_as(made.register, made.form, form)?, form); }
+                    _                     => { }
+                }
+            }
+            Found::Nothing             => { }
+        }
+        return Result::Ok(());
+    }
+
+    /// Make the `bytes` bytes at `offset` from `base`, which are `place`, the
+    /// aggregate `value` of type `held`.  False, with nothing written, for
+    /// one that is no aggregate.
+    private fill(mut &this, place: &MirPlace, base: u32, offset: i64, bytes: i64, value: &MirRvalue, held: TypeRef) -> Result<boolean, Stop> {
+        match (value) {
+            MirRvalue::Use(operand) => {
+                if (!Translation::is_whole(&this.shape_of(&operand))) { return Result::Ok(false); }
+                this.copy_whole(&operand, base, offset, bytes)?;
+            }
+            // The address of a slice is the slice's own two words.
+            MirRvalue::AddressOf(borrowed) if (this.layout.is_slice_reference(held)) => { this.copy_whole(&MirOperand::Copy(borrowed.same()), base, offset, bytes)?; }
+            MirRvalue::Convert(operand, conversion) => {
+                const steps: [ConversionStep] = this.instance.conversions(conversion, this.instance.type_of_operand(&operand), held);
+                if (steps.length() == 1 && Translation::makes_enum(steps[0].conversion)) {
+                    const number: Made = Made { register: this.scalar(&operand, Option::None)?, form: this.form_of(&operand)? };
+                    this.enum_of(number, this.instance.type_of_operand(&operand), base, offset, bytes, held)?;
+                    return Result::Ok(true);
+                }
+                if (!Translation::is_whole(&this.shape_of(&operand))) { return Result::Ok(false); }
+                if (steps.length() > 0 && !(this.layout.is_slice_reference(held) && this.layout.is_slice_reference(this.instance.type_of_operand(&operand)))) {
+                    return Result::Err(this.not_covered("a conversion of an aggregate"));
+                }
+                this.copy_whole(&operand, base, offset, bytes)?;
+            }
+            MirRvalue::Aggregate(kind, operands) => { this.aggregate(place, base, offset, bytes, kind, &operands, held)?; }
+            MirRvalue::Repeat(operand)           => { this.repeated(place, base, offset, bytes, &operand)?; }
+            _ => { return Result::Ok(false); }
+        }
+        return Result::Ok(true);
+    }
+
+    private static makes_enum(conversion: Conversion) -> boolean {
+        return match (conversion) {
+            Conversion::IntegerToEnum => { true }
+            _                         => { false }
+        };
+    }
+
+    private enum_of(mut &this, number: Made, given: TypeRef, base: u32, offset: i64, bytes: i64, held: TypeRef) -> Result<(), Stop> {
+        const tag: u32 = this.tag_use(held, 0, given)?;
+        // What the tag leaves of the enum holds nothing.
+        this.over_bytes(Operation::Begin, base, offset, bytes)?;
+        this.emit(Operation::EnumOf, base, number.register, tag, offset);
+        return Result::Ok(());
+    }
+
+    /// Copy the aggregate `operand` to `offset` from `base`.
+    private copy_whole(mut &this, operand: &MirOperand, base: u32, offset: i64, bytes: i64) -> Result<(), Stop> { return this.copy_found(&this.whole(operand)?, operand, base, offset, bytes); }
+
+    private copy_found(mut &this, from: &FoundPlace, operand: &MirOperand, base: u32, offset: i64, bytes: i64) -> Result<(), Stop> {
+        if (this.layout.bytes(from.held) != bytes) { return Result::Err(this.violation("a value of another size than the place it is written to")); }
+        match (from.lies) {
+            Found::At(source, start, _) => {
+                this.emit(Operation::CopyBytes, base, source, this.copying(bytes, start, offset, this.kind_of_copy(operand, from.held), this.size_of(from.held)), 0);
+            }
+            _                           => { return Result::Err(this.violation("an aggregate that does not lie in memory")); }
+        }
+        return Result::Ok(());
+    }
+
+    /// Whether nothing `operand` reads can lie in `target`, which is written
+    /// before all of it has been read.
+    private is_apart(&this, target: &MirPlace, operand: &MirOperand) -> boolean {
+        return match (operand) {
+            MirOperand::Constant(_) => { true }
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => {
+                match (place.is_behind_address()) {
+                    true  => { !target.is_behind_address() && !this.addressed.contains(target.local.index as i64) }
+                    false => { target.is_behind_address() ? !this.addressed.contains(place.local.index as i64) : place.local != target.local }
+                }
+            }
+        };
+    }
+
+    /// An aggregate made of `operands`.  What they leave of the whole holds
+    /// nothing: the space between them, and what a smaller variant or member
+    /// does not reach.
+    private aggregate(mut &this, target: &MirPlace, base: u32, offset: i64, bytes: i64, kind: MirAggregateKind, operands: &[MirOperand], held: TypeRef) -> Result<(), Stop> {
+        // The numbers and addresses are read first, so that only an aggregate
+        // is still to be read as the whole is written.
+        mut found: [FoundPlace] = [];
+        mut is_apart: boolean = true;
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const part: TypeRef = this.instance.type_of_operand(&operands[i]);
+            match (this.layout.shape(part)) {
+                ValueShape::Empty    => {
+                    this.read_only(&operands[i])?;
+                    found.push(FoundPlace { lies: Found::Nothing, held: part });
+                }
+                ValueShape::One(_)   => { found.push(FoundPlace { lies: Found::Held(this.scalar(&operands[i], Option::None)?), held: part }); }
+                ValueShape::Whole(_) => {
+                    is_apart = is_apart && this.is_apart(target, &operands[i]);
+                    found.push(this.whole(&operands[i])?);
+                }
+            }
+        }
+        const into: u32 = if (is_apart) { base } else { this.new_home() };
+        const start: i64 = if (is_apart) { offset } else { 0 };
+        if (!is_apart) { this.start_storage(into, held, true); }
+        this.over_bytes(Operation::Begin, into, start, bytes)?;
+        match (kind) {
+            MirAggregateKind::Variant(variant) => {
+                const tag: Scalar = this.tag_of(held, variant)?;
+                this.store(into, start, this.pooled(tag), tag.form());
+            }
+            _                                  => { }
+        }
+        const owner: Type* = this.layout.type_of(held);
+        const is_array: boolean = owner.kind == TypeKind::Array;
+        const each: i64 = if (is_array) { this.layout.bytes(owner.as_array().element) } else { 0 };
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const at: i64 = start + match (kind) {
+                MirAggregateKind::Variant(variant)    => { this.layout.payload_offset(held, variant, i) }
+                MirAggregateKind::UnionField(_)       => { 0 }
+                MirAggregateKind::Whole if (is_array) => { i * each }
+                MirAggregateKind::Whole               => { this.layout.field_offset(held, i) }
+            };
+            match (this.layout.shape(found[i].held)) {
+                ValueShape::Empty         => { }
+                ValueShape::One(form)     => {
+                    match (found[i].lies) {
+                        Found::Held(register) => { this.store(into, at, register, form); }
+                        _                     => { }
+                    }
+                }
+                ValueShape::Whole(length) => { this.copy_found(&found[i], &operands[i], into, at, length)?; }
+            }
+        }
+        if (!is_apart) {
+            this.emit(Operation::CopyBytes, base, into, this.copying(bytes, 0, offset, CopyKind::Copied, this.size_of(held)), 0);
+            this.emit(Operation::End, into, 0, 0, 0);
+        }
+        return Result::Ok(());
+    }
+
+    /// An array of `operand` over and over.
+    private repeated(mut &this, target: &MirPlace, base: u32, offset: i64, bytes: i64, operand: &MirOperand) -> Result<(), Stop> {
+        const shape: ValueShape = this.shape_of(operand);
+        mut register: u32 = 0;
+        match (shape) {
+            ValueShape::Empty    => { return this.read_only(operand); }
+            ValueShape::One(_)   => { register = this.scalar(operand, Option::None)?; }
+            ValueShape::Whole(_) => {
+                const found: FoundPlace = this.whole(operand)?;
+                match (found.lies) {
+                    Found::At(_, _, _) => {
+                        // It is read from where it cannot be written over.
+                        register = this.new_home();
+                        this.start_storage(register, found.held, true);
+                        this.copy_found(&found, operand, register, 0, shape.bytes())?;
+                    }
+                    _                  => { return Result::Err(this.violation("an aggregate that does not lie in memory")); }
+                }
+            }
+        }
+        this.code.repeats.push(Repeated { shape: shape, bytes: bytes });
+        this.emit(Operation::Repeat, base, register, (this.code.repeats.length() - 1) as u32, offset);
+        if (Translation::is_whole(&shape)) { this.emit(Operation::End, register, 0, 0, 0); }
+        return Result::Ok(());
+    }
+
+    // ---- Values ----
+
+    /// The number, truth or address `value` makes, for a place of type
+    /// `held`: in `into`, where that is given and can be.
+    private made(mut &this, value: &MirRvalue, held: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
+        const wanted: Option<ScalarForm> = this.layout.form(held);
+        match (value) {
+            MirRvalue::Use(operand) => {
+                const form: ScalarForm = this.form_of(&operand)?;
+                const is_same: boolean = match (wanted) {
+                    Option::Some(asked) => { asked == form }
+                    Option::None        => { false }
+                };
+                return Result::Ok(Made { register: this.scalar(&operand, if (is_same) { into } else { Option::None })?, form: form });
+            }
+            MirRvalue::AddressOf(place) => {
+                const borrowed: FoundPlace = this.place(&place)?;
+                const made: u32 = this.wanted(into, ScalarForm::Pointer);
+                match (borrowed.lies) {
+                    Found::At(base, offset, is_known) if (!is_known) => { this.define(Operation::OffsetChecked, made, base, 0, offset); }
+                    Found::At(base, offset, _) if (offset != 0)      => { this.define(Operation::Offset, made, base, 0, offset); }
+                    Found::At(base, _, _)                            => { this.define(Operation::Copy, made, base, 0, 0); }
+                    _                                                => { return Result::Err(this.violation("the address of a value that does not lie in memory")); }
+                }
+                return Result::Ok(Made { register: made, form: ScalarForm::Pointer });
+            }
+            MirRvalue::Unary(operation, operand) => { return this.unary(operation, &operand, held, into); }
+            MirRvalue::Binary(operation, left, right) => { return this.binary(operation, &left, &right, held, into, Option::None); }
+            MirRvalue::Convert(operand, conversion) => { return this.converted(&operand, conversion, held, into); }
+            MirRvalue::Discriminant(place) => {
+                const owner: FoundPlace = this.place(&place)?;
+                return this.discriminant(&owner, held, into);
+            }
+            MirRvalue::SizeOf(measured)  => { return this.count(this.layout.bytes(this.instance.settled(measured)), held); }
+            MirRvalue::AlignOf(measured) => { return this.count(this.layout.alignment(this.instance.settled(measured)), held); }
+            MirRvalue::StorageSizeOf(measured) => {
+                const bytes: i64 = this.layout.bytes(this.instance.settled(measured));
+                return this.count(if (bytes == 0) { 1 } else { bytes }, held);
+            }
+            _ => { return Result::Err(this.violation("a value of another size than the place it is written to")); }
+        }
+    }
+
+    private count(mut &this, number: i64, held: TypeRef) -> Result<Made, Stop> {
+        const kind: IntegerKind = this.machine.integer_of(held, *this.span)?;
+        return Result::Ok(Made { register: this.pooled(Scalar::Integer(kind.reduce(number as u128), kind)), form: ScalarForm::Integer(kind) });
+    }
+
+    private discriminant(mut &this, owner: &FoundPlace, held: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
+        const form: ScalarForm = ScalarForm::Integer(this.machine.integer_of(held, *this.span)?);
+        match (owner.lies) {
+            Found::At(base, offset, _) => {
+                const tag: u32 = this.tag_use(owner.held, 0, held)?;
+                const made: u32 = this.wanted(into, form);
+                this.define(Operation::Discriminant, made, base, tag, offset);
+                return Result::Ok(Made { register: made, form: form });
+            }
+            _                          => { return Result::Err(this.violation("an enum that does not lie in memory")); }
+        }
+    }
+
+    private unary(mut &this, operation: UnaryOperation, operand: &MirOperand, held: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
+        const form: ScalarForm = this.form_of(operand)?;
+        const given: ScalarForm = match (form) {
+            ScalarForm::Integer(from) => { ScalarForm::Integer(this.layout.integer_kind(held).unwrap_or(from)) }
+            _                         => { form }
+        };
+        const from: u32 = this.scalar(operand, Option::None)?;
+        const made: u32 = this.wanted(into, given);
+        match (form) {
+            ScalarForm::Integer(kind) if (kind.width <= 64 && given == form) => {
+                match (operation) {
+                    UnaryOperation::Negate => { this.define(if (kind.width == 64) { Operation::Subtract } else { Operation::SubtractNarrow }, made, this.pooled_number(0), from, Instruction::packed(kind)); }
+                    _                      => { this.define(Operation::ComplementNarrow, made, from, 0, Instruction::packed(kind)); }
+                }
+            }
+            ScalarForm::Boolean if (operation != UnaryOperation::Negate) => { this.define(Operation::Xor, made, from, this.pooled_number(1), 0); }
+            ScalarForm::Float(FloatKind::F64) if (operation == UnaryOperation::Negate) => { this.define(Operation::NegateFloat, made, from, 0, 0); }
+            _ => { this.compute(ComputationKind::Unary(operation), made, from, form, this.instance.type_of_operand(operand), from, form, held, Option::None); }
+        }
+        return Result::Ok(Made { register: made, form: given });
+    }
+
+    /// Have the machine do an operation.
+    private compute(mut &this, kind: ComputationKind, into: u32, left: u32, left_form: ScalarForm, left_type: TypeRef, right: u32, right_form: ScalarForm, result: TypeRef,
+                    overflow: Option<u32>) -> void {
+        this.emit(Operation::Compute, into, left, right, this.computation(kind, left_form, left_type, right_form, result, overflow));
+    }
+
+    private computation(mut &this, kind: ComputationKind, left_form: ScalarForm, left_type: TypeRef, right_form: ScalarForm, result: TypeRef, overflow: Option<u32>) -> i64 {
+        this.code.computations.push(Computation { kind: kind, left: left_form, left_type: left_type, right: right_form, result: result, overflow: overflow });
+        return this.code.computations.length() - 1;
+    }
+
+    /// `left operation right`, computed at the type `result`; `overflow` is
+    /// told whether the true result does not fit.
+    private binary(mut &this, written: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef, into: Option<u32>, overflow: Option<u32>) -> Result<Made, Stop> {
+        const left_type: TypeRef = this.instance.type_of_operand(left);
+        const operation: BinaryOperation = this.instance.operation_between(written, left_type);
+        const left_form: ScalarForm = this.form_of(left)?;
+        const right_form: ScalarForm = this.form_of(right)?;
+        const first: u32 = this.scalar(left, Option::None)?;
+        const second: u32 = this.scalar(right, Option::None)?;
+        const form: ScalarForm = if (operation.is_comparison()) { ScalarForm::Boolean } else {
+            match (left_form) {
+                ScalarForm::Integer(kind) => { ScalarForm::Integer(this.layout.integer_kind(result).unwrap_or(kind)) }
+                _                         => { left_form }
+            }
+        };
+        const made: u32 = this.wanted(into, form);
+        const chosen: Option<Chosen> = if (overflow.is_some()) { Option::None } else { this.chosen(operation, left_form, left_type, right_form, form) };
+        match (chosen) {
+            Option::Some(direct) => {
+                const extra: i64 = match (direct.operation) {
+                    Operation::DivideSigned | Operation::DivideUnsigned | Operation::RemainderSigned | Operation::RemainderUnsigned => {
+                        this.computation(ComputationKind::Binary(operation), left_form, left_type, right_form, result, Option::None)
+                    }
+                    Operation::ShiftLeft | Operation::ShiftRightSigned | Operation::ShiftRightUnsigned => {
+                        this.computation(ComputationKind::Binary(operation), left_form, left_type, right_form, result, Option::None) << 32
+                    }
+                    _ => { 0 }
+                };
+                this.define(direct.operation, made, if (direct.is_swapped) { second } else { first }, if (direct.is_swapped) { first } else { second }, direct.d | extra);
+            }
+            Option::None         => { this.compute(ComputationKind::Binary(operation), made, first, left_form, left_type, second, right_form, result, overflow); }
+        }
+        return Result::Ok(Made { register: made, form: form });
+    }
+
+    /// The instruction that does `operation` on two values of these forms, if
+    /// one does.
+    private chosen(&this, operation: BinaryOperation, left: ScalarForm, left_type: TypeRef, right: ScalarForm, result: ScalarForm) -> Option<Chosen> {
+        match (left) {
+            ScalarForm::Integer(kind) => {
+                match (right) {
+                    ScalarForm::Integer(other) if (kind.width <= 64 && other.width <= 64) => {
+                        if (operation.is_comparison()) { return Translation::comparison(operation, kind, other); }
+                        return if (result == left && (operation.is_shift() || right == left)) { Translation::arithmetic(operation, kind) } else { Option::None };
+                    }
+                    _ => { return Option::None; }
+                }
+            }
+            ScalarForm::Boolean if (right == ScalarForm::Boolean) => {
+                const truth: IntegerKind = IntegerKind::new(8, false);
+                return match (operation) {
+                    BinaryOperation::And => { Option::Some(Chosen::of(Operation::And)) }
+                    BinaryOperation::Or  => { Option::Some(Chosen::of(Operation::Or)) }
+                    BinaryOperation::Xor => { Option::Some(Chosen::of(Operation::Xor)) }
+                    _ if (operation.is_comparison()) => { Translation::comparison(operation, truth, truth) }
+                    _                    => { Option::None }
+                };
+            }
+            ScalarForm::Pointer => {
+                const word: IntegerKind = IntegerKind::new(64, false);
+                match (right) {
+                    ScalarForm::Pointer    => { return if (operation.is_comparison()) { Translation::comparison(operation, word, word) } else { Option::None }; }
+                    ScalarForm::Integer(_) => {
+                        const element: TypeRef = this.layout.stepped_over(left_type);
+                        if (!element.is_valid()) { return Option::None; }
+                        const each: i64 = this.layout.bytes(element);
+                        return match (operation) {
+                            BinaryOperation::Advance => { Option::Some(Chosen { operation: Operation::Advance, is_swapped: false, d: each }) }
+                            BinaryOperation::Retreat => { Option::Some(Chosen { operation: Operation::Advance, is_swapped: false, d: -each }) }
+                            _                        => { Option::None }
+                        };
+                    }
+                    _ => { return Option::None; }
+                }
+            }
+            ScalarForm::Float(FloatKind::F64) if (right == left) => {
+                return match (operation) {
+                    BinaryOperation::Add          => { Option::Some(Chosen::of(Operation::AddFloat)) }
+                    BinaryOperation::Subtract     => { Option::Some(Chosen::of(Operation::SubtractFloat)) }
+                    BinaryOperation::Multiply     => { Option::Some(Chosen::of(Operation::MultiplyFloat)) }
+                    BinaryOperation::Divide       => { Option::Some(Chosen::of(Operation::DivideFloat)) }
+                    BinaryOperation::Equal        => { Option::Some(Chosen::of(Operation::EqualFloat)) }
+                    BinaryOperation::NotEqual     => { Option::Some(Chosen::of(Operation::NotEqualFloat)) }
+                    BinaryOperation::Less         => { Option::Some(Chosen::of(Operation::LessFloat)) }
+                    BinaryOperation::LessEqual    => { Option::Some(Chosen::of(Operation::AtMostFloat)) }
+                    BinaryOperation::Greater      => { Option::Some(Chosen::swapped(Operation::LessFloat)) }
+                    BinaryOperation::GreaterEqual => { Option::Some(Chosen::swapped(Operation::AtMostFloat)) }
+                    _                             => { Option::None }
+                };
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    /// Two integers compare by their values, whatever their types: as 64 bits
+    /// with a sign, or without one, whichever hold both.
+    private static comparison(operation: BinaryOperation, left: IntegerKind, right: IntegerKind) -> Option<Chosen> {
+        const is_unsigned: boolean = !left.signed && !right.signed;
+        if (!is_unsigned && ((!left.signed && left.width == 64) || (!right.signed && right.width == 64))) { return Option::None; }
+        const less: Operation = if (is_unsigned) { Operation::LessUnsigned } else { Operation::LessSigned };
+        const at_most: Operation = if (is_unsigned) { Operation::AtMostUnsigned } else { Operation::AtMostSigned };
+        return match (operation) {
+            BinaryOperation::Equal        => { Option::Some(Chosen::of(Operation::Equal)) }
+            BinaryOperation::NotEqual     => { Option::Some(Chosen::of(Operation::NotEqual)) }
+            BinaryOperation::Less         => { Option::Some(Chosen::of(less)) }
+            BinaryOperation::LessEqual    => { Option::Some(Chosen::of(at_most)) }
+            BinaryOperation::Greater      => { Option::Some(Chosen::swapped(less)) }
+            BinaryOperation::GreaterEqual => { Option::Some(Chosen::swapped(at_most)) }
+            _                             => { Option::None }
+        };
+    }
+
+    /// Arithmetic on two integers of `kind`, of at most 64 bits.
+    private static arithmetic(operation: BinaryOperation, kind: IntegerKind) -> Option<Chosen> {
+        const is_word: boolean = kind.width == 64;
+        const chosen: Operation = match (operation) {
+            BinaryOperation::Add        => { is_word ? Operation::Add : Operation::AddNarrow }
+            BinaryOperation::Subtract   => { is_word ? Operation::Subtract : Operation::SubtractNarrow }
+            BinaryOperation::Multiply   => { is_word ? Operation::Multiply : Operation::MultiplyNarrow }
+            BinaryOperation::And        => { Operation::And }
+            BinaryOperation::Or         => { Operation::Or }
+            BinaryOperation::Xor        => { Operation::Xor }
+            BinaryOperation::ShiftLeft  => { Operation::ShiftLeft }
+            BinaryOperation::ShiftRight => { kind.signed ? Operation::ShiftRightSigned : Operation::ShiftRightUnsigned }
+            BinaryOperation::Divide     => { return Option::Some(Chosen::of(if (kind.signed) { Operation::DivideSigned } else { Operation::DivideUnsigned })); }
+            BinaryOperation::Remainder  => { return Option::Some(Chosen::of(if (kind.signed) { Operation::RemainderSigned } else { Operation::RemainderUnsigned })); }
+            _                           => { return Option::None; }
+        };
+        return Option::Some(Chosen { operation: chosen, is_swapped: false, d: Instruction::packed(kind) });
+    }
+
+    /// Arithmetic that tells whether its result fits.  Whether `check`, which
+    /// ends the block and asks just that, is done with it.
+    private checked_arithmetic(mut &this, place: &MirPlace, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, check: MirAssert*,
+                               check_span: SourceSpan*) -> Result<boolean, Stop> {
+        if (place.is_local() && this.homes.at(place.local) == LocalHome::Pair) {
+            const into: u32 = this.registers[place.local.index as i64];
+            const result: TypeRef = this.layout.field_type(this.instance.local_type(place.local), 0);
+            const chosen: Option<Operation> = if (check == null) { Option::None } else { this.fitting(operation, left, right, result)? };
+            match (chosen) {
+                Option::Some(direct) => {
+                    const first: u32 = this.scalar(left, Option::None)?;
+                    const second: u32 = this.scalar(right, Option::None)?;
+                    const packed: i64 = Instruction::packed(this.machine.integer_of(result, *this.span)?);
+                    this.define(direct, into, first, second, packed << 32);
+                    this.fail_at(this.defined, JumpField::LowOfD, check, check_span);
+                    return Result::Ok(true);
+                }
+                Option::None         => { }
+            }
+            this.binary(operation, left, right, result, Option::Some(into), Option::Some(into + 2))?;
+            return Result::Ok(false);
+        }
+        const target: FoundPlace = this.place(place)?;
+        const flag: u32 = this.new_value(2);
+        const made: Made = this.binary(operation, left, right, this.layout.field_type(target.held, 0), Option::None, Option::Some(flag))?;
+        match (target.lies) {
+            Found::At(base, offset, _) => {
+                this.over_bytes(Operation::Begin, base, offset, this.layout.bytes(target.held))?;
+                this.store(base, offset, made.register, made.form);
+                this.store(base, offset + this.layout.field_offset(target.held, 1), flag, ScalarForm::Boolean);
+            }
+            _                          => { return Result::Err(this.violation("an aggregate that does not lie in memory")); }
+        }
+        return Result::Ok(false);
+    }
+
+    /// The instruction for arithmetic on two integers that goes elsewhere
+    /// where the result does not fit, if there is one.
+    private fitting(&this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef) -> Result<Option<Operation>, Stop> {
+        const kind: IntegerKind = this.machine.integer_of(result, *this.span)?;
+        const form: ScalarForm = ScalarForm::Integer(kind);
+        if (kind.width > 64 || this.form_of(left)? != form || this.form_of(right)? != form) { return Result::Ok(Option::None); }
+        const is_word: boolean = kind.width == 64;
+        return Result::Ok(match (operation) {
+            BinaryOperation::Add      => { Option::Some(!is_word ? Operation::AddFitting : (kind.signed ? Operation::AddSigned : Operation::AddUnsigned)) }
+            BinaryOperation::Subtract => { Option::Some(!is_word ? Operation::SubtractFitting : (kind.signed ? Operation::SubtractSigned : Operation::SubtractUnsigned)) }
+            BinaryOperation::Multiply => { Option::Some(!is_word ? Operation::MultiplyFitting : (kind.signed ? Operation::MultiplySigned : Operation::MultiplyUnsigned)) }
+            _                         => { Option::None }
+        });
+    }
+
+    // ---- Conversions ----
+
+    private converted(mut &this, operand: &MirOperand, conversion: Conversion, held: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
+        mut from: TypeRef = this.instance.type_of_operand(operand);
+        const steps: [ConversionStep] = this.instance.conversions(conversion, from, held);
+        mut first: i64 = 0;
+        mut value: Made = Made { register: 0, form: ScalarForm::Boolean };
+        if (Translation::is_whole(&this.shape_of(operand))) {
+            const is_tag: boolean = steps.length() > 0 && match (steps[0].conversion) {
+                Conversion::EnumToInteger => { true }
+                _                         => { false }
+            };
+            if (!is_tag) { return Result::Err(this.not_covered("a conversion of an aggregate")); }
+            const owner: FoundPlace = this.whole(operand)?;
+            value = this.discriminant(&owner, steps[0].gives, if (steps.length() == 1) { into } else { Option::None })?;
+            match (owner.lies) {
+                Found::At(base, offset, _) if (this.moves(operand, owner.held)) => { this.over_bytes(Operation::MarkMoved, base, offset, this.layout.bytes(owner.held))?; }
+                _                                                               => { }
+            }
+            from = steps[0].gives;
+            first = 1;
+        } else {
+            value = Made { register: this.scalar(operand, Option::None)?, form: this.form_of(operand)? };
+        }
+        for (mut i: i64 = first; i < steps.length(); i++) {
+            value = this.convert(value, from, steps[i].conversion, steps[i].gives, if (i == steps.length() - 1) { into } else { Option::None })?;
+            from = steps[i].gives;
+        }
+        return Result::Ok(value);
+    }
+
+    private convert(mut &this, value: Made, from: TypeRef, conversion: Conversion, to: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
+        match (conversion) {
+            Conversion::Object        => {
+                if (value.form != ScalarForm::Pointer) { return Result::Err(this.violation("a trait object made of a value that is no address")); }
+                const table: Address = this.machine.table_address(this.layout.arena.pointee_of(from));
+                const made: u32 = this.wanted(into, ScalarForm::Object);
+                this.emit(Operation::Copy, made, value.register, 0, 0);
+                this.emit(Operation::Copy, made + 2, this.pooled(Scalar::Pointer(table)), 0, 0);
+                return Result::Ok(Made { register: made, form: ScalarForm::Object });
+            }
+            Conversion::ObjectAddress => {
+                if (value.form != ScalarForm::Object) { return Result::Err(this.violation("a trait object's address asked of a value that is none")); }
+                return Result::Ok(Made { register: value.register, form: ScalarForm::Pointer });
+            }
+            _                         => { }
+        }
+        const target: Option<IntegerKind> = this.layout.integer_kind(to);
+        match (value.form) {
+            ScalarForm::Integer(kind) => {
+                match (target) {
+                    Option::Some(wanted) => { return this.widened(value, kind, wanted, from, to, into); }
+                    Option::None         => { }
+                }
+                if (this.layout.is_address(to)) {
+                    const made: u32 = this.wanted(into, ScalarForm::Pointer);
+                    this.define(Operation::AddressOf, made, value.register, 0, 0);
+                    return Result::Ok(Made { register: made, form: ScalarForm::Pointer });
+                }
+                if (this.layout.float_kind(to) == Option::Some(FloatKind::F64) && (kind.width < 64 || (kind.width == 64 && kind.signed))) {
+                    const made: u32 = this.wanted(into, ScalarForm::Float(FloatKind::F64));
+                    this.define(Operation::SignedToFloat, made, value.register, 0, 0);
+                    return Result::Ok(Made { register: made, form: ScalarForm::Float(FloatKind::F64) });
+                }
+            }
+            ScalarForm::Boolean       => {
+                match (target) {
+                    Option::Some(wanted) => { return this.widened(value, IntegerKind::new(8, false), wanted, from, to, into); }
+                    Option::None         => { return Result::Ok(value); }
+                }
+            }
+            ScalarForm::Pointer       => {
+                match (target) {
+                    Option::Some(wanted) => { return this.widened(value, IntegerKind::new(64, false), wanted, from, to, into); }
+                    Option::None         => { return Result::Ok(value); }
+                }
+            }
+            ScalarForm::Object        => { return Result::Ok(value); }
+            ScalarForm::Float(_)      => { }
+        }
+        const form: ScalarForm = match (this.layout.form(to)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Result::Err(this.not_covered("a cast to this type")); }
+        };
+        const made: u32 = this.wanted(into, form);
+        this.compute(ComputationKind::Cast, made, value.register, value.form, from, value.register, value.form, to, Option::None);
+        return Result::Ok(Made { register: made, form: form });
+    }
+
+    /// The integer `value`, which is held as one of `from`, at `to`.
+    private widened(mut &this, value: Made, from: IntegerKind, to: IntegerKind, given: TypeRef, held: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
+        const form: ScalarForm = ScalarForm::Integer(to);
+        if (to.width > 64) {
+            const made: u32 = this.wanted(into, form);
+            this.compute(ComputationKind::Cast, made, value.register, value.form, given, value.register, value.form, held, Option::None);
+            return Result::Ok(Made { register: made, form: form });
+        }
+        // The word of a value the type holds stays as it is.
+        const is_held: boolean = to.width == 64 || (from.width <= 64 && if (from.signed == to.signed) { from.width <= to.width } else { to.signed && from.width < to.width });
+        if (is_held) { return Result::Ok(Made { register: value.register, form: form }); }
+        const made: u32 = this.wanted(into, form);
+        this.define(Operation::Narrow, made, value.register, 0, Instruction::packed(to));
+        return Result::Ok(Made { register: made, form: form });
+    }
+
+    // ---- Terminators ----
+
+    /// Write what ends a block: the block to write next.
+    private terminator(mut &this, kind: &MirTerminatorKind, block: i64) -> Result<Option<MirBlockId>, Stop> {
+        match (kind) {
+            MirTerminatorKind::Goto(target)         => {
+                this.onward = Onward::Falls;
+                return Result::Ok(Option::Some(target));
+            }
+            MirTerminatorKind::Switch(choice)       => { return this.switched(&choice); }
+            MirTerminatorKind::StaticSwitch(choice) => {
+                this.onward = Onward::Falls;
+                return match (this.instance.target_taken(&choice)) {
+                    Option::Some(taken) => { Result::Ok(Option::Some(taken)) }
+                    Option::None        => { Result::Err(this.violation("a point nothing reaches was reached")) }
+                };
+            }
+            MirTerminatorKind::Return               => { return this.returned(block); }
+            MirTerminatorKind::Suspend(_) | MirTerminatorKind::Cancelled => { return Result::Err(this.not_covered("`await`")); }
+            MirTerminatorKind::Unreachable          => { return Result::Err(this.violation("a point nothing reaches was reached")); }
+            MirTerminatorKind::Resume               => {
+                this.emit(Operation::Resume, 0, 0, 0, 0);
+                return Result::Ok(Option::None);
+            }
+            MirTerminatorKind::Call(call)           => {
+                this.call(&call)?;
+                this.onward = Onward::Returns;
+                if (call.target.is_none()) { return Result::Err(this.violation("a call that never returns returned")); }
+                return Result::Ok(call.target);
+            }
+            MirTerminatorKind::Drop(drop)           => { return this.released(&drop); }
+            MirTerminatorKind::Assert(made)         => { return this.asserted(&made); }
+        }
+    }
+
+    /// The first of two blocks that is not written yet.
+    private first_unwritten(&this, one: MirBlockId, other: MirBlockId) -> Option<MirBlockId> {
+        if (this.starts[one.index as i64] < 0) { return Option::Some(one); }
+        return if (this.starts[other.index as i64] < 0) { Option::Some(other) } else { Option::None };
+    }
+
+    /// Go to `if_true` where `condition`, a truth, holds, else to `if_false`;
+    /// the instruction and which of its operands says each.
+    private branch(mut &this, condition: u32) -> Branch {
+        if (this.is_just_made(condition)) {
+            const last: Instruction = this.code.instructions[this.defined];
+            const fused: Option<Operation> = match (last.operation) {
+                Operation::Equal | Operation::NotEqual => { Option::Some(Operation::JumpEqual) }
+                Operation::LessSigned                  => { Option::Some(Operation::JumpLessSigned) }
+                Operation::LessUnsigned                => { Option::Some(Operation::JumpLessUnsigned) }
+                Operation::AtMostSigned                => { Option::Some(Operation::JumpAtMostSigned) }
+                Operation::AtMostUnsigned              => { Option::Some(Operation::JumpAtMostUnsigned) }
+                _                                      => { Option::None }
+            };
+            match (fused) {
+                Option::Some(jump) => {
+                    const position: i64 = this.defined;
+                    this.code.instructions[position] = Instruction { operation: jump, a: 0, b: last.b, c: last.c, d: 0 };
+                    this.defined = -1;
+                    if (last.operation == Operation::NotEqual) { return Branch { instruction: position, if_true: JumpField::A, if_false: JumpField::D }; }
+                    return Branch { instruction: position, if_true: JumpField::D, if_false: JumpField::A };
+                }
+                Option::None       => { }
+            }
+        }
+        return Branch { instruction: this.emit(Operation::JumpZero, 0, condition, 0, 0), if_true: JumpField::D, if_false: JumpField::C };
+    }
+
+    private switched(mut &this, choice: &MirSwitch) -> Result<Option<MirBlockId>, Stop> {
+        const form: ScalarForm = this.form_of(&choice.value)?;
+        const is_wide: boolean = match (form) {
+            ScalarForm::Integer(kind) => { kind.width > 64 }
+            ScalarForm::Boolean       => { false }
+            _                         => { return Result::Err(this.violation("a choice by a value that is no number")); }
+        };
+        const value: u32 = this.scalar(&choice.value, Option::None)?;
+        this.onward = Onward::Chosen;
+        if (choice.targets.is_empty()) {
+            this.onward = Onward::Falls;
+            return Result::Ok(Option::Some(choice.otherwise));
+        }
+        if (choice.targets.length() == 1 && !is_wide) {
+            const only: MirBlockId = choice.targets[0].block;
+            const number: u64 = choice.targets[0].value as u64;
+            if (form == ScalarForm::Boolean && number <= 1) {
+                const branch: Branch = this.branch(value);
+                this.jump_to(branch.instruction, branch.if_true, if (number == 1) { only } else { choice.otherwise });
+                this.jump_to(branch.instruction, branch.if_false, if (number == 1) { choice.otherwise } else { only });
+            } else {
+                const jump: i64 = this.emit(Operation::JumpEqual, 0, value, this.pooled_number(number), 0);
+                this.jump_to(jump, JumpField::D, only);
+                this.jump_to(jump, JumpField::A, choice.otherwise);
+            }
+            return Result::Ok(this.first_unwritten(choice.otherwise, only));
+        }
+        mut table: SwitchTable = SwitchTable { is_wide: is_wide, direct: [], others: [], otherwise: choice.otherwise.index as i64 };
+        this.refer(choice.otherwise.index as i64);
+        const most: u64 = choice.targets.length() as u64 * 4 + 16;
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            const wanted: u128 = choice.targets[i].value;
+            const target: i64 = choice.targets[i].block.index as i64;
+            this.refer(target);
+            if (!is_wide && wanted < most as u128) {
+                while (table.direct.length() <= wanted as i64) { table.direct.push(table.otherwise); }
+                table.direct[wanted as i64] = target;
+            } else { table.others.push(SwitchCase { low: wanted as u64, high: (wanted >> 64) as u64, target: target }); }
+        }
+        this.code.switches.push(table);
+        this.emit(Operation::Switch, 0, value, (this.code.switches.length() - 1) as u32, 0);
+        return Result::Ok(Option::None);
+    }
+
+    private returned(mut &this, block: i64) -> Result<Option<MirBlockId>, Stop> {
+        const result: MirLocalId = MirLocalId::result();
+        const given: u32 = RegisterArea::Window.register(0);
+        const is_whole: boolean = Translation::is_whole(&this.code.result);
+        if (this.homes.is_in_memory(result)) {
+            const home: u32 = this.home(result);
+            match (this.code.result) {
+                ValueShape::Empty        => { }
+                ValueShape::One(form)    => { this.load(given, home, 0, form); }
+                ValueShape::Whole(bytes) => {
+                    this.over_bytes(Operation::RequireHeld, home, 0, bytes)?;
+                    if (home != given) { this.emit(Operation::Copy, given, home, 0, 0); }
+                }
+            }
+        }
+        const ended: BitSet = this.homes.ended_after(block);
+        const first: i64 = this.code.endings.length();
+        for (mut i: i64 = 0; i < this.registers.length(); i++) {
+            const is_given: boolean = i == 0 && is_whole;
+            const is_unnamed: boolean = i > this.body.argument_count as i64 && !this.reads.named.contains(i);
+            if (this.homes.is_in_memory(MirLocalId { index: i as u32 }) && !ended.contains(i) && !is_given && !is_unnamed) { this.code.endings.push(this.registers[i]); }
+        }
+        this.emit(Operation::Return, 0, 0, first as u32, this.code.endings.length() - first);
+        return Result::Ok(Option::None);
+    }
+
+    private asserted(mut &this, made: &MirAssert) -> Result<Option<MirBlockId>, Stop> {
+        if (this.form_of(&made.condition)? != ScalarForm::Boolean) { return Result::Err(this.violation("a check of a value that is no boolean")); }
+        const branch: Branch = this.branch(this.scalar(&made.condition, Option::None)?);
+        this.jump_to(branch.instruction, if (made.expected) { branch.if_true } else { branch.if_false }, made.target);
+        this.fail_at(branch.instruction, if (made.expected) { branch.if_false } else { branch.if_true }, made, this.span);
+        this.onward = Onward::Sent;
+        return Result::Ok(Option::Some(made.target));
+    }
+
+    /// `instruction` goes where `field` says once `check`, at `span`, failed.
+    private fail_at(mut &this, instruction: i64, field: JumpField, check: MirAssert*, span: SourceSpan*) -> void {
+        this.failures.push(Failure { instruction: instruction, field: field, check: check, span: span, counting: this.counting, counted: this.code.instructions[this.counting].d });
+    }
+
+    /// Write where a check that failed panics.
+    private write_failure(mut &this, failure: &Failure) -> void {
+        this.values = this.locals;
+        this.span = failure.span;
+        this.patch(failure.instruction, failure.field, this.here());
+        this.defined = -1;
+        const check: FailedCheck = match (this.failed(failure.check)) {
+            Result::Ok(made)  => { made }
+            Result::Err(stop) => {
+                this.refuse(&stop);
+                return;
+            }
+        };
+        this.code.checks.push(check);
+        const untaken: i64 = this.code.instructions[failure.counting].d - failure.counted;
+        this.unwind_from(this.emit(Operation::Panic, 0, 0, (this.code.checks.length() - 1) as u32, untaken), failure.check.unwind);
+    }
+
+    private failed(mut &this, made: MirAssert*) -> Result<FailedCheck, Stop> {
+        return Result::Ok(match (&made.check) {
+            MirCheck::Bounds(index, length)      => { FailedCheck::Bounds(this.reported(&index)?, this.reported(&length)?) }
+            MirCheck::ShiftAmount(amount, width) => { FailedCheck::ShiftAmount(this.reported(&amount)?, this.instance.integer_bits(&width)) }
+            MirCheck::DivisionByZero             => { FailedCheck::Text("attempt to divide by zero") }
+            MirCheck::DivisionOverflow           => { FailedCheck::Text("attempt to divide with overflow") }
+            MirCheck::NegationOverflow           => { FailedCheck::Text(IntegerOperation::Subtract.overflow_message(true)) }
+            MirCheck::Overflow(operation)        => {
+                const checked: IntegerOperation = match (operation) {
+                    BinaryOperation::Add      => { IntegerOperation::Add }
+                    BinaryOperation::Subtract => { IntegerOperation::Subtract }
+                    _                         => { IntegerOperation::Multiply }
+                };
+                FailedCheck::Text(checked.overflow_message(false))
+            }
+            MirCheck::NoArmMatched               => { FailedCheck::Text("no matching pattern (non-exhaustive match)") }
+        });
+    }
+
+    private reported(mut &this, operand: &MirOperand) -> Result<Reported, Stop> {
+        const form: ScalarForm = this.form_of(operand)?;
+        return Result::Ok(Reported { register: this.scalar(operand, Option::None)?, form: form });
+    }
+
+    private released(mut &this, drop: &MirDrop) -> Result<Option<MirBlockId>, Stop> {
+        const from: FoundPlace = this.place(&drop.place)?;
+        if (!this.instance.needs_release(&drop.place)) {
+            this.reach(&from);
+            this.onward = Onward::Falls;
+            return Result::Ok(Option::Some(drop.target));
+        }
+        match (from.lies) {
+            Found::At(base, offset, _) => {
+                const bytes: i64 = this.layout.bytes(from.held);
+                const in_part: boolean = this.body.phase.drops_are_conditional();
+                const release: MirInstance* = this.interpreter.program.bodies.release_body(from.held);
+                if (!in_part && release == null) { return Result::Err(this.violation("a release of a type with nothing to release")); }
+                this.code.releases.push(Released {
+                    held: from.held, site: if (in_part) { 0 } else { this.release_site(release)? }, bytes: bytes, traced: this.machine.ctx.destructor_of(from.held).is_some(),
+                });
+                const position: i64 = this.emit(if (in_part) { Operation::ReleaseHeld } else { Operation::Release }, RegisterArea::Outgoing.register(0), base, (this.code.releases.length() - 1) as u32, offset);
+                this.unwind_from(position, drop.unwind);
+                if (!in_part) { this.over_bytes(Operation::MarkMoved, base, offset, bytes)?; }
+            }
+            _                          => { return Result::Err(this.violation("a release of a value that does not lie in memory")); }
+        }
+        this.onward = Onward::Returns;
+        return Result::Ok(Option::Some(drop.target));
+    }
+
+    private release_site(mut &this, release: MirInstance*) -> Result<u32, Stop> {
+        mut site: CallSite = CallSite::of(Called::Body(release), this.layout.arena.get_void(), ValueShape::Empty);
+        site.add(release.local_type(MirLocalId { index: 1 }), ValueShape::One(ScalarForm::Pointer));
+        return Result::Ok(this.add_site(site));
+    }
+
+    // ---- Calls ----
+
+    private add_site(mut &this, site: CallSite) -> u32 {
+        if (site.words() > this.outgoing) { this.outgoing = site.words(); }
+        this.code.sites.push(site);
+        return (this.code.sites.length() - 1) as u32;
+    }
+
+    /// Give a call `operand` as its next argument.
+    private pass(mut &this, site: mut &CallSite, operand: &MirOperand) -> Result<(), Stop> {
+        const held: TypeRef = this.instance.type_of_operand(operand);
+        const shape: ValueShape = this.layout.shape(held);
+        const into: u32 = RegisterArea::Outgoing.register(site.words());
+        site.add(held, shape);
+        match (shape) {
+            ValueShape::Empty        => { this.read_only(operand)?; }
+            ValueShape::One(_)       => { this.scalar(operand, Option::Some(into))?; }
+            ValueShape::Whole(bytes) => {
+                const from: FoundPlace = this.whole(operand)?;
+                match (from.lies) {
+                    Found::At(base, offset, _) => { this.emit(Operation::Pass, into, base, this.copying(bytes, offset, 0, this.kind_of_copy(operand, held), this.size_of(held)), 0); }
+                    _                          => { return Result::Err(this.violation("an aggregate that does not lie in memory")); }
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    private pass_all(mut &this, site: mut &CallSite, operands: &[MirOperand], first: i64) -> Result<(), Stop> {
+        for (mut i: i64 = first; i < operands.length(); i++) { this.pass(site, &operands[i])?; }
+        return Result::Ok(());
+    }
+
+    private call(mut &this, call: &MirCall) -> Result<(), Stop> {
+        const target: FoundPlace = this.place(&call.destination)?;
+        this.reach(&target);
+        mut site: CallSite = CallSite::of(Called::Value, target.held, this.layout.shape(target.held));
+        match (&call.callee) {
+            MirCallee::Function(called)              => {
+                match (this.instance.callee(called)) {
+                    UsedCallee::Entry(entry)             => {
+                        site.called = this.interpreter.called_entry(entry);
+                        this.pass_all(&site, &call.arguments, 0)?;
+                        match (&call.location) {
+                            Option::Some(location) if (this.machine.ctx.decl_index.takes_location(entry)) => { this.pass(&site, &location)?; }
+                            _                                                                             => { }
+                        }
+                        return this.make_call(&target, site, 0, call.unwind);
+                    }
+                    UsedCallee::OfTable(declaring, slot) => { return this.call_object(&target, site, call, declaring, slot); }
+                    UsedCallee::Pointed                  => {
+                        // What a type parameter that is called stands for.
+                        if (this.form_of(&call.arguments[0])? != ScalarForm::Pointer) { return Result::Err(this.violation("a function called through a value that is no address")); }
+                        const callee: u32 = this.new_value(2);
+                        this.load(callee, this.scalar(&call.arguments[0], Option::None)?, 0, ScalarForm::Pointer);
+                        this.pass_all(&site, &call.arguments, 1)?;
+                        return this.make_call(&target, site, callee, call.unwind);
+                    }
+                }
+            }
+            MirCallee::Value(value)                  => {
+                if (this.form_of(&value)? != ScalarForm::Pointer) { return Result::Err(this.violation("a call of a value that is no function")); }
+                const callee: u32 = this.scalar(&value, Option::None)?;
+                this.pass_all(&site, &call.arguments, 0)?;
+                return this.make_call(&target, site, callee, call.unwind);
+            }
+            MirCallee::Object(declaring, slot)       => { return this.call_object(&target, site, call, declaring, slot); }
+            MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { return this.caught(&target, &call.arguments); }
+            MirCallee::Intrinsic(kind, called)       => { site.called = Called::Rule(this.interpreter.rule_for(kind, this.instance.entry(called))); }
+            MirCallee::Allocate                      => { site.called = this.allocator("__cryo_alloc", MachineRule::Allocate); }
+            MirCallee::Deallocate                    => { site.called = this.allocator("__cryo_dealloc", MachineRule::Deallocate); }
+        }
+        this.pass_all(&site, &call.arguments, 0)?;
+        return this.make_call(&target, site, 0, call.unwind);
+    }
+
+    /// The program's own function under the runtime's name `symbol`, where it
+    /// has one, else the machine's `rule`.
+    private allocator(&this, symbol: string, rule: MachineRule) -> Called {
+        const own: MirInstance* = this.interpreter.replacing(symbol);
+        return if (own != null) { Called::Body(own) } else { Called::Rule(rule) };
+    }
+
+    /// Make the call `site` says, whose arguments are passed, of the value in
+    /// `callee` where it is of one, and give `target` its result.
+    private make_call(mut &this, target: &FoundPlace, site: CallSite, callee: u32, unwind: MirUnwind) -> Result<(), Stop> {
+        this.unwind_from(this.emit_call(target, site, callee), unwind);
+        return this.receive(target);
+    }
+
+    private emit_call(mut &this, target: &FoundPlace, site: CallSite, callee: u32) -> i64 {
+        const operation: Operation = match (site.called) {
+            Called::Body(_)         => { Operation::Call }
+            Called::Rule(_)         => { Operation::CallRule }
+            Called::Value           => { Operation::CallValue }
+            Called::Method(_, _, _) => { Operation::CallObject }
+        };
+        const direct: Option<u32> = this.received_in(target);
+        const position: i64 = this.emit(operation, direct.unwrap_or(RegisterArea::Outgoing.register(0)), callee, this.add_site(site), 0);
+        if (direct.is_some()) { this.defined = position; }
+        return position;
+    }
+
+    /// The registers of `target`, where a call can give them its result.
+    private received_in(&this, target: &FoundPlace) -> Option<u32> {
+        if (this.layout.shape(target.held) == ValueShape::One(ScalarForm::Object)) { return Option::None; }
+        return this.held_in(target);
+    }
+
+    /// Give `target` the result a call left.
+    private receive(mut &this, target: &FoundPlace) -> Result<(), Stop> {
+        const given: u32 = RegisterArea::Outgoing.register(0);
+        match (this.layout.shape(target.held)) {
+            ValueShape::Empty        => { }
+            ValueShape::One(form)    => { if (this.received_in(target).is_none()) { return this.put(target, Made { register: given, form: form }); } }
+            ValueShape::Whole(bytes) => {
+                match (target.lies) {
+                    Found::At(base, offset, _) => { this.emit(Operation::Take, base, given, this.copying(bytes, 0, offset, CopyKind::Copied, this.size_of(target.held)), 0); }
+                    _                          => { return Result::Err(this.violation("an aggregate that does not lie in memory")); }
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Call the method at `slot` of `declaring` on the trait object that is
+    /// the first argument, or that it points at.
+    private call_object(mut &this, target: &FoundPlace, made: CallSite, call: &MirCall, declaring: DefId, slot: i64) -> Result<(), Stop> {
+        mut site: CallSite = made;
+        mut held: TypeRef = this.instance.type_of_operand(&call.arguments[0]);
+        mut object: u32 = this.scalar(&call.arguments[0], Option::None)?;
+        const form: ScalarForm = this.form_of(&call.arguments[0])?;
+        if (form == ScalarForm::Pointer && this.layout.kind_of(this.layout.pointee(held)) == TypeKind::Object) {
+            const found: u32 = this.new_value(4);
+            this.load(found, object, 0, ScalarForm::Object);
+            object = found;
+            held = this.layout.pointee(held);
+        } else if (form != ScalarForm::Object) { return Result::Err(this.violation("a trait method called on a value that is no trait object")); }
+        site.called = Called::Method(held, declaring, slot);
+        site.add(held, ValueShape::One(ScalarForm::Pointer));
+        this.pass_all(&site, &call.arguments, 1)?;
+        match (&call.location) {
+            Option::Some(location) => { site.location = Option::Some(this.scalar(&location, Option::None)?); }
+            Option::None           => { }
+        }
+        // The method may turn out to take the caller's location besides.
+        if (site.words() + 2 > this.outgoing) { this.outgoing = site.words() + 2; }
+        return this.make_call(target, site, object, call.unwind);
+    }
+
+    /// Call the function the first of `operands` is with the second, and
+    /// tell `target` whether a panic ended it, which goes no further.
+    private caught(mut &this, target: &FoundPlace, operands: &[MirOperand]) -> Result<(), Stop> {
+        const nothing: TypeRef = this.layout.arena.get_void();
+        mut site: CallSite = CallSite::of(Called::Value, nothing, ValueShape::Empty);
+        if (this.form_of(&operands[0])? != ScalarForm::Pointer) { return Result::Err(this.violation("a call of a value that is no function")); }
+        const callee: u32 = this.scalar(&operands[0], Option::None)?;
+        this.pass(&site, &operands[1])?;
+        const position: i64 = this.emit_call(&FoundPlace { lies: Found::Nothing, held: nothing }, site, callee);
+        const answer: u32 = this.new_value(2);
+        this.emit(Operation::Copy, answer, this.pooled_number(0), 0, 0);
+        const over: i64 = this.emit(Operation::Goto, 0, 0, 0, 0);
+        this.code.unwindings.push(UnwindingAt { instruction: position, unwinding: Unwinding::Caught(this.here()) });
+        this.emit(Operation::Copy, answer, this.pooled_number(1), 0, 0);
+        this.code.instructions[over].d = this.here();
+        return this.put(target, Made { register: answer, form: ScalarForm::Boolean });
+    }
+
+    /// An operation the compiler writes out itself, which gives `target` its
+    /// result.
+    private intrinsic(mut &this, target: &FoundPlace, kind: IntrinsicKind, entry: OverloadId, operands: &[MirOperand]) -> Result<(), Stop> {
+        const shape: ValueShape = this.layout.shape(target.held);
+        match (shape) {
+            ValueShape::One(form) => {
+                match (this.direct(kind, operands, form, this.held_in(target))?) {
+                    Option::Some(register) => { return this.put(target, Made { register: register, form: form }); }
+                    Option::None           => { }
+                }
+            }
+            _                     => { }
+        }
+        this.reach(target);
+        mut site: CallSite = CallSite::of(Called::Rule(this.interpreter.rule_for(kind, entry)), target.held, shape);
+        this.pass_all(&site, operands, 0)?;
+        this.emit_call(target, site, 0);
+        return this.receive(target);
+    }
+
+    /// The register an instruction gives the result of the operation `kind`,
+    /// if one does it.
+    private direct(mut &this, kind: IntrinsicKind, operands: &[MirOperand], form: ScalarForm, into: Option<u32>) -> Result<Option<u32>, Stop> {
+        const result: IntegerKind = match (form) {
+            ScalarForm::Integer(found) if (found.width <= 64) => { found }
+            _                                                 => { return Result::Ok(Option::None); }
+        };
+        const operation: Operation = match (kind) {
+            IntrinsicKind::WrappingAdd8 | IntrinsicKind::WrappingAdd16 | IntrinsicKind::WrappingAdd32 | IntrinsicKind::WrappingAdd64                     => { Operation::AddNarrow }
+            IntrinsicKind::WrappingSubtract8 | IntrinsicKind::WrappingSubtract16 | IntrinsicKind::WrappingSubtract32 | IntrinsicKind::WrappingSubtract64 => { Operation::SubtractNarrow }
+            IntrinsicKind::WrappingMultiply8 | IntrinsicKind::WrappingMultiply16 | IntrinsicKind::WrappingMultiply32 | IntrinsicKind::WrappingMultiply64 => { Operation::MultiplyNarrow }
+            IntrinsicKind::Rotl32 if (result.width == 32 && !result.signed)                                                                              => { Operation::RotateLeft32 }
+            IntrinsicKind::Rotl64 if (result.width == 64)                                                                                                => { Operation::RotateLeft64 }
+            IntrinsicKind::AtomicLoadU8 | IntrinsicKind::AtomicLoadU16 | IntrinsicKind::AtomicLoadU32 | IntrinsicKind::AtomicLoadU64                     => {
+                if (this.form_of(&operands[0])? != ScalarForm::Pointer) { return Result::Ok(Option::None); }
+                const place: u32 = this.scalar(&operands[0], Option::None)?;
+                const made: u32 = this.wanted(into, form);
+                this.load(made, place, 0, form);
+                return Result::Ok(Option::Some(made));
+            }
+            _                                                                                                                                            => { return Result::Ok(Option::None); }
+        };
+        for (mut i: i64 = 0; i < 2; i++) {
+            match (this.form_of(&operands[i])?) {
+                ScalarForm::Integer(given) if (given.width <= 64) => { }
+                _                                                 => { return Result::Ok(Option::None); }
+            }
+        }
+        const first: u32 = this.scalar(&operands[0], Option::None)?;
+        const second: u32 = this.scalar(&operands[1], Option::None)?;
+        const made: u32 = this.wanted(into, form);
+        const is_word: boolean = result.width == 64;
+        const chosen: Operation = match (operation) {
+            Operation::AddNarrow if (is_word)      => { Operation::Add }
+            Operation::SubtractNarrow if (is_word) => { Operation::Subtract }
+            Operation::MultiplyNarrow if (is_word) => { Operation::Multiply }
+            _                                      => { operation }
+        };
+        this.define(chosen, made, first, second, Instruction::packed(result));
+        return Result::Ok(Option::Some(made));
+    }
+
+    // ---- The end ----
+
+    private patch(mut &this, instruction: i64, field: JumpField, position: i64) -> void {
+        const patched: mut &Instruction = &this.code.instructions[instruction];
+        match (field) {
+            JumpField::A      => { patched.a = position as u32; }
+            JumpField::C      => { patched.c = position as u32; }
+            JumpField::D      => { patched.d = position; }
+            JumpField::LowOfD => { patched.d = patched.d | position; }
+        }
+    }
+
+    /// Say where each part of the registers starts and each block is, now
+    /// that all are known.
+    private settle(mut &this) -> Code {
+        const pool: i64 = this.code.pool.length();
+        const window: i64 = this.window + pool + this.kept + this.most_values;
+        const starts: [i64; 5] = [0, this.window, this.window + pool, this.window + pool + this.kept, window];
+        this.code.pool_start = this.window;
+        this.code.pool.resize(pool + this.kept, 0);
+        this.code.window = window;
+        this.code.words = window + this.outgoing;
+        for (mut i: i64 = 0; i < this.code.instructions.length(); i++) {
+            const settled: mut &Instruction = &this.code.instructions[i];
+            settled.a = RegisterArea::settled(settled.a, &starts);
+            settled.b = RegisterArea::settled(settled.b, &starts);
+            match (settled.operation) {
+                Operation::Begin | Operation::RequireHeld | Operation::MarkMoved => { }
+                Operation::Return  => {
+                    const first: i64 = settled.c as i64;
+                    settled.c = settled.d as u32;
+                    settled.d = (this.code.endings.as_pointer() + first) as u64 as i64;
+                }
+                Operation::Switch  => { settled.d = &this.code.switches[settled.c as i64] as u64 as i64; }
+                Operation::Storage => { settled.d = &this.code.sizes[settled.c as i64] as u64 as i64; }
+                Operation::CopyBytes | Operation::Displace | Operation::Pass | Operation::Take => { settled.d = &this.code.copyings[settled.c as i64] as u64 as i64; }
+                Operation::Call | Operation::CallValue | Operation::CallObject | Operation::CallRule => { settled.d = &this.code.sites[settled.c as i64] as u64 as i64; }
+                _ => { settled.c = RegisterArea::settled(settled.c, &starts); }
+            }
+        }
+        this.code.first = this.code.instructions.as_mutable_pointer();
+        this.code.constants = this.code.pool.as_pointer();
+        this.code.pool_words = this.code.pool.length();
+        for (mut i: i64 = 0; i < this.jumps.length(); i++) { this.patch(this.jumps[i].instruction, this.jumps[i].field, this.starts[this.jumps[i].block]); }
+        for (mut i: i64 = 0; i < this.code.switches.length(); i++) {
+            const table: mut &SwitchTable = &this.code.switches[i];
+            table.otherwise = this.starts[table.otherwise];
+            for (mut t: i64 = 0; t < table.direct.length(); t++) { table.direct[t] = this.starts[table.direct[t]]; }
+            for (mut t: i64 = 0; t < table.others.length(); t++) { table.others[t].target = this.starts[table.others[t].target]; }
+        }
+        for (mut i: i64 = 0; i < this.code.unwindings.length(); i++) {
+            match (this.code.unwindings[i].unwinding) {
+                Unwinding::Cleanup(block) => { this.code.unwindings[i].unwinding = Unwinding::Cleanup(this.starts[block]); }
+                _                         => { }
+            }
+        }
+        for (mut i: i64 = 0; i < this.code.homes.length(); i++) { this.code.homes[i] = RegisterArea::settled(this.code.homes[i], &starts); }
+        for (mut i: i64 = 0; i < this.code.endings.length(); i++) { this.code.endings[i] = RegisterArea::settled(this.code.endings[i], &starts); }
+        for (mut i: i64 = 0; i < this.code.sites.length(); i++) {
+            match (this.code.sites[i].location) {
+                Option::Some(register) => { this.code.sites[i].location = Option::Some(RegisterArea::settled(register, &starts)); }
+                Option::None           => { }
+            }
+        }
+        for (mut i: i64 = 0; i < this.code.computations.length(); i++) {
+            match (this.code.computations[i].overflow) {
+                Option::Some(register) => { this.code.computations[i].overflow = Option::Some(RegisterArea::settled(register, &starts)); }
+                Option::None           => { }
+            }
+        }
+        for (mut i: i64 = 0; i < this.code.checks.length(); i++) {
+            match (&this.code.checks[i]) {
+                FailedCheck::Bounds(index, length) => {
+                    index.register = RegisterArea::settled(index.register, &starts);
+                    length.register = RegisterArea::settled(length.register, &starts);
+                }
+                FailedCheck::ShiftAmount(amount, _) => { amount.register = RegisterArea::settled(amount.register, &starts); }
+                FailedCheck::Text(_)                => { }
+            }
+        }
+        mut settled: Code = Code::new(this.instance);
+        mem::swap(&settled, &this.code);
+        return settled;
+    }
+}
+
+/// An instruction that goes one of two ways, and which of its operands says
+/// where each leads.
+type struct Branch {
+    instruction: i64;
+    if_true:     JumpField;
+    if_false:    JumpField;
+}

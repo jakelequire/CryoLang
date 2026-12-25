@@ -1,0 +1,1514 @@
+/// Runs translated code.  `go` is the loop: what an instruction does where
+/// nothing is wrong and nothing has to be found out first is done there, on
+/// registers and on memory whose checks take a few comparisons.  Whatever it
+/// does not do there it leaves to `finish`, which does the whole instruction
+/// or says why it cannot be done.
+
+namespace compiler::interpret::execution;
+
+import compiler::diag::{ SourceSpan };
+import compiler::mir::{ MirLocalId };
+import compiler::names::{ DefId };
+import compiler::thir::{ IntegerKind, TrueValue };
+import compiler::types::{ TypeRef };
+import compiler::interpret::{
+    AccessFault, Activation, Address, Allocation, AllocationKind, ByteRun, Called, CallSite, CallStack, Code, Computation, ComputationKind, Computed, CopyKind, Copying, Entered,
+    FailedCheck, Instruction, Machine, MachineArgument, MachineRule, Memory, MirInterpreter, Operation, PassedLocation, PassedRest, PendingPanic, Region, Released, Repeated,
+    Reported, Scalar, ScalarForm, Stop, StorageSize, SwitchTable, TagUse, Unwinding, ValueShape,
+};
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::intrinsics;
+import std::ffi::libc;
+import std::fmt;
+
+/// A run of the running thread's calls from one on: the calls below it are
+/// those of another, which waits for this one's.
+type struct Execution {
+    private interpreter: mut MirInterpreter*;
+    private machine:     mut Machine*;
+    private stack:       mut CallStack*;
+    /// How many calls there were before its first.
+    private floor:       i64;
+
+    static on(interpreter: mut MirInterpreter*) -> Execution {
+        const stack: mut CallStack* = &interpreter.machine.threads.current.calls;
+        return Execution { interpreter: interpreter, machine: &interpreter.machine, stack: stack, floor: stack.depth };
+    }
+
+    /// Run `code`, called by no instruction but for what stands at `span`,
+    /// with `values`: its result, which for an aggregate is the address of
+    /// storage that is the caller's to end.
+    call(mut &this, code: mut Code*, values: &[MachineArgument], span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        mut site: CallSite = CallSite::of(Called::Value, code.instance.local_type(MirLocalId::result()), code.result);
+        const given: mut u64* = this.stack.free_registers();
+        if (!this.stack.space.reaches((given + (Code::RESULT_WORDS + 4 * values.length())) as u64)) { return Result::Err(Execution::too_deep(span)); }
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            values[i].value.put_in(given + site.words());
+            site.add(values[i].argument_type, match (this.machine.layout.shape(values[i].argument_type)) {
+                ValueShape::Whole(bytes) => { ValueShape::Whole(bytes) }
+                _                        => { ValueShape::One(values[i].value.form()) }
+            });
+        }
+        this.arrange(&site, code, given, span)?;
+        this.push(code, given, false, span)?;
+        this.stack.entered.push(Entered { depth: this.stack.depth, span: span });
+        const ended: Result<(), Stop> = this.run();
+        this.stack.entered.pop();
+        ended?;
+        return Result::Ok(match (code.result) {
+            ValueShape::Empty     => { Option::None }
+            ValueShape::One(form) => { Option::Some(Scalar::held_in(given, form)) }
+            ValueShape::Whole(_)  => { Option::Some(Scalar::held_in(given, ScalarForm::Pointer)) }
+        });
+    }
+
+    /// Run until the first call has returned.
+    private run(mut &this) -> Result<(), Stop> {
+        loop {
+            match (this.go()) {
+                Result::Ok(_)     => { return Result::Ok(()); }
+                Result::Err(stop) => { this.unwind(stop)?; }
+            }
+        }
+    }
+
+    // ---- Memory the loop reaches by itself ----
+
+    /// Where the `count` bytes `offset` from the address in `base` are, where
+    /// they are of storage that is live; else 0.
+    ![inline]
+    private static readable(memory: Memory*, base: u64*, offset: i64, count: u64) -> u64 {
+        const number: i64 = base[1] as i64;
+        if (number < 0) { return 0; }
+        const held: Allocation* = memory.table + (number & Memory::PLACE);
+        const at: u64 = intrinsics::wrapping_add64(base[0], offset as u64);
+        const within: u64 = intrinsics::wrapping_subtract64(at, held.start);
+        const bytes: u64 = held.bytes as u64;
+        return if (held.number != number || within >= bytes || bytes - within < count) { 0 } else { at };
+    }
+
+    /// `readable` for bytes that are to be written.
+    ![inline]
+    private static writable(memory: Memory*, base: u64*, offset: i64, count: u64) -> u64 {
+        const number: i64 = base[1] as i64;
+        if (number < 0) { return 0; }
+        const held: Allocation* = memory.table + (number & Memory::PLACE);
+        const at: u64 = intrinsics::wrapping_add64(base[0], offset as u64);
+        const within: u64 = intrinsics::wrapping_subtract64(at, held.start);
+        const bytes: u64 = held.writable as u64;
+        return if (held.number != number || within >= bytes || bytes - within < count) { 0 } else { at };
+    }
+
+    /// The word at `at`, wherever that is.
+    ![inline]
+    private static word(at: u64) -> u64 {
+        mut found: u64 = 0;
+        libc::memcpy(&found, at as u8*, 8);
+        return found;
+    }
+
+    ![inline]
+    private static half(at: u64) -> u32 {
+        mut found: u32 = 0;
+        libc::memcpy(&found, at as u8*, 4);
+        return found;
+    }
+
+    ![inline]
+    private static quarter(at: u64) -> u16 {
+        mut found: u16 = 0;
+        libc::memcpy(&found, at as u8*, 2);
+        return found;
+    }
+
+    ![inline]
+    private static put_word(at: u64, value: u64) -> void { libc::memcpy(at as mut u8*, &value, 8); }
+
+    /// Whether the marks of one byte, of two, four and eight say each holds
+    /// something.
+    ![inline]
+    private static holds_1(at: u64) -> boolean { return (*((at + Region::SPAN) as u8*) & 3) == ByteRun::HOLDING; }
+
+    ![inline]
+    private static holds_2(at: u64) -> boolean { return (Execution::quarter(at + Region::SPAN) & 0x0303) == 0x0101; }
+
+    ![inline]
+    private static holds_4(at: u64) -> boolean { return (Execution::half(at + Region::SPAN) & 0x03030303) == 0x01010101; }
+
+    ![inline]
+    private static holds_8(at: u64) -> boolean { return (Execution::word(at + Region::SPAN) & ByteRun::EACH_STATE) == ByteRun::EACH_HOLDING; }
+
+    /// Where the origin of an address that starts at `at` is.
+    ![inline]
+    private static origin_of(at: u64) -> u64 { return (at & ~7) + 2 * Region::SPAN; }
+
+    /// Copy `count` bytes from `from` to `to`, marks and origins and all.
+    ![inline]
+    private static copy(memory: Memory*, to: u64, from: u64, count: u64) -> void {
+        if (((to | from | count) & 7) != 0 || count > 64 || (to > from && to - from < count)) {
+            Execution::copy_run(memory, to, from, count);
+            return;
+        }
+        for (mut i: u64 = 0; i < count; i += 8) {
+            Execution::put_word(to + i, Execution::word(from + i));
+            Execution::put_word(to + i + Region::SPAN, Execution::word(from + i + Region::SPAN));
+            Execution::put_word(to + i + 2 * Region::SPAN, Execution::word(from + i + 2 * Region::SPAN));
+        }
+    }
+
+    private static copy_run(memory: Memory*, to: u64, from: u64, count: u64) -> void {
+        const source: ByteRun = memory.run(Address::outside(from));
+        memory.run(Address::outside(to)).copy_from(&source, count as i64);
+    }
+
+    /// Whether any of the `count` bytes at `at` holds something.
+    ![inline]
+    private static holds_any(memory: Memory*, at: u64, count: u64) -> boolean {
+        if (count >= 8 && (Execution::word(at + Region::SPAN) & ByteRun::EACH_HOLDING) != 0) { return true; }
+        return memory.run(Address::outside(at)).holds_any(count as i64);
+    }
+
+    /// Say that what the `count` bytes at `at` held was moved out.
+    ![inline]
+    private static mark_moved(memory: Memory*, at: u64, count: u64) -> void {
+        if ((count & 7) != 0 || count > 64) {
+            memory.run(Address::outside(at)).mark_moved(count as i64);
+            return;
+        }
+        for (mut i: u64 = 0; i < count; i += 8) {
+            const marks: u64 = Execution::word(at + i + Region::SPAN);
+            const held: u64 = marks & ByteRun::EACH_HOLDING;
+            Execution::put_word(at + i + Region::SPAN, (marks & ~intrinsics::wrapping_multiply64(held, 255)) | held * ByteRun::MOVED as u64);
+        }
+    }
+
+    /// Copy what `copying` says from `from` to `to`, both sure to be there:
+    /// false, with nothing done, where a value to move is gone.
+    ![inline]
+    private static transfer(memory: Memory*, copying: Copying*, to: u64, from: u64) -> boolean {
+        const count: u64 = copying.bytes as u64;
+        match (copying.kind) {
+            CopyKind::Copied => { Execution::copy(memory, to, from, count); }
+            CopyKind::Taken  => {
+                Execution::copy(memory, to, from, count);
+                if (to != from) { Execution::mark_moved(memory, from, count); }
+            }
+            CopyKind::Moved  => {
+                if (!Execution::holds_any(memory, from, count)) { return false; }
+                Execution::copy(memory, to, from, count);
+                if (to != from) { Execution::mark_moved(memory, from, count); }
+            }
+        }
+        return true;
+    }
+
+    // ---- Numbers ----
+
+    /// `value` as an integer that `packed` names is held.
+    ![inline]
+    private static narrowed(value: u64, packed: i64) -> u64 {
+        const shift: u64 = packed as u64 & 63;
+        const raised: u64 = value << shift;
+        return if ((packed & Instruction::SIGNED as i64) != 0) { ((raised as i64) >> (shift as i64)) as u64 } else { raised >> shift };
+    }
+
+    ![inline]
+    private static float(register: u64*) -> f64 { return *(register as f64*); }
+
+    // ---- The loop ----
+
+    /// Make a call of `code` the running one, whose arguments are where it
+    /// takes them.  False, with nothing done, where that takes more.
+    ![inline]
+    private static enter(stack: mut CallStack*, call: mut Activation*, at: mut Instruction*, given: mut u64*, code: mut Code*) -> boolean {
+        if (stack.depth >= Machine::DEEPEST_CALL || (given + code.words) as u64 > stack.space.given) { return false; }
+        call.at = at;
+        const next: mut Activation* = call + 1;
+        next.code = code;
+        next.registers = given;
+        next.is_plain = true;
+        stack.depth += 1;
+        Execution::prepare(code, given);
+        return true;
+    }
+
+    /// Give a call of `code` its constants, and its locals no storage.
+    ![inline]
+    private static prepare(code: Code*, registers: mut u64*) -> void {
+        registers[0] = 0;
+        const into: mut u64* = registers + code.pool_start;
+        const count: i64 = code.pool_words;
+        for (mut i: i64 = 0; i < count; i++) { into[i] = code.constants[i]; }
+    }
+
+    /// Give a call the caller's location, where the method it calls takes
+    /// one.
+    ![inline]
+    private static locate(site: CallSite*, registers: u64*, given: mut u64*) -> void {
+        match (site.located) {
+            PassedLocation::Nothing           => { }
+            PassedLocation::Held(register)    => {
+                given[site.location_at] = registers[register as i64];
+                given[site.location_at + 1] = registers[register as i64 + 1];
+            }
+            PassedLocation::Declared(address) => { Scalar::Pointer(address).put_in(given + site.location_at); }
+        }
+    }
+
+    /// Run the running call and those it makes, until the first of this run
+    /// has returned.
+    private go(mut &this) -> Result<(), Stop> {
+        const machine: mut Machine* = this.machine;
+        const memory: mut Memory* = &machine.memory;
+        const stack: mut CallStack* = this.stack;
+        mut call: mut Activation* = stack.top();
+        mut registers: mut u64* = call.registers;
+        mut first: mut Instruction* = call.code.first;
+        mut at: mut Instruction* = call.at;
+        loop {
+            const a: i64 = at.a as i64;
+            const b: i64 = at.b as i64;
+            const c: i64 = at.c as i64;
+            const d: i64 = at.d;
+            match (at.operation) {
+                // ---- Where control goes ----
+
+                Operation::Steps => {
+                    machine.steps = machine.steps + d as u64;
+                    if (machine.steps < machine.pause_at && !memory.exhausted) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Goto => {
+                    at = first + d;
+                    continue;
+                }
+                Operation::JumpZero => {
+                    at = first + (if (registers[b] == 0) { c } else { d });
+                    continue;
+                }
+                Operation::JumpEqual => {
+                    at = first + (if (registers[b] == registers[c]) { d } else { a });
+                    continue;
+                }
+                Operation::JumpLessSigned => {
+                    at = first + (if ((registers[b] as i64) < (registers[c] as i64)) { d } else { a });
+                    continue;
+                }
+                Operation::JumpLessUnsigned => {
+                    at = first + (if (registers[b] < registers[c]) { d } else { a });
+                    continue;
+                }
+                Operation::JumpAtMostSigned => {
+                    at = first + (if ((registers[b] as i64) <= (registers[c] as i64)) { d } else { a });
+                    continue;
+                }
+                Operation::JumpAtMostUnsigned => {
+                    at = first + (if (registers[b] <= registers[c]) { d } else { a });
+                    continue;
+                }
+                Operation::Switch => {
+                    at = first + Execution::target_of(d as SwitchTable*, registers + b);
+                    continue;
+                }
+                Operation::Return => {
+                    if (call.is_plain) {
+                        Execution::end_all(memory, registers, d as u32*, c);
+                        stack.depth -= 1;
+                        call = call - 1;
+                        const given: u64* = registers;
+                        registers = call.registers;
+                        first = call.code.first;
+                        at = call.at;
+                        const into: mut u64* = registers + at.a;
+                        into[0] = given[0];
+                        into[1] = given[1];
+                        at = at + 1;
+                        continue;
+                    }
+                }
+
+                // ---- Storage ----
+
+                Operation::Storage => {
+                    if (b != 0 || registers[a] == 0) {
+                        const made: Address = memory.allocate_sized(d as StorageSize*, AllocationKind::Stack);
+                        registers[a] = made.at;
+                        registers[a + 1] = made.allocation as u64;
+                        if (made.at != 0) {
+                            at = at + 1;
+                            continue;
+                        }
+                    }
+                }
+                Operation::End => {
+                    if (registers[a] != 0) { memory.end(registers[a + 1] as i64); }
+                    registers[a] = 0;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::RequireStorage => {
+                    if (registers[b] != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::RequireAddress => {
+                    if (registers[b] != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::RequireHeld => {
+                    const held: u64 = Execution::readable(memory, registers + b, d, c as u64);
+                    if (held != 0 && Execution::holds_any(memory, held, c as u64)) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::MarkMoved => {
+                    const held: u64 = Execution::readable(memory, registers + b, d, c as u64);
+                    if (held != 0) { Execution::mark_moved(memory, held, c as u64); }
+                    if (held != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+
+                // ---- Values ----
+
+                Operation::Copy => {
+                    const low: u64 = registers[b];
+                    registers[a + 1] = registers[b + 1];
+                    registers[a] = low;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::CopyObject => {
+                    libc::memmove(registers + a, registers + b, 32);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Constant => {
+                    registers[a] = d as u64;
+                    registers[a + 1] = b as u64 | (c as u64) << 32;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Narrow => {
+                    registers[a] = Execution::narrowed(registers[b], d);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Offset => {
+                    registers[a + 1] = registers[b + 1];
+                    registers[a] = intrinsics::wrapping_add64(registers[b], d as u64);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::OffsetChecked => {
+                    const base: u64 = registers[b];
+                    registers[a + 1] = registers[b + 1];
+                    registers[a] = intrinsics::wrapping_add64(base, d as u64);
+                    if (base != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Advance => {
+                    const far: u64 = intrinsics::wrapping_multiply64(registers[c], d as u64);
+                    const base: u64 = registers[b];
+                    registers[a + 1] = registers[b + 1];
+                    registers[a] = intrinsics::wrapping_add64(base, far);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Index => {
+                    const far: u64 = intrinsics::wrapping_multiply64(registers[c], d as u64);
+                    const base: u64 = registers[b];
+                    registers[a + 1] = registers[b + 1];
+                    registers[a] = intrinsics::wrapping_add64(base, far);
+                    if (base != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Equal => {
+                    registers[a] = (registers[b] == registers[c]) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::NotEqual => {
+                    registers[a] = (registers[b] != registers[c]) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::LessSigned => {
+                    registers[a] = ((registers[b] as i64) < (registers[c] as i64)) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::LessUnsigned => {
+                    registers[a] = (registers[b] < registers[c]) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AtMostSigned => {
+                    registers[a] = ((registers[b] as i64) <= (registers[c] as i64)) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AtMostUnsigned => {
+                    registers[a] = (registers[b] <= registers[c]) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Add => {
+                    registers[a] = intrinsics::wrapping_add64(registers[b], registers[c]);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Subtract => {
+                    registers[a] = intrinsics::wrapping_subtract64(registers[b], registers[c]);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Multiply => {
+                    registers[a] = intrinsics::wrapping_multiply64(registers[b], registers[c]);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AddNarrow => {
+                    registers[a] = Execution::narrowed(intrinsics::wrapping_add64(registers[b], registers[c]), d);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::SubtractNarrow => {
+                    registers[a] = Execution::narrowed(intrinsics::wrapping_subtract64(registers[b], registers[c]), d);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::MultiplyNarrow => {
+                    registers[a] = Execution::narrowed(intrinsics::wrapping_multiply64(registers[b], registers[c]), d);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AddSigned => {
+                    const left: u64 = registers[b];
+                    const right: u64 = registers[c];
+                    const made: u64 = intrinsics::wrapping_add64(left, right);
+                    if ((((left ^ made) & (right ^ made)) as i64) < 0) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = made;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AddUnsigned => {
+                    const left: u64 = registers[b];
+                    const made: u64 = intrinsics::wrapping_add64(left, registers[c]);
+                    if (made < left) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = made;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AddFitting => {
+                    const made: u64 = intrinsics::wrapping_add64(registers[b], registers[c]);
+                    if (Execution::narrowed(made, d >> 32) != made) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = made;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::SubtractSigned => {
+                    const left: u64 = registers[b];
+                    const right: u64 = registers[c];
+                    const made: u64 = intrinsics::wrapping_subtract64(left, right);
+                    if ((((left ^ right) & (left ^ made)) as i64) < 0) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = made;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::SubtractUnsigned => {
+                    const left: u64 = registers[b];
+                    const right: u64 = registers[c];
+                    if (left < right) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = left - right;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::SubtractFitting => {
+                    const made: u64 = intrinsics::wrapping_subtract64(registers[b], registers[c]);
+                    if (Execution::narrowed(made, d >> 32) != made) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = made;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::MultiplySigned => {
+                    const whole: i128 = (registers[b] as i64) as i128 * (registers[c] as i64) as i128;
+                    if ((whole as i64) as i128 != whole) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = whole as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::MultiplyUnsigned => {
+                    const whole: u128 = registers[b] as u128 * registers[c] as u128;
+                    if ((whole >> 64) != 0) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = whole as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::MultiplyFitting => {
+                    const made: u64 = intrinsics::wrapping_multiply64(registers[b], registers[c]);
+                    if (Execution::narrowed(made, d >> 32) != made) {
+                        at = first + d as u32;
+                        continue;
+                    }
+                    registers[a] = made;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::And => {
+                    registers[a] = registers[b] & registers[c];
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Or => {
+                    registers[a] = registers[b] | registers[c];
+                    at = at + 1;
+                    continue;
+                }
+                Operation::Xor => {
+                    registers[a] = registers[b] ^ registers[c];
+                    at = at + 1;
+                    continue;
+                }
+                Operation::ComplementNarrow => {
+                    registers[a] = Execution::narrowed(~registers[b], d);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::ShiftLeft => {
+                    const by: u64 = registers[c];
+                    if (by < 64 - (d as u64 & 63)) {
+                        registers[a] = Execution::narrowed(registers[b] << by, d);
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::ShiftRightSigned => {
+                    const by: u64 = registers[c];
+                    if (by < 64 - (d as u64 & 63)) {
+                        registers[a] = ((registers[b] as i64) >> (by as i64)) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::ShiftRightUnsigned => {
+                    const by: u64 = registers[c];
+                    if (by < 64 - (d as u64 & 63)) {
+                        registers[a] = registers[b] >> by;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::DivideSigned => {
+                    const by: i64 = registers[c] as i64;
+                    if (by != 0 && by != -1) {
+                        registers[a] = ((registers[b] as i64) / by) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::DivideUnsigned => {
+                    const by: u64 = registers[c];
+                    if (by != 0) {
+                        registers[a] = registers[b] / by;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::RemainderSigned => {
+                    const by: i64 = registers[c] as i64;
+                    if (by != 0 && by != -1) {
+                        registers[a] = ((registers[b] as i64) % by) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::RemainderUnsigned => {
+                    const by: u64 = registers[c];
+                    if (by != 0) {
+                        registers[a] = registers[b] % by;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::RotateLeft32 => {
+                    registers[a] = intrinsics::rotl32(registers[b] as u32, registers[c] as u32) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::RotateLeft64 => {
+                    registers[a] = intrinsics::rotl64(registers[b], registers[c] as u32);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AddFloat => {
+                    *((registers + a) as mut f64*) = Execution::float(registers + b) + Execution::float(registers + c);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::SubtractFloat => {
+                    *((registers + a) as mut f64*) = Execution::float(registers + b) - Execution::float(registers + c);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::MultiplyFloat => {
+                    *((registers + a) as mut f64*) = Execution::float(registers + b) * Execution::float(registers + c);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::DivideFloat => {
+                    *((registers + a) as mut f64*) = Execution::float(registers + b) / Execution::float(registers + c);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::NegateFloat => {
+                    *((registers + a) as mut f64*) = -Execution::float(registers + b);
+                    at = at + 1;
+                    continue;
+                }
+                Operation::EqualFloat => {
+                    registers[a] = (Execution::float(registers + b) == Execution::float(registers + c)) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::NotEqualFloat => {
+                    registers[a] = (Execution::float(registers + b) != Execution::float(registers + c)) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::LessFloat => {
+                    registers[a] = (Execution::float(registers + b) < Execution::float(registers + c)) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::AtMostFloat => {
+                    registers[a] = (Execution::float(registers + b) <= Execution::float(registers + c)) as u64;
+                    at = at + 1;
+                    continue;
+                }
+                Operation::SignedToFloat => {
+                    *((registers + a) as mut f64*) = (registers[b] as i64) as f64;
+                    at = at + 1;
+                    continue;
+                }
+
+                // ---- Memory ----
+
+                Operation::LoadBoolean => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 1);
+                    if (from != 0 && Execution::holds_1(from)) {
+                        registers[a] = (*(from as u8*) != 0) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadSigned8 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 1);
+                    if (from != 0 && Execution::holds_1(from)) {
+                        registers[a] = (*(from as i8*) as i64) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadUnsigned8 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 1);
+                    if (from != 0 && Execution::holds_1(from)) {
+                        registers[a] = *(from as u8*) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadSigned16 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 2);
+                    if (from != 0 && Execution::holds_2(from)) {
+                        registers[a] = ((Execution::quarter(from) as i16) as i64) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadUnsigned16 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 2);
+                    if (from != 0 && Execution::holds_2(from)) {
+                        registers[a] = Execution::quarter(from) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadSigned32 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 4);
+                    if (from != 0 && Execution::holds_4(from)) {
+                        registers[a] = ((Execution::half(from) as i32) as i64) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadUnsigned32 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 4);
+                    if (from != 0 && Execution::holds_4(from)) {
+                        registers[a] = Execution::half(from) as u64;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Load64 => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 8);
+                    if (from != 0 && Execution::holds_8(from)) {
+                        registers[a] = Execution::word(from);
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::LoadAddress => {
+                    const from: u64 = Execution::readable(memory, registers + b, d, 8);
+                    if (from != 0) {
+                        const marks: u64 = Execution::word(from + Region::SPAN);
+                        if (marks == ByteRun::WHOLE_ADDRESS) {
+                            registers[a] = Execution::word(from);
+                            registers[a + 1] = Execution::word(Execution::origin_of(from));
+                            at = at + 1;
+                            continue;
+                        } else if ((marks & ByteRun::EACH_STATE) == ByteRun::EACH_HOLDING) {
+                            registers[a] = Execution::word(from);
+                            registers[a + 1] = Address::NO_ALLOCATION as u64;
+                            at = at + 1;
+                            continue;
+                        }
+                    }
+                }
+                Operation::Store8 => {
+                    const to: u64 = Execution::writable(memory, registers + a, d, 1);
+                    if (to != 0) {
+                        *(to as mut u8*) = registers[b] as u8;
+                        *((to + Region::SPAN) as mut u8*) = ByteRun::HOLDING;
+                    }
+                    if (to != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Store16 => {
+                    const to: u64 = Execution::writable(memory, registers + a, d, 2);
+                    if (to != 0) {
+                        const value: u16 = registers[b] as u16;
+                        libc::memcpy(to as mut u8*, &value, 2);
+                        libc::memset((to + Region::SPAN) as mut u8*, ByteRun::HOLDING as i32, 2);
+                    }
+                    if (to != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Store32 => {
+                    const to: u64 = Execution::writable(memory, registers + a, d, 4);
+                    if (to != 0) {
+                        const value: u32 = registers[b] as u32;
+                        libc::memcpy(to as mut u8*, &value, 4);
+                        libc::memset((to + Region::SPAN) as mut u8*, ByteRun::HOLDING as i32, 4);
+                    }
+                    if (to != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Store64 => {
+                    const to: u64 = Execution::writable(memory, registers + a, d, 8);
+                    if (to != 0) {
+                        Execution::put_word(to, registers[b]);
+                        Execution::put_word(to + Region::SPAN, ByteRun::EACH_HOLDING);
+                    }
+                    if (to != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::StoreAddress => {
+                    const to: u64 = Execution::writable(memory, registers + a, d, 8);
+                    if (to != 0) {
+                        Execution::put_word(to, registers[b]);
+                        if ((registers[b + 1] as i64) < 0) { Execution::put_word(to + Region::SPAN, ByteRun::EACH_HOLDING); }
+                        else {
+                            Execution::put_word(to + Region::SPAN, ByteRun::WHOLE_ADDRESS);
+                            Execution::put_word(Execution::origin_of(to), registers[b + 1]);
+                        }
+                    }
+                    if (to != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Begin => {
+                    const to: u64 = Execution::writable(memory, registers + a, d, c as u64);
+                    if (to != 0) { libc::memset((to + Region::SPAN) as mut u8*, 0, c as u64); }
+                    if (to != 0) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::CopyBytes => {
+                    const copying: Copying* = d as Copying*;
+                    const from: u64 = Execution::readable(memory, registers + b, copying.from, copying.bytes as u64);
+                    const to: u64 = Execution::writable(memory, registers + a, copying.to, copying.bytes as u64);
+                    if (from != 0 && to != 0 && Execution::transfer(memory, copying, to, from)) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Pass => {
+                    const copying: Copying* = d as Copying*;
+                    const from: u64 = Execution::readable(memory, registers + b, copying.from, copying.bytes as u64);
+                    if (from != 0) {
+                        const made: Address = memory.allocate_sized(&copying.size, AllocationKind::Stack);
+                        if (made.at != 0 && Execution::transfer(memory, copying, made.at, from)) {
+                            registers[a] = made.at;
+                            registers[a + 1] = made.allocation as u64;
+                            at = at + 1;
+                            continue;
+                        }
+                    }
+                }
+                Operation::Take => {
+                    const copying: Copying* = d as Copying*;
+                    const from: u64 = Execution::readable(memory, registers + b, 0, copying.bytes as u64);
+                    const to: u64 = Execution::writable(memory, registers + a, copying.to, copying.bytes as u64);
+                    if (from != 0 && to != 0) {
+                        Execution::copy(memory, to, from, copying.bytes as u64);
+                        memory.end(registers[b + 1] as i64);
+                        at = at + 1;
+                        continue;
+                    }
+                }
+
+                // ---- Enums ----
+
+                Operation::RequireVariant => {
+                    const tag: TagUse* = call.code.tags.as_pointer() + c;
+                    if (Execution::tag_at(memory, registers + b, d, tag) == tag.bits) {
+                        at = at + 1;
+                        continue;
+                    }
+                }
+                Operation::Discriminant => {
+                    const tag: TagUse* = call.code.tags.as_pointer() + c;
+                    const found: u64 = Execution::tag_at(memory, registers + b, d, tag);
+                    if (found < tag.dense) {
+                        registers[a] = found;
+                        at = at + 1;
+                        continue;
+                    }
+                }
+
+                // ---- Calls ----
+
+                Operation::Call => {
+                    const code: mut Code* = (d as CallSite*).code;
+                    if (code != null && Execution::enter(stack, call, at, registers + call.code.window, code)) {
+                        call = call + 1;
+                        registers = call.registers;
+                        first = code.first;
+                        at = first;
+                        continue;
+                    }
+                }
+                Operation::CallValue => {
+                    const site: CallSite* = d as CallSite*;
+                    const code: mut Code* = site.code;
+                    if (code != null && site.found_for == registers[b] && Execution::enter(stack, call, at, registers + call.code.window, code)) {
+                        call = call + 1;
+                        registers = call.registers;
+                        first = code.first;
+                        at = first;
+                        continue;
+                    }
+                }
+                Operation::CallObject => {
+                    const site: CallSite* = d as CallSite*;
+                    const code: mut Code* = site.code;
+                    const given: mut u64* = registers + call.code.window;
+                    if (code != null && site.found_for == registers[b + 2] && Execution::enter(stack, call, at, given, code)) {
+                        given[Code::RESULT_WORDS] = registers[b];
+                        given[Code::RESULT_WORDS + 1] = registers[b + 1];
+                        Execution::locate(site, registers, given);
+                        call = call + 1;
+                        registers = given;
+                        first = code.first;
+                        at = first;
+                        continue;
+                    }
+                }
+                _ => { }
+            }
+            call.at = at;
+            this.finish(at, registers)?;
+            if (stack.depth == this.floor) { return Result::Ok(()); }
+            call = stack.top();
+            registers = call.registers;
+            first = call.code.first;
+            at = call.at;
+        }
+    }
+
+    /// End the storage whose addresses the `count` registers `homes` names
+    /// hold.
+    ![inline]
+    private static end_all(memory: mut Memory*, registers: u64*, homes: u32*, count: i64) -> void {
+        for (mut i: i64 = 0; i < count; i++) {
+            const home: u64* = registers + homes[i];
+            if (home[0] != 0) { memory.end(home[1] as i64); }
+        }
+    }
+
+    /// Where `table` goes for `value`.
+    private static target_of(table: SwitchTable*, value: u64*) -> i64 {
+        const low: u64 = value[0];
+        if (!table.is_wide && low < table.direct.length() as u64) { return table.direct[low as i64]; }
+        for (mut i: i64 = 0; i < table.others.length(); i++) {
+            if (table.others[i].low == low && (!table.is_wide || table.others[i].high == value[1])) { return table.others[i].target; }
+        }
+        return table.otherwise;
+    }
+
+    /// The tag of the enum `offset` from the address in `base`, as a register
+    /// holds it; one that no variant has where it cannot be read.
+    ![inline]
+    private static tag_at(memory: Memory*, base: u64*, offset: i64, tag: TagUse*) -> u64 {
+        const count: u64 = (tag.tag.width / 8) as u64;
+        const from: u64 = Execution::readable(memory, base, offset, count);
+        if (from == 0) { return TagUse::UNREAD; }
+        if (count == 1) { return if (Execution::holds_1(from)) { *(from as u8*) as u64 } else { TagUse::UNREAD }; }
+        if (count == 4) { return if (Execution::holds_4(from)) { Execution::half(from) as u64 } else { TagUse::UNREAD }; }
+        return TagUse::UNREAD;
+    }
+
+    // ---- What the loop leaves ----
+
+    private span(&this) -> SourceSpan { return this.stack.span(); }
+
+    private violation(&this, text: string) -> Stop { return Machine::violation(text, this.span()); }
+
+    private fault(&this, fault: AccessFault) -> Stop { return Machine::fault(fault, this.span()); }
+
+    /// Go on where there is no fault.
+    private checked(&this, fault: AccessFault) -> Result<(), Stop> { return if (fault.is_none()) { Result::Ok(()) } else { Result::Err(this.fault(fault)) }; }
+
+    private static too_deep(span: SourceSpan) -> Stop { return Machine::violation("calls nested deeper than the interpreter's limit", span); }
+
+    /// The address `offset` bytes from the one in `base`, which has to lead
+    /// somewhere.
+    private address(&this, base: u64*, offset: i64) -> Result<Address, Stop> {
+        const from: Address = *(base as Address*);
+        return if (from.is_null()) { Result::Err(this.fault(AccessFault::NullAddress)) } else { Result::Ok(from.advanced(offset)) };
+    }
+
+    /// Do the instruction at `at` whole, and have the call go on after it, or
+    /// say why that cannot be.
+    private finish(mut &this, at: mut Instruction*, registers: mut u64*) -> Result<(), Stop> {
+        const machine: mut Machine* = this.machine;
+        const code: mut Code* = this.stack.top().code;
+        const into: mut u64* = registers + at.a;
+        const base: mut u64* = registers + at.b;
+        const entry: i64 = at.c as i64;
+        match (at.operation) {
+            Operation::Steps => {
+                const span: SourceSpan = this.span();
+                if (machine.steps >= machine.pause_at) {
+                    if (machine.steps > machine.step_limit) { return Result::Err(Stop::step_limit(span)); }
+                    machine.take_turns(span)?;
+                }
+                machine.has_storage(span)?;
+            }
+            Operation::Return => { return this.come_back(at, registers); }
+            Operation::Resume => {
+                return Result::Err(match (this.stack.take_panic()) {
+                    Option::Some(panic) => { panic }
+                    Option::None        => { this.violation("unwinding went on with no panic") }
+                });
+            }
+            Operation::Panic => {
+                machine.steps -= at.d as u64;
+                return Result::Err(this.panic(&code.checks[entry], registers)?);
+            }
+            Operation::Refuse => {
+                const why: String = code.refusals[entry].text.clone();
+                return Result::Err(if (code.refusals[entry].is_covered) { Stop::violation(why, this.span()) } else { Stop::not_covered(why, this.span()) });
+            }
+            Operation::Storage => {
+                machine.has_storage(this.span())?;
+                return Result::Err(this.violation("a local's storage started twice"));
+            }
+            Operation::RequireStorage => { return Result::Err(this.violation("a use of a local whose storage has not started, or has ended")); }
+            Operation::RequireAddress | Operation::OffsetChecked | Operation::Index => { return Result::Err(this.fault(AccessFault::NullAddress)); }
+            Operation::RequireHeld => {
+                if (!machine.holds_any(this.address(base, at.d)?, entry, this.span())?) { return Result::Err(this.fault(AccessFault::Moved)); }
+            }
+            Operation::MarkMoved => {
+                const place: Address = this.address(base, at.d)?;
+                this.checked(machine.memory.check(place, entry))?;
+                machine.memory.run(place).mark_moved(entry);
+            }
+            Operation::Global    => { this.reach_global(at, into)?; }
+            Operation::AddressOf => { Scalar::Pointer(machine.memory.settled(Address::outside(base[0]))).put_in(into); }
+            Operation::ShiftLeft | Operation::ShiftRightSigned | Operation::ShiftRightUnsigned => { this.compute(&code.computations[at.d >> 32], at, registers)?; }
+            Operation::DivideSigned | Operation::DivideUnsigned | Operation::RemainderSigned | Operation::RemainderUnsigned | Operation::Compute => {
+                this.compute(&code.computations[at.d], at, registers)?;
+            }
+            Operation::Begin => {
+                const place: Address = this.address(into, at.d)?;
+                this.checked(machine.memory.check_writable(place, entry))?;
+                machine.memory.run(place).mark_empty(entry);
+            }
+            Operation::CopyBytes => {
+                const copying: Copying* = at.d as Copying*;
+                const from: Address = this.address(base, copying.from)?;
+                this.copy_from(copying, this.address(into, copying.to)?, from)?;
+            }
+            Operation::Displace => {
+                const copying: Copying* = at.d as Copying*;
+                const from: Address = this.address(base, copying.from)?;
+                if (machine.holds_any(from, copying.bytes, this.span())?) { this.copy_from(copying, this.address(into, copying.to)?, from)?; }
+            }
+            Operation::Pass => {
+                const copying: Copying* = at.d as Copying*;
+                const from: Address = this.address(base, copying.from)?;
+                const made: Address = machine.memory.allocate_sized(&copying.size, AllocationKind::Stack);
+                machine.has_storage(this.span())?;
+                this.copy_from(copying, made, from)?;
+                Scalar::Pointer(made).put_in(into);
+            }
+            Operation::Take => {
+                const copying: Copying* = at.d as Copying*;
+                const from: Address = this.address(base, 0)?;
+                this.copy_from(copying, this.address(into, copying.to)?, from)?;
+                machine.memory.end(from.allocation);
+            }
+            Operation::Repeat         => { this.repeat(&code.repeats[entry], this.address(into, at.d)?, base)?; }
+            Operation::RequireVariant => {
+                const tag: TagUse* = &code.tags[entry];
+                if (machine.variant_of(this.address(base, at.d)?, tag.owner, this.span())? != tag.variant) {
+                    return Result::Err(this.violation("an enum read as a variant it does not hold"));
+                }
+            }
+            Operation::Discriminant => {
+                const tag: TagUse* = &code.tags[entry];
+                const span: SourceSpan = this.span();
+                machine.tag(machine.variant_of(this.address(base, at.d)?, tag.owner, span)?, tag.owner, tag.number, span)?.put_in(into);
+            }
+            Operation::EnumOf => {
+                const tag: TagUse* = &code.tags[entry];
+                const span: SourceSpan = this.span();
+                const form: ScalarForm = machine.layout.form(tag.number).unwrap();
+                const variant: i64 = machine.variant_tagged(Scalar::held_in(base, form), tag.owner, span)?;
+                const held: TypeRef = machine.layout.arena.enum_tag_type(machine.layout.type_of(tag.owner).as_enum());
+                machine.store(this.address(into, at.d)?, machine.tag(variant, tag.owner, held, span)?, span)?;
+            }
+            Operation::Call | Operation::CallValue | Operation::CallObject | Operation::CallRule => { return this.make_call(at, registers); }
+            Operation::Release     => { return this.release(&code.releases[entry], this.address(base, at.d)?, registers + code.window); }
+            Operation::ReleaseHeld => { this.interpreter.release_held(this.address(base, at.d)?, code.releases[entry].held, this.span())?; }
+            Operation::BeginArguments => { machine.begin_arguments(*(base as Address*), this.stack.take_rest(), this.span())?; }
+            Operation::EndArguments   => { machine.end_arguments(*(base as Address*), this.span())?; }
+            operation                 => {
+                const form: ScalarForm = Execution::form_of(operation);
+                if (Execution::is_store(operation)) { machine.store(this.address(into, at.d)?, Scalar::held_in(base, form), this.span())?; }
+                else { machine.load(this.address(base, at.d)?, form, this.span())?.put_in(into); }
+            }
+        }
+        this.stack.top().at = at + 1;
+        return Result::Ok(());
+    }
+
+    /// The form of the value `operation` reads from memory or writes there.
+    private static form_of(operation: Operation) -> ScalarForm {
+        return match (operation) {
+            Operation::LoadBoolean                         => { ScalarForm::Boolean }
+            Operation::LoadSigned8                         => { ScalarForm::Integer(IntegerKind::new(8, true)) }
+            Operation::LoadSigned16                        => { ScalarForm::Integer(IntegerKind::new(16, true)) }
+            Operation::LoadSigned32                        => { ScalarForm::Integer(IntegerKind::new(32, true)) }
+            Operation::LoadUnsigned8 | Operation::Store8   => { ScalarForm::Integer(IntegerKind::new(8, false)) }
+            Operation::LoadUnsigned16 | Operation::Store16 => { ScalarForm::Integer(IntegerKind::new(16, false)) }
+            Operation::LoadUnsigned32 | Operation::Store32 => { ScalarForm::Integer(IntegerKind::new(32, false)) }
+            Operation::Load64 | Operation::Store64         => { ScalarForm::Integer(IntegerKind::new(64, false)) }
+            Operation::Load128 | Operation::Store128       => { ScalarForm::Integer(IntegerKind::new(128, false)) }
+            Operation::LoadObject | Operation::StoreObject => { ScalarForm::Object }
+            _                                              => { ScalarForm::Pointer }
+        };
+    }
+
+    private static is_store(operation: Operation) -> boolean {
+        return match (operation) {
+            Operation::Store8 | Operation::Store16 | Operation::Store32 | Operation::Store64 | Operation::Store128 | Operation::StoreAddress | Operation::StoreObject => { true }
+            _ => { false }
+        };
+    }
+
+    private copy_from(mut &this, copying: Copying*, to: Address, from: Address) -> Result<(), Stop> {
+        const memory: mut Memory* = &this.machine.memory;
+        const bytes: i64 = copying.bytes;
+        this.checked(memory.check(from, bytes))?;
+        const stays: boolean = match (copying.kind) {
+            CopyKind::Moved  => {
+                if (!memory.run(from).holds_any(bytes)) { return Result::Err(this.fault(AccessFault::Moved)); }
+                false
+            }
+            CopyKind::Taken  => { false }
+            CopyKind::Copied => { true }
+        };
+        this.checked(memory.copy(to, from, bytes))?;
+        if (!stays && to.at != from.at) { memory.run(from).mark_moved(bytes); }
+        return Result::Ok(());
+    }
+
+    /// Fill the array at `place` with the value `from` says.
+    private repeat(mut &this, repeated: Repeated*, place: Address, from: u64*) -> Result<(), Stop> {
+        const memory: mut Memory* = &this.machine.memory;
+        const each: i64 = repeated.shape.bytes();
+        this.checked(memory.check_writable(place, repeated.bytes))?;
+        const whole: ByteRun = memory.run(place);
+        match (repeated.shape) {
+            ValueShape::One(form) => { whole.write(Scalar::held_in(from, form)); }
+            _                     => {
+                const source: ByteRun = memory.run(*(from as Address*));
+                whole.copy_from(&source, each);
+            }
+        }
+        // What is there is copied after itself until the array is full.
+        mut done: i64 = each;
+        while (done < repeated.bytes) {
+            const left: i64 = repeated.bytes - done;
+            const count: i64 = if (left < done) { left } else { done };
+            whole.from(done).copy_from(&whole, count);
+            done += count;
+        }
+        return Result::Ok(());
+    }
+
+    private compute(mut &this, computation: Computation*, at: Instruction*, registers: mut u64*) -> Result<(), Stop> {
+        const span: SourceSpan = this.span();
+        const left: Scalar = Scalar::held_in(registers + at.b, computation.left);
+        const made: Computed = match (computation.kind) {
+            ComputationKind::Binary(operation) => {
+                this.machine.binary(operation, left, computation.left_type, Scalar::held_in(registers + at.c, computation.right), computation.result, span)?
+            }
+            ComputationKind::Unary(operation)  => { this.machine.unary(operation, left, computation.result, span)? }
+            ComputationKind::Cast              => { Computed::of(this.machine.cast(left, computation.result, span)?) }
+        };
+        made.value.put_in(registers + at.a);
+        match (computation.overflow) {
+            Option::Some(told) => { registers[told as i64] = made.overflow.is_some() as u64; }
+            Option::None       => { }
+        }
+        return Result::Ok(());
+    }
+
+    /// The address of a module-level variable, which stays where it is once
+    /// it has its first value: the instruction is then that constant.
+    private reach_global(mut &this, at: mut Instruction*, into: mut u64*) -> Result<(), Stop> {
+        const definition: DefId = this.stack.top().code.globals[at.c as i64];
+        const place: Address = this.interpreter.global(definition, this.span())?;
+        Scalar::Pointer(place).put_in(into);
+        if (this.interpreter.is_settled(definition, place)) {
+            const number: u64 = place.allocation as u64;
+            *at = Instruction { operation: Operation::Constant, a: at.a, b: number as u32, c: (number >> 32) as u32, d: place.at as i64 };
+        }
+        return Result::Ok(());
+    }
+
+    /// The panic of a check that failed.
+    private panic(&this, check: FailedCheck*, registers: u64*) -> Result<Stop, Stop> {
+        const span: SourceSpan = this.span();
+        const message: String = match (check) {
+            FailedCheck::Text(text)                 => { String::from_str(Str::new(text)) }
+            FailedCheck::Bounds(index, length)      => {
+                f"index {Execution::number(&index, registers, span)?.magnitude} out of bounds for length {Execution::number(&length, registers, span)?.magnitude}"
+            }
+            FailedCheck::ShiftAmount(amount, width) => {
+                const by: TrueValue = Execution::number(&amount, registers, span)?;
+                by.negative ? f"shift amount -{by.magnitude} is negative" : f"shift amount {by.magnitude} is not less than the width {width}"
+            }
+        };
+        return Result::Ok(Stop::panic(message, span));
+    }
+
+    private static number(reported: &Reported, registers: u64*, span: SourceSpan) -> Result<TrueValue, Stop> {
+        return Machine::true_value(Scalar::held_in(registers + reported.register, reported.form), span);
+    }
+
+    // ---- Calls ----
+
+    /// Make a call of `code` the running one, whose arguments are at `given`,
+    /// for what stands at `span`.
+    private push(mut &this, code: mut Code*, given: mut u64*, is_plain: boolean, span: SourceSpan) -> Result<(), Stop> {
+        const stack: mut CallStack* = this.stack;
+        if (stack.depth >= Machine::DEEPEST_CALL) { return Result::Err(Execution::too_deep(span)); }
+        if (!stack.space.reaches((given + code.words) as u64)) { return Result::Err(Machine::not_covered("storage the host has no memory for", span)); }
+        if (code.is_traced()) { fmt::eprint(code.entered.as_str()); }
+        stack.depth += 1;
+        *stack.top() = Activation { code: code, registers: given, at: code.first, is_plain: is_plain };
+        Execution::prepare(code, given);
+        return Result::Ok(());
+    }
+
+    /// Do the call at `at`: find what it calls, and keep that for the next
+    /// time where the call then only has to go there.
+    private make_call(mut &this, at: mut Instruction*, registers: mut u64*) -> Result<(), Stop> {
+        const site: mut CallSite* = at.d as mut CallSite*;
+        const given: mut u64* = registers + this.stack.top().code.window;
+        const span: SourceSpan = this.span();
+        const callee: Address = *((registers + at.b) as Address*);
+        mut found_for: u64 = 0;
+        const called: Called = match (site.called) {
+            Called::Value                          => {
+                found_for = callee.at;
+                this.interpreter.called_at(callee, span)?
+            }
+            Called::Method(object, declaring, slot) => {
+                const table: Address = *((registers + (at.b + 2)) as Address*);
+                found_for = table.at;
+                Scalar::Pointer(callee).put_in(given + Code::RESULT_WORDS);
+                const found: Called = this.interpreter.called_through(table, object, declaring, slot, site, span)?;
+                Execution::locate(site, registers, given);
+                found
+            }
+            known                                  => { known }
+        };
+        match (called) {
+            Called::Body(body) => {
+                const code: mut Code* = this.interpreter.code_of(body);
+                const is_plain: boolean = this.arrange(site, code, given, span)?;
+                this.push(code, given, is_plain, span)?;
+                site.code = if (is_plain && !code.is_traced()) { code } else { null };
+                site.found_for = found_for;
+            }
+            Called::Rule(rule) => {
+                this.follow(rule, site, given, registers + at.a, span)?;
+                this.stack.top().at = at + 1;
+            }
+            _                  => { return Result::Err(Machine::violation("a call of a value that is no function", span)); }
+        }
+        return Result::Ok(());
+    }
+
+    /// Have what `site` passes, at `given`, be as `code` takes it.  Whether
+    /// it was, and the result is as the call takes that.
+    private arrange(mut &this, site: CallSite*, code: Code*, given: mut u64*, span: SourceSpan) -> Result<boolean, Stop> {
+        const named: i64 = site.shapes.length();
+        const count: i64 = match (site.located) {
+            PassedLocation::Nothing => { named }
+            _                       => { named + 1 }
+        };
+        const declared: i64 = code.parameters.length();
+        if (count < declared || (count > declared && !code.is_variadic)) {
+            return Result::Err(Machine::violation("a call passing another number of arguments than its function declares", span));
+        }
+        // The location comes last, as an address.
+        mut shapes: [ValueShape] = [];
+        mut words: i64 = Code::RESULT_WORDS;
+        mut is_same: boolean = count == declared;
+        for (mut i: i64 = 0; i < count; i++) {
+            const shape: ValueShape = if (i < named) { site.shapes[i] } else { ValueShape::One(ScalarForm::Pointer) };
+            is_same = is_same && shape == code.parameters[i];
+            words += shape.words();
+            shapes.push(shape);
+        }
+        if (is_same) { return Result::Ok(site.shape == code.result); }
+        mut passed: [u64] = [];
+        for (mut i: i64 = 0; i < words; i++) { passed.push(given[i]); }
+        mut from: i64 = Code::RESULT_WORDS;
+        mut into: i64 = Code::RESULT_WORDS;
+        mut rest: [MachineArgument] = [];
+        for (mut i: i64 = 0; i < count; i++) {
+            const value: u64* = passed.as_pointer() + from;
+            from += shapes[i].words();
+            if (i < declared) {
+                this.adapt(value, shapes[i], given + into, code.parameters[i], span)?;
+                into += code.parameters[i].words();
+                continue;
+            }
+            match (shapes[i]) {
+                ValueShape::One(form) => { rest.push(MachineArgument { value: Scalar::held_in(value, form), argument_type: if (i < named) { site.types[i] } else { this.machine.location_type() } }); }
+                _                     => { return Result::Err(Machine::violation("a variadic argument that is neither a number nor an address", span)); }
+            }
+        }
+        if (!rest.is_empty()) { this.stack.rests.push(PassedRest { depth: this.stack.depth + 1, values: rest }); }
+        return Result::Ok(false);
+    }
+
+    /// Put the value of the shape `held` at `from` in `into` as one of the
+    /// shape `wanted`: the same bytes.
+    private adapt(mut &this, from: u64*, held: ValueShape, into: mut u64*, wanted: ValueShape, span: SourceSpan) -> Result<(), Stop> {
+        if (held == wanted) {
+            for (mut i: i64 = 0; i < held.words(); i++) { into[i] = from[i]; }
+            return Result::Ok(());
+        }
+        if (held.bytes() != wanted.bytes()) { return Result::Err(Machine::violation("a value of another size than the place it is written to", span)); }
+        const place: Address = match (held) {
+            ValueShape::One(form) => {
+                const made: Address = this.machine.memory.allocate(held.bytes(), Machine::BLOCK_ALIGNMENT, AllocationKind::Stack);
+                this.machine.has_storage(span)?;
+                this.machine.store(made, Scalar::held_in(from, form), span)?;
+                made
+            }
+            _                     => { *(from as Address*) }
+        };
+        match (wanted) {
+            ValueShape::One(form) => {
+                this.machine.load(place, form, span)?.put_in(into);
+                this.machine.memory.end(place.allocation);
+            }
+            _                     => { Scalar::Pointer(place).put_in(into); }
+        }
+        return Result::Ok(());
+    }
+
+    /// Do what `rule` says for the call `site` makes, whose arguments are at
+    /// `given`, and put the result in `into`.
+    private follow(mut &this, rule: MachineRule, site: CallSite*, given: mut u64*, into: mut u64*, span: SourceSpan) -> Result<(), Stop> {
+        mut values: [MachineArgument] = [];
+        mut from: i64 = Code::RESULT_WORDS;
+        for (mut i: i64 = 0; i < site.shapes.length(); i++) {
+            match (site.shapes[i]) {
+                ValueShape::Empty     => { }
+                ValueShape::One(form) => { values.push(MachineArgument { value: Scalar::held_in(given + from, form), argument_type: site.types[i] }); }
+                // The machine reads an aggregate where it lies.
+                ValueShape::Whole(_)  => { values.push(MachineArgument { value: Scalar::held_in(given + from, ScalarForm::Pointer), argument_type: site.types[i] }); }
+            }
+            from += site.shapes[i].words();
+        }
+        const made: Result<Option<Scalar>, Stop> = this.interpreter.follow(rule, &values, site.result, span);
+        from = Code::RESULT_WORDS;
+        for (mut i: i64 = 0; i < site.shapes.length(); i++) {
+            match (site.shapes[i]) {
+                ValueShape::Whole(_) => { this.machine.memory.end(given[from + 1] as i64); }
+                _                    => { }
+            }
+            from += site.shapes[i].words();
+        }
+        mut words: [u64; 4] = [0; 4];
+        const found: ValueShape = match (made?) {
+            Option::Some(value) => {
+                value.put_in(&words as mut u64*);
+                match (site.shape) {
+                    ValueShape::Whole(bytes) if (value.form() == ScalarForm::Pointer) => { ValueShape::Whole(bytes) }
+                    _                                                                 => { ValueShape::One(value.form()) }
+                }
+            }
+            Option::None        => { ValueShape::Empty }
+        };
+        return this.adapt(&words as u64*, found, into, site.shape, span);
+    }
+
+    /// Return from a call that takes more than that: the first of the run,
+    /// whose result stays where it is, or one whose caller takes another
+    /// shape of result.
+    private come_back(mut &this, at: Instruction*, registers: mut u64*) -> Result<(), Stop> {
+        Execution::end_all(&this.machine.memory, registers, at.d as u32*, at.c as i64);
+        const held: ValueShape = this.stack.top().code.result;
+        this.stack.leave();
+        if (this.stack.depth == this.floor) { return Result::Ok(()); }
+        const caller: mut Activation* = this.stack.top();
+        const site: CallSite* = caller.at.d as CallSite*;
+        const is_ignored: boolean = match (caller.code.unwinding_at(caller.position())) {
+            Unwinding::Caught(_) => { true }
+            _                    => { false }
+        };
+        if (!is_ignored) {
+            mut words: [u64; 4] = [0; 4];
+            for (mut i: i64 = 0; i < held.words(); i++) { words[i] = registers[i]; }
+            this.adapt(&words as u64*, held, caller.registers + caller.at.a, site.shape, this.span())?;
+        } else {
+            match (held) {
+                ValueShape::Whole(_) => { this.machine.memory.end(registers[1] as i64); }
+                _                    => { }
+            }
+        }
+        caller.at = caller.at + 1;
+        return Result::Ok(());
+    }
+
+    /// Release the value at `place`, which has to be there whole, by a call
+    /// of the body that releases its type.
+    private release(mut &this, released: Released*, place: Address, given: mut u64*) -> Result<(), Stop> {
+        const span: SourceSpan = this.span();
+        this.checked(this.machine.memory.check(place, released.bytes))?;
+        if (!this.machine.memory.run(place).unreadable(released.bytes).is_none() && !this.machine.holds_whole(place, released.held, span)?) {
+            return Result::Err(Machine::violation("a release of a place that does not hold its whole value", span));
+        }
+        if (released.traced) { this.machine.trace_release(released.held, span); }
+        const site: mut CallSite* = &this.stack.top().code.sites[released.site as i64];
+        if (site.code == null) {
+            match (site.called) {
+                Called::Body(body) => { site.code = this.interpreter.code_of(body); }
+                _                  => { }
+            }
+        }
+        Scalar::Pointer(place).put_in(given + Code::RESULT_WORDS);
+        return this.push(site.code, given, true, span);
+    }
+
+    // ---- Unwinding ----
+
+    /// Take `stop` through the running calls to where it is caught, or a
+    /// value is to be released: out of all of this run where neither is.
+    private unwind(mut &this, stop: Stop) -> Result<(), Stop> {
+        const stack: mut CallStack* = this.stack;
+        while (stack.depth > this.floor) {
+            const call: mut Activation* = stack.top();
+            if (stop.unwinds()) {
+                match (call.code.unwinding_at(call.position())) {
+                    Unwinding::Leaves        => { }
+                    Unwinding::Cleanup(to)   => {
+                        stack.panics.push(PendingPanic { depth: stack.depth, panic: stop });
+                        call.go_to(to);
+                        return Result::Ok(());
+                    }
+                    Unwinding::Caught(to)    => {
+                        this.machine.threads.current.catches(stop);
+                        call.go_to(to);
+                        return Result::Ok(());
+                    }
+                    Unwinding::Ends          => {
+                        while (stack.depth > this.floor) { stack.leave(); }
+                        return Result::Err(stop.aborting());
+                    }
+                }
+                Execution::end_all(&this.machine.memory, call.registers, call.code.homes.as_pointer(), call.code.homes.length());
+            }
+            stack.leave();
+        }
+        return Result::Err(stop);
+    }
+}

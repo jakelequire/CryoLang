@@ -1,0 +1,110 @@
+/// The calls a thread of the program is in the middle of, and the registers
+/// of each.
+
+namespace compiler::interpret::call_stack;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ Code, GrowingSpace, Instruction, Machine, MachineArgument, Stop };
+import std::core::mem;
+
+/// One call of a body.
+type struct Activation {
+    code:      mut Code*;
+    registers: mut u64*;
+    /// The instruction it is at.
+    at:        mut Instruction*;
+    /// Whether an instruction made the call, and takes the result as it is.
+    is_plain:  boolean;
+
+    /// The position of that instruction.
+    position(&this) -> i64 { return ((this.at as u64 - this.code.first as u64) / sizeof(Instruction)) as i64; }
+
+    /// Go on at the instruction at `position`.
+    go_to(mut &this, position: i64) -> void { this.at = this.code.first + position; }
+}
+
+/// A panic that the call at `depth` releases what it holds for.
+type struct PendingPanic {
+    depth: i64;
+    panic: Stop;
+}
+
+/// What the call at `depth` was passed past its parameters.
+type struct PassedRest {
+    depth:  i64;
+    values: [MachineArgument];
+}
+
+/// The call at `depth` was made by no instruction, for what stands at `span`.
+type struct Entered {
+    depth: i64;
+    span:  SourceSpan;
+}
+
+type struct CallStack {
+    space:   GrowingSpace;
+    calls:   [Activation];
+    /// How many of them are running.
+    depth:   i64;
+    panics:  [PendingPanic];
+    rests:   [PassedRest];
+    entered: [Entered];
+
+    static new() -> CallStack { return CallStack { space: GrowingSpace::none(), calls: [], depth: 0, panics: [], rests: [], entered: [] }; }
+
+    /// The call that runs.
+    top(mut &this) -> mut Activation* { return this.calls.as_mutable_pointer() + (this.depth - 1); }
+
+    /// Where the registers of a call no instruction makes start.
+    free_registers(mut &this) -> mut u64* {
+        if (this.calls.is_empty()) {
+            this.space.take();
+            this.calls.resize(Machine::DEEPEST_CALL, Activation { code: null, registers: null, at: null, is_plain: false });
+        }
+        if (this.depth == 0) { return this.space.start as mut u64*; }
+        const running: mut Activation* = this.top();
+        return running.registers + running.code.words;
+    }
+
+    /// Where in the source the running call is: a body that releases a value
+    /// is where the program releases it.
+    span(&this) -> SourceSpan {
+        mut entered: i64 = this.entered.length() - 1;
+        for (mut depth: i64 = this.depth; depth > 0; depth--) {
+            const call: &Activation = &this.calls[depth - 1];
+            if (!call.code.is_release) { return *call.code.spans[call.position()]; }
+            while (entered >= 0 && this.entered[entered].depth > depth) { entered -= 1; }
+            if (entered >= 0 && this.entered[entered].depth == depth) { return this.entered[entered].span; }
+        }
+        return SourceSpan::none();
+    }
+
+    /// What the running call was passed past its parameters, which it is
+    /// given once.
+    take_rest(mut &this) -> [MachineArgument] {
+        const is_passed: boolean = match (this.rests.last()) {
+            Option::Some(passed) => { passed.depth == this.depth }
+            Option::None         => { false }
+        };
+        if (!is_passed) { return []; }
+        mut passed: PassedRest = this.rests.pop().unwrap();
+        mut values: [MachineArgument] = [];
+        mem::swap(&values, &passed.values);
+        return values;
+    }
+
+    /// The panic the running call releases what it holds for.
+    take_panic(mut &this) -> Option<Stop> {
+        return match (this.panics.last()) {
+            Option::Some(pending) if (pending.depth == this.depth) => { Option::Some(this.panics.pop().unwrap().panic) }
+            _                                                      => { Option::None }
+        };
+    }
+
+    /// The running call is over.
+    leave(mut &this) -> void {
+        this.take_rest();
+        this.take_panic();
+        this.depth -= 1;
+    }
+}
