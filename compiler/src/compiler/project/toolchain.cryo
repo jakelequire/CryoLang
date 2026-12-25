@@ -16,7 +16,7 @@ import std::core::option::{ Option };
 
 /// The first line of a driver facts file; a file written in another format
 /// is not read.
-const DRIVER_FACTS_FORMAT: string = "cryo-driver-facts 1";
+const DRIVER_FACTS_FORMAT: string = "cryo-driver-facts 2";
 
 /// Where a program is, found the way the operating system finds a program
 /// started by name: a name holding a path separator is that path, any other
@@ -287,16 +287,56 @@ type struct HostTriple {
     }
 }
 
+/// Which linker a C driver links a program with.
+type enum DriverLinker {
+    /// GNU ld: its command line names it, or it is the driver's own choice
+    /// and the driver can start no LLD.
+    GnuLd;
+    /// LLD, which it can start and is asked to (`-fuse-ld=lld`) in place of
+    /// the GNU ld it would choose.
+    LldInstead;
+    /// Another than GNU ld, which it runs unasked.
+    ItsOwn;
+}
+
+implement enum DriverLinker {
+    /// The word a facts file writes it as.
+    word(&this) -> string {
+        return match (this) {
+            DriverLinker::GnuLd      => { "gnu-ld" }
+            DriverLinker::LldInstead => { "lld-instead" }
+            DriverLinker::ItsOwn     => { "its-own" }
+        };
+    }
+
+    /// The one `word` writes, or none.
+    static of_word(word: Str) -> Option<DriverLinker> {
+        if (word == "gnu-ld")      { return Option::Some(DriverLinker::GnuLd); }
+        if (word == "lld-instead") { return Option::Some(DriverLinker::LldInstead); }
+        if (word == "its-own")     { return Option::Some(DriverLinker::ItsOwn); }
+        return Option::None;
+    }
+}
+
 /// What a C driver answered about its toolchain, kept on disk beside the
 /// prebuilt stdlib archives so a later build need not launch the driver to
 /// ask again.  A file is trusted only for the same driver text resolving to
-/// the same program, of the same size and modification time: a driver that
-/// is replaced, updated or found elsewhere on `PATH` is asked again.
+/// the same program, of the same size and modification time, with the same
+/// LLD found for it: a driver that is replaced, updated or found elsewhere on
+/// `PATH` is asked again, and so is one whose LLD is installed, updated or
+/// removed.
 type struct DriverFacts {
     /// Whether the driver's toolchain takes its unwinder from libgcc.
     unwinds_with_libgcc: boolean;
-    /// Whether the linker it runs is GNU ld.
-    links_with_gnu_ld:   boolean;
+    /// The linker a program is linked with.
+    linker:              DriverLinker;
+    /// The LLD the driver starts, by `program_identity`; "" when it is not
+    /// `DriverLinker::LldInstead`.  It can lie where only the driver looks,
+    /// beside a clang, so `PATH` alone does not say whether it is still there.
+    lld:                 string;
+
+    /// The program LLD is started as, by a driver asked to link with it.
+    const LLD_PROGRAM: string = "ld.lld";
 
     /// The directory driver facts are kept in for builds for `triple`
     /// against the stdlib at `stdlib_root`: beside the archives it builds
@@ -319,8 +359,9 @@ type struct DriverFacts {
         };
         const newline: Str = Str::new("\n");
         mut held_identity: Str = Str::new("");
+        mut held_lld: Str = Str::new("");
         mut unwinder: Option<boolean> = Option::None;
-        mut linker: Option<boolean> = Option::None;
+        mut linker: Option<DriverLinker> = Option::None;
         mut line_number: i64 = 0;
         for (line in text.as_str().split(newline)) {
             line_number++;
@@ -332,19 +373,30 @@ type struct DriverFacts {
                 unwinder = Option::Some(true);
             } else if (line == "unwinds_with_libgcc 0") {
                 unwinder = Option::Some(false);
-            } else if (line == "links_with_gnu_ld 1") {
-                linker = Option::Some(true);
-            } else if (line == "links_with_gnu_ld 0") {
-                linker = Option::Some(false);
+            } else if (line.starts_with("linker ")) {
+                linker = DriverLinker::of_word(line.byte_substring(7, line.length()));
+            } else if (line.starts_with("lld ")) {
+                held_lld = line.byte_substring(4, line.length());
             }
         }
         if (held_identity != Str::new(identity)) {
             Log::debug(LogArea::Link, f"driver facts in {path} are for another program than `{driver}` starts now; asking it again");
             return Option::None;
         }
+        const lld: string = String::from_str(held_lld).into_raw();
+        if (lld.length() > 0) {
+            const program: string = match (Str::new(lld).split_once("\t")) {
+                Option::Some(parts) => { String::from_str(parts.first).into_raw() }
+                Option::None        => { "" }
+            };
+            if (DriverFacts::program_identity(program) != lld) {
+                Log::debug(LogArea::Link, f"the LLD `{driver}` linked with is gone or another; asking it again");
+                return Option::None;
+            }
+        }
         return match ((unwinder, linker)) {
-            (Option::Some(libgcc), Option::Some(gnu_ld)) => {
-                Option::Some(DriverFacts { unwinds_with_libgcc: libgcc, links_with_gnu_ld: gnu_ld })
+            (Option::Some(libgcc), Option::Some(which)) => {
+                Option::Some(DriverFacts { unwinds_with_libgcc: libgcc, linker: which, lld: lld })
             }
             _ => { Option::None }
         };
@@ -363,7 +415,8 @@ type struct DriverFacts {
         text.append("\n");
         text.append(identity);
         text.append(if (this.unwinds_with_libgcc) { "\nunwinds_with_libgcc 1\n" } else { "\nunwinds_with_libgcc 0\n" });
-        text.append(if (this.links_with_gnu_ld) { "links_with_gnu_ld 1\n" } else { "links_with_gnu_ld 0\n" });
+        text.append(f"linker {this.linker.word()}\n".as_str());
+        if (this.lld.length() > 0) { text.append(f"lld {this.lld}\n".as_str()); }
         match (Directory::create_all(Path::from(directory))) {
             Result::Ok(_)  => { }
             Result::Err(_) => { return; }
@@ -382,10 +435,13 @@ type struct DriverFacts {
     }
 
     /// The file `directory` keeps `driver`'s facts in, named by the driver
-    /// text it was started as.
+    /// text it was started as and the LLD on `PATH`: a driver looks for one
+    /// there, so builds that run under two `PATH`s each keep their answer.
     static file_for(directory: string, driver: string) -> string {
         mut digest: ContentHasher = ContentHasher::new();
         digest.fold(driver);
+        digest.fold("\n");
+        digest.fold(DriverFacts::program_identity(ExecutablePath::find(DriverFacts::LLD_PROGRAM)));
         return Path::from(directory).join(Str::new(Manifest::hex128(digest.finish128()))).into_raw();
     }
 
@@ -393,12 +449,16 @@ type struct DriverFacts {
     /// modification time - on one line; "" when the program is not found.
     static identity(driver_text: string) -> string {
         const driver: string = driver_text;
-        const found: string = ExecutablePath::of_command(driver);
-        if (found.length() == 0) { return ""; }
-        return match (Path::from(found).metadata()) {
-            Result::Ok(m)  => {
-                fmt::format("%s\t%s\t%lld\t%lld", driver, found, m.length(), m.modified_seconds()).into_raw()
-            }
+        const program: string = DriverFacts::program_identity(ExecutablePath::of_command(driver));
+        return if (program.length() == 0) { "" } else { f"{driver}\t{program}".into_raw() };
+    }
+
+    /// The program at `path` - its path, size and modification time - on one
+    /// line; "" when it is not there.
+    static program_identity(path: string) -> string {
+        if (path.length() == 0) { return ""; }
+        return match (Path::from(path).metadata()) {
+            Result::Ok(m)  => { fmt::format("%s\t%lld\t%lld", path, m.length(), m.modified_seconds()).into_raw() }
             Result::Err(_) => { "" }
         };
     }

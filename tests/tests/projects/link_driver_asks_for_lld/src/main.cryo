@@ -1,0 +1,138 @@
+// A stand-in C driver answers as a real one does and writes a line to
+// `asked` each time it is started. Files beside it say what it has:
+// `starts-lld`, an LLD it can start; `own/ld.lld`, one its toolchain keeps;
+// `runs-lld`, LLD as the linker it runs unasked.
+
+namespace main;
+
+import std::env;
+import std::fmt;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::{ Directory, File, Path };
+import compiler::link::{ LinkerConfig };
+import compiler::project::toolchain::{ DriverFacts };
+
+mut g_failed: i32 = 0;
+
+function put(path: string, text: string) -> void {
+    match (File::write_text(Path::from(path), Str::new(text))) {
+        Result::Ok(_)  => { }
+        Result::Err(_) => { fmt::printf("FAIL cannot write %s\n", path); g_failed = g_failed + 1; }
+    }
+}
+
+function take_away(path: string) -> void {
+    match (File::remove(Path::from(path))) {
+        Result::Ok(_)  => { }
+        Result::Err(_) => { fmt::printf("FAIL cannot remove %s\n", path); g_failed = g_failed + 1; }
+    }
+}
+
+![target(windows)]
+const DRIVER: string = "build\\toolchain\\driver.cmd";
+
+![target(unix)]
+const DRIVER: string = "build/toolchain/driver";
+
+![target(windows)]
+function put_driver() -> void {
+    put(DRIVER, "@echo off\r\nset \"a=%*\"\r\necho %a%>>\"%~dp0asked\"\r\nif not \"%a:print-file-name=%\"==\"%a%\" (echo libgcc_eh.a& exit /b 0)\r\nif not \"%a:print-prog-name=%\"==\"%a%\" goto program\r\nif not \"%a:lld=%\"==\"%a%\" goto lld\r\nif exist \"%~dp0runs-lld\" (echo LLD 20.1.0& exit /b 0)\r\necho GNU ld 2.44\r\nexit /b 0\r\n:lld\r\nif not exist \"%~dp0starts-lld\" (echo cannot find ld.lld& exit /b 1)\r\necho LLD 20.1.0\r\nexit /b 0\r\n:program\r\nif exist \"%~dp0own\\ld.lld\" (echo %~dp0own\\ld.lld& exit /b 0)\r\necho ld.lld\r\nexit /b 0\r\n");
+}
+
+![target(unix)]
+function put_driver() -> void {
+    put(DRIVER, "#!/bin/sh\nd=build/toolchain\necho \"$*\" >> $d/asked\ncase \"$*\" in\n*print-file-name*) echo libgcc_eh.a ;;\n*print-prog-name*) if [ -e $d/own/ld.lld ]; then echo $d/own/ld.lld; else echo ld.lld; fi ;;\n*lld*) if [ -e $d/starts-lld ]; then echo LLD 20.1.0; else echo cannot find ld.lld; exit 1; fi ;;\n*) if [ -e $d/runs-lld ]; then echo LLD 20.1.0; else echo GNU ld 2.42; fi ;;\nesac\n");
+    std::process::command::Command::shell(Str::new("/bin/chmod +x build/toolchain/driver"));
+}
+
+/// How many times the driver has been started.
+function times_asked() -> i64 {
+    return match (File::read_text(Path::from("build/toolchain/asked"))) {
+        Result::Ok(text) => {
+            mut lines: i64 = 0;
+            for (line in text.as_str().split(Str::new("\n"))) { if (!line.is_empty()) { lines++; } }
+            lines
+        }
+        Result::Err(_) => { 0 }
+    };
+}
+
+/// What a build finds out about the driver `command`, in a process of its
+/// own: a process asks once, so another driver is held in between.
+function linker_of(command: string) -> string {
+    mut config: LinkerConfig = LinkerConfig::linker_config_for_triple("");
+    config.default_driver = "";
+    config.hold_probe();
+    config.default_driver = command;
+    const facts: DriverFacts = config.driver_facts("build/facts", Path::from("build/probe.log"));
+    return facts.linker.word();
+}
+
+/// `command` links with `want`, and answering takes `starts` starts of it.
+function check(what: string, command: string, want: string, starts: i64) -> void {
+    const before: i64 = times_asked();
+    const got: string = linker_of(command);
+    const took: i64 = times_asked() - before;
+    if (got != want || took != starts) {
+        fmt::printf("FAIL %s\n  got:  %s after %lld starts\n  want: %s after %lld\n", what, got, took, want, starts);
+        g_failed = g_failed + 1;
+    }
+}
+
+/// Empty what an earlier run left in `directory`.
+function clear(directory: string) -> void {
+    match (Directory::remove_all(Path::from(directory))) { _ => { } }
+}
+
+function main() -> int {
+    env::remove_var(Str::new("CRYO_CC"));
+    for (directory in ["build/facts", "build/path", "build/toolchain"]) { clear(directory); }
+    for (directory in ["build/facts", "build/path", "build/toolchain/own"]) {
+        match (Directory::create_all(Path::from(directory))) { _ => { } }
+    }
+    put_driver();
+    const naming_bfd: string = f"{DRIVER} -fuse-ld=bfd".into_raw();
+    const naming_a_path: string = f"{DRIVER} --ld-path=ld.other".into_raw();
+
+    env::set_var(Str::new("PATH"), Str::new("no-such-directory"));
+    check("no LLD anywhere", DRIVER, "gnu-ld", 3);
+    check("no LLD anywhere, answered before", DRIVER, "gnu-ld", 0);
+
+    // An LLD on `PATH` the driver cannot start is of no use to it.
+    env::set_var(Str::new("PATH"), Str::new("build/path"));
+    put("build/path/ld.lld", "an LLD");
+    check("an LLD the driver cannot start", DRIVER, "gnu-ld", 3);
+
+    put("build/path/ld.lld", "another LLD");
+    put("build/toolchain/starts-lld", "");
+    check("an LLD on PATH", DRIVER, "lld-instead", 4);
+    check("an LLD on PATH, answered before", DRIVER, "lld-instead", 0);
+
+    // Each `PATH` keeps its own answer.
+    env::set_var(Str::new("PATH"), Str::new("no-such-directory"));
+    check("PATH without the LLD", DRIVER, "gnu-ld", 0);
+    env::set_var(Str::new("PATH"), Str::new("build/path"));
+    check("PATH with it again", DRIVER, "lld-instead", 0);
+
+    // A driver whose command names its linker is not asked for another.
+    check("a command naming GNU ld", naming_bfd, "gnu-ld", 2);
+    check("a command naming a linker's path", naming_a_path, "gnu-ld", 2);
+
+    // An LLD only the driver knows of, then removed.
+    env::set_var(Str::new("PATH"), Str::new("elsewhere"));
+    clear("build/facts");
+    put("build/toolchain/own/ld.lld", "the toolchain's LLD");
+    check("an LLD of the toolchain's", DRIVER, "lld-instead", 4);
+    check("an LLD of the toolchain's, answered before", DRIVER, "lld-instead", 0);
+    take_away("build/toolchain/own/ld.lld");
+    take_away("build/toolchain/starts-lld");
+    check("the toolchain's LLD removed", DRIVER, "gnu-ld", 3);
+
+    clear("build/facts");
+    put("build/toolchain/runs-lld", "");
+    check("a driver that runs LLD unasked", DRIVER, "its-own", 2);
+
+    fmt::printf("link driver checks: %d failed\n", g_failed);
+    return if (g_failed == 0) { 0 } else { 1 };
+}
