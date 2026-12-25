@@ -53,6 +53,15 @@ hashes. Nothing is installed system-wide and PATH is not changed; delete the fol
 uninstall. A language whose toolchain is missing is skipped. C and C++ use the installed
 gcc and clang.
 
+## Where the compiler's own time goes
+
+`python perf/flame.py capture --before <checkout>` times three builds (the compiler, the
+compiler after an edit to one file, a small program) with the compiler of another checkout
+and with this one's, taking turns. `python perf/flame.py draw` writes them as flame graphs
+to `perf/flame/*.svg`, before above after on one time scale, with every stage's time in a
+table, and the numbers to `perf/flame/stages.json`. Both checkouts need `make cryo` first.
+The traces stay in `perf/build/flame/`, which is not committed.
+
 ## Which Cryo it measures
 
 By default `compiler/build/cryo.exe` (the tree compiler from `make cryo`),
