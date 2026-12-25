@@ -6,7 +6,9 @@ namespace compiler::link::linker;
 import std::env;
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
+import std::io::{ Read };
 import std::process::command::{ Command, Output };
 
 import compiler::codegen::{ PhaseArtifacts };
@@ -129,7 +131,7 @@ type struct Linker {
 
         const probe_log: PathBuf = PathBuf::from(f"{link_rsp_path.as_str()}.probe".as_str());
         const facts_directory: string = DriverFacts::directory_for(ctx.options.stdlib_root, effective_triple);
-        const linker: DriverLinker = link_cfg.driver_facts(facts_directory, probe_log.as_path()).linker;
+        const linker: DriverLinker = Linker::linker_for(ctx, link_cfg.driver_facts(facts_directory, probe_log.as_path()).linker);
         mut cmd: String = String::from_string(link_driver);
         match (linker) {
             DriverLinker::LldInstead => { cmd.append(Str::new(" -fuse-ld=lld")); }
@@ -345,8 +347,7 @@ type struct Linker {
         const windows_link: boolean = Str::new(ctx.options.target_triple).contains("windows");
         const os_search: &[string] = if (windows_link) { &cfg.link_search_windows }
             else { if (ctx.options.static_link) { &cfg.link_search_release_static } else { &cfg.link_search_unix } };
-        const os_static: &[string] = if (windows_link) { &cfg.link_static_windows }
-            else { if (ctx.options.static_link) { &cfg.link_static_release_static } else { &cfg.link_static_unix } };
+        const os_static: &[string] = Linker::static_inputs_of_the_system(ctx);
         const os_system: &[string] = if (windows_link) { &cfg.link_system_windows }
             else { if (ctx.options.static_link) { &cfg.link_system_release_static } else { &cfg.link_system_unix } };
         Linker::append_link_values(cmd, " -L", &cfg.link_search);
@@ -355,6 +356,55 @@ type struct Linker {
         Linker::append_link_values(cmd, " ", os_static);
         Linker::append_link_values(cmd, " -l", &cfg.link_system);
         Linker::append_link_values(cmd, " -l", os_system);
+    }
+
+    /// The `static` list of the `[link]` overlay the target takes.
+    private static static_inputs_of_the_system(ctx: CompilationContext*) -> &[string] {
+        const cfg: ProjectConfig* = ctx.project_config;
+        if (Str::new(ctx.options.target_triple).contains("windows")) { return &cfg.link_static_windows; }
+        return if (ctx.options.static_link) { &cfg.link_static_release_static } else { &cfg.link_static_unix };
+    }
+
+    /// The linker the program is linked with, by a driver that `offers` one:
+    /// GNU ld in place of LLD for a program that names a linker script.
+    private static linker_for(ctx: CompilationContext*, offers: DriverLinker) -> DriverLinker {
+        return match (offers) {
+            DriverLinker::LldInstead                 => { Linker::names_a_linker_script(ctx) ? DriverLinker::GnuLd : DriverLinker::LldInstead }
+            DriverLinker::GnuLd | DriverLinker::ItsOwn => { offers }
+        };
+    }
+
+    /// Whether a `static` input is a linker script rather than an archive or
+    /// an object.  A script is written in GNU ld's language: LLD takes none
+    /// for a Windows program and part of the language for a Linux one, so
+    /// GNU ld links a program that names one.
+    private static names_a_linker_script(ctx: CompilationContext*) -> boolean {
+        for (list in [&ctx.project_config.link_static, Linker::static_inputs_of_the_system(ctx)]) {
+            for (mut i: i64 = 0; i < list.length(); i++) {
+                if (Linker::is_linker_script(Path::from(list[i]))) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the file at `path` is text: an archive starts with `!<`, and
+    /// the header of an object or a shared library holds a zero byte.  One
+    /// that cannot be read is not, and the linker reports it.
+    private static is_linker_script(path: Path) -> boolean {
+        mut file: File = match (File::open(path)) {
+            Result::Ok(opened) => { opened }
+            Result::Err(_)     => { return false; }
+        };
+        mut header: [u8; 64] = [0; 64];
+        const length: i64 = match (file.read(&header)) {
+            Result::Ok(count) => { count }
+            Result::Err(_)    => { return false; }
+        };
+        if (length >= 2 && header[0] == '!' as u8 && header[1] == '<' as u8) { return false; }
+        for (mut i: i64 = 0; i < length; i++) {
+            if (header[i] == 0) { return false; }
+        }
+        return length > 0;
     }
 
     /// Whether the project names any library for the host's kind of system.
