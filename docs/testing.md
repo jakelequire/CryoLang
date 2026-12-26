@@ -562,6 +562,21 @@ with no second copy of the program written by hand:
 The roster golden records the `applied` exit code on the project's line
 (`applied=0`), so dropping the field from a `test.json` is a roster change.
 
+A project whose sources call macros proves what `cryo expand` prints of them
+with `"expanded": true`. Besides its own run, a copy of the project (outside
+the tree, without its `build/`) is made in which every file below `src/` and
+`tests/` is what `cryo expand` prints of it, and the copy is held to the same
+outcome and the same `expect`. A printed file that does not build, or that does
+something else, fails the project:
+
+```
+test (project) p ... FAILED (with its macro calls filled in: expected exit 0, got 1)
+```
+
+A project cannot say so when its macros name what is private to another
+module, when a file of it is imported by none, or when it checks the lines its
+code is on. The roster golden records it on the project's line (`expanded=1`).
+
 A project that tests what a SECOND build does - an incremental build after
 an edit, or after a change of input - says so with `rebuild`. The runner
 copies the project (outside the tree, without its `build/`), builds the copy

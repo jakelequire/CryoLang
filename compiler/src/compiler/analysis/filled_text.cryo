@@ -1,0 +1,320 @@
+///! The text of a file with its macro calls filled in, while what its names
+///! say is still open.  The compiler tells a macro's local from one of the
+///! caller's by where each was written; text tells names apart by how they are
+///! spelled.  So the text is kept in pieces, each name beside what it names,
+///! until all of it stands: then a name that would be read as another is
+///! written otherwise, and a `break` that would stop another loop goes through
+///! each loop on its way.
+
+namespace compiler::analysis::filled_text;
+
+import compiler::format::{ SourceFormatter };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashset::{ HashSet };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::hash::{ FnvHasher };
+
+/// One piece of the text, in the order it is read.
+type enum TextPiece {
+    Text(string);
+    /// The end of a line, where the text does not end one already.
+    LineEnd;
+    /// A local, where it is used.
+    Local(LocalUse);
+    /// A local, where it is declared: nothing else is read in its place.
+    Named(LocalUse);
+    /// What a module declares, named as a value.
+    Item(ItemUse);
+    /// The local at this position of `FilledText.locals` is in scope from
+    /// here to the end of the scope it is in.
+    Declares(i64);
+    ScopeStart;
+    ScopeEnd;
+    /// The loop of this number begins; its body is what stands before the
+    /// next `LoopEnd` of its own.
+    LoopStart(i64);
+    LoopEnd;
+    Leaves(LoopLeft);
+    /// What stands between the braces of an f-string.
+    HoleStart;
+    HoleEnd;
+}
+
+type struct LocalUse {
+    /// Its position in `FilledText.locals`.
+    local:     i64;
+    /// The field the name stands for too, where one name is written for both
+    /// (`Point { x }`); empty elsewhere.
+    shorthand: string;
+}
+
+type struct ItemUse {
+    /// How the text names it.
+    written:   string;
+    /// How any file of the program may name it.
+    path:      string;
+    shorthand: string;
+}
+
+/// A `break`, or a `continue`, and the loop it is of.
+type struct LoopLeft {
+    loop_:       i64;
+    is_continue: boolean;
+    /// Whether it is among the statements of a block, which more than one may
+    /// stand in place of.
+    is_listed:   boolean;
+}
+
+type struct FilledLocal {
+    name:         string;
+    /// Whether the file declares it outside every macro: its name stays.
+    is_the_files: boolean;
+}
+
+/// A `break` or a `continue` of the loop `left`, written inside others that
+/// stand in it, `crossed`, the outermost first.  Each of those is left in
+/// turn, `flag` saying why.
+type struct CrossedLoops {
+    left:    LoopLeft;
+    crossed: [i64];
+    flag:    string;
+}
+
+type struct FilledText {
+    locals:   [FilledLocal];
+    /// Every name the text has, those it is given included.
+    names:    HashSet<string, GlobalAllocator, FnvHasher>;
+    crossing: [CrossedLoops];
+
+    static new() -> FilledText {
+        return FilledText { locals: [], names: HashSet::<string, GlobalAllocator, FnvHasher>::new(), crossing: [] };
+    }
+
+    /// Add a local spelled `name`: its position.
+    declare(mut &this, name: string, is_the_files: boolean) -> i64 {
+        this.locals.push(FilledLocal { name: name, is_the_files: is_the_files });
+        return this.locals.length() - 1;
+    }
+
+    /// The text `pieces` are, each name one that says what it names.
+    written(mut &this, pieces: mut &[TextPiece]) -> String {
+        this.settle(pieces);
+        return this.text_of(pieces, 0, pieces.length());
+    }
+
+    // ---- Names ----
+
+    private settle(mut &this, pieces: mut &[TextPiece]) -> void {
+        for (mut i: i64 = 0; i < this.locals.length(); i++) { this.names.insert(this.locals[i].name); }
+        for (mut i: i64 = 0; i < pieces.length(); i++) {
+            match (pieces[i]) {
+                TextPiece::Item(use_) => { this.names.insert(use_.written); }
+                _                     => { }
+            }
+        }
+        // The locals in scope, the innermost last, and how many were where
+        // each scope around began.
+        mut bound: [i64] = [];
+        mut scopes: [i64] = [0];
+        mut loops: [i64] = [];
+        for (mut i: i64 = 0; i < pieces.length(); i++) {
+            match (pieces[i]) {
+                TextPiece::Local(use_)   => { this.keep_apart(use_.local, &bound); }
+                TextPiece::Item(use_)    => { pieces[i] = TextPiece::Item(this.uncaptured(use_, &bound)); }
+                TextPiece::Declares(new_) => {
+                    this.declare_beside(new_, &bound, scopes[scopes.length() - 1]);
+                    bound.push(new_);
+                }
+                TextPiece::ScopeStart    => { scopes.push(bound.length()); }
+                TextPiece::ScopeEnd      => { bound.truncate(scopes.pop().unwrap()); }
+                TextPiece::LoopStart(id) => { loops.push(id); }
+                TextPiece::LoopEnd       => { loops.pop(); }
+                TextPiece::Leaves(left)  => { this.cross(left, &loops); }
+                _                        => { }
+            }
+        }
+    }
+
+    /// The innermost of `bound` spelled `name`.
+    private bound_as(&this, name: string, bound: &[i64]) -> Option<i64> {
+        for (mut i: i64 = bound.length() - 1; i >= 0; i--) {
+            if (this.locals[bound[i]].name == name) { return Option::Some(bound[i]); }
+        }
+        return Option::None;
+    }
+
+    /// Make the name of `used` say `used` where `bound` are in scope: any
+    /// between its declaration and here that is spelled alike has another
+    /// name from now on, or it does itself where that one's stays.
+    private keep_apart(mut &this, used: i64, bound: &[i64]) -> void {
+        loop {
+            const found: i64 = match (this.bound_as(this.locals[used].name, bound)) {
+                Option::Some(found) => { found }
+                Option::None        => { return; }
+            };
+            if (found == used) { return; }
+            this.rename(if (this.locals[found].is_the_files && !this.locals[used].is_the_files) { used } else { found });
+        }
+    }
+
+    /// `use_` where no local of `bound` is read in its place.
+    private uncaptured(mut &this, use_: ItemUse, bound: &[i64]) -> ItemUse {
+        loop {
+            const found: i64 = match (this.bound_as(use_.written, bound)) {
+                Option::Some(found) => { found }
+                Option::None        => { return use_; }
+            };
+            if (this.locals[found].is_the_files) { return ItemUse { written: use_.path, path: use_.path, shorthand: use_.shorthand }; }
+            this.rename(found);
+        }
+    }
+
+    /// Give `declared` a name of its own where one of `bound`, from `start`
+    /// on in the scope it is declared in, has it: a scope declares a name once.
+    private declare_beside(mut &this, declared: i64, bound: &[i64], start: i64) -> void {
+        for (mut i: i64 = start; i < bound.length(); i++) {
+            const other: i64 = bound[i];
+            if (other == declared || this.locals[other].name != this.locals[declared].name) { continue; }
+            if (this.locals[other].is_the_files && this.locals[declared].is_the_files) { continue; }
+            this.rename(if (this.locals[declared].is_the_files) { other } else { declared });
+        }
+    }
+
+    private rename(mut &this, local: i64) -> void { this.locals[local].name = this.unused(this.locals[local].name, 2); }
+
+    /// `name`, where nothing has it, or it with the first number from `from`
+    /// on that nothing has.
+    private unused(mut &this, name: string, from: i64) -> string {
+        mut number: i64 = from;
+        mut made: string = if (from == 1) { name } else { f"{name}_{number}".into_raw() };
+        while (this.names.contains(&made)) {
+            number += 1;
+            made = f"{name}_{number}".into_raw();
+        }
+        this.names.insert(made);
+        return made;
+    }
+
+    // ---- Loops ----
+
+    /// Note the way of `left` out of `loops`, those around it, the outermost
+    /// first.
+    private cross(mut &this, left: LoopLeft, loops: &[i64]) -> void {
+        mut at: i64 = loops.length() - 1;
+        while (at >= 0 && loops[at] != left.loop_) { at--; }
+        if (at < 0 || at == loops.length() - 1 || this.crossing_from(left, loops[loops.length() - 1]).is_some()) { return; }
+        mut crossed: [i64] = [];
+        for (mut i: i64 = at + 1; i < loops.length(); i++) { crossed.push(loops[i]); }
+        this.crossing.push(CrossedLoops { left: left, crossed: crossed, flag: this.unused(if (left.is_continue) { "skipped" } else { "stopped" }, 1) });
+    }
+
+    /// The way out that `left`, written in the loop `inside` and in none that
+    /// stands in it, takes; none where it leaves that loop itself.
+    private crossing_from(&this, left: LoopLeft, inside: i64) -> Option<i64> {
+        for (mut i: i64 = 0; i < this.crossing.length(); i++) {
+            const way: &CrossedLoops = &this.crossing[i];
+            if (way.left.loop_ == left.loop_ && way.left.is_continue == left.is_continue && way.crossed[way.crossed.length() - 1] == inside) {
+                return Option::Some(i);
+            }
+        }
+        return Option::None;
+    }
+
+    /// What stands before the loop `id`: a flag for each way out that crosses
+    /// it first.
+    private before_loop(&this, id: i64) -> String {
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < this.crossing.length(); i++) {
+            const way: &CrossedLoops = &this.crossing[i];
+            if (way.crossed[0] != id) { continue; }
+            if (text.length() == 0) { text.append("{\n"); }
+            text.append(f"mut {way.flag}: boolean = false;\n");
+        }
+        return text;
+    }
+
+    /// What stands after the loop `id`: the next step of each way out that
+    /// crosses it.
+    private after_loop(&this, id: i64) -> String {
+        mut text: String = String::new();
+        mut is_block: boolean = false;
+        for (mut i: i64 = 0; i < this.crossing.length(); i++) {
+            const way: &CrossedLoops = &this.crossing[i];
+            if (!way.crossed.contains(&id)) { continue; }
+            const is_last: boolean = way.crossed[0] == id;
+            is_block = is_block || is_last;
+            const step: string = if (is_last && way.left.is_continue) { "continue" } else { "break" };
+            text.append(f"\nif ({way.flag}) {{ {step}; }}");
+        }
+        if (is_block) { text.append("\n}"); }
+        return text;
+    }
+
+    private leaving(&this, left: LoopLeft, inside: i64) -> String {
+        return match (this.crossing_from(left, inside)) {
+            Option::Some(way) if (left.is_listed) => { f"{this.crossing[way].flag} = true; break;" }
+            Option::Some(way) => { f"{{ {this.crossing[way].flag} = true; break; }}" }
+            Option::None      => { String::from(if (left.is_continue) { "continue;" } else { "break;" }) }
+        };
+    }
+
+    // ---- Text ----
+
+    /// The text of `pieces` from `start` to `end`.
+    private text_of(&this, pieces: &[TextPiece], start: i64, end: i64) -> String {
+        mut text: String = String::new();
+        mut loops: [i64] = [];
+        mut i: i64 = start;
+        while (i < end) {
+            match (pieces[i]) {
+                TextPiece::Text(written)   => { text.append(written); }
+                TextPiece::LineEnd         => { if (!FilledText::ends_a_line(&text)) { text.append("\n"); } }
+                TextPiece::Local(use_) | TextPiece::Named(use_) => { FilledText::append_name(&text, use_.shorthand, this.locals[use_.local].name); }
+                TextPiece::Item(use_)      => { FilledText::append_name(&text, use_.shorthand, use_.written); }
+                TextPiece::LoopStart(id)   => {
+                    loops.push(id);
+                    text.append(this.before_loop(id));
+                }
+                TextPiece::LoopEnd         => { text.append(this.after_loop(loops.pop().unwrap())); }
+                TextPiece::Leaves(left)    => { text.append(this.leaving(left, if (loops.is_empty()) { -1 } else { loops[loops.length() - 1] })); }
+                TextPiece::HoleStart       => {
+                    const closes: i64 = FilledText::hole_end(pieces, i);
+                    text.append(SourceFormatter::on_one_line(this.text_of(pieces, i + 1, closes)));
+                    i = closes;
+                }
+                TextPiece::Declares(_) | TextPiece::ScopeStart | TextPiece::ScopeEnd | TextPiece::HoleEnd => { }
+            }
+            i += 1;
+        }
+        return text;
+    }
+
+    private static ends_a_line(text: &String) -> boolean {
+        const written: Str = text.as_str();
+        mut end: i64 = written.length();
+        while (end > 0 && written.byte_at(end - 1) == Option::Some(' ' as u8)) { end--; }
+        return end == 0 || written.byte_at(end - 1) == Option::Some('\n' as u8);
+    }
+
+    private static append_name(text: mut &String, shorthand: string, name: string) -> void {
+        if (shorthand != "" && shorthand != name) { text.append(f"{shorthand}: "); }
+        text.append(name);
+    }
+
+    /// Where the hole that starts at `start` ends.
+    private static hole_end(pieces: &[TextPiece], start: i64) -> i64 {
+        mut open: i64 = 0;
+        for (mut i: i64 = start; i < pieces.length(); i++) {
+            match (pieces[i]) {
+                TextPiece::HoleStart => { open += 1; }
+                TextPiece::HoleEnd   => {
+                    open -= 1;
+                    if (open == 0) { return i; }
+                }
+                _ => { }
+            }
+        }
+        return pieces.length();
+    }
+}
