@@ -39,6 +39,37 @@ type struct ParamProjection {
     proj:   ProjectionAnnotation*;
 }
 
+/// What `This` stands for where a piece of source is written.
+type struct ThisMeaning {
+    /// The trait `This` stands for: a trait declaration's own, or the trait
+    /// an `implement trait` block implements.  Invalid everywhere else, an
+    /// inherent impl included.
+    of_trait: DefId;
+    /// The type `This::` names - an impl's target, inherent or trait, a type
+    /// declaration's own definition, or in a trait declaration whichever type
+    /// implements it - and the declaration whose parameters it is written
+    /// with.  `owner_decl` is null outside every such body.
+    owner:      ResBase;
+    owner_decl: DeclarationNode*;
+    /// The owner's symbol, for the resolution map: the impl head's binding,
+    /// or a trait declaration's own.  Invalid in a type declaration's own
+    /// body, which holds none.
+    owner_sym:  SymbolID;
+
+    static nothing() -> ThisMeaning {
+        return ThisMeaning { of_trait: DefId::invalid(), owner: ResBase::Def(DefId::invalid()), owner_decl: null, owner_sym: SymbolID::invalid() };
+    }
+}
+
+/// Where a piece of source is written, as far as its names go: the scope
+/// they are looked up from, in which module, and what `This` stands for.  A
+/// body can be resolved whenever it is asked for, given its place.
+type struct SourcePlace {
+    module:     ModulePath;
+    scope:      u64;
+    this_means: ThisMeaning;
+}
+
 type struct NameResolver {
     resolver: mut Resolver*;
     ctx:      mut NameContext*;
@@ -56,25 +87,13 @@ type struct NameResolver {
     naming_trait: boolean;
     /// The spelling of the receiver binding.
     this_sym: SymbolStr;
-    /// The trait `This` stands for in the body being walked: a trait
-    /// declaration's own, or the trait an `implement trait` block
-    /// implements.  Invalid everywhere else, an inherent impl included.
-    this_trait: DefId;
-    /// The type `This::` names in the body being walked - an impl's target,
-    /// inherent or trait, a type declaration's own definition, or in a
-    /// trait declaration whichever type implements it - and the declaration
-    /// whose parameters it is written with.  `this_owner_decl` is null
-    /// outside every such body.
-    this_owner:      ResBase;
-    this_owner_decl: DeclarationNode*;
-    /// The owner's symbol, for the resolution map: the impl head's binding,
-    /// or a trait declaration's own.  Invalid in a type declaration's own
-    /// body, which holds none.
-    this_owner_sym:  SymbolID;
+    /// What `This` stands for in the source being walked.
+    this_means: ThisMeaning;
     /// Each projection written on a type parameter (`I::Item`) in the
-    /// module being walked, checked against the parameter's bounds once the
-    /// walk has recorded every bound (`check_param_projections`): a
-    /// declaration's `where` clause is stamped after its signature.
+    /// items resolved, checked against the parameter's bounds once every
+    /// bound is recorded (`check_param_projections`): a declaration's
+    /// `where` clause is stamped after its signature, and a bound's trait
+    /// inherits what its own item says.
     param_projections: [ParamProjection];
     /// Whether the pattern being walked is a match arm's second or later
     /// alternative (`A(v) | B(v)`), whose bindings are the ones the arm's
@@ -89,10 +108,7 @@ type struct NameResolver {
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
             this_sym:          resolver.intern_table.intern("this"),
-            this_trait:        DefId::invalid(),
-            this_owner:        ResBase::Def(DefId::invalid()),
-            this_owner_decl:   null,
-            this_owner_sym:    SymbolID::invalid(),
+            this_means:        ThisMeaning::nothing(),
             param_projections: [],
             in_alternative:    false,
         };
@@ -124,12 +140,12 @@ type struct NameResolver {
     /// stamped.
     stamp_this_scope(mut &this, e: ExpressionNode*, node: ScopeResolutionExpr*) -> boolean {
         if (!node.scope_is_this_type) { return false; }
-        if (this.this_owner_decl == null) { return false; }
+        if (this.this_means.owner_decl == null) { return false; }
         if (node.scope.leaf_argument_count() > 0) { return false; }
-        this.ctx.resolutions.answer(e.id, Res::TypeRelative(this.this_owner, 1));
-        this.ctx.resolutions.read_as(e.id, Reading::ThisType(this.this_owner, this.this_owner_decl));
-        if (this.this_owner_sym.is_valid()) {
-            this.resolver.note_use(this.this_owner_sym);
+        this.ctx.resolutions.answer(e.id, Res::TypeRelative(this.this_means.owner, 1));
+        this.ctx.resolutions.read_as(e.id, Reading::ThisType(this.this_means.owner, this.this_means.owner_decl));
+        if (this.this_means.owner_sym.is_valid()) {
+            this.resolver.note_use(this.this_means.owner_sym);
         }
         return true;
     }
@@ -716,6 +732,20 @@ type struct NameResolver {
 
 
     // Pass 2: Full resolution walk
+
+    /// Resolve the names of `item`, one a file declares, whole: what it
+    /// declares and every body in it.  The resolver stands in the file's
+    /// module, whose names are declared and whose imports written above the
+    /// item are bound: an import brings its names to what follows it.  What
+    /// asks about several items at once is asked after them
+    /// (`check_param_projections`).
+    resolve_item(mut &this, item: Node) -> void {
+        // A type's constant is walked with its type, where `This` names the
+        // type.
+        const constant: VarDecl* = DeclarationNode::var_of(item.as_decl());
+        if (constant != null && constant.owner != null) { return; }
+        this.walk_node(item);
+    }
 
     /// A declaration in this module's scope and an explicit import - or a
     /// module alias - of the same name in the same namespace is a
@@ -2171,10 +2201,10 @@ type struct NameResolver {
                 this.stamp_annotation_tree(pj.base);
                 match (*pj.base) {
                     TypeAnnotation::ThisType(_t) => {
-                        if (this.this_trait.is_valid()) {
-                            this.ctx.resolutions.answer(pj.id, Res::Def(this.this_trait));
+                        if (this.this_means.of_trait.is_valid()) {
+                            this.ctx.resolutions.answer(pj.id, Res::Def(this.this_means.of_trait));
                         }
-                        this.check_this_projection(pj, this.this_trait);
+                        this.check_this_projection(pj, this.this_means.of_trait);
                     }
                     TypeAnnotation::Named(bn) => {
                         const p: SymbolID = this.ctx.resolutions.name(bn.id).generic_param_sym();
@@ -3052,6 +3082,69 @@ type struct NameResolver {
         }
     }
 
+    /// Resolve the names of the signature of the function `node_decl`: where
+    /// its body is written, for `resolve_body`.
+    resolve_signature(mut &this, node_decl: DeclarationNode*, node: FunctionDecl*) -> SourcePlace {
+        if (Log::enabled(LogArea::Resolve, LogLevel::Trace)) {
+            Log::trace(LogArea::Resolve, f"function {this.resolver.intern_table.resolve(node.name)}, {node.generic_params.length()} generic parameters");
+        }
+        // Enter function scope
+        this.resolver.enter_scope(ScopeKind::Function, this.resolver.intern_table.resolve(node.name),
+            NameResolver::function_extent(node_decl));
+
+        // Declare generic params
+        this.declare_generics(node.generic_params);
+
+        // Declare parameters and record spans for type write-back
+        for (mut i: i64 = 0; i < node.parameters.length(); i++) {
+            const param_decl: DeclarationNode* = node.parameters[i];
+            const param: VarDecl* = DeclarationNode::var_of(param_decl);
+            // Reject a duplicate parameter name (E0205). `Scope::insert` drops
+            // the duplicate silently, so `function f(x: i32, x: i32)` would
+            // otherwise compile with the second `x` shadowed and unreachable.
+            // Scan only prior parameters (rather than `current_scope_has`) so a
+            // value parameter sharing a generic param's name is not falsely
+            // flagged.
+            if (NameResolver::repeats_parameter(node_decl, i)) {
+                this.ctx.diagnostics.error_at(
+                    ErrorCode::E0205_REDEFINED_SYMBOL,
+                    fmt::format("the parameter `%s` is already declared in this function",
+                        this.resolver.intern_table.resolve(param.name)),
+                    param_decl.span);
+            }
+            // The receiver binds as `this` whatever its written form: `&this`
+            // is a spelling no use can write, and every use of `this` in the
+            // body names this parameter.
+            const bound_as: SymbolStr = if (param.is_receiver()) { this.this_sym } else { param.name };
+            const param_sym: SymbolID = this.resolver.declare_parameter(bound_as, param_decl.span);
+            this.ctx.resolutions.bind(param_decl.id, param_sym);
+            // After `declare_generics`, so a parameter spelled `T` is answered
+            // as the generic param it names rather than searched for as a type.
+            this.stamp_annotation(param.type_annotation);
+        }
+        this.stamp_annotation(node.return_type_annotation);
+        this.stamp_trait_bounds(&node.trait_bounds);
+        const inside: SourcePlace = this.place();
+        this.resolver.exit_scope();
+        return inside;
+    }
+
+    /// Where the source being walked is written.
+    place(&this) -> SourcePlace {
+        return SourcePlace { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), this_means: this.this_means };
+    }
+
+    /// Resolve the names of `body`, a function's, written at `place`: the
+    /// function's own scope, which holds its parameters.
+    resolve_body(mut &this, place: &SourcePlace, body: Stmt*) -> void {
+        const outside: SourcePlace = this.place();
+        this.resolver.restore_scope(place.module, place.scope);
+        this.this_means = place.this_means;
+        this.visit_block_contents(body);
+        this.resolver.restore_scope(outside.module, outside.scope);
+        this.this_means = outside.this_means;
+    }
+
     /// Visit block contents without creating a new scope (caller manages scope).
     visit_block_contents(mut &this, block: Stmt*) -> void {
         if (block == null) { return; }
@@ -3725,14 +3818,7 @@ implement trait Walk for struct NameResolver {
         // scope holding them is the one the caller restored.  Naming the module
         // again here would CREATE a second scope of the same name and walk into
         // it, leaving every symbol declared above unreachable from the walk.
-        for (mut i: i64 = 0; i < node.statements.length(); i++) {
-            // A type's constant is walked with its type, where `This` names
-            // the type.
-            const item_decl: DeclarationNode* = node.statements[i].as_decl();
-            const item_var: VarDecl* = DeclarationNode::var_of(item_decl);
-            if (item_var != null && item_var.owner != null) { continue; }
-            this.walk_node(node.statements[i]);
-        }
+        for (mut i: i64 = 0; i < node.statements.length(); i++) { this.resolve_item(node.statements[i]); }
 
         // A `static_assert` condition lives in a side list, not the statement
         // stream, so the loop above never reaches it.  Its condition is an
@@ -3757,52 +3843,8 @@ implement trait Walk for struct NameResolver {
 
     // -- Declarations --
     walk_function(mut &this, node_decl: DeclarationNode*, node: FunctionDecl*) -> void {
-        if (Log::enabled(LogArea::Resolve, LogLevel::Trace)) {
-            Log::trace(LogArea::Resolve, f"function {this.resolver.intern_table.resolve(node.name)}, {node.generic_params.length()} generic parameters");
-        }
-        // Enter function scope
-        this.resolver.enter_scope(ScopeKind::Function, this.resolver.intern_table.resolve(node.name),
-            NameResolver::function_extent(node_decl));
-
-        // Declare generic params
-        this.declare_generics(node.generic_params);
-
-        // Declare parameters and record spans for type write-back
-        for (mut i: i64 = 0; i < node.parameters.length(); i++) {
-            const param_decl: DeclarationNode* = node.parameters[i];
-            const param: VarDecl* = DeclarationNode::var_of(param_decl);
-            // Reject a duplicate parameter name (E0205). `Scope::insert` drops
-            // the duplicate silently, so `function f(x: i32, x: i32)` would
-            // otherwise compile with the second `x` shadowed and unreachable.
-            // Scan only prior parameters (rather than `current_scope_has`) so a
-            // value parameter sharing a generic param's name is not falsely
-            // flagged.
-            if (NameResolver::repeats_parameter(node_decl, i)) {
-                this.ctx.diagnostics.error_at(
-                    ErrorCode::E0205_REDEFINED_SYMBOL,
-                    fmt::format("the parameter `%s` is already declared in this function",
-                        this.resolver.intern_table.resolve(param.name)),
-                    param_decl.span);
-            }
-            // The receiver binds as `this` whatever its written form: `&this`
-            // is a spelling no use can write, and every use of `this` in the
-            // body names this parameter.
-            const bound_as: SymbolStr = if (param.is_receiver()) { this.this_sym } else { param.name };
-            const param_sym: SymbolID = this.resolver.declare_parameter(bound_as, param_decl.span);
-            this.ctx.resolutions.bind(param_decl.id, param_sym);
-            // After `declare_generics`, so a parameter spelled `T` is answered
-            // as the generic param it names rather than searched for as a type.
-            this.stamp_annotation(param.type_annotation);
-        }
-        this.stamp_annotation(node.return_type_annotation);
-        this.stamp_trait_bounds(&node.trait_bounds);
-
-        // Visit body
-        if (node.has_body()) {
-            this.visit_block_contents(node.body);
-        }
-
-        this.resolver.exit_scope();
+        const inside: SourcePlace = this.resolve_signature(node_decl, node);
+        if (node.has_body()) { this.resolve_body(&inside, node.body); }
     }
 
     walk_struct(mut &this, d: DeclarationNode*, node: StructDecl*) -> void {
@@ -3838,19 +3880,15 @@ implement trait Walk for struct NameResolver {
         // Every method is a definition of the type already: the type's
         // declaration defined them (`define_body_methods`).
         const def: DefId = this.ctx.resolutions.definition(d.id);
-        const outer_owner: ResBase = this.this_owner;
-        const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
-        const outer_owner_sym: SymbolID = this.this_owner_sym;
-        this.this_owner = ResBase::Def(def);
-        this.this_owner_decl = if (def.is_valid()) { d } else { null };
-        this.this_owner_sym = SymbolID::invalid();
+        const outside: ThisMeaning = this.this_means;
+        this.this_means.owner = ResBase::Def(def);
+        this.this_means.owner_decl = if (def.is_valid()) { d } else { null };
+        this.this_means.owner_sym = SymbolID::invalid();
         this.declare_type_constants(def, node.generic_params.length() > 0, &node.constants);
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             this.walk_decl(node.methods[i]);
         }
-        this.this_owner = outer_owner;
-        this.this_owner_decl = outer_owner_decl;
-        this.this_owner_sym = outer_owner_sym;
+        this.this_means = outside;
 
         this.resolver.exit_scope();
     }
@@ -3886,16 +3924,12 @@ implement trait Walk for struct NameResolver {
         // Every method is a definition of the type already: the type's
         // declaration defined them (`define_body_methods`).
         const def: DefId = this.ctx.resolutions.definition(d.id);
-        const outer_owner: ResBase = this.this_owner;
-        const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
-        const outer_owner_sym: SymbolID = this.this_owner_sym;
-        this.this_owner = ResBase::Def(def);
-        this.this_owner_decl = if (def.is_valid()) { d } else { null };
-        this.this_owner_sym = SymbolID::invalid();
+        const outside: ThisMeaning = this.this_means;
+        this.this_means.owner = ResBase::Def(def);
+        this.this_means.owner_decl = if (def.is_valid()) { d } else { null };
+        this.this_means.owner_sym = SymbolID::invalid();
         this.declare_type_constants(def, node.generic_params.length() > 0, &node.constants);
-        this.this_owner = outer_owner;
-        this.this_owner_decl = outer_owner_decl;
-        this.this_owner_sym = outer_owner_sym;
+        this.this_means = outside;
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             this.walk_decl(node.methods[i]);
         }
@@ -3944,8 +3978,8 @@ implement trait Walk for struct NameResolver {
             Log::trace(LogArea::Resolve, f"trait {this.resolver.intern_table.resolve(node.name)}");
         }
         this.resolver.enter_scope(ScopeKind::Trait, this.resolver.intern_table.resolve(node.name), d.span);
-        const outer_trait: DefId = this.this_trait;
-        this.this_trait = match (this.bare_name_res(this.ctx.resolutions.binding(d.id))) {
+        const outside: ThisMeaning = this.this_means;
+        this.this_means.of_trait = match (this.bare_name_res(this.ctx.resolutions.binding(d.id))) {
             ResSlot::Answered(r) => { r.def_id() }
             _                    => { DefId::invalid() }
         };
@@ -3991,20 +4025,14 @@ implement trait Walk for struct NameResolver {
         // instantiation time.  A method with no default has no body, and
         // `visit(FunctionDecl*)` already walks one only when it exists.
         // `This::` in a default names the trait's implementor.
-        const outer_owner: ResBase = this.this_owner;
-        const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
-        const outer_owner_sym: SymbolID = this.this_owner_sym;
-        this.this_owner = ResBase::TraitThis(this.this_trait);
-        this.this_owner_decl = if (this.this_trait.is_valid()) { d } else { null };
-        this.this_owner_sym = this.ctx.resolutions.binding(d.id);
+        this.this_means.owner = ResBase::TraitThis(this.this_means.of_trait);
+        this.this_means.owner_decl = if (this.this_means.of_trait.is_valid()) { d } else { null };
+        this.this_means.owner_sym = this.ctx.resolutions.binding(d.id);
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             this.walk_decl(node.methods[i]);
         }
-        this.this_owner = outer_owner;
-        this.this_owner_decl = outer_owner_decl;
-        this.this_owner_sym = outer_owner_sym;
 
-        this.this_trait = outer_trait;
+        this.this_means = outside;
         this.resolver.exit_scope();
     }
 
@@ -4035,13 +4063,11 @@ implement trait Walk for struct NameResolver {
             }
         }
         // `This::` in the body names what the head was just answered with.
-        const outer_owner: ResBase = this.this_owner;
-        const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
-        const outer_owner_sym: SymbolID = this.this_owner_sym;
-        this.this_owner_decl = null;
-        this.this_owner_sym = target_id;
-        if (ImplBlock::self_type_answered(this.ctx.resolutions.name(decl.id), &this.this_owner)) {
-            this.this_owner_decl = decl;
+        const outside: ThisMeaning = this.this_means;
+        this.this_means.owner_decl = null;
+        this.this_means.owner_sym = target_id;
+        if (ImplBlock::self_type_answered(this.ctx.resolutions.name(decl.id), &this.this_means.owner)) {
+            this.this_means.owner_decl = decl;
         }
 
         // The trait an impl head names. After `declare_generics`, for the same
@@ -4060,8 +4086,7 @@ implement trait Walk for struct NameResolver {
         this.stamp_annotation_tree(node.derived_entry);
         this.naming_trait = false;
         this.stamp_annotation_tree(node.trait_annotation);
-        const outer_trait: DefId = this.this_trait;
-        this.this_trait = this.ctx.resolutions.trait_named_by(node.trait_annotation);
+        this.this_means.of_trait = this.ctx.resolutions.trait_named_by(node.trait_annotation);
         this.refuse_impl_argument_count(node);
         // What the head writes AFTER the target: a parameter of its own, or
         // a declaration (`Array<T, GlobalAllocator>`), and only a stamp can say
@@ -4094,10 +4119,7 @@ implement trait Walk for struct NameResolver {
             this.walk_decl(method_decl);
         }
 
-        this.this_trait = outer_trait;
-        this.this_owner = outer_owner;
-        this.this_owner_decl = outer_owner_decl;
-        this.this_owner_sym = outer_owner_sym;
+        this.this_means = outside;
         this.resolver.exit_scope();
     }
 
