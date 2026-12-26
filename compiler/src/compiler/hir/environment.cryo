@@ -1,0 +1,100 @@
+/// What the names in code stand for where the code is lowered.
+///
+/// A function's body is lowered once, and each binding in it is one local.  A
+/// macro's body is lowered each time it is pasted, and what it is given is
+/// lowered wherever it says `$name`; each time, a binding is a local of its
+/// own.  So each piece of code pasted has an environment, inside the one of
+/// the code it was written in and never inside the one of the code it is
+/// pasted into: neither side sees what the other declares, whatever the names
+/// are.
+
+namespace compiler::hir::environment;
+
+import compiler::ast::{ PieceOfCode };
+import compiler::hir::{ HirLocalId, HirLoopId };
+import compiler::names::{ SymbolID, SymbolKey };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
+
+/// The position of an environment in `HirEnvironments`.
+type struct HirEnvironmentId with [Eq, Clone] { index: u32; }
+
+/// A place code is written at: what says which local, and which loop, it
+/// means there.
+type struct HirPlace {
+    environment:  HirEnvironmentId;
+    /// The loop a `break` or a `continue` is of; none outside any loop.
+    around:       Option<HirLoopId>;
+    /// How many lambdas are around it.
+    lambda_depth: u32;
+}
+
+/// A piece of code and the place it was written at, which it means the same
+/// as wherever it is pasted.
+type struct HirCode {
+    piece: PieceOfCode;
+    place: HirPlace;
+}
+
+/// The code a name stands for after `$`.
+type struct HirGivenCode {
+    name: SymbolID;
+    code: HirCode;
+}
+
+type struct HirEnvironment {
+    /// The environment of the code around this code; none for a body.
+    inside: Option<HirEnvironmentId>;
+    /// The local each binding became.
+    locals: HashMap<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>;
+    given:  [HirGivenCode];
+}
+
+type struct HirEnvironments {
+    private held: [HirEnvironment];
+
+    static new() -> HirEnvironments { return HirEnvironments { held: [] }; }
+
+    count(&this) -> i64 { return this.held.length(); }
+
+    /// An environment with nothing in it, inside `inside`.
+    open(mut &this, inside: Option<HirEnvironmentId>) -> HirEnvironmentId {
+        const id: HirEnvironmentId = HirEnvironmentId { index: this.held.length() as u32 };
+        this.held.push(HirEnvironment {
+            inside: inside, locals: HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new(), given: [],
+        });
+        return id;
+    }
+
+    /// Forget every environment but the first `count`: nothing is lowered in
+    /// the others again.
+    keep_first(mut &this, count: i64) -> void { this.held.truncate(count); }
+
+    /// Say that `name`, bound in the environment `id`, is `local`.
+    bind(mut &this, id: HirEnvironmentId, name: SymbolID, local: HirLocalId) -> void {
+        this.held[id.index as i64].locals.insert(name.table_key(), local);
+    }
+
+    /// Say that `$name` pastes `code` in the environment `id`.
+    give(mut &this, id: HirEnvironmentId, name: SymbolID, code: HirCode) -> void {
+        this.held[id.index as i64].given.push(HirGivenCode { name: name, code: code });
+    }
+
+    /// The local `name` is, seen from the environment `id`.
+    local_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirLocalId> {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        const found: Option<HirLocalId> = environment.locals.get(&name.table_key());
+        if (found.is_some()) { return found; }
+        return this.local_of(environment.inside?, name);
+    }
+
+    /// The code `$name` pastes, seen from the environment `id`.
+    code_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirCode> {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        for (mut i: i64 = 0; i < environment.given.length(); i++) {
+            if (environment.given[i].name == name) { return Option::Some(environment.given[i].code); }
+        }
+        return this.code_of(environment.inside?, name);
+    }
+}

@@ -91,7 +91,7 @@ or reads the store by identity.  Locked so far:
 <!-- doors -->
 | door | function | file | kind |
 |---|---|---|---|
-| `scope-value` | `Resolver::lookup_value` | `compiler/src/compiler/resolver/resolver.cryo` | bare identifier to its binding, value namespace |
+| `scope-value` | `Resolver::lookup_value` | `compiler/src/compiler/resolver/resolver.cryo` | bare identifier to its binding, value namespace, which holds macros beside functions |
 | `scope-type` | `Resolver::type_binding` | `compiler/src/compiler/resolver/resolver.cryo` | written type name, or a type path's first segment, to its binding in the writer's ribs; the name layer's `NameResolver::type_spelling_res` asks it and reads the binding's kind, as do the name layer's other type questions (a generic parameter's shadowing, a path head's alias, an impl's target, a `new`, a struct literal's and an enum pattern's type, a value name that binds a type) |
 | `scope-type` | `Resolver::type_res_in_scope` | `compiler/src/compiler/resolver/resolver.cryo` | written type name's leaf, type namespace, walking outward from an explicit scope: a module's own scope |
 | `member-function` | `DeclarationIndex::lookup_family_entries` | `compiler/src/compiler/types/decl_index.cryo` | member: a function or method family, by owner and leaf; a generic type's own methods under the template itself (`FamilyOwner::Template`) |

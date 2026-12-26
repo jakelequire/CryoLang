@@ -1,0 +1,175 @@
+/// Names of macros, and of the code they are given.
+///
+/// A macro's name stands only where it is called, and the name of code it is
+/// given only after `$`.  What only a macro is given - an argument by name, a
+/// block, a type - is refused at every other call.
+
+namespace compiler::resolver::macro_names;
+
+import compiler::resolver::{ NameResolver, Reading };
+import compiler::names::{ DefId, DefKind, Res, ResSlot };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import std::core::option::{ Option };
+import compiler::ast::{ CallExpr, CodeKind, ExpressionNode, ExprKind, InsertionExpr, PieceOfCode };
+
+implement struct NameResolver {
+    /// The macro `callee`, visited already, names; an invalid definition for
+    /// anything else.
+    macro_called(&this, callee: ExpressionNode*) -> DefId {
+        const named: DefId = match (callee.kind) {
+            ExprKind::Identifier(_) => {
+                match (this.ctx.resolutions.name(callee.id)) {
+                    ResSlot::Answered(r) => { r.def_id() }
+                    _                    => { DefId::invalid() }
+                }
+            }
+            ExprKind::ScopeResolution(_) => { this.ctx.resolutions.member(callee.id) }
+            _                            => { DefId::invalid() }
+        };
+        return if (this.names_macro(named)) { named } else { DefId::invalid() };
+    }
+
+    names_macro(&this, d: DefId) -> boolean { return d.is_valid() && this.resolver.defs.kind_of(d) == DefKind::Macro; }
+
+    /// Resolve the names in the call `e` of the macro `called`: those of its
+    /// arguments, where the call is written.
+    walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, called: DefId) -> void {
+        match (this.ctx.hidden_call(called, this.resolver.current_module_path(), node.callee.span)) {
+            Option::Some(refusal) => { this.ctx.diagnostics.emit(refusal); }
+            Option::None          => {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "calling a macro is not available yet");
+                this.ctx.diagnostics.emit(d.at_with_label(e.span, "written correctly, but nothing expands it"));
+            }
+        }
+        this.ctx.resolutions.restate(node.callee.id, Res::Err);
+        this.ctx.resolutions.refuse(e.id);
+        const outside: boolean = this.ctx.resolutions.enter_macro(true);
+        this.stamp_type_argument_list(&node.generic_args);
+        for (mut i: i64 = 0; i < node.arguments.length(); i++) { this.walk_macro_argument(node.arguments[i]); }
+        this.ctx.resolutions.enter_macro(outside);
+    }
+
+    /// Resolve the names in `argument` of a macro's call.  A name alone is a
+    /// type where it names one and no value.
+    walk_macro_argument(mut &this, argument: ExpressionNode*) -> void {
+        match (argument.kind) {
+            ExprKind::NamedArgument(named) => { this.walk_macro_argument(named.value); }
+            ExprKind::Identifier(_)        => {
+                match (this.type_and_no_value(argument)) {
+                    Option::Some(named) => {
+                        this.ctx.resolutions.answer(argument.id, named);
+                        this.ctx.resolutions.read_as(argument.id, Reading::TypeArgument);
+                    }
+                    Option::None        => { this.walk_expr(argument); }
+                }
+            }
+            _ => { this.walk_expr(argument); }
+        }
+    }
+
+    /// Resolve the names in `argument` of a call that names no macro, and
+    /// refuse what only a macro is given unless the call is `reported`.
+    walk_function_argument(mut &this, argument: ExpressionNode*, reported: boolean) -> void {
+        match (argument.kind) {
+            ExprKind::NamedArgument(named) => {
+                this.ctx.resolutions.refuse(argument.id);
+                if (!reported) {
+                    mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro is given an argument by name");
+                    d = d.at_with_label(named.name_span, "the callee is no macro");
+                    this.ctx.diagnostics.emit(d.help("write the value alone, in the place of its parameter"));
+                }
+                this.walk_function_argument(named.value, true);
+            }
+            ExprKind::Code(code) => {
+                this.ctx.resolutions.refuse(argument.id);
+                if (!reported) {
+                    const what: string = match (code.code) {
+                        PieceOfCode::Block(_)      => { "a block" }
+                        PieceOfCode::Expression(_) => { "an expression" }
+                        PieceOfCode::Type(_)       => { "a type" }
+                    };
+                    mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"only a macro is given {what}");
+                    this.ctx.diagnostics.emit(d.at_with_label(argument.span, f"{what}, and the callee is no macro"));
+                }
+                const outside: boolean = this.ctx.resolutions.enter_macro(true);
+                this.walk_expr(argument);
+                this.ctx.resolutions.enter_macro(outside);
+            }
+            _ => { this.walk_expr(argument); }
+        }
+    }
+
+    /// The kind of the code `answer` names, a parameter of the macro being
+    /// walked; none when it names anything else.
+    code_named(&this, answer: Res) -> Option<CodeKind> {
+        match (answer) {
+            Res::Local(named) => {
+                for (mut i: i64 = 0; i < this.code_parameters.length(); i++) {
+                    if (this.code_parameters[i].first == named) { return Option::Some(this.code_parameters[i].second); }
+                }
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
+    /// Resolve what the insertion `e` pastes, where a type stands when
+    /// `is_type` and a value or statements otherwise, and refuse code that is
+    /// not of that kind.
+    walk_pasted(mut &this, e: ExpressionNode*, is_type: boolean) -> void {
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
+        if (insertion == null) {
+            this.walk_expr(e);
+            return;
+        }
+        const outer: ExpressionNode* = this.inserted;
+        this.inserted = insertion.value;
+        this.walk_expr(insertion.value);
+        this.inserted = outer;
+        const answer: Res = match (this.ctx.resolutions.name(insertion.value.id)) {
+            ResSlot::Answered(r) => { r }
+            _                    => { Res::Err }
+        };
+        match (answer) {
+            Res::Err => { return; }
+            _        => { }
+        }
+        const written: string = ExpressionNode::spell(insertion.value, this.resolver.intern_table);
+        match (this.code_named(answer)) {
+            Option::Some(kind) => {
+                if ((kind == CodeKind::Type) == is_type) { return; }
+                mut d: Diagnostic = if (is_type) {
+                    Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, f"expected a type, found the {kind.word()} `{written}`")
+                } else {
+                    Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found the type `{written}`")
+                };
+                this.ctx.diagnostics.emit(d.at_with_label(e.span, if (is_type) { "not a type" } else { "a type, not a value" }));
+            }
+            Option::None => {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{written}` is a value");
+                d = d.at_with_label(e.span, "a value, not code");
+                if (!is_type) { d = d.suggest(Suggestion::machine_applicable(e.span, written, f"write it without `$`")); }
+                this.ctx.diagnostics.emit(d);
+            }
+        }
+        this.ctx.resolutions.refuse(e.id);
+    }
+
+    /// Refuse the macro `written` names at `e`, where a value stands and no
+    /// call of it does.
+    refuse_macro_as_value(&this, e: ExpressionNode*, written: string) -> void {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found macro `{written}`");
+        d = d.at_with_label(e.span, "a macro, not a value");
+        this.ctx.diagnostics.emit(d.help(f"a macro is only called, `{written}(..)`"));
+        this.ctx.resolutions.restate(e.id, Res::Err);
+    }
+
+    /// Refuse the code a macro is given, named `written` at `e` with no `$`
+    /// before it.
+    refuse_code_as_value(&this, e: ExpressionNode*, written: string) -> void {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"looking at the code of `{written}` is not available yet");
+        d = d.at_with_label(e.span, "code, which only `$` pastes");
+        this.ctx.diagnostics.emit(d.help(f"write `${written}` to paste it here"));
+        this.ctx.resolutions.restate(e.id, Res::Err);
+    }
+}

@@ -5,12 +5,13 @@
 namespace compiler::resolver::name_context;
 
 import compiler::ast::{ DeclarationNode, DirectiveArgKind, DirectiveNode, ExpressionNode, Visibility };
-import compiler::diag::{ DiagnosticSink, ErrorCode, SourceSpan };
+import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, SourceSpan };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
 import compiler::names::{ DeclVisibility, DefId, DefKind, DefTable, InternTable, LangItem, SymbolStr };
 import compiler::resolver::{ Declared, Resolutions, Resolver };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import std::collections::str::{ Str };
+import std::core::option::{ Option };
 import std::fmt;
 
 /// Where a language item's claiming declaration says so.
@@ -28,6 +29,8 @@ type struct AliasDeclRef {
 /// without owning it.
 type struct AliasPathRef {
     path: ExpressionNode*;
+    /// Whether it is written in a macro (`Resolutions::enter_macro`).
+    in_macro: boolean;
 }
 
 type struct NameContext {
@@ -129,7 +132,7 @@ type struct NameContext {
     }
 
     note_alias_path(mut &this, path: ExpressionNode*) -> void {
-        this.alias_paths.push(AliasPathRef { path: path });
+        this.alias_paths.push(AliasPathRef { path: path, in_macro: this.resolutions.is_in_macro() });
     }
 
     /// Whether `definition` is the function the program starts in.
@@ -253,6 +256,29 @@ type struct NameContext {
         return !this.reaches(v, this.declaring_module(d), use_module);
     }
 
+    /// The refusal (E0353) of a call, at `span` in `caller`, of the function
+    /// or macro `callee`; none where it is visible there.
+    hidden_call(&this, callee: DefId, caller: ModulePath, span: SourceSpan) -> Option<Diagnostic> {
+        if (!this.hidden_from(callee, caller)) { return Option::None; }
+        const shown: string = this.shown_path(callee);
+        const is_internal: boolean = this.declared_visibility(callee) == Visibility::Internal;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0353_PRIVATE_ACCESS,
+            fmt::format("`%s` is %s and cannot be called from `%s`", shown, if (is_internal) { "internal" } else { "private" },
+                this.intern_table.shown(caller.decl_name())));
+        diag = diag.at_with_label(span,
+            if (is_internal) { fmt::format("`%s` is internal to its declaring package", shown) }
+            else { fmt::format("`%s` is private to its declaring module", shown) });
+        const home: ModulePath = this.declaring_module(callee);
+        diag = diag.with_note(
+            if (this.declared_visibility(this.module_def_of(home)) == Visibility::Internal) {
+                fmt::format("`%s` is an internal module, so nothing it declares reaches another package",
+                    this.intern_table.shown(home.decl_name()))
+            } else {
+                f"declare it `public` to allow calls from other modules"
+            });
+        return Option::Some(diag);
+    }
+
     /// How far `d` reaches: the visibility its registration recorded,
     /// narrowed to its module's, so what an `internal module` declares
     /// reaches its package however it is marked.  Public for no definition
@@ -261,6 +287,15 @@ type struct NameContext {
         const own: Visibility = NameContext::visibility_of(this.defs.visibility_of(d));
         return Visibility::narrower(own,
             NameContext::visibility_of(this.defs.visibility_of(this.defs.module_of(d))));
+    }
+
+    /// A written visibility as the definition table records it.
+    static recorded_visibility(v: Visibility) -> DeclVisibility {
+        return match (v) {
+            Visibility::Public   => { DeclVisibility::Public }
+            Visibility::Internal => { DeclVisibility::Internal }
+            Visibility::Private  => { DeclVisibility::Private }
+        };
     }
 
     static visibility_of(v: DeclVisibility) -> Visibility {
