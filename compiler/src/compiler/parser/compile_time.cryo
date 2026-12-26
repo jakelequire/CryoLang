@@ -121,10 +121,13 @@ implement struct Parser {
             const bounds: [TraitBound] = this.parse_trait_bounds();
             for (mut i: i64 = 0; i < bounds.length(); i++) { declared.trait_bounds.push(bounds[i].clone()); }
         }
+        const enclosed: boolean = this.in_macro;
+        this.in_macro = true;
         this.parse_macro_body(declared, start);
+        this.in_macro = enclosed;
 
         declaration.span = this.span_from(start);
-        this.note_unavailable("declaring a macro", declaration.span, head);
+        if (this.scope_depth > 0) { this.note_unavailable("declaring a macro in a function", declaration.span, head); }
         return declaration;
     }
 
@@ -200,7 +203,10 @@ implement struct Parser {
             return null;
         }
         this.pending_named_variadic = false;
+        const named_at: i64 = if (start.kind == TokenType::KwMut) { 1 } else { 0 };
+        this.code_type_position = this.pos + named_at + this.member_name_length(named_at) + 1;
         const declaration: mut DeclarationNode* = Expansion::writable(this.parse_parameter());
+        this.code_type_position = -1;
         const parameter: mut VarDecl* = Expansion::writable(DeclarationNode::var_of(declaration));
         const untyped: boolean = this.pending_named_variadic;
         this.pending_named_variadic = false;
@@ -223,6 +229,10 @@ implement struct Parser {
             const span: SourceSpan = SourceSpan::covering(annotation_span(each), this.end_of_last_consumed());
             parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
             declaration.span = this.span_from(start);
+            this.note_unavailable("a parameter that takes any number of arguments", declaration.span, span);
+        }
+        if (parameter.is_mutable && parameter.code_kind().is_some()) {
+            this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
         }
         return declaration;
     }
@@ -336,7 +346,6 @@ implement struct Parser {
     /// inserts is the name found there.
     parse_insertion(mut &this) -> ExpressionNode* {
         const start: Token = this.current();
-        const from: i64 = this.pos;
         const parenthesized: boolean = this.match_tok(TokenType::LParen);
         this.advance(); // consume '$'
 
@@ -353,11 +362,31 @@ implement struct Parser {
         }
         if (value == null) { value = ExpressionNode::identifier_expr(this.intern_lexeme(start), this.span_from_token(start)); }
 
-        const span: SourceSpan = this.span_from(start);
-        this.note_unavailable(f"inserting `{this.tokens_text(from, this.last_consumed_index() + 1)}`".into_raw(), span, span);
         return ExpressionNode::of(ExprKind::Insertion(new InsertionExpr {
             value: value, parenthesized: parenthesized, generic_args: [],
-        }), span);
+        }), this.span_from(start));
+    }
+
+    /// Whether `name`, the last thing read, pastes code that a macro is given
+    /// where it stands: a `$` before a name alone, in a macro.
+    pastes_code(&this, name: &ReadName) -> boolean {
+        if (!this.in_macro) { return false; }
+        return match (name.name) {
+            WrittenName::Insertion(inserted) => { ExpressionNode::identifier_of(ExpressionNode::insertion_of(inserted).value) != null }
+            WrittenName::Spelling(_)         => { false }
+        };
+    }
+
+    /// Keep `name`, the last thing read, for `refuse_unavailable_forms` when
+    /// `$` inserts it.
+    note_inserted_name(mut &this, name: &ReadName) -> void {
+        match (name.name) {
+            WrittenName::Insertion(inserted) => {
+                const text: string = this.tokens_text(this.consumed_index_of(name.token), this.last_consumed_index() + 1);
+                this.note_unavailable(f"inserting `{text}`".into_raw(), inserted.span, inserted.span);
+            }
+            WrittenName::Spelling(_)         => { }
+        }
     }
 
     /// Whether `.name` is at the cursor.
@@ -429,7 +458,13 @@ implement struct Parser {
         if (this.at_form()) {
             form = this.parse_form(list);
         } else {
-            const given: ExpressionNode* = if (this.check(TokenType::Hash)) { this.parse_expression() } else { this.parse_insertion() };
+            mut given: ExpressionNode* = null;
+            if (this.check(TokenType::Hash)) {
+                given = this.parse_expression();
+            } else {
+                const inserted: ReadName = this.take_name();
+                given = ExpressionNode::named(inserted.name, inserted.span);
+            }
             this.consume(TokenType::Semicolon, "`;`");
             form = new CompileTimeForm::Code(given);
         }
@@ -479,6 +514,7 @@ implement struct Parser {
     /// Parse the item at the cursor into `body`, a piece of code, as a file
     /// holds it.
     parse_item_of_code(mut &this, body: mut BlockStmt*) -> void {
+        const start: Token = this.current();
         const depth: int = this.scope_depth;
         this.scope_depth = 0;
         mut directives: [DirectiveNode*] = [];
@@ -499,6 +535,7 @@ implement struct Parser {
         }
         while (this.derived_implementations.length() > 0) { this.derived_implementations.pop(); }
         this.scope_depth = depth;
+        this.note_unavailable("a declaration in a piece of code", this.span_from(start), this.span_from_token(start));
     }
 
 
@@ -512,7 +549,6 @@ implement struct Parser {
         const last: Token = this.tokens[this.last_consumed_index()];
         if (last.kind == TokenType::Comma && this.check(TokenType::RParen)) {
             call.trailing_comma = this.span_from_token(last);
-            this.note_unavailable("a comma after the last argument", call.trailing_comma, call.trailing_comma);
         }
         return this.consume(TokenType::RParen, "`)`");
     }
@@ -538,13 +574,11 @@ implement struct Parser {
         const length: i64 = this.member_name_length(0);
         if (length == 0 || this.peek_at(length).kind != TokenType::Colon) { return this.parse_argument_value(); }
         const name: ReadName = this.take_name();
-        const head: SourceSpan = this.span_from(name.token);
         this.advance(); // consume ':'
         const value: ExpressionNode* = this.parse_argument_value();
         if (value == null) { return null; }
-        const span: SourceSpan = this.span_from(name.token);
-        this.note_unavailable("an argument given by name", span, head);
-        return ExpressionNode::of(ExprKind::NamedArgument(new NamedArgumentExpr { name: name.name, name_span: name.span, value: value }), span);
+        return ExpressionNode::of(ExprKind::NamedArgument(new NamedArgumentExpr { name: name.name, name_span: name.span, value: value }),
+            this.span_from(name.token));
     }
 
     /// Parse what an argument gives: an expression, a block, a block that
@@ -560,11 +594,9 @@ implement struct Parser {
         if (this.at_type_argument()) {
             const annotation: TypeAnnotation* = this.parse_type_annotation();
             if (annotation == null) { return null; }
-            const span: SourceSpan = this.span_from(start);
-            this.note_unavailable("a type as an argument", span, span);
             return ExpressionNode::of(ExprKind::Code(new CodeExpr {
                 code: PieceOfCode::Type(annotation), names_kind: false, parameters: [], lists_parameters: false,
-            }), span);
+            }), this.span_from(start));
         }
         return this.parse_expression();
     }
@@ -628,7 +660,7 @@ implement struct Parser {
         if (this.refuse_unclosed_block(start)) { return null; }
         const block: Stmt* = this.parse_inner_block(true);
         const span: SourceSpan = this.span_from(start);
-        this.note_unavailable(if (names_kind) { "`#block`" } else { "a block as an argument" }, span, head);
+        if (names_kind) { this.note_unavailable("`#block`", span, head); }
         return ExpressionNode::of(ExprKind::Code(new CodeExpr {
             code: PieceOfCode::Block(block), names_kind: names_kind, parameters: parameters, lists_parameters: lists_parameters,
         }), span);
@@ -760,6 +792,7 @@ implement struct Parser {
             if (run == null) { return null; }
             return new TypeAnnotation::Pasted(new PastedAnnotation { inserted: run, span: run.span });
         }
+        const is_parameter: boolean = this.pos == this.code_type_position;
         this.advance(); // consume '#'
         const kind: CodeKind = match (named) {
             Option::Some(kind) => { kind }
@@ -788,7 +821,11 @@ implement struct Parser {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX,
                 f"`#{kind.word()}` is given no values where it is pasted, so it lists no types", span);
         }
-        this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span);
+        if (is_parameter && kind == CodeKind::Block) {
+            if (lists_parameters) { this.note_unavailable("a `#block` that is given values", span, span); }
+        } else if (!is_parameter || !kind.is_written()) {
+            this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span);
+        }
         return new TypeAnnotation::Code(new CodeAnnotation {
             kind: kind, parameters: parameters, lists_parameters: lists_parameters, span: span,
         });

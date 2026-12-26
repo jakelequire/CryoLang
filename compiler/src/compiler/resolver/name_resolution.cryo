@@ -19,10 +19,11 @@ import std::collections::string::{ String };
 import std::core::option::{ Option };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
-    AlignofExpr, annotation_span, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, DeclarationNode, DeclKind, DestructureBinding,
-    DestructureDecl, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FunctionDecl, GenericAnnotation,
-    GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, IntrinsicDecl, LambdaExpr, MatchArmNode, MemberAccessExpr, MethodDecl,
-    NamedAnnotation, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, ProgramNode, ProjectionAnnotation, RangeExpr, ScopeResolutionExpr,
+    AlignofExpr, annotation_span, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeExpr, CodeKind, DeclarationNode, DeclKind,
+    DestructureBinding, DestructureDecl, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr,
+    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, LambdaExpr,
+    MacroDecl, MatchArmNode, MemberAccessExpr, MethodDecl, NamedAnnotation, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode,
+    ProgramNode, ProjectionAnnotation, RangeExpr, ScopeResolutionExpr,
     SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt, StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr,
     TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk, WrittenName, WrittenPath,
 };
@@ -38,6 +39,8 @@ type struct ParamProjection {
     param:  SymbolID;
     ann:    NamedAnnotation*;
     proj:   ProjectionAnnotation*;
+    /// Whether it is written in a macro (`Resolutions::enter_macro`).
+    in_macro: boolean;
 }
 
 /// What `This` stands for where a piece of source is written.
@@ -74,10 +77,16 @@ type struct SourcePlace {
 type struct NameResolver {
     resolver: mut Resolver*;
     ctx:      mut NameContext*;
-    /// The identifier a call being visited names as its callee, while that
-    /// callee is visited: an unbound one is refused as a function that does
-    /// not exist rather than as a value.
-    callee_ident: IdentifierExpr*;
+    /// What a call being visited calls, while that callee is visited: an
+    /// unbound name there is refused as a function that does not exist rather
+    /// than as a value, and only there does a macro's name stand.
+    callee: ExpressionNode*;
+    /// What `$` inserts, while it is visited: only there does a name stand
+    /// for the code a macro is given.
+    inserted: ExpressionNode*;
+    /// The parameters of the macro being walked that take code, and of what
+    /// kind.
+    code_parameters: [Pair<SymbolID, CodeKind>];
     /// The name a type alias binds, while its target annotation is stamped:
     /// barred from the did-you-mean, since rewriting the target to it would
     /// make the alias its own meaning.  Empty elsewhere.
@@ -105,7 +114,9 @@ type struct NameResolver {
         return NameResolver {
             resolver:          resolver,
             ctx:               ctx,
-            callee_ident:      null,
+            callee:            null,
+            inserted:          null,
+            code_parameters:   [],
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
             this_sym:          resolver.intern_table.intern("this"),
@@ -710,25 +721,33 @@ type struct NameResolver {
             DeclKind::Module(_) | DeclKind::Impl(_) | DeclKind::Variant(_) | DeclKind::Field(_)
             | DeclKind::GenericParam(_)
             | DeclKind::Destructure(_) | DeclKind::Method(_) => {}
-            DeclKind::Macro(_) | DeclKind::Form(_) => { panic("a form the parser refused is declared", intrinsics::location()); }
+            DeclKind::Macro(macro_node) => {
+                const sym_id: SymbolID = this.resolver.declare_macro(
+                    macro_node.name.spelling(), decl.span, this.symbol_visibility(macro_node.visibility));
+                const def: DefId = this.resolver.get_symbol(sym_id).def;
+                this.ctx.resolutions.define(decl.id, def);
+                this.ctx.defs.record_visibility(def, NameContext::recorded_visibility(macro_node.visibility));
+                this.export_unless_private(sym_id, macro_node.visibility);
+            }
+            DeclKind::Form(_) => { panic("a form the parser refused is declared", intrinsics::location()); }
         }
         this.keep_declared(node);
     }
 
-    /// Keep a type, alias, global or intrinsic declaration as the one its
+    /// Keep a type, alias, global, intrinsic or macro declaration as the one its
     /// definition was registered for (`DeclarationIndex::declaration_of`),
     /// once the declaring walk has stamped it.  Functions are kept where
     /// they are stamped, extern ones included (`stamp_function_def`).
     keep_declared(&this, node: DeclarationNode*) -> void {
         match (node.kind) {
             DeclKind::Variable(_) | DeclKind::Intrinsic(_) | DeclKind::Trait(_) | DeclKind::TypeAlias(_)
-            | DeclKind::Enum(_) | DeclKind::Union(_) | DeclKind::Struct(_) => {
+            | DeclKind::Enum(_) | DeclKind::Union(_) | DeclKind::Struct(_) | DeclKind::Macro(_) => {
                 this.ctx.declared.keep_declaration(this.ctx.resolutions.definition(node.id), node);
             }
             DeclKind::Extern(_) | DeclKind::Import(_) | DeclKind::Module(_)
             | DeclKind::Variant(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
             | DeclKind::Impl(_) | DeclKind::Destructure(_) | DeclKind::Function(_)
-            | DeclKind::Method(_) | DeclKind::Macro(_) | DeclKind::Form(_) => {}
+            | DeclKind::Method(_) | DeclKind::Form(_) => {}
         }
     }
 
@@ -958,12 +977,11 @@ type struct NameResolver {
     }
 
 
-    /// Whether parameter `i` repeats the name of an earlier parameter.
-    static repeats_parameter(node_decl: DeclarationNode*, i: i64) -> boolean {
-        const node: FunctionDecl* = DeclarationNode::fn_of(node_decl);
+    /// Whether `parameters[i]` repeats the name of an earlier one.
+    static repeats_parameter(parameters: &[DeclarationNode*], i: i64) -> boolean {
         for (mut j: i64 = 0; j < i; j++) {
-            if (DeclarationNode::var_of(node.parameters[j]).name.spelling().id
-                    == DeclarationNode::var_of(node.parameters[i]).name.spelling().id) {
+            if (DeclarationNode::var_of(parameters[j]).name.spelling().id
+                    == DeclarationNode::var_of(parameters[i]).name.spelling().id) {
                 return true;
             }
         }
@@ -1135,10 +1153,10 @@ type struct NameResolver {
         return out;
     }
 
-    /// The free functions the writer's module can see by a bare name: its
-    /// own declarations and its imports that name a function, by leaf.
-    visible_function_names(&this) -> [string] {
-        mut out: [string] = [];
+    /// The free functions and the macros the writer's module can see by a bare
+    /// name: its own declarations and its imports that name one.
+    visible_callables(&this) -> [Symbol] {
+        mut out: [Symbol] = [];
         const seen: [SymbolID] = this.resolver.visible_bindings(this.resolver.current_scope);
         for (mut i: i64 = 0; i < seen.length(); i++) {
             mut s: Symbol = this.resolver.get_symbol(seen[i]);
@@ -1146,15 +1164,18 @@ type struct NameResolver {
                 const decl: SymbolID = this.resolver.import_target(&s, Namespace::Value);
                 if (decl.is_valid()) { s = this.resolver.get_symbol(decl); }
             }
-            if (s.kind == SymbolKind::Function || s.kind == SymbolKind::Intrinsic) {
-                out.push(this.resolver.intern_table.resolve(s.name));
-            }
+            if (NameResolver::is_callable(s.kind)) { out.push(s); }
         }
         return out;
     }
 
-    /// The modules that offer the writing module a free function under the
-    /// leaf `name`, as the canonical names of those declarations.  The note
+    /// Whether a symbol of `kind` is called by its name alone.
+    static is_callable(kind: SymbolKind) -> boolean {
+        return kind == SymbolKind::Function || kind == SymbolKind::Intrinsic || kind == SymbolKind::Macro;
+    }
+
+    /// The modules that offer the writing module a free function or a macro
+    /// under the leaf `name`, as the canonical names of those declarations.  The note
     /// names the owner the writer has to spell, so a module offers only what
     /// its export list holds for the writer: a function private to it, or
     /// internal to another package or to an internal module, is left out,
@@ -1168,7 +1189,7 @@ type struct NameResolver {
             const offered: [SymbolID] = this.resolver.exports_named(info.path(), name);
             for (mut k: i64 = 0; k < offered.length(); k++) {
                 const s: Symbol = this.resolver.get_symbol(offered[k]);
-                if (s.kind != SymbolKind::Function && s.kind != SymbolKind::Intrinsic) { continue; }
+                if (!NameResolver::is_callable(s.kind)) { continue; }
                 out.push(this.resolver.intern_table.resolve(this.resolver.qualified_name_of(&s)));
                 break;
             }
@@ -1183,7 +1204,7 @@ type struct NameResolver {
     /// written.
     refuse_unbound_name(&this, e: ExpressionNode*, node: IdentifierExpr*) -> void {
         const name: string = this.resolver.intern_table.resolve(node.name);
-        const as_callee: boolean = this.callee_ident == node;
+        const as_callee: boolean = this.callee == e;
         mut d: Diagnostic = if (as_callee) {
             Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION,
                 fmt::format("cannot find function `%s` in this scope", name))
@@ -1216,7 +1237,16 @@ type struct NameResolver {
                 d = d.with_note(
                     f"a bare name means a declaration in this module; `{name}` is declared in {declared_in} - write {spellings}, or import it");
             } else {
-                d = d.did_you_mean(name, this.visible_function_names(), "function", e.span, true);
+                const seen: [Symbol] = this.visible_callables();
+                mut spellings: [Str] = [];
+                for (mut i: i64 = 0; i < seen.length(); i++) { spellings.push(this.resolver.intern_table.resolve(seen[i].name)); }
+                match (find_best_candidate(name, &spellings)) {
+                    Option::Some(best) => {
+                        const kind: string = if (seen[best].kind == SymbolKind::Macro) { "macro" } else { "function" };
+                        d = d.similar_name(this.resolver.intern_table.resolve(seen[best].name), kind, e.span, true);
+                    }
+                    Option::None => { }
+                }
             }
         } else {
             d = d.did_you_mean(name, this.visible_local_names(), "local", e.span, true);
@@ -1229,7 +1259,7 @@ type struct NameResolver {
     /// no value: E0231 when a call names it, E0201 otherwise, stamped `Err`.
     refuse_type_as_value(&this, e: ExpressionNode*, node: IdentifierExpr*) -> void {
         const name: string = this.resolver.intern_table.resolve(node.name);
-        const as_callee: boolean = this.callee_ident == node;
+        const as_callee: boolean = this.callee == e;
         mut d: Diagnostic = if (as_callee) {
             Diagnostic::error(ErrorCode::E0231_NON_CALLABLE_TYPE,
                 fmt::format("`%s` is a type, not a function", name))
@@ -1245,23 +1275,30 @@ type struct NameResolver {
         this.ctx.resolutions.answer(e.id, Res::Err);
     }
 
-    /// Whether the `R` of `L < R > (..)` names a type - a declared one, a
-    /// primitive or a type parameter - and no value in this scope.
-    names_type_and_no_value(&this, node: BinaryExpr*) -> boolean {
+    /// Whether the `R` of `L < R > (..)` names a type and no value.
+    compares_with_type(&this, node: BinaryExpr*) -> boolean {
         const angle: BinaryExpr* = ExpressionNode::binary_of(node.left);
-        if (angle == null) { return false; }
-        const type_name: IdentifierExpr* = ExpressionNode::identifier_of(angle.right);
-        if (type_name == null) { return false; }
-        if (this.resolver.lookup_value(type_name.name, this.resolver.current_scope).is_valid()) {
-            return false;
-        }
-        const written: WrittenPath = WrittenPath::single(WrittenName::Spelling(type_name.name), angle.right.span);
-        return match (this.type_spelling_res(&written, angle.right.span)) {
-            ResSlot::Answered(Res::Def(d))          => { this.resolver.defs.kind_of(d) == DefKind::Type }
-            ResSlot::Answered(Res::PrimTy(_))       => { true }
-            ResSlot::Answered(Res::GenericParam(_)) => { true }
-            _                                       => { false }
+        return angle != null && this.type_and_no_value(angle.right).is_some();
+    }
+
+    /// The type - a declared one, a primitive or a type parameter - `written`
+    /// names in this scope; none when it is no name alone, or names a value.
+    type_and_no_value(&this, written: ExpressionNode*) -> Option<Res> {
+        const name: IdentifierExpr* = ExpressionNode::identifier_of(written);
+        if (name == null) { return Option::None; }
+        if (this.resolver.lookup_value(name.name, this.resolver.current_scope).is_valid()) { return Option::None; }
+        const path: WrittenPath = WrittenPath::single(WrittenName::Spelling(name.name), written.span);
+        const answer: Res = match (this.type_spelling_res(&path, written.span)) {
+            ResSlot::Answered(named) => { named }
+            _                        => { return Option::None; }
         };
+        const is_type: boolean = match (answer) {
+            Res::Def(d)          => { this.resolver.defs.kind_of(d) == DefKind::Type }
+            Res::PrimTy(_)       => { true }
+            Res::GenericParam(_) => { true }
+            _                    => { false }
+        };
+        return if (is_type) { Option::Some(answer) } else { Option::None };
     }
 
     /// The type declarations under the leaf `name` across every module, as
@@ -2212,7 +2249,7 @@ type struct NameResolver {
                         const p: SymbolID = this.ctx.resolutions.name(bn.id).generic_param_sym();
                         if (p.is_valid()) {
                             this.param_projections.push(ParamProjection {
-                                param: p, ann: null, proj: pj,
+                                param: p, ann: null, proj: pj, in_macro: this.ctx.resolutions.is_in_macro(),
                             });
                         }
                     }
@@ -2254,7 +2291,10 @@ type struct NameResolver {
             TypeAnnotation::Typeof(t) => {
                 if (t.operand != null) { this.walk_expr(t.operand); }
             }
-            _ => {}
+            TypeAnnotation::Code(code)     => { this.stamp_annotation_list(&code.parameters); }
+            TypeAnnotation::Several(s)     => { this.stamp_annotation(s.each); }
+            TypeAnnotation::Pasted(pasted) => { this.walk_pasted(pasted.inserted, true); }
+            TypeAnnotation::Primitive(_) | TypeAnnotation::ThisType(_) => { }
         }
     }
 
@@ -2932,7 +2972,9 @@ type struct NameResolver {
                 // once the declaration's bounds are in.
                 match (r) {
                     Res::TypeRelative(ResBase::GenericParam(p), 1) => {
-                        this.param_projections.push(ParamProjection { param: p, ann: n, proj: null });
+                        this.param_projections.push(ParamProjection {
+                            param: p, ann: n, proj: null, in_macro: this.ctx.resolutions.is_in_macro(),
+                        });
                     }
                     _ => {}
                 }
@@ -3038,8 +3080,10 @@ type struct NameResolver {
                 fmt::format("no bound of `%s` declares `%s`", param, member)
             });
             this.ctx.diagnostics.emit(d);
+            const outside: boolean = this.ctx.resolutions.enter_macro(pp.in_macro);
             if (pp.ann != null) { this.ctx.resolutions.restate(pp.ann.id, Res::Err); }
             if (pp.proj != null) { this.ctx.resolutions.refuse(pp.proj.id); }
+            this.ctx.resolutions.enter_macro(outside);
         }
         this.param_projections = [];
     }
@@ -3097,9 +3141,19 @@ type struct NameResolver {
         // Declare generic params
         this.declare_generics(node.generic_params);
 
-        // Declare parameters and record spans for type write-back
-        for (mut i: i64 = 0; i < node.parameters.length(); i++) {
-            const param_decl: DeclarationNode* = node.parameters[i];
+        this.declare_parameters(&node.parameters, "function");
+        this.stamp_annotation(node.return_type_annotation);
+        this.stamp_trait_bounds(&node.trait_bounds);
+        const inside: SourcePlace = this.place();
+        this.resolver.exit_scope();
+        return inside;
+    }
+
+    /// Declare `parameters`, those of an `owner` - a function or a macro - in
+    /// its scope, and resolve the types they are written with.
+    declare_parameters(mut &this, parameters: &[DeclarationNode*], owner: string) -> void {
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            const param_decl: DeclarationNode* = parameters[i];
             const param: VarDecl* = DeclarationNode::var_of(param_decl);
             // Reject a duplicate parameter name (E0205). `Scope::insert` drops
             // the duplicate silently, so `function f(x: i32, x: i32)` would
@@ -3107,11 +3161,11 @@ type struct NameResolver {
             // Scan only prior parameters (rather than `current_scope_has`) so a
             // value parameter sharing a generic param's name is not falsely
             // flagged.
-            if (NameResolver::repeats_parameter(node_decl, i)) {
+            if (NameResolver::repeats_parameter(parameters, i)) {
                 this.ctx.diagnostics.error_at(
                     ErrorCode::E0205_REDEFINED_SYMBOL,
-                    fmt::format("the parameter `%s` is already declared in this function",
-                        param.name.text(this.resolver.intern_table)),
+                    fmt::format("the parameter `%s` is already declared in this %s",
+                        param.name.text(this.resolver.intern_table), owner),
                     param_decl.span);
             }
             // The receiver binds as `this` whatever its written form: `&this`
@@ -3124,11 +3178,6 @@ type struct NameResolver {
             // as the generic param it names rather than searched for as a type.
             this.stamp_annotation(param.type_annotation);
         }
-        this.stamp_annotation(node.return_type_annotation);
-        this.stamp_trait_bounds(&node.trait_bounds);
-        const inside: SourcePlace = this.place();
-        this.resolver.exit_scope();
-        return inside;
     }
 
     /// Where the source being walked is written.
@@ -4282,7 +4331,15 @@ implement trait Walk for struct NameResolver {
         // stamped with the declaration it binds in the value namespace, not
         // with whichever declaration its module listed first.
         match (this.bare_name_res(this.resolver.value_target(sym_id))) {
-            ResSlot::Answered(r) => { this.ctx.resolutions.answer(e.id, r); }
+            ResSlot::Answered(r) => {
+                if (this.callee != e && this.names_macro(r.def_id())) {
+                    this.refuse_macro_as_value(e, this.resolver.intern_table.resolve(node.name));
+                } else if (this.inserted != e && this.code_named(r).is_some()) {
+                    this.refuse_code_as_value(e, this.resolver.intern_table.resolve(node.name));
+                } else {
+                    this.ctx.resolutions.answer(e.id, r);
+                }
+            }
             _                    => { }
         }
         this.stamp_type_argument_list(&node.generic_args);
@@ -4348,27 +4405,80 @@ implement trait Walk for struct NameResolver {
         // written type name like the arguments beside it.
         this.stamp_annotation_tree(node.impl_trait);
         // The member is the type check's to find: it needs the scope's type.
+        // A module's is found already, and a macro is only called.
+        if (this.callee != e && this.names_macro(this.ctx.resolutions.member(e.id))) {
+            this.refuse_macro_as_value(e, node.scope.text(this.resolver.intern_table) + "::" + node.member_name.text(this.resolver.intern_table));
+        }
     }
 
     walk_call(mut &this, e: ExpressionNode*, node: CallExpr*) -> void {
-        const callee_node: ExpressionNode* = node.callee;
-        // A bare callee is visited as the callee it is, so one that binds to
+        // The callee is visited as the callee it is, so one that binds to
         // nothing is refused as a function rather than as a value.  Set for
         // the callee's own visit only: an argument is not a callee.
-        const outer_callee: IdentifierExpr* = this.callee_ident;
-        const callee_id: IdentifierExpr* = ExpressionNode::identifier_of(callee_node);
-        if (callee_id != null) {
-            this.callee_ident = callee_id;
-        }
+        const outer_callee: ExpressionNode* = this.callee;
+        this.callee = node.callee;
         this.walk_expr(node.callee);
-        this.callee_ident = outer_callee;
+        this.callee = outer_callee;
+
+        const called: DefId = this.macro_called(node.callee);
+        if (called.is_valid()) {
+            this.walk_macro_call(e, node, called);
+            return;
+        }
 
         this.stamp_type_argument_list(&node.generic_args);
-
-        // Visit arguments
-        for (mut i: i64 = 0; i < node.arguments.length(); i++) {
-            this.walk_expr(node.arguments[i]);
+        // A callee refused where it is written may be a macro's name mistyped,
+        // so only its own report is made.
+        const reported: boolean = match (this.ctx.resolutions.name(node.callee.id)) {
+            ResSlot::Answered(Res::Err) => { true }
+            _                           => { false }
+        };
+        for (mut i: i64 = 0; i < node.arguments.length(); i++) { this.walk_function_argument(node.arguments[i], reported); }
+        if (node.trailing_comma.has_location() && !reported) {
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro's call may end its arguments with a comma");
+            d = d.at_with_label(node.trailing_comma, "no argument after it");
+            this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(node.trailing_comma, "", "remove it")));
         }
+    }
+
+    /// A piece of code: a block's names are its own, those of the values it
+    /// is given among them.
+    walk_code(mut &this, e: ExpressionNode*, node: CodeExpr*) -> void {
+        match (node.code) {
+            PieceOfCode::Block(block) => {
+                this.resolver.enter_scope(ScopeKind::Block, "<block>", e.span);
+                this.declare_parameters(&node.parameters, "block");
+                this.visit_block_contents(block);
+                this.resolver.exit_scope();
+            }
+            PieceOfCode::Expression(value) => { this.walk_expr(value); }
+            PieceOfCode::Type(annotation)  => { this.stamp_annotation(annotation); }
+        }
+    }
+
+    /// Resolve the names of a macro where it is declared, like a function's:
+    /// whoever calls it, and whether anyone does, they mean the same.
+    walk_macro(mut &this, d: DeclarationNode*, node: MacroDecl*) -> void {
+        const outside: boolean = this.ctx.resolutions.enter_macro(true);
+        this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table), d.span);
+        this.declare_generics(node.generic_params);
+        this.declare_parameters(&node.parameters, "macro");
+        for (mut i: i64 = 0; i < node.parameters.length(); i++) {
+            match (DeclarationNode::var_of(node.parameters[i]).code_kind()) {
+                Option::Some(kind) => { this.code_parameters.push(Pair::new(this.ctx.resolutions.binding(node.parameters[i].id), kind)); }
+                Option::None       => { }
+            }
+        }
+        this.stamp_trait_bounds(&node.trait_bounds);
+        this.visit_block_contents(node.body);
+        this.code_parameters.clear();
+        this.resolver.exit_scope();
+        this.ctx.resolutions.enter_macro(outside);
+    }
+
+    walk_insertion(mut &this, e: ExpressionNode*, node: InsertionExpr*) -> void {
+        this.walk_pasted(e, false);
+        this.stamp_type_argument_list(&node.generic_args);
     }
 
     /// `f<T>(x)` parses as the comparisons `(f < T) > (x)`, since `<` after a
@@ -4378,7 +4488,7 @@ implement trait Walk for struct NameResolver {
     /// spelling at.  Asked here because this walk is where `T` is looked up
     /// in the scope it was written in.
     walk_binary(mut &this, e: ExpressionNode*, node: BinaryExpr*) -> void {
-        if (node.call_reading != null && this.names_type_and_no_value(node)) {
+        if (node.call_reading != null && this.compares_with_type(node)) {
             this.ctx.resolutions.read_as(e.id, Reading::CallWithTypeArguments);
             this.walk_expr(node.call_reading);
             return;
@@ -5005,7 +5115,9 @@ type struct NameResolutionPass {
                     _ => { }
                 }
                 if (with_arguments && node.scope.leaf_argument_count() == 0) {
+                    const outside: boolean = ctx.resolutions.enter_macro(ctx.alias_paths[i].in_macro);
                     ctx.resolutions.read_as(node_e.id, Reading::AliasArguments(target));
+                    ctx.resolutions.enter_macro(outside);
                 }
                 if (with_arguments || !next.is_valid()) { break; }
                 alias = NameResolutionPass::alias_decl(ctx, next);
