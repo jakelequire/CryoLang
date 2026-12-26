@@ -13,7 +13,8 @@
 namespace compiler::interpret::machine;
 
 import compiler::diag::{ SourceSpan };
-import compiler::typeck::{ CompilationContext };
+import compiler::ast::{ CodeQuestion };
+import compiler::typeck::{ CodeAnswer, CodeQuestions, CompilationContext };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
 import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, HostProcess, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
 import compiler::types::{ DeclarationIndex, FloatKind, GlobalEntry, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
@@ -194,6 +195,64 @@ type struct Machine {
     }
 
     // ---- Memory through the reports ----
+
+    // ---- Pieces of the program ----
+
+    /// The number of a piece of the program as the scalar that holds it.
+    static code(number: u64) -> Scalar { return Scalar::Integer(number as u128, IntegerKind::new(64, false)); }
+
+    private questions(&this) -> CodeQuestions {
+        return CodeQuestions {
+            ctx: match (this.ctx.asked_program) {
+                Option::Some(other) => { other.asked_context() }
+                Option::None        => { this.ctx }
+            },
+        };
+    }
+
+    /// The type `held`, which the code that runs names, as a piece of the
+    /// program it asks about.
+    type_code(mut &this, held: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        const named: CodeAnswer = match (this.ctx.asked_program) {
+            Option::Some(other) => { other.type_named(held) }
+            Option::None        => { this.questions().a_type(held) }
+        };
+        return this.answered(named, TypeRef::invalid(), span);
+    }
+
+    /// What `question` comes to of the piece the first of `values` holds.
+    answer(mut &this, question: CodeQuestion, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        const about: u64 = if (values.length() > 1) { this.count_argument(values, 1, span)? as u64 } else { 0 };
+        const subject: u64 = this.count_argument(values, 0, span)? as u64;
+        return this.answered(this.questions().answer(question, subject, about), result, span);
+    }
+
+    /// The value of type `result` that the answer `given` is.
+    private answered(mut &this, given: CodeAnswer, result: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        const is_piece: boolean = this.ctx.type_arena.kind_of(result) == TypeKind::Code;
+        return Result::Ok(match (given) {
+            CodeAnswer::Text(text)          => { Scalar::Pointer(this.literal(text, Str::new(text).length())) }
+            CodeAnswer::Truth(holds)        => { Scalar::Boolean(holds) }
+            CodeAnswer::Number(number)      => { Scalar::Integer(IntegerKind::new(64, true).reduce(number as u128), IntegerKind::new(64, true)) }
+            CodeAnswer::One(number)         => { Machine::code(number) }
+            // A program with no slice holds a row as the one piece it is.
+            CodeAnswer::Several(numbers) if (is_piece) => { Machine::code(this.questions().row(numbers)) }
+            CodeAnswer::Several(numbers)    => { Scalar::Pointer(this.row(&numbers, result, span)?) }
+            CodeAnswer::None(message, help) => { return Result::Err(Stop::unanswered(message, help, span)); }
+        });
+    }
+
+    /// Where a slice of the pieces `numbers`, of type `result`, lies.
+    private row(mut &this, numbers: &[u64], result: TypeRef, span: SourceSpan) -> Result<Address, Stop> {
+        const elements: Address = this.memory.allocate(numbers.length() * 8, 8, AllocationKind::Stack);
+        this.has_storage(span)?;
+        for (mut i: i64 = 0; i < numbers.length(); i++) { this.store(elements.advanced(i * 8), Machine::code(numbers[i]), span)?; }
+        const made: Address = this.allocate(result, AllocationKind::Stack);
+        this.has_storage(span)?;
+        this.store(made.advanced(this.layout.field_offset(result, 0)), Scalar::Pointer(elements), span)?;
+        this.store(made.advanced(this.layout.field_offset(result, 1)), Scalar::Integer(numbers.length() as u128, IntegerKind::new(64, true)), span)?;
+        return Result::Ok(made);
+    }
 
     /// New storage for a value of type `t`, uninitialised.
     allocate(mut &this, t: TypeRef, kind: AllocationKind) -> Address {

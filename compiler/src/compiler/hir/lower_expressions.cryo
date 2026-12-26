@@ -17,7 +17,7 @@ import compiler::diag::{ PastedCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, BlockForm, HirArm, HirArray, HirChosenCode, HirCode, HirExpressionId, HirExpressionKind, HirFieldValue, HirGivenCode, HirLambda, HirLiteral,
     HirLocalId, HirLocalKind, HirLoopsAround, HirLowering, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind,
-    HirPlace, HirReport, HirRun, HirSegment, HirSite, HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, UnaryOperator,
+    HirPlace, HirReport, HirRun, HirSegment, HirSite, HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, HirTypeValue, UnaryOperator,
     UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
@@ -41,11 +41,25 @@ implement struct HirLowering {
     private lower_entry(mut &this, e: ExpressionNode*, into: mut &[HirExpressionId]) -> void {
         const choice: CompileTimeIf* = CompileTimeForm::choice_in_place_of(Node::Expr(e));
         if (choice == null) {
-            into.push(this.lower_expression(e));
+            into.push(this.lower_given_expression(e));
             return;
         }
         const chosen: &FormEntries = this.entries_of(choice);
         for (mut i: i64 = 0; i < chosen.entries.length(); i++) { this.lower_entry(chosen.entries[i].as_expr(), into); }
+    }
+
+    /// `e`, an entry of a list: the type it spells, where it is read as one.
+    private lower_given_expression(mut &this, e: ExpressionNode*) -> HirExpressionId {
+        return match (this.answers.reading(e.id)) {
+            Option::Some(Reading::TypeValue(annotation)) => {
+                const written: HirTypeId = this.lower_type(annotation);
+                const named: HirExpressionId = this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: false }), e.span,
+                    HirOrigin::Written);
+                this.nodes.wrote_expression(e.id, named);
+                named
+            }
+            _                                            => { this.lower_expression(e) }
+        };
     }
 
     /// `e` as code that runs while compiling, written at `span`.
@@ -218,7 +232,15 @@ implement struct HirLowering {
             ExprKind::Code(code) => {
                 const block: Stmt* = code.block_as_value();
                 if (block != null) { return this.lower_block(block.as_block(), BlockForm::Value, span, origin); }
-                if (!this.answers.refused(e.id)) { this.fail("a piece of code that no macro is given", span); }
+                const is_refused: boolean = this.answers.refused(e.id);
+                match (code.code) {
+                    PieceOfCode::Type(annotation) if (!is_refused) => {
+                        const written: HirTypeId = this.lower_type(annotation);
+                        return this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: code.names_kind }), span, origin);
+                    }
+                    _ => { }
+                }
+                if (!is_refused) { this.fail("a piece of code that no macro is given", span); }
                 this.error_of([], span, origin)
             }
             ExprKind::Run(n) => { this.lower_run(n, span, origin) }
@@ -283,7 +305,7 @@ implement struct HirLowering {
                         this.fail("a lambda's parameter that is no variable", n.parameters[i].span);
                         continue;
                     }
-                    parameters.push(this.lower_parameter(n.parameters[i], p));
+                    parameters.push(this.lower_parameter(n.parameters[i], p, false));
                 }
                 mut result: Option<HirTypeId> = Option::None;
                 if (n.return_type_ann != null) { result = Option::Some(this.lower_type(n.return_type_ann)); }
@@ -679,6 +701,15 @@ implement struct HirLowering {
                 return this.lower_given_block(&pasted, values, []);
             }
             _ => { }
+        }
+        match (this.answers.reading(n.callee.id)) {
+            Option::Some(Reading::CodeFunction(question)) => {
+                const asked: [HirExpressionId] = this.lower_expressions(&n.arguments);
+                if (asked.length() == 1) { return this.add_expression(HirExpressionKind::Ask(question, asked[0]), e.span, origin); }
+                this.fail("a question about other than one type", e.span);
+                return this.error_of(asked, e.span, origin);
+            }
+            _                                             => { }
         }
         const type_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
         const member: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);

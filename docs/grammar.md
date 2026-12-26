@@ -563,8 +563,10 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    and what `#` begins except `#return`, `#const` among statements, `#if`
    among statements, the arms of a `match`, the elements of an array and the
    arguments of a call that is no macro's, `#error` and `#warning` in a body, a
-   call of the program's own function where a value is, and the types `#block`, `#loop`, `#expression` and
-   `#type` of a macro's parameters.  *)
+   call of the program's own function where a value is, `#type T` as a value,
+   the types `#field`, `#variant`, `#function`, `#parameter` and `#type` of
+   what code that runs while compiling holds, and the types `#block`, `#loop`,
+   `#expression` and `#type` of a macro's parameters.  *)
 
 MacroDecl          ::= Visibility? "macro" MemberName Generics?
                        "(" MacroParams? ")" ("where" WhereClause)? CodeBlock
@@ -584,7 +586,7 @@ MacroParam         ::= (BindingName | "this") ":" Type "..."?
                           The first may be named `this`, and is then a Type
                           that is no CodeKind: the macro may be called on a
                           value (E0111) *)
-CodeKind           ::= "#" ("expression" | "type" | "struct" | "enum" | "function" | "field")
+CodeKind           ::= "#" ("expression" | "type" | "struct" | "enum" | "function" | "field" | "variant" | "parameter")
                      | "#" ("block" | "loop") ("(" (Type ("," Type)*)? ")")?
                        (* the types are those of the values the block is given *)
 CodeBlock          ::= "{" (Statement | TopLevelItem)* Expr? "}"

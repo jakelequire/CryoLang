@@ -1368,7 +1368,7 @@ The two machines must agree on what passes between them. A function, a type or a
 
 An address of a constant that the result leads to is the constant's own where the constant is named after the `#`, and may be that of a copy of it where only a function that was called names it: compare what is there, not the addresses.
 
-**Without the standard library.** `#` calls, `#if`, `#const`, `#error`, `#warning` and macros need nothing of the standard library or the runtime, so a freestanding program may use them all, `new`, `delete` and panics in the code that runs included. What the language makes out of the library stays out of reach there as it does in the rest of the program: a growable array, `[T]`, is refused where nothing claims the `array` item (`E0203`), and an f-string where nothing makes its text (`E0202`); the message of `#error` is then a string literal.
+**Without the standard library.** `#` calls, `#if`, `#const`, `#error`, `#warning`, macros and the questions code asks about the program need nothing of the standard library or the runtime, so a freestanding program may use them all, `new`, `delete` and panics in the code that runs included. What the language makes out of the library stays out of reach there as it does in the rest of the program: a growable array, `[T]`, is refused where nothing claims the `array` item (`E0203`), and an f-string where nothing makes its text (`E0202`); the message of `#error` is then a string literal.
 
 **Choosing code.** `#if` decides while compiling which code there is, and `#const` names a value that is worked out while compiling, by an expression that needs no `#` of its own:
 
@@ -1418,6 +1418,52 @@ function main() -> i32 { return slot!(3) - 3; }   // slot!(12) would stop the bu
 ```
 
 Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Outside a function or a macro both are refused (`E0120`).
+
+**Looking at the program.** Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter` and `#type`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
+
+```cryo
+type struct Player {
+    name: string;
+    private score: i32 = 3;
+}
+
+function readable(kind: #type) -> i64 {
+    mut count: i64 = 0;
+    for (field in fields_of(kind)) {
+        if (!field.is_private() && field.type.is(string)) { count++; }
+    }
+    return count;
+}
+
+function main() -> i32 {
+    #const all = fields_of(Player).length();
+    return (all - #readable(#type Player)) as i32 - 1;
+}
+```
+
+Three functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
+
+| Function | Gives |
+|---|---|
+| `fields_of(T)` | the fields of the struct or the union `T`, as `#field`s |
+| `variants_of(T)` | the variants of the enum `T`, as `#variant`s |
+| `methods_of(T)` | the methods `T` is declared with and those of its `implement` blocks that implement no trait, as `#function`s |
+
+Each lists them in the order they are written, private ones among them. `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
+
+A piece answers these questions. A fact is asked without parentheses; what is done, and whether something is so, with them (`E0204`):
+
+| Of a | Questions |
+|---|---|
+| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `has_default()` |
+| `#variant` | `name`, `value`, `types` of what it holds, `documentation` |
+| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_async()` |
+| `#parameter` | `name`, `type` |
+| `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()` |
+
+A method's receiver is its first parameter, named `this`. `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum, stops the build at the `#` call (`E0650`).
+
+None of it is there when the program runs. A function that asks about the program or holds a piece of it is no part of the program built, so code that runs in the program can only call it with `#`, and a global that asks is refused as well (`E0653`); so is a trait's method that asks, unless its parameters or result are pieces of the program, since a program may call it through the trait. In a build for another machine the answers are those of the program being built: its fields, their offsets and its sizes.
 
 ## 4. Functions
 

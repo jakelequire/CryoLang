@@ -1,0 +1,266 @@
+/// The check of code that looks at the program: a type written as a value, a
+/// question asked of a piece of the program, and which bodies hold such
+/// pieces and so are run only while compiling.
+
+namespace compiler::typeck::code_questions;
+
+import compiler::ast::{ AskedOfCode, CodeAnswerKind, CodeFunction, CodeKind, CodeQuestion, CodeQuestionForm, ObjectForm };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirMethodCall, HirSegment, HirTypeValue };
+import compiler::names::{ DefId };
+import compiler::typeck::{ BodyChecker, CheckedReceiver, CompilationContext, MissingMember };
+import compiler::types::{ RefMutability, Type, TypeArena, TypeKind, TypeRef };
+
+implement struct BodyChecker {
+    // ---- What a question gives ----
+
+    /// The type of a row of pieces of code of `kind`: a slice of them, which
+    /// is walked and indexed as any other is.  A program with no slice has
+    /// the row itself, which answers for its length and its elements.
+    private row_of(&this, kind: CodeKind) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        if (!arena.has_slices()) { return arena.get_code(kind, true); }
+        return arena.get_reference_to(arena.slice_of(arena.get_code(kind, false)), RefMutability::Immutable);
+    }
+
+    private answer_type(&this, answer: CodeAnswerKind) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        return match (answer) {
+            CodeAnswerKind::Text          => { arena.get_string() }
+            CodeAnswerKind::Truth         => { arena.get_bool() }
+            CodeAnswerKind::Number        => { arena.get_i64() }
+            CodeAnswerKind::One(kind)     => { arena.get_code(kind, false) }
+            CodeAnswerKind::Several(kind) => { this.row_of(kind) }
+        };
+    }
+
+    /// The questions a value of type `value` answers; none for one that is no
+    /// piece of code.
+    private asked_of(&this, value: TypeRef) -> [AskedOfCode] {
+        const held: Type* = this.ctx.type_arena.lookup(value);
+        return match (held.code_kind()) {
+            Option::Some(kind) => { AskedOfCode::of(kind) }
+            Option::None if (held.code_kind_of_each().is_some()) => { AskedOfCode::of_row() }
+            Option::None       => { [] }
+        };
+    }
+
+    // ---- A type as a value ----
+
+    /// Check `id`, where `value`, a type, is written as a value.
+    type_value(mut &this, id: HirExpressionId, value: &HirTypeValue) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (!value.is_marked) {
+            const written: string = this.ctx.source_text(span);
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found type `{written}`");
+            refusal = refusal.at_with_label(span, "a type, not a value");
+            this.ctx.emit_diagnostic(refusal.help(f"a function that takes a `#type` is given one written `#type {written}`"));
+            return TypeRef::invalid();
+        }
+        return this.type_meant(id, value, "a value of `#type`");
+    }
+
+    /// Record the type that `value`, the expression `id`, names as the one
+    /// `place` is about; invalid where it names none, which is refused.
+    private type_meant(mut &this, id: HirExpressionId, value: &HirTypeValue, place: string) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (this.trait_of_head(value.written).is_valid()) {
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{place} is a type, and `{this.ctx.source_text(this.owner.type_at(value.written).span)}` is a trait");
+            refusal = refusal.at_with_label(span, "a trait, not a type");
+            this.ctx.emit_diagnostic(refusal.help("whether a type has a trait is asked with `implements`: `kind.implements(Display)`"));
+            return TypeRef::invalid();
+        }
+        const named: TypeRef = this.written_type(value.written);
+        if (!named.is_valid()) {
+            return if (this.ctx.type_resolver.written_by_later_stage(this.owner, value.written)) { this.wait(id, "type") } else { named };
+        }
+        this.results.written.insert(value.written.index, named);
+        return this.record_type_value(id);
+    }
+
+    /// Say that `id`, an argument that is no expression of its own, is a
+    /// piece of code: a type.
+    private record_type_value(mut &this, id: HirExpressionId) -> TypeRef {
+        const given: TypeRef = this.ctx.type_arena.get_code(CodeKind::Type, false);
+        this.results.expressions[id.index as i64] = given;
+        return given;
+    }
+
+    /// Check `subject`, which `place` is about: a type written there, or a
+    /// value of one.
+    private about_type(mut &this, subject: HirExpressionId, place: string) -> boolean {
+        match (&this.owner.expression(subject).kind) {
+            HirExpressionKind::TypeValue(value) => { return this.type_meant(subject, &value, place).is_valid(); }
+            _                                   => { }
+        }
+        const given: TypeRef = this.expression(subject, TypeRef::invalid());
+        if (!given.is_valid()) { return false; }
+        const value: TypeRef = this.checker.behind_indirections(given);
+        if (this.ctx.type_arena.lookup(value).code_kind() == Option::Some(CodeKind::Type)) {
+            this.record_steps(subject, &this.steps_to(given, value));
+            return true;
+        }
+        const span: SourceSpan = this.owner.expression(subject).span;
+        const shown: string = this.ctx.type_arena.resolve_display_name(given);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{place} is a type, and this is a value of type `{shown}`");
+        refusal = refusal.at_with_label(span, f"a value of type `{shown}`");
+        refusal = match (this.ctx.type_arena.lookup(value).code_kind()) {
+            Option::Some(CodeKind::Field) | Option::Some(CodeKind::Parameter) => { refusal.help(f"its type is `{this.ctx.source_text(span)}.type`") }
+            _ if (this.ctx.type_arena.holds_code(value)) => { refusal }
+            _ => { refusal.help(f"the type of a value is `typeof({this.ctx.source_text(span)})`") }
+        };
+        this.ctx.emit_diagnostic(refusal);
+        return false;
+    }
+
+    // ---- Questions ----
+
+    /// Check `id`, the call of a function that is there in every program and
+    /// asks `question` of the type `subject` is.
+    ask(mut &this, id: HirExpressionId, question: CodeQuestion, subject: HirExpressionId) -> TypeRef {
+        this.about_type(subject, f"what `{question.name()}` takes".into_raw());
+        return this.row_of(CodeFunction::gives(question));
+    }
+
+    /// What the expression `kind`, a question, is asked of, and after it what
+    /// the question is about.
+    static asked_in(kind: &HirExpressionKind) -> [HirExpressionId] {
+        return match (kind) {
+            HirExpressionKind::Member(object, _) => { [object] }
+            HirExpressionKind::Index(row, at)    => { [row, at] }
+            HirExpressionKind::MethodCall(call)  => {
+                mut subjects: [HirExpressionId] = [call.receiver];
+                subjects.append(&call.arguments);
+                subjects
+            }
+            _                                    => { [] }
+        };
+    }
+
+    /// Check `id`, the fact `name` of `object`, a piece of code of type
+    /// `value`.
+    fact_of_code(mut &this, id: HirExpressionId, object: HirExpressionId, value: TypeRef, name: &HirSegment, span: SourceSpan) -> TypeRef {
+        const asked: AskedOfCode = match (this.question_named(object, value, name, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        if (!asked.form.is_fact()) {
+            const called: string = asked.form.spell(asked.name);
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD, f"`{asked.name}` is asked with parentheses");
+            refusal = refusal.at_with_label(span, "a question, not a fact");
+            this.ctx.emit_diagnostic(if (asked.form.takes_nothing()) {
+                refusal.suggest(Suggestion::machine_applicable(span, called, "add the parentheses"))
+            } else { refusal.help(f"write `.{called}`") });
+            return this.answer_type(asked.answer);
+        }
+        this.results.asked.insert(id.index, asked.question);
+        return this.answer_type(asked.answer);
+    }
+
+    /// The question `name`, written at `span`, asks of `object`, of type
+    /// `value`; none for one it does not answer, which is refused.
+    private question_named(&this, object: HirExpressionId, value: TypeRef, name: &HirSegment, span: SourceSpan) -> Option<AskedOfCode> {
+        const answered: [AskedOfCode] = this.asked_of(value);
+        const found: Option<AskedOfCode> = AskedOfCode::named(&answered, this.ctx.resolve_str(name.name));
+        if (found.is_some()) { return found; }
+        this.members().unknown_question(name.name, this.ctx.type_arena.resolve_display_name(value), &answered, span, this.owner.expression(object).span);
+        return Option::None;
+    }
+
+    /// Check the method call `id` on `receiver`, a piece of code.
+    question_of_code(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver) -> TypeRef {
+        const span: SourceSpan = this.method_name_span(id, call);
+        const asked: AskedOfCode = match (this.question_named(call.receiver, receiver.value, &call.method, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        const given: TypeRef = this.answer_type(asked.answer);
+        const whole: SourceSpan = this.owner.expression(id).span;
+        if (asked.form.is_fact()) {
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD, f"`{asked.name}` is written without parentheses");
+            refusal = refusal.at_with_label(span, "a fact, not a question");
+            const after: SourceSpan = span.part(span.start_line, span.start_col, whole.end_line, whole.end_col);
+            this.ctx.emit_diagnostic(if (call.arguments.is_empty()) {
+                refusal.suggest(Suggestion::machine_applicable(after, asked.name, "remove the parentheses"))
+            } else { refusal.help(f"write `.{asked.name}`") });
+            return given;
+        }
+        const wanted: i64 = if (asked.form.takes_nothing()) { 0 } else { 1 };
+        const count: i64 = call.arguments.length();
+        if (count != wanted) {
+            const code: ErrorCode = if (count > wanted) { ErrorCode::E0215_TOO_MANY_ARGS } else { ErrorCode::E0216_TOO_FEW_ARGS };
+            const what: string = asked.form.takes();
+            this.ctx.emit_diagnostic(Diagnostic::error(code, f"`{asked.name}` takes {what} but {count} were supplied")
+                .at_with_label(whole, f"write `.{asked.form.spell(asked.name)}`"));
+            return given;
+        }
+        match (asked.form) {
+            CodeQuestionForm::AboutType  => { this.about_type(call.arguments[0], f"what `{asked.name}` takes".into_raw()); }
+            CodeQuestionForm::AboutTrait => { this.about_trait(call.arguments[0], asked.name); }
+            _                            => { }
+        }
+        this.record_steps(call.receiver, &receiver.steps);
+        this.results.asked.insert(id.index, asked.question);
+        return given;
+    }
+
+    /// Check `subject`, which the question `name` is about: a trait written
+    /// there.
+    private about_trait(mut &this, subject: HirExpressionId, name: string) -> void {
+        const written: SourceSpan = this.owner.expression(subject).span;
+        match (&this.owner.expression(subject).kind) {
+            HirExpressionKind::TypeValue(value) => {
+                const required: DefId = this.trait_of_head(value.written);
+                if (required.is_valid()) {
+                    const arguments: [TypeRef] = this.arguments_of_head(value.written);
+                    const object: TypeRef = this.ctx.type_arena.get_object(required, this.ctx.decl_index.type_of_def(required), arguments, ObjectForm::Borrowed);
+                    this.results.written.insert(value.written.index, object);
+                    this.record_type_value(subject);
+                    return;
+                }
+                if (!this.written_type(value.written).is_valid()) { return; }
+                const shown: string = this.ctx.source_text(written);
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"what `{name}` takes is a trait, and `{shown}` is a type");
+                refusal = refusal.at_with_label(written, "a type, not a trait");
+                this.ctx.emit_diagnostic(refusal.help(f"whether it is that type is asked with `is`: `.is({shown})`"));
+            }
+            _ => {
+                if (!this.expression(subject, TypeRef::invalid()).is_valid()) { return; }
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"what `{name}` takes is a trait, and this is a value");
+                this.ctx.emit_diagnostic(refusal.at_with_label(written, "a value, not a trait").help(f"name the trait: `.{name}(Display)`"));
+            }
+        }
+    }
+
+    /// Check `id`, the element `at` of `row`, code of type `value`.
+    element_of_code(mut &this, id: HirExpressionId, row: HirExpressionId, given: TypeRef, value: TypeRef, at: HirExpressionId) -> TypeRef {
+        const kind: CodeKind = match (this.ctx.type_arena.lookup(value).code_kind_of_each()) {
+            Option::Some(each) => { each }
+            Option::None       => {
+                const shown: string = this.ctx.type_arena.resolve_display_name(value);
+                this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH, f"`{shown}` is one piece of code, and has no elements".into_raw(), this.owner.expression(row).span);
+                return TypeRef::invalid();
+            }
+        };
+        const number: TypeRef = this.ctx.type_arena.get_i64();
+        const found: TypeRef = this.expression(at, number);
+        if (found.is_valid() && !this.checker.is_same_type(found, number)) {
+            this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH, f"an index is an `i64`, and this is of type `{this.ctx.type_arena.resolve_display_name(found)}`".into_raw(),
+                this.owner.expression(at).span);
+        }
+        this.record_steps(row, &this.steps_to(given, value));
+        this.results.asked.insert(id.index, CodeQuestion::At);
+        return this.ctx.type_arena.get_code(kind, false);
+    }
+
+    // ---- Bodies that run only while compiling ----
+
+    /// Note that `id`, of type `given`, holds a piece of code, where it does
+    /// and the program would run it: the function is then one that runs only
+    /// while compiling.
+    note_code(mut &this, id: HirExpressionId, given: TypeRef) -> void {
+        if (this.runs == 0 && this.results.only_compiles.is_none() && this.ctx.type_arena.holds_code(given)) {
+            this.results.only_compiles = Option::Some(this.owner.expression(id).span);
+        }
+    }
+}
