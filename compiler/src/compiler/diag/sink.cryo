@@ -6,7 +6,7 @@
 
 namespace compiler::diag::sink;
 
-import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSnapshot, DiagRenderer, ErrorCode, PastedCode, Severity, SourceSpan };
+import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSnapshot, DiagRenderer, ErrorCode, PastedCode, PastedFrom, Severity, SourceSpan };
 import std::collections::hashset::{ HashSet };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
@@ -54,7 +54,8 @@ type struct DiagnosticSink {
     /// The code the macros called so far are given, at each place that pastes
     /// it: what an error on one side shows of the other.
     pasted_code:       [PastedCode];
-
+    /// The macro calls whose own code reported an error with `#error`.
+    refused_calls:     [PastedFrom*];
 
     static new() -> DiagnosticSink {
         return DiagnosticSink {
@@ -71,6 +72,7 @@ type struct DiagnosticSink {
             generated_at:      SourceSpan::none(),
             generated_note:    String::new(),
             pasted_code:       [],
+            refused_calls:     [],
         };
     }
 
@@ -78,6 +80,33 @@ type struct DiagnosticSink {
     note_pasted(mut &this, code: PastedCode) -> void {
         OrderedJobs::take_turn();
         this.pasted_code.push(code);
+    }
+
+    /// The name a macro has for the code at `given`, pasted by the same
+    /// expansion that `user` is written in; "" for code no macro pastes there.
+    inserted_as(&this, given: &SourceSpan, user: &SourceSpan) -> string {
+        if (user.in_macro() == null) { return ""; }
+        for (code in this.pasted_code.iterate_references()) {
+            if (code.at.in_macro() == user.in_macro() && code.given.is_at(given)) { return code.name; }
+        }
+        return "";
+    }
+
+    /// Record that the macro whose code is at `reported` refused what this call
+    /// gives it: what else is wrong with the code the call pastes comes of that.
+    note_refused_call(mut &this, reported: &SourceSpan) -> void {
+        OrderedJobs::take_turn();
+        if (reported.in_macro() != null) { this.refused_calls.push(reported.in_macro()); }
+    }
+
+    /// Whether `span` is in code pasted by a call that its macro refused.
+    private is_of_refused_call(&this, span: &SourceSpan) -> boolean {
+        mut from: PastedFrom* = if (this.refused_calls.is_empty()) { null } else { span.in_macro() };
+        while (from != null) {
+            for (mut i: i64 = 0; i < this.refused_calls.length(); i++) { if (this.refused_calls[i] == from) { return true; } }
+            from = from.call.in_macro();
+        }
+        return false;
     }
 
     /// Report what is emitted until `end_generated` at `place`, with `note`:
@@ -142,6 +171,11 @@ type struct DiagnosticSink {
         //    fix.  Errors fall through untouched.
         if (diag.severity.is_warning() && this.is_vendor_file(diag.span.file)) {
             this.suppressed_vendor_warnings += 1;
+            return;
+        }
+
+        if (diag.severity.is_error() && diag.code != ErrorCode::E0652_REPORTED_BY_CODE && this.is_of_refused_call(&diag.span)) {
+            this.refusal_count += 1;
             return;
         }
 

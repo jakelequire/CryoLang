@@ -7,12 +7,12 @@
 
 namespace compiler::typeck::inserted_names;
 
-import compiler::ast::{ CodeQuestion };
+import compiler::ast::{ CodeAnnotation, CodeKind, CodeQuestion };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirSegment };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirSegment, HirStanding };
 import compiler::lex::{ Lexer, TokenType };
 import compiler::names::{ SymbolStr };
-import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedRun };
+import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, GivenCode, InsertedInPlace, InsertedRun };
 import compiler::types::{ CompileTimeValue, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ Keyword };
 import std::collections::string::{ String };
@@ -28,19 +28,53 @@ implement struct BodyChecker {
         };
     }
 
-    /// Run `run`, which gives the name that `$` inserts: a piece of the program,
-    /// whose name it is, or a text.  `stands_alone` is whether nothing before
-    /// it says what it is a member of.  None where it is refused, or nothing
-    /// runs in this build.
-    inserted_name(mut &this, run: HirExpressionId, stands_alone: boolean) -> Option<SymbolStr> {
+    /// Run `run`, which gives what `$` inserts: code, a piece of the program,
+    /// whose name stands there, or a text that is a name.  `stands_alone` is
+    /// whether nothing before it says what it is a member of.  None where it is
+    /// refused, or nothing runs in this build.
+    inserted_in_place(mut &this, run: HirExpressionId, stands_alone: boolean) -> Option<InsertedInPlace> {
         const span: SourceSpan = this.owner.expression(run).span;
         const called: HirExpressionId = this.run_by(run);
         match (this.inserted_run(run, called, span)?) {
-            InsertedRun::Piece         => { return this.name_of_piece(run, called, stands_alone, span); }
+            InsertedRun::Piece         => {
+                match (this.piece_given(run)?) {
+                    CodeValue::Code(code) if (stands_alone) => { return if (this.can_be_pasted(&code, span)) { Option::Some(InsertedInPlace::Code(code.given)) } else { Option::None }; }
+                    _                                       => { return Option::Some(InsertedInPlace::Name(this.name_of_piece(run, called, stands_alone, span)?)); }
+                }
+            }
             InsertedRun::Text(written) => {
                 if (!this.is_name(&written, stands_alone, span)) { return Option::None; }
-                return Option::Some(this.ctx.intern_table.intern(written.as_str()));
+                return Option::Some(InsertedInPlace::Name(this.ctx.intern_table.intern(written.as_str())));
             }
+        }
+    }
+
+    /// Whether `code` can be pasted by `$` at `span` alone, which gives it no
+    /// values; refused where it takes some.
+    private can_be_pasted(&this, code: &GivenCode, span: SourceSpan) -> boolean {
+        const taken: CodeAnnotation* = code.given.taken;
+        if (taken.parameters.is_empty()) { return true; }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0216_TOO_FEW_ARGS, f"this pastes {taken.what()}, but none were supplied");
+        refusal = refusal.at_with_label(span, "the values are missing").also_at(taken.span, "what it takes is said here");
+        this.ctx.emit_diagnostic(refusal.help("a block that takes values is pasted by the name of the macro's parameter: `$body(value)`"));
+        return false;
+    }
+
+    /// What `run` gives, as the code around it that is looked at has it: the
+    /// code, or what is written there.  None where it is refused.
+    settled(mut &this, run: HirExpressionId) -> Option<HirStanding> {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const called: HirExpressionId = this.run_by(run);
+        match (this.inserted_run(run, called, span)?) {
+            InsertedRun::Piece         => {
+                const number: u64 = this.piece_number(run)?;
+                return Option::Some(match (this.ctx.code_values.at(number)?) {
+                    CodeValue::Code(code)  => { HirStanding::Code(code.given) }
+                    CodeValue::Type(named) => { HirStanding::Text(this.short_name(named)) }
+                    _                      => { HirStanding::Text(this.named_by(CodeQuestions { ctx: this.ctx }, number)) }
+                });
+            }
+            InsertedRun::Text(written) => { return Option::Some(HirStanding::Text(written.into_raw())); }
         }
     }
 
@@ -68,6 +102,7 @@ implement struct BodyChecker {
         refusal = refusal.at_with_label(span, f"{what}, not a type");
         this.ctx.emit_diagnostic(match (this.piece_given(run)) {
             Option::Some(CodeValue::Field(_, _)) | Option::Some(CodeValue::Parameter(_, _, _)) => { refusal.help(f"its type is `(${written}.type)`") }
+            Option::Some(CodeValue::Code(code)) if (code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"the type of the value it gives is `(${written}.type)`") }
             _                                                                                  => { refusal }
         });
         return TypeRef::invalid();
@@ -97,6 +132,7 @@ implement struct BodyChecker {
         const inserted: string = this.ctx.source_text(span);
         const help: string = match (piece) {
             CodeValue::Type(_) | CodeValue::Row(_)     => { "" }
+            CodeValue::Code(_)                         => { f"the name that code is, is its text: `(${written}.text())`".into_raw() }
             CodeValue::Field(_, _) if (stands_alone)    => { f"a field is read from a value: `value.{inserted}`".into_raw() }
             CodeValue::Function(_, _) if (stands_alone) => { f"a method is called on a value: `value.{inserted}()`".into_raw() }
             CodeValue::Variant(owner, _) if (stands_alone) => { f"a variant is written after its enum: `{this.short_name(owner)}::{inserted}`".into_raw() }
@@ -119,6 +155,7 @@ implement struct BodyChecker {
             CodeValue::Variant(_, _)      => { "a variant" }
             CodeValue::Function(_, _)     => { "a method" }
             CodeValue::Parameter(_, _, _) => { "a parameter" }
+            CodeValue::Code(code)         => { code.given.taken.kind.named_as_one() }
             CodeValue::Row(_)             => { "a list" }
         };
     }
@@ -144,6 +181,11 @@ implement struct BodyChecker {
                 const written: string = match (asked.ctx.code_values.at(piece)) {
                     Option::Some(CodeValue::Type(named)) => { asked.ctx.type_resolver.message_display(named) }
                     Option::Some(CodeValue::Row(_))      => { "" }
+                    Option::Some(CodeValue::Code(code))  => {
+                        const text: String = CodeQuestions::text_of(&code);
+                        const is_short: boolean = text.length() as u64 <= longest && !text.contains("\n");
+                        return if (is_short) { f"`{text}`".into_raw() } else { "" };
+                    }
                     Option::Some(_)                      => { this.named_by(asked, piece) }
                     Option::None                         => { "" }
                 };

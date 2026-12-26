@@ -13,15 +13,15 @@ import compiler::ast::{
     IdentifierExpr, InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NewExpr, Node, NodeId, PieceOfCode, ReportedAs, RunExpr, ScopeResolutionExpr,
     StaticMatchArmNode, Stmt, StructExpr, TypeAnnotation, VarDecl,
 };
-import compiler::diag::{ PastedCode, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, PastedCode, SourceSpan };
 import compiler::hir::{
-    BinaryOperator, BlockForm, HirArm, HirArray, HirChosenCode, HirCode, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirFieldValue, HirGivenCode, HirInsertedName, HirLambda, HirLiteral,
+    BinaryOperator, BlockForm, HirArm, HirArray, HirChosenCode, HirCode, HirCodeId, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirFieldValue, HirGivenCode, HirInsertedName, HirLambda, HirLiteral,
     HirLocalId, HirLocalKind, HirLoopsAround, HirLowering, HirMeaning, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind,
-    HirPlace, HirReport, HirRun, HirSegment, HirSite, HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, HirTypeValue, UnaryOperator,
+    HirPlace, HirReport, HirRun, HirSegment, HirSite, HirStanding, HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, HirTypeValue, UnaryOperator,
     UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolStr };
+import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ NameResolver, Reading };
 
 implement struct HirLowering {
@@ -100,10 +100,23 @@ implement struct HirLowering {
             Option::Some(reported) => { reported }
             Option::None           => { return this.run_of(n.call, span, origin); }
         };
+        const written: &[ExpressionNode*] = &ExpressionNode::call_of(n.call).arguments;
         return this.add_run(HirExpressionKind::Report(HirReport {
-            reported: reported, message: this.run(ExpressionNode::call_of(n.call).arguments[0]), is_guarded: this.place.is_guarded,
-            is_in_macro: this.here(span).in_macro() != null,
+            reported: reported, message: this.run(written[0]), place: this.run_named(written, RunExpr::PLACE), help: this.run_named(written, RunExpr::HELP),
+            is_guarded: this.place.is_guarded, is_in_macro: this.here(span).in_macro() != null,
         }), span, origin);
+    }
+
+    /// The argument `name` of those `written`, run while compiling; none where
+    /// it is not given.
+    private run_named(mut &this, written: &[ExpressionNode*], name: string) -> Option<HirRun> {
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            match (written[i].kind) {
+                ExprKind::NamedArgument(named) if (named.name.text(this.intern) == name) => { return Option::Some(this.run(named.value)); }
+                _                                                                           => { }
+            }
+        }
+        return Option::None;
     }
 
     /// Say that what is lowered next stands where the program chooses as it
@@ -452,9 +465,15 @@ implement struct HirLowering {
     code_inserted(mut &this, e: ExpressionNode*) -> Option<HirGivenCode> {
         const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
         if (insertion == null || this.answers.refused(e.id)) { return Option::None; }
-        const pasted: HirGivenCode = match (this.answers.name(insertion.value.id)) {
-            ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(this.place.environment, name)? }
-            _                                   => { return Option::None; }
+        // What a run gives is read by the run.
+        const pasted: HirGivenCode = match (this.environments.standing(this.place.environment, e)) {
+            Option::Some(HirStanding::Code(given)) => { given }
+            _                                      => {
+                match (this.answers.name(insertion.value.id)) {
+                    ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(this.place.environment, name)? }
+                    _                                   => { return Option::None; }
+                }
+            }
         };
         this.ctx.diagnostics.note_pasted(PastedCode {
             name: ExpressionNode::spell(insertion.value, this.intern), at: this.here(e.span),
@@ -479,6 +498,7 @@ implement struct HirLowering {
             return_runs: code.place.return_runs,
             is_guarded: code.place.is_guarded,
             pasted: code.place.pasted,
+            is_part: code.place.is_part,
         };
         return outside;
     }
@@ -595,10 +615,7 @@ implement struct HirLowering {
                         const kept: HirRun = HirRun { called: value, pass: Option::Some(pass), first_expression: this.nodes.expressions.next() };
                         return this.add_expression(HirExpressionKind::Run(kept), span, origin);
                     }
-                    Option::None => {
-                        this.fail("a local that its owner does not declare", span);
-                        return this.error_of([], span, origin);
-                    }
+                    Option::None => { return this.lower_unbound(symbol, segment.name, span, origin); }
                 }
             }
             Option::Some(named) => {
@@ -609,6 +626,41 @@ implement struct HirLowering {
             }
             Option::None => { }
         }
+        return this.error_of([], span, origin);
+    }
+
+    /// The local `symbol`, named `name` at `span`, that nothing lowered here
+    /// binds: the code a macro is given, or what the rest of some code declares
+    /// where only a part of it is pasted.
+    private lower_unbound(mut &this, symbol: SymbolID, name: SymbolStr, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        match (this.environments.code_of(this.place.environment, symbol)) {
+            Option::Some(given) => {
+                match (given.code.piece) {
+                    PieceOfCode::Type(annotation) => {
+                        const outside: HirPlace = this.enter(&given.code);
+                        const written: HirTypeId = this.lower_type(annotation);
+                        this.place = outside;
+                        return this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: true }), span, origin);
+                    }
+                    _ => { }
+                }
+                const id: HirCodeId = HirCodeId { index: this.codes.length() as u32 };
+                this.codes.push(given);
+                return this.add_expression(HirExpressionKind::Code(id), span, origin);
+            }
+            Option::None        => { }
+        }
+        if (!this.place.is_part) {
+            this.fail("a local that its owner does not declare", span);
+            return this.error_of([], span, origin);
+        }
+        // Each use of it is the one mistake.
+        if (this.parted.contains(&symbol)) { return this.error_of([], span, origin); }
+        this.parted.push(symbol);
+        const written: string = this.intern.resolve(name);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"`{written}` is declared by another part of the code");
+        refusal = refusal.at_with_label(this.here(span), "not declared in the part that is used here");
+        this.ctx.diagnostics.emit(refusal.help("each part of the code stands on its own, as a block does, and what it declares ends with it: use all of the code at once"));
         return this.error_of([], span, origin);
     }
 

@@ -1,0 +1,446 @@
+/// Looking at code a macro is given, before it is lowered anywhere: what it
+/// is, what it is made of, and how it is written.
+///
+/// A part of it is code of its own, at the place all of it was written at, and
+/// so means the same by itself.  What `$` inserts in it is looked at as the
+/// code it stands for.  Nothing here is lowered, and no answer of the name
+/// layer counts as read.  What only a run says, `unsettled` gives first.
+
+namespace compiler::hir::looking;
+
+import compiler::ast::{
+    BlockStmt, CallExpr, CodeAnnotation, CodeKind, CompileTimeForm, ExpressionNode, ExprKind, FormEntries, LiteralKind, Node, NodeId,
+    PieceOfCode, Stmt, StmtKind, TypeAnnotation, Walk,
+};
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ HirCode, HirEnvironments, HirGivenCode, HirLowering, HirPlace, HirPlacedEntries, HirStanding };
+import compiler::lex::{ TokenType };
+import compiler::names::{ SymbolID };
+import compiler::resolver::{ Reading };
+
+/// What an expression is, as far as its parts are looked at.
+type enum HirLook {
+    Operation(HirLookedOperation);
+    /// What is called, and what it is given; none where an `#if` or a `#for`
+    /// among that is not decided.
+    Call(HirGivenCode, Option<[HirGivenCode]>);
+    Name;
+    Literal;
+    /// Another, as a message names it.
+    Other(string);
+}
+
+/// `left operator right`.
+type struct HirLookedOperation {
+    left:          HirGivenCode;
+    right:         HirGivenCode;
+    operator:      string;
+    is_comparison: boolean;
+}
+
+/// A piece of the text of code.
+type enum HirTextPart {
+    /// What is written there.
+    Written(SourceSpan);
+    /// The code that `$` stands for there, and whether it is one value to what
+    /// is around it only in parentheses.
+    Code(HirGivenCode, boolean);
+    /// What `$` puts together there.
+    Made(string);
+}
+
+/// What `$` inserts in code that is looked at, where only a run says what it
+/// is.
+type struct HirUnsettled {
+    /// An expression whose kind is `ExprKind::Insertion`.
+    insertion: ExpressionNode*;
+    /// Where the code around it is written.
+    place:     HirPlace;
+}
+
+/// Looks at the code the macros of one program are given.
+type struct CodeLooking {
+    lowering: &HirLowering;
+
+    // ---- What code is ----
+
+    /// The part `piece` of `code`, of the kind `kind`.
+    private static part(code: &HirCode, piece: PieceOfCode, kind: CodeKind) -> HirGivenCode {
+        mut place: HirPlace = code.place;
+        place.is_part = true;
+        return HirGivenCode {
+            name: SymbolID::invalid(), taken: new CodeAnnotation { kind: kind, parameters: [], lists_parameters: false, span: piece.span() },
+            code: HirCode { piece: piece, place: place }, block: null,
+        };
+    }
+
+    /// The expression `e` of a declaration, in no body.
+    on_its_own(&this, e: ExpressionNode*) -> HirGivenCode {
+        mut given: HirGivenCode = CodeLooking::value(&HirCode { piece: PieceOfCode::Expression(e), place: HirPlace::outside(HirEnvironments::outermost()) }, e);
+        given.code.place.is_part = false;
+        return given;
+    }
+
+    private static value(code: &HirCode, e: ExpressionNode*) -> HirGivenCode { return CodeLooking::part(code, PieceOfCode::Expression(e), CodeKind::Expression); }
+
+    /// What `code` is where it is all that `$` inserts: the code that stands
+    /// for; otherwise itself.
+    private behind(&this, code: HirGivenCode) -> HirGivenCode {
+        const inserted: ExpressionNode* = match (code.code.piece) {
+            PieceOfCode::Expression(value) => { value }
+            PieceOfCode::Type(annotation)  => { match (*annotation) { TypeAnnotation::Pasted(pasted) => { pasted.inserted } _ => { null } } }
+            PieceOfCode::Block(_)          => { null }
+        };
+        return match (this.lowering.code_standing_at(inserted, code.code.place.environment)) {
+            Option::Some(given) => { this.behind(given) }
+            Option::None        => { code }
+        };
+    }
+
+    /// What `$` inserts in `given` that no run has said yet; none once all of it
+    /// is known.
+    unsettled(&this, given: &HirGivenCode) -> Option<HirUnsettled> {
+        const code: HirCode = this.behind(*given).code;
+        const held: InsertionsOfCode = InsertionsOfCode::of(&code);
+        for (inserted in held.inserted.iterate_references()) {
+            const e: ExpressionNode* = inserted.insertion;
+            match (this.lowering.code_standing_at(e, code.place.environment)) {
+                Option::Some(stands) => {
+                    const within: Option<HirUnsettled> = this.unsettled(&stands);
+                    if (within.is_some()) { return within; }
+                }
+                Option::None if (this.lowering.is_settled(e, code.place.environment)) => { }
+                Option::None         => { return Option::Some(HirUnsettled { insertion: e, place: code.place }); }
+            }
+        }
+        return Option::None;
+    }
+
+    /// `e`, or the call it is read as.
+    private as_read(&this, e: ExpressionNode*) -> ExpressionNode* {
+        return match (e.kind) {
+            ExprKind::Binary(n) => {
+                match (this.lowering.answers.table().reading(e.id)) {
+                    Option::Some(Reading::CallWithTypeArguments) => { n.call_reading }
+                    _                                            => { e }
+                }
+            }
+            _                   => { e }
+        };
+    }
+
+    /// What the expression `given` is.
+    look(&this, given: &HirGivenCode) -> HirLook {
+        const code: HirCode = this.behind(*given).code;
+        const written: ExpressionNode* = match (code.piece) {
+            PieceOfCode::Expression(value) => { this.as_read(value) }
+            _                              => { return HirLook::Other("no expression"); }
+        };
+        return match (written.kind) {
+            ExprKind::Binary(n) if (n.op.kind != TokenType::Equal && !n.op.kind.is_assignment_op()) => {
+                HirLook::Operation(HirLookedOperation {
+                    left: CodeLooking::value(&code, n.left), right: CodeLooking::value(&code, n.right), operator: n.op.lexeme,
+                    is_comparison: CodeLooking::compares(n.op.kind),
+                })
+            }
+            ExprKind::ThreeWayComparison(n) => {
+                HirLook::Operation(HirLookedOperation {
+                    left: CodeLooking::value(&code, n.left), right: CodeLooking::value(&code, n.right), operator: "<=>", is_comparison: false,
+                })
+            }
+            ExprKind::Call(n) if (!n.calls_macro()) => { HirLook::Call(CodeLooking::value(&code, n.callee), this.arguments_of(&code, n)) }
+            ExprKind::Identifier(n) if (n.generic_args.is_empty()) => { HirLook::Name }
+            ExprKind::Literal(_) => { HirLook::Literal }
+            ExprKind::Unary(n) if (n.op.kind == TokenType::Minus && CodeLooking::is_number(n.operand)) => { HirLook::Literal }
+            _ => { HirLook::Other(CodeLooking::what_it_is(written)) }
+        };
+    }
+
+    private static compares(operator: TokenType) -> boolean {
+        return match (operator) {
+            TokenType::EqualEqual | TokenType::ExclaimEqual | TokenType::LAngle | TokenType::LessEqual | TokenType::RAngle | TokenType::GreaterEqual => { true }
+            _ => { false }
+        };
+    }
+
+    private static is_number(e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::Literal(n) => { n.literal_kind == LiteralKind::Integer || n.literal_kind == LiteralKind::Float }
+            _                    => { false }
+        };
+    }
+
+    /// The arguments of the call `call` in `code`; none where what they are is
+    /// not decided there.
+    private arguments_of(&this, code: &HirCode, call: CallExpr*) -> Option<[HirGivenCode]> {
+        mut found: [HirGivenCode] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            if (!this.add_argument(code, call.arguments[i], &found)) { return Option::None; }
+        }
+        return Option::Some(found);
+    }
+
+    /// Add the arguments that stand where `entry` does; whether they are known.
+    private add_argument(&this, code: &HirCode, entry: ExpressionNode*, into: mut &[HirGivenCode]) -> boolean {
+        const form: CompileTimeForm* = CompileTimeForm::listing_in_place_of(Node::Expr(entry));
+        if (form == null) {
+            into.push(CodeLooking::value(code, entry));
+            return true;
+        }
+        const placed: [HirPlacedEntries] = match (this.lowering.placed_by(form, code.place.environment)) {
+            Option::Some(entries) => { entries }
+            Option::None          => { return false; }
+        };
+        for (each in placed.iterate_references()) {
+            mut within: HirCode = *code;
+            within.place.environment = each.environment;
+            const held: FormEntries* = each.entries;
+            for (mut i: i64 = 0; i < held.entries.length(); i++) { if (!this.add_argument(&within, held.entries[i].as_expr(), into)) { return false; } }
+        }
+        return true;
+    }
+
+    /// The expression `e`, which has no parts to look at, for a message.
+    private static what_it_is(e: ExpressionNode*) -> string {
+        return match (e.kind) {
+            ExprKind::Call(_)            => { "the call of a macro" }
+            ExprKind::Identifier(_)      => { "a name with type arguments" }
+            ExprKind::Binary(_)          => { "an assignment" }
+            ExprKind::Unary(_)           => { "an operation on one value" }
+            ExprKind::MemberAccess(_)    => { "a member of a value" }
+            ExprKind::ScopeResolution(_) => { "a path" }
+            ExprKind::ArrayAccess(_)     => { "an element of a value" }
+            ExprKind::Array(_)           => { "a list" }
+            ExprKind::Tuple(_)           => { "a tuple" }
+            ExprKind::Struct(_)          => { "a struct literal" }
+            ExprKind::New(_)             => { "a `new`" }
+            ExprKind::Cast(_)            => { "a cast" }
+            ExprKind::Range(_)           => { "a range" }
+            ExprKind::Lambda(_)          => { "a function" }
+            ExprKind::FormatString(_)    => { "a text with values in it" }
+            ExprKind::If(_) | ExprKind::Ternary(_)        => { "a choice" }
+            ExprKind::Match(_) | ExprKind::StaticMatch(_) => { "a `match`" }
+            ExprKind::Block(_)           => { "a block" }
+            ExprKind::Run(_)             => { "a value worked out while compiling" }
+            ExprKind::Insertion(_)       => { "a name that `$` makes" }
+            _                            => { "another kind of expression" }
+        };
+    }
+
+    // ---- What a block is made of ----
+
+    /// The block `given` as it is written; null where it is none.
+    private static block_of(given: &HirCode) -> BlockStmt* {
+        return match (given.piece) {
+            PieceOfCode::Block(block) => { block.as_block() }
+            _                         => { null }
+        };
+    }
+
+    /// Each statement of the block `given`, a block of its own.
+    statements(&this, given: &HirGivenCode) -> [HirGivenCode] {
+        const code: HirCode = this.behind(*given).code;
+        const block: BlockStmt* = CodeLooking::block_of(&code);
+        mut found: [HirGivenCode] = [];
+        if (block == null) { return found; }
+        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+            const statement: Stmt* = block.statements[i];
+            const is_value: boolean = block.ends_in_value && i == block.statements.length() - 1;
+            const alone: Stmt* = match (statement.kind) {
+                StmtKind::Block(_) => { statement }
+                _                  => {
+                    new Stmt {
+                        id: statement.id, span: statement.span, generated: true,
+                        kind: StmtKind::Block(new BlockStmt { statements: [statement], attached_directives: [], ends_in_value: is_value }),
+                    }
+                }
+            };
+            found.push(CodeLooking::part(&code, PieceOfCode::Block(alone), given.taken.kind));
+        }
+        return found;
+    }
+
+    /// Every expression anywhere in the block `given`: each before the ones it
+    /// is made of, in the order they are written.
+    expressions(&this, given: &HirGivenCode) -> [HirGivenCode] {
+        const code: HirCode = this.behind(*given).code;
+        mut held: ExpressionsOfCode = ExpressionsOfCode { looking: &this, code: code, found: [] };
+        match (code.piece) {
+            PieceOfCode::Block(block) => { held.walk_stmt(block); }
+            _                         => { }
+        }
+        return held.found;
+    }
+
+    // ---- How it is written ----
+
+    /// The text of `given`, in pieces.
+    text(&this, given: &HirGivenCode) -> [HirTextPart] {
+        const code: HirCode = this.behind(*given).code;
+        const held: InsertionsOfCode = InsertionsOfCode::of(&code);
+        mut parts: [HirTextPart] = [];
+        mut rest: SourceSpan = held.all;
+        for (inserted in held.inserted.iterate_references()) {
+            const at: SourceSpan = inserted.insertion.span;
+            // One the walk comes to twice, or out of order, is as it is written.
+            if (!at.within(&rest)) { continue; }
+            parts.push(HirTextPart::Written(rest.up_to(at)));
+            parts.push(match (this.lowering.code_standing_at(inserted.insertion, code.place.environment)) {
+                Option::Some(stands) => {
+                    const meant: HirGivenCode = this.behind(stands);
+                    HirTextPart::Code(meant, inserted.is_operand && CodeLooking::is_open(&meant.code))
+                }
+                Option::None         => {
+                    match (this.lowering.environments.standing(code.place.environment, inserted.insertion)) {
+                        Option::Some(HirStanding::Text(made)) => { HirTextPart::Made(made) }
+                        _                                     => { HirTextPart::Written(at) }
+                    }
+                }
+            });
+            rest = rest.part(at.end_line, at.end_col, rest.end_line, rest.end_col);
+        }
+        parts.push(HirTextPart::Written(rest));
+        return parts;
+    }
+
+    /// Whether `code`, beside an operator, is one value to it only in
+    /// parentheses.
+    private static is_open(code: &HirCode) -> boolean {
+        return match (code.piece) {
+            PieceOfCode::Expression(value) => {
+                match (value.kind) {
+                    ExprKind::Binary(_) | ExprKind::ThreeWayComparison(_) | ExprKind::Unary(_) | ExprKind::Cast(_) | ExprKind::Range(_) | ExprKind::Pipe(_)
+                    | ExprKind::Coalesce(_) | ExprKind::Ternary(_) | ExprKind::If(_) | ExprKind::Lambda(_) | ExprKind::Await(_) | ExprKind::Yield(_)
+                    | ExprKind::Delete(_) => { true }
+                    _ => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+
+    /// All that is written for `given`.
+    extent(&this, given: &HirGivenCode) -> SourceSpan {
+        return InsertionsOfCode::of(&given.code).all.pasted_by(given.code.place.pasted);
+    }
+}
+
+/// Collects the expressions of a block.
+type struct ExpressionsOfCode {
+    looking: &CodeLooking;
+    code:    HirCode;
+    found:   [HirGivenCode];
+}
+
+implement trait Walk for struct ExpressionsOfCode {
+    /// What `$` pastes is in the code as if it were written there.
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        match (this.looking.lowering.code_standing_at(e, this.code.place.environment)) {
+            Option::Some(stands) => {
+                const outside: HirCode = this.code;
+                this.code = stands.code;
+                match (stands.code.piece) {
+                    PieceOfCode::Block(block)      => { this.walk_stmt(block); }
+                    PieceOfCode::Expression(value) => { this.walk_expr(value); }
+                    PieceOfCode::Type(_)           => { }
+                }
+                this.code = outside;
+                return false;
+            }
+            Option::None         => { }
+        }
+        const read: ExpressionNode* = this.looking.as_read(e);
+        if (read != e) {
+            this.walk_expr(read);
+            return false;
+        }
+        if (!e.generated && ExpressionsOfCode::is_value(e)) { this.found.push(CodeLooking::value(&this.code, e)); }
+        return true;
+    }
+}
+
+implement struct ExpressionsOfCode {
+    /// Whether `e` is an expression, and not what only holds some.
+    private static is_value(e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::NamedArgument(_) | ExprKind::Code(_) | ExprKind::Form(_) | ExprKind::CompileTimeFunction(_) | ExprKind::Attribute(_) => { false }
+            _                                                                                                                              => { true }
+        };
+    }
+}
+
+/// What `$` inserts, and whether it stands beside an operator with no
+/// parentheses of its own.
+type struct InsertionOfCode {
+    insertion:  ExpressionNode*;
+    is_operand: boolean;
+}
+
+/// Collects what `$` inserts in code, and how far the code goes.
+type struct InsertionsOfCode {
+    /// All of the code, where it is an expression, whose own parentheses are
+    /// no part of it; null for any other.
+    root:     ExpressionNode*;
+    all:      SourceSpan;
+    /// What stood beside an operator so far.
+    operands: [NodeId];
+    inserted: [InsertionOfCode];
+
+    static of(code: &HirCode) -> InsertionsOfCode {
+        mut held: InsertionsOfCode = InsertionsOfCode { root: null, all: SourceSpan::none(), operands: [], inserted: [] };
+        match (code.piece) {
+            PieceOfCode::Block(block)      => {
+                held.all = block.span;
+                held.walk_stmt(block);
+            }
+            PieceOfCode::Expression(value) => {
+                held.root = value;
+                held.walk_expr(value);
+            }
+            PieceOfCode::Type(annotation)  => {
+                held.all = code.piece.span();
+                held.walk_annotation(annotation);
+            }
+        }
+        return held;
+    }
+
+    private add_operand(mut &this, e: ExpressionNode*) -> void { if (e != null) { this.operands.push(e.id); } }
+
+    private add_operands(mut &this, e: ExpressionNode*) -> void {
+        match (e.kind) {
+            ExprKind::Binary(n)             => { this.add_operand(n.left); this.add_operand(n.right); }
+            ExprKind::ThreeWayComparison(n) => { this.add_operand(n.left); this.add_operand(n.right); }
+            ExprKind::Unary(n)              => { this.add_operand(n.operand); }
+            ExprKind::MemberAccess(n)       => { this.add_operand(n.object); }
+            ExprKind::ArrayAccess(n)        => { this.add_operand(n.array); }
+            ExprKind::Cast(n)               => { this.add_operand(n.expression); }
+            ExprKind::Call(n)               => { this.add_operand(n.callee); }
+            ExprKind::Range(n)              => { this.add_operand(n.start); this.add_operand(n.end); }
+            ExprKind::Pipe(n)               => { this.add_operand(n.value); this.add_operand(n.callable); }
+            ExprKind::Coalesce(n)           => { this.add_operand(n.value); this.add_operand(n.fallback); }
+            ExprKind::Ternary(n)            => { this.add_operand(n.condition); }
+            ExprKind::Try(n)                => { this.add_operand(n.operand); }
+            ExprKind::Await(n)              => { this.add_operand(n.operand); }
+            _                               => { }
+        }
+    }
+}
+
+implement trait Walk for struct InsertionsOfCode {
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        if (!e.generated) { this.all = SourceSpan::covering(this.all, if (e == this.root) { e.span } else { e.extent() }); }
+        if (ExpressionNode::insertion_of(e) != null) {
+            this.inserted.push(InsertionOfCode { insertion: e, is_operand: !e.parentheses.are_written() && this.operands.contains(&e.id) });
+            return false;
+        }
+        this.add_operands(e);
+        return true;
+    }
+
+    walk_annotation(mut &this, annotation: TypeAnnotation*) -> void { if (annotation != null) { TypeAnnotation::walk_children(annotation, this); } }
+
+    /// What an `#if` or a `#for` in the code comes to is not known until the
+    /// code is pasted: it is as it is written.
+    walk_form(mut &this, span: SourceSpan, form: CompileTimeForm*) -> void { }
+}

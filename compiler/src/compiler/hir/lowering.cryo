@@ -26,17 +26,17 @@ namespace compiler::hir::lowering;
 import compiler::resolver::{ AnswersRead, CalledMacro, Declared, MacroCall, NameContext, NameMeant, NameOwner, NameResolver };
 import compiler::ast::{
     CallExpr, CodeAnnotation, CompileTimeFor, CompileTimeForm, CompileTimeIf, DecidesCode, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode,
-    ExternBlock, ForInStmt, FormEntries, MacroDecl, MemberAccessExpr, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
+    ExternBlock, ForInStmt, FormEntries, InsertionExpr, MacroDecl, MemberAccessExpr, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
     ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, WrittenName,
 };
 import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan };
 import compiler::hir::{
-    HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirDerivation, HirDirectivePlace, HirEnum,
+    HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
     HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGlobal,
     HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
     HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirCalledOnValue, HirSegment, HirSignature, HirSite,
-    HirSiteId, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
+    HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirUnsettled, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::pointer;
@@ -140,6 +140,11 @@ type struct HirLowering {
     choices_before: i64;
     /// The site whose code is being lowered.
     pasted_at: Option<HirSiteId>;
+    /// The code named as a value so far.
+    codes:    [HirGivenCode];
+    /// The locals that a part of some code uses and another declares, each
+    /// refused once.
+    parted:   [SymbolID];
     /// How many lambdas of each module were met so far.
     lambdas:  [u32];
     failures: [HirLoweringFailure];
@@ -148,16 +153,13 @@ type struct HirLowering {
     /// whose trees nothing has rewritten yet, into `program`.
     static into(ctx: mut NameContext*, program: mut HirProgram*) -> HirLowering {
         mut environments: HirEnvironments = HirEnvironments::new();
-        const place: HirPlace = HirPlace {
-            environment: environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: 0, return_depth: 0,
-            runs: 0, return_runs: 0, is_guarded: false, pasted: null,
-        };
+        const place: HirPlace = HirPlace::outside(environments.open(Option::None));
         mut lambdas: [u32] = [];
         lambdas.resize(ctx.module_graph.module_count() as i64, 0);
         return HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
-            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, lambdas: lambdas, failures: [],
+            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], parted: [], lambdas: lambdas, failures: [],
         };
     }
 
@@ -199,6 +201,7 @@ type struct HirLowering {
             return_depth: site.place.return_depth, runs: site.place.runs, return_runs: site.place.return_runs,
             is_guarded: false, pasted: new PastedFrom { name: called.name.text(this.intern), call: site.span,
                 declared: this.declared.declaration_of(call.macros[chosen].definition).span },
+            is_part: false,
         };
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[call.macros[chosen].parameters[i]];
@@ -299,7 +302,30 @@ type struct HirLowering {
     /// Whether `inserted`, written in `environment`, inserts a name that is not
     /// known.
     private is_unknown(&this, inserted: ExpressionNode*, environment: HirEnvironmentId) -> boolean {
-        return this.answers.table().name_sought(inserted.id).is_some() && this.environments.name_of(environment, inserted).is_none();
+        return this.answers.table().name_sought(inserted.id).is_some() && this.environments.name_of(environment, inserted).is_none()
+            && this.environments.standing(environment, inserted).is_none();
+    }
+
+    /// Whether what `inserted`, written in `environment` and no code there,
+    /// stands for is known, or was refused.
+    is_settled(&this, inserted: ExpressionNode*, environment: HirEnvironmentId) -> boolean {
+        return this.answers.table().refused(inserted.id) || this.environments.standing(environment, inserted).is_some();
+    }
+
+    /// The code that `e`, written in `environment`, pastes there; none where
+    /// `e` is no insertion, or inserts anything else.  Nothing counts as read.
+    code_standing_at(&this, e: ExpressionNode*, environment: HirEnvironmentId) -> Option<HirGivenCode> {
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
+        if (insertion == null || this.answers.table().refused(e.id)) { return Option::None; }
+        match (this.environments.standing(environment, e)) {
+            Option::Some(HirStanding::Code(given)) => { return Option::Some(given); }
+            Option::Some(HirStanding::Text(_))     => { return Option::None; }
+            Option::None                           => { }
+        }
+        return match (this.answers.table().name(insertion.value.id)) {
+            ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(environment, name) }
+            _                                   => { Option::None }
+        };
     }
 
     /// Whether one of the names among `deciding` was refused where it is
@@ -317,7 +343,7 @@ type struct HirLowering {
     /// What `form`, written in `environment`, puts in its place in a list: what
     /// an `#if` chose, or what a `#for` repeats, once for each pass.  Nothing
     /// for any other form, and none for one that is not decided.
-    private placed_by(&this, form: CompileTimeForm*, environment: HirEnvironmentId) -> Option<[HirPlacedEntries]> {
+    placed_by(&this, form: CompileTimeForm*, environment: HirEnvironmentId) -> Option<[HirPlacedEntries]> {
         mut placed: [HirPlacedEntries] = [];
         match (*form) {
             CompileTimeForm::If(choice)    => {
@@ -415,6 +441,27 @@ type struct HirLowering {
         }
         this.environments.name(undecided.environment, HirInsertedName { insertion: inserted, name: name, given: given, meant: meant });
     }
+
+    /// Say that what `lower_step` gave last for the choice `id` is `code`, which
+    /// is pasted there.
+    insert(mut &this, id: HirChoiceId, code: HirGivenCode) -> void {
+        const undecided: HirUndecided = this.undecided_at(id).unwrap();
+        match (undecided.code) {
+            DecidesCode::Name(inserted) => { this.environments.stand(undecided.environment, inserted, HirStanding::Code(code)); }
+            DecidesCode::Form(_)        => { }
+        }
+    }
+
+    /// Lower what gives what the insertion `unsettled` stands for, in code the
+    /// body of `owner` looks at, as code that runs while compiling.
+    lower_inserted(mut &this, owner: &HirOwner, unsettled: &HirUnsettled) -> LoweredPiece {
+        this.follow(owner, &unsettled.place);
+        const inserted: ExpressionNode* = unsettled.insertion;
+        return this.piece(this.run_of(ExpressionNode::insertion_of(inserted).value, inserted.span, HirOrigin::Written));
+    }
+
+    /// The code named as a value at `id`.
+    code_at(&this, id: HirCodeId) -> &HirGivenCode { return &this.codes[id.index as i64]; }
 
     /// `name`, written at `span` with `arguments` where lowering stands, as a
     /// segment.
@@ -1026,7 +1073,7 @@ type struct HirLowering {
             if (f.default_value != null) { default_value = Option::Some(this.lower_expression(f.default_value)); }
             lowered.push(HirField {
                 name: f.name.spelling(), field_type: this.lower_type(f.type_annotation), default_value: default_value,
-                visibility: f.visibility, directives: Directive::all_of(&fields[i].attached_directives),
+                default_code: f.default_value, visibility: f.visibility, directives: Directive::all_of(&fields[i].attached_directives),
                 documentation: fields[i].documentation, span: fields[i].span,
             });
         }

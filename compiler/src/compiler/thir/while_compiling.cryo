@@ -12,8 +12,8 @@ import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{ HirItemKind, HirOwner, HirProgram, OwnerId };
 import compiler::names::{ DefId };
 import compiler::thir::{ ItemBody, ThirBody, ThirCallee, ThirExpressionKind, ThirFunctionUse, ThirProgram };
-import compiler::typeck::{ CompilationContext, TypeckResults };
-import compiler::types::{ OverloadId };
+import compiler::typeck::{ CompilationContext, HeldPiece, TypeckResults };
+import compiler::types::{ OverloadId, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
@@ -32,7 +32,7 @@ type struct WhileCompiling {
     thir:   mut ThirProgram*;
     /// Where each function that holds a piece of the program first does, by
     /// its owner.
-    holding: HashMap<u32, SourceSpan, GlobalAllocator, FnvHasher>;
+    holding: HashMap<u32, HeldPiece, GlobalAllocator, FnvHasher>;
 
     /// Leave out of `thir`, whose bodies are all built, those that run only
     /// while compiling, and refuse what the running program would have of
@@ -40,7 +40,7 @@ type struct WhileCompiling {
     static settle(ctx: mut CompilationContext*, thir: mut ThirProgram*) -> void {
         // A program that names no piece of itself has nothing of the kind.
         if (!ctx.type_arena.has_code) { return; }
-        mut settled: WhileCompiling = WhileCompiling { ctx: ctx, thir: thir, holding: HashMap::<u32, SourceSpan, GlobalAllocator, FnvHasher>::new() };
+        mut settled: WhileCompiling = WhileCompiling { ctx: ctx, thir: thir, holding: HashMap::<u32, HeldPiece, GlobalAllocator, FnvHasher>::new() };
         for (mut i: i64 = 0; i < thir.count(); i++) { settled.note(thir.item(i)); }
         if (settled.holding.is_empty()) { return; }
         settled.leave_out();
@@ -55,7 +55,7 @@ type struct WhileCompiling {
 
     /// Where the body `item` first holds a piece of the program; none where
     /// it holds none.
-    private held_by(&this, item: ItemBody*) -> Option<SourceSpan> {
+    private held_by(&this, item: ItemBody*) -> Option<HeldPiece> {
         const checked: Option<&TypeckResults> = match (item.form) {
             Option::Some(form) => { this.ctx.closure_forms.results_of(form) }
             Option::None       => { this.ctx.checked_bodies.of(item.owner) }
@@ -65,7 +65,8 @@ type struct WhileCompiling {
         match (&owner.item.kind) {
             HirItemKind::Function(signature) => {
                 for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
-                    if (this.ctx.type_arena.holds_code(results.local_type(signature.parameters[i].local))) { return Option::Some(owner.local(signature.parameters[i].local).span); }
+                    const held: TypeRef = results.local_type(signature.parameters[i].local);
+                    if (this.ctx.type_arena.holds_code(held)) { return Option::Some(HeldPiece { span: owner.local(signature.parameters[i].local).span, held: held }); }
                 }
             }
             _ => { }
@@ -125,9 +126,16 @@ type struct WhileCompiling {
             // Where a call is refused, so is what it is given.
             mut is_said: boolean = !refused.contains(&owner.index);
             for (mut k: i64 = 0; k < names[i].length(); k++) {
-                if (!this.is_holding(names[i][k].function_)) { continue; }
+                const called: OwnerId = names[i][k].function_;
+                if (!this.is_holding(called)) { continue; }
+                // The mistake is in the macro the function calls, and is said
+                // once of it.
+                if (this.meant_by(this.holding.get_reference(&called.index).unwrap()) != "") {
+                    if (refused.insert(called.index)) { this.refuse_holding(called); }
+                    continue;
+                }
                 this.refuse_call(&names[i][k]);
-                if (!is_said && this.holding.get(&owner.index).unwrap().within(&names[i][k].span)) { is_said = true; }
+                if (!is_said && this.holding.get(&owner.index).unwrap().span.within(&names[i][k].span)) { is_said = true; }
             }
             if (!is_said) { this.refuse_holding(owner); }
         }
@@ -217,11 +225,27 @@ type struct WhileCompiling {
 
     private name_of(&this, id: OwnerId) -> string { return this.ctx.resolve_str(this.ctx.program.owner(id).item.name); }
 
+    /// What the code named at `cause` in a macro is meant for, which is given
+    /// it to be pasted; "" where something else is held.
+    private meant_by(&this, cause: &HeldPiece) -> string {
+        if (cause.span.in_macro() == null) { return ""; }
+        return match (this.ctx.type_arena.lookup(cause.held).code_kind()) {
+            Option::Some(kind) => { kind.meant_as_value(this.ctx.source_text(cause.span)) }
+            Option::None       => { "" }
+        };
+    }
+
     /// Refuse `id`, which runs in the program and holds a piece of it.
     private refuse_holding(&this, id: OwnerId) -> void {
-        const cause: SourceSpan = this.holding.get(&id.index).unwrap();
+        const cause: HeldPiece = this.holding.get(&id.index).unwrap();
+        const meant: string = this.meant_by(&cause);
+        if (meant != "") {
+            const code: Diagnostic = Diagnostic::error(ErrorCode::E0653_ONLY_WHILE_COMPILING, "the code a macro is given is not there when the program runs");
+            this.ctx.emit_diagnostic(code.at_with_label(cause.span, "the code, and not what it gives").help(meant));
+            return;
+        }
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0653_ONLY_WHILE_COMPILING, "a program can look at itself only while it is compiled");
-        refusal = refusal.at_with_label(cause, "this is not there when the program runs");
+        refusal = refusal.at_with_label(cause.span, "this is not there when the program runs");
         const moved: string = "move what looks at the program into a function of its own, and call that with `#`";
         // `#const` stands among statements.
         this.ctx.emit_diagnostic(match (&this.ctx.program.owner(id).item.kind) {
@@ -238,7 +262,7 @@ type struct WhileCompiling {
         const name: string = this.name_of(call.function_);
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0653_ONLY_WHILE_COMPILING, f"`{name}` runs only while the program is compiled");
         refusal = refusal.at_with_label(call.span, "used here by code that runs in the program");
-        refusal = refusal.with_note_at("it looks at the program itself here", this.holding.get(&call.function_.index).unwrap());
+        refusal = refusal.with_note_at("it looks at the program itself here", this.holding.get(&call.function_.index).unwrap().span);
         this.ctx.emit_diagnostic(if (call.is_call) { refusal.help(f"write `#` before the call to have it run while compiling: `#{this.ctx.source_text(call.span)}`") } else { refusal });
     }
 }

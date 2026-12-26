@@ -565,9 +565,9 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    statements, `#if` and `#for` among statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
    call of the program's own function where a value is, `#type T` as a value,
-   the types `#field`, `#variant`, `#function`, `#parameter` and `#type` of
-   what code that runs while compiling holds, and the types `#block`, `#loop`,
-   `#expression` and `#type` of a macro's parameters.  *)
+   the types `#field`, `#variant`, `#function`, `#parameter`, `#type`,
+   `#expression`, `#block` and `#loop` of what code that runs while compiling
+   holds, and the last four of a macro's parameters.  *)
 
 MacroDecl          ::= Visibility? "macro" MemberName Generics?
                        "(" MacroParams? ")" ("where" WhereClause)? CodeBlock
