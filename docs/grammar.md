@@ -576,9 +576,15 @@ CodeBlock          ::= "{" (Statement | TopLevelItem)* Expr? "}"
    stands for declarations or statements.  `$` takes the name alone, so a
    member of what it names is inserted as `($field.type)`: in an expression
    `$field.type` is the member `type` of what is inserted, and as a type it
-   is refused (E0111).  Parentheses that begin with `$` are one insertion.  *)
+   is refused (E0111).  Any other parentheses group, as everywhere:
+   `($x + 1) * 2` inserts `x`, adds 1 and doubles the sum.              *)
 Insertion          ::= "$" MemberName
-                     | "(" "$" Expr ")"
+                     | "(" "$" MemberName ")"
+                     | "(" "$" InsertedMember ")"
+                     | "(" "$" InsertedText ")"
+InsertedMember     ::= Expr                              (* a MemberName, then "." *)
+InsertedText       ::= Expr                              (* a sum, a string literal
+                                                            beside one of its "+" *)
 
 (* What decides, while compiling, which entries a list has.  `Entries` is
    what the list around the form holds, and a form may stand among the
