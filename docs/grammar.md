@@ -560,9 +560,12 @@ MacroDecl          ::= Visibility? "macro" MemberName Generics?
                           a `#struct`, an `#enum`, a `#function` or a
                           `#field` (E0111) *)
 MacroParams        ::= MacroParam ("," MacroParam)* ","?
-MacroParam         ::= BindingName ":" Type "..."?
+MacroParam         ::= (BindingName | "this") ":" Type "..."?
                        (* a CodeKind is a Type; with `...` the parameter takes
-                          any number of arguments, each of the type before it *)
+                          any number of arguments, each of the type before it.
+                          The first may be named `this`, and is then a Type
+                          that is no CodeKind: the macro may be called on a
+                          value (E0111) *)
 CodeKind           ::= "#" ("expression" | "type" | "struct" | "enum" | "function" | "field")
                      | "#" ("block" | "loop") ("(" (Type ("," Type)*)? ")")?
                        (* the types are those of the values the block is given *)

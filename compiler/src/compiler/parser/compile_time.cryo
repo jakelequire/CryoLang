@@ -185,8 +185,12 @@ implement struct Parser {
     private parse_macro_parameters(mut &this, declared: mut MacroDecl*) -> void {
         this.consume(TokenType::LParen, "`(`");
         while (!this.panic_mode && !this.check(TokenType::RParen) && !this.is_at_end()) {
+            const start: Token = this.current();
             const parameter: DeclarationNode* = this.parse_macro_parameter();
-            if (parameter != null) { declared.parameters.push(parameter); }
+            if (parameter != null) {
+                this.check_macro_receiver(start, parameter, declared);
+                declared.parameters.push(parameter);
+            }
             if (!this.match_tok(TokenType::Comma)) { break; }
         }
         if (!this.panic_mode) { this.consume(TokenType::RParen, "`)`"); }
@@ -210,13 +214,7 @@ implement struct Parser {
         const parameter: mut VarDecl* = Expansion::writable(DeclarationNode::var_of(declaration));
         const untyped: boolean = this.pending_named_variadic;
         this.pending_named_variadic = false;
-        if (parameter.is_receiver()) {
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro has no receiver");
-            diag = diag.at_with_label(declaration.span, "a method's parameter");
-            diag = diag.help("give the parameter a name and a type, and pass the value to the macro");
-            this.error_count += 1;
-            this.ctx.diagnostics.emit(diag);
-        } else if (untyped) {
+        if (untyped) {
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
                 f"parameter `{parameter.name.text(this.ctx.intern_table)}` has no type");
             diag = diag.at_with_label(this.span_from(start), "no type before the `...`");
@@ -235,6 +233,48 @@ implement struct Parser {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
         }
         return declaration;
+    }
+
+    /// Refuse `parameter`, written from `start` after the parameters
+    /// `declared` has, where it is named `this` and is not what a macro called
+    /// on a value is given that value as.
+    private check_macro_receiver(mut &this, start: Token, parameter: DeclarationNode*, declared: MacroDecl*) -> void {
+        if (!DeclarationNode::var_of(parameter).is_receiver()) { return; }
+        match (this.wrong_macro_receiver(this.span_from(start), parameter, declared)) {
+            Option::Some(refusal) => {
+                this.error_count += 1;
+                this.ctx.diagnostics.emit(refusal);
+            }
+            Option::None          => { }
+        }
+    }
+
+    /// What is wrong with `parameter`, the `this` written at `written`.
+    private wrong_macro_receiver(&this, written: SourceSpan, parameter: DeclarationNode*, declared: MacroDecl*) -> Option<Diagnostic> {
+        const receiver: VarDecl* = DeclarationNode::var_of(parameter);
+        if (declared.is_attribute) {
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "an attribute has no `this`");
+            return Option::Some(diag.at_with_label(written, "an attribute is called on no value").help("give the parameter another name"));
+        }
+        if (!declared.parameters.is_empty()) {
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`this` is not the first parameter of the macro");
+            return Option::Some(diag.at_with_label(written, "a parameter comes before it")
+                .help("the value a macro is called on, `value.name(..)`, is given to its first parameter: write `this` first, or give this parameter another name"));
+        }
+        const is_short: boolean = receiver.name.text(this.ctx.intern_table) != "this";
+        if (is_short || receiver.type_annotation == null) {
+            const borrows: string = if (!is_short) { "" } else { if (receiver.is_mutable) { "mut &" } else { "&" } };
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a macro has no type");
+            return Option::Some(diag.at_with_label(written, "says nothing of what the macro is called on")
+                .suggest(Suggestion::single(written, f"this: {borrows}<type>".into_raw(),
+                    "a macro belongs to no type, so write the type of the value it is called on", Applicability::HasPlaceholders)));
+        }
+        if (receiver.code_kind().is_some()) {
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a macro is a value, and takes no code");
+            return Option::Some(diag.at_with_label(annotation_span(receiver.type_annotation), "a kind of code, not the type of a value")
+                .help("write the type of the value the macro is called on, or give the parameter another name and call the macro by its name alone"));
+        }
+        return Option::None;
     }
 
     /// Refuse `-> T` after a macro's parameters, and read past it.

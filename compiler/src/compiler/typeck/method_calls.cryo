@@ -200,7 +200,15 @@ implement struct BodyChecker {
     /// Check the method call `id`, where a value of type `expected` is
     /// expected.
     method_call(mut &this, id: HirExpressionId, call: &HirMethodCall, expected: TypeRef) -> TypeRef {
+        const is_dropped: boolean = this.dropped_call == Option::Some(id);
         const given: TypeRef = this.method_call_as_written(id, call, expected);
+        match (this.results.pasted.get_reference(&id.index)) {
+            Option::Some(piece) => {
+                const root: HirExpressionId = piece.root;
+                return if (is_dropped) { this.dropped(root) } else { this.expression(root, expected) };
+            }
+            Option::None        => { }
+        }
         match (this.results.functions.get(&id.index)) {
             Option::Some(CalledFunction::Declared(entry)) => {
                 const destroying: DefId = this.ctx.declared.wellknown(LangItem::Drop);
@@ -644,21 +652,47 @@ implement struct BodyChecker {
         return false;
     }
 
-    /// Whether `name` is a macro's that is visible where the body is written.
-    private names_macro(&this, name: SymbolStr) -> boolean {
+    /// The macros visible where the body is written that are called on a
+    /// value, or those that are not.
+    visible_macros(&this, on_value: boolean) -> [&HirItem] {
         const caller: ModulePath = this.ctx.names.module_of_file(this.owner.item.span.file);
+        mut visible: [&HirItem] = [];
         for (written in this.program.modules().iterate_references()) {
             for (item in written.items.iterate_references()) {
                 const declared: &HirItem = &this.program.owner(*item).item;
                 match (&declared.kind) {
-                    HirItemKind::Macro(_) if (declared.name == name) => {
-                        if (!this.ctx.names.hidden_from(declared.definition, caller)) { return true; }
+                    HirItemKind::Macro(signature) if ((signature.receiver != ReceiverForm::NotReceiver) == on_value) => {
+                        if (!this.ctx.names.hidden_from(declared.definition, caller)) { visible.push(declared); }
                     }
                     _ => { }
                 }
             }
         }
-        return false;
+        return visible;
+    }
+
+    /// What is said of `name`, which a type has no method of, where it is a
+    /// macro's; none where it is not.
+    private missing_macro(&this, name: SymbolStr) -> Option<MissingMethod> {
+        const on_values: [&HirItem] = this.visible_macros(true);
+        for (mut i: i64 = 0; i < on_values.length(); i++) {
+            // One that is imported is what the call means.
+            if (on_values[i].name == name) {
+                const declared_in: ModulePath = this.ctx.names.module_of_file(on_values[i].span.file);
+                return Option::Some(MissingMethod::OfMacroNotImported(this.ctx.intern_table.shown(declared_in.decl_name())));
+            }
+        }
+        const others: [&HirItem] = this.visible_macros(false);
+        for (mut i: i64 = 0; i < others.length(); i++) { if (others[i].name == name) { return Option::Some(MissingMethod::OfMacro); } }
+        return Option::None;
+    }
+
+    /// The names of the macros visible here that are called on a value.
+    private macros_on_values(&this) -> [string] {
+        const declared: [&HirItem] = this.visible_macros(true);
+        mut names: [string] = [];
+        for (mut i: i64 = 0; i < declared.length(); i++) { names.push(this.ctx.resolve_str(declared[i].name)); }
+        return names;
     }
 
     /// The traits of the program that declare a method `name`.
@@ -754,6 +788,7 @@ implement struct BodyChecker {
                            expected: TypeRef) -> TypeRef {
         const rules: SignatureRules = this.signature_rules();
         const arena: TypeArena* = this.ctx.type_arena;
+        if (this.refuse_as_member(call)) { return TypeRef::invalid(); }
         const count: i64 = call.arguments.length();
         const own: [MethodCandidate] = NamedMethods::taking(&rules, &named.own, count);
         const given_by_traits: [MethodCandidate] = NamedMethods::taking(&rules, &named.given, count);
@@ -1173,6 +1208,34 @@ implement struct BodyChecker {
         return shadowed.offered(refusal, shadowed.name_of(owner), name, owner, imports);
     }
 
+    /// Paste, or refuse, the macro that `id`, the call `call` of a name its
+    /// receiver's type has no member of, is the call of; whether it is one's.
+    ///
+    /// A member is always chosen over a macro, so declaring a macro, or
+    /// importing one, changes the meaning of no call of a member there is.
+    is_macro_called(mut &this, id: HirExpressionId, call: &HirMethodCall) -> boolean {
+        match (&call.as_macro) {
+            Option::Some(site) if (site.macros.is_empty()) => { this.ctx.pasting.refuse_as_macro(site.id); }
+            Option::Some(site)                             => {
+                this.paste(id, &site, Option::Some(this.results.expressions[call.receiver.index as i64]));
+            }
+            Option::None                                   => { return false; }
+        }
+        return true;
+    }
+
+    /// Refuse `call`, of a member of its receiver's type, where it is given
+    /// what only a macro is; whether it was refused.
+    refuse_as_member(&this, call: &HirMethodCall) -> boolean {
+        return match (&call.as_macro) {
+            Option::Some(site) => {
+                this.ctx.pasting.refuse_as_member(site.id, this.method_refusals().chosen_over_macro(call.method.name,
+                    this.checker.behind_indirections(this.results.expressions[call.receiver.index as i64])))
+            }
+            Option::None       => { false }
+        };
+    }
+
     /// Check `id`, a call of a name that is no method of the type of
     /// `receiver`, which has its methods from `owner` and those of the name
     /// `named`: of the function its field of the name holds, or refused.
@@ -1203,6 +1266,8 @@ implement struct BodyChecker {
         }
         const is_refused: boolean = owner.is_valid() && this.ctx.decl_index.method_signature_refused(owner, name);
         if (this.may_be_given(receiver.value, name)) { return this.wait(id, "method call"); }
+        const has_static: boolean = named.has_static || !this.methods_for_every_type(receiver.value, name, DefId::invalid(), &[], true).is_empty();
+        if (!is_refused && !has_static && !named.any_unmet() && this.is_macro_called(id, call)) { return TypeRef::invalid(); }
         // A call with an argument that was refused is that argument's
         // failure.  A `[]` has no type either, which is none: a parameter
         // would have to say it.
@@ -1215,19 +1280,22 @@ implement struct BodyChecker {
         const span: SourceSpan = this.method_name_span(id, call);
         const refusals: MethodRefusals = this.method_refusals();
         if (this.refuse_unmet_method(name, receiver.value, named, span) || is_refused) { return TypeRef::invalid(); }
-        if (named.has_static || !this.methods_for_every_type(receiver.value, name, DefId::invalid(), &[], true).is_empty()) {
+        if (has_static) {
             refusals.static_through_value(name, receiver.value, span);
         } else if (!owner.is_valid()) {
             this.ctx.emit_diagnostic(refusals.undefined(name, receiver.value, span));
         } else {
             const declaring: [DefId] = this.traits_declaring(name);
+            const as_macro: Option<MissingMethod> = this.missing_macro(name);
             const known: MissingMethod = match (named.of_other_instances()) {
                 Option::Some(head)                                          => { MissingMethod::OfOtherInstances(head) }
                 Option::None if (this.is_of_text(receiver.value, name))     => {
                     MissingMethod::OfText(this.place_text(receiver.expression), this.is_local(receiver.expression))
                 }
-                Option::None if (this.names_macro(name))                    => { MissingMethod::OfMacro }
-                Option::None if (declaring.is_empty())                      => { MissingMethod::Unknown(this.member_names(receiver.value, owner)) }
+                Option::None if (as_macro.is_some())                        => { as_macro.unwrap() }
+                Option::None if (declaring.is_empty())                      => {
+                    MissingMethod::Unknown(this.member_names(receiver.value, owner), this.macros_on_values())
+                }
                 Option::None                                                => { MissingMethod::OfTrait(declaring[0]) }
             };
             this.ctx.emit_diagnostic(this.offer_shadowed(refusals.missing(name, receiver.value, &known, span)
@@ -1277,6 +1345,7 @@ implement struct BodyChecker {
     /// whose shape is `shape`, holds.
     private call_of_field(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, shape: &StructShape, position: i64) -> TypeRef {
         this.is_reachable(shape, position, this.method_name_span(id, call), false);
+        if (this.refuse_as_member(call)) { return TypeRef::invalid(); }
         const held: TypeRef = shape.field_type(this.ctx, position);
         const function_: FunctionType* = this.signature_rules().function(this.called_as(held));
         if (function_ == null) {

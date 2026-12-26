@@ -15,12 +15,12 @@ import compiler::ast::{
 import compiler::diag::{ PastedCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, HirArm, HirArray, HirCode, HirExpressionId, HirExpressionKind, HirFieldValue, HirGivenCode, HirLambda, HirLiteral, HirLocalId, HirLocalKind,
-    HirLoopsAround, HirLowering, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirSegment,
+    HirLoopsAround, HirLowering, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirSegment, HirSite,
     HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, UnaryOperator, UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot };
-import compiler::resolver::{ NameResolver, Reading };
+import compiler::resolver::{ MemberCall, NameResolver, Reading };
 
 implement struct HirLowering {
     static origin_of_expression(e: ExpressionNode*) -> HirOrigin {
@@ -316,7 +316,7 @@ implement struct HirLowering {
                             method: HirSegment {
                                 name: this.declared.lang_item_leaf(LangItem::OrdCompare), arguments: [], span: this.here(n.operator),
                             },
-                            arguments: [compared], required_trait: ord,
+                            arguments: [compared], required_trait: ord, as_macro: Option::None,
                         }), span, HirOrigin::ThreeWayComparison)
                     }
                     _ => { this.error_of([left, right], span, HirOrigin::ThreeWayComparison) }
@@ -578,6 +578,15 @@ implement struct HirLowering {
         };
     }
 
+    /// `written`, the argument at `position` of the macro's call that the call
+    /// `meant` of a member may be, as the value it gives.  What only a macro is
+    /// given gives none, and the call of a member is refused for it.
+    private lower_member_argument(mut &this, written: ExpressionNode*, meant: &MemberCall, position: i64) -> HirExpressionId {
+        if (!meant.gives_value[position]) { return this.error_of([], written.span, HirOrigin::Written); }
+        // Where the macro's call is refused each is resolved as a function's.
+        return this.lower_expression(if (meant.macro_call.is_none()) { written } else { ExpressionNode::argument_value(written) });
+    }
+
     /// A call, with `before` and `after` passed around the arguments it
     /// writes (a pipe's value).  A call of a member is the call of a method.
     lower_call(mut &this, e: ExpressionNode*, n: CallExpr*, before: [HirExpressionId], after: [HirExpressionId], origin: HirOrigin) -> HirExpressionId {
@@ -613,13 +622,25 @@ implement struct HirLowering {
             // The syntax tree repeats a method's type arguments on the call:
             // the name layer's answers for both are read, and one list kept.
             const method_arguments: [HirTypeId] = this.lower_types(&member.generic_args);
+            const as_macro: Option<&MemberCall> = this.answers.table().member_call(e.id);
             mut arguments: [HirExpressionId] = before;
-            arguments.append(&this.lower_expressions(&n.arguments));
+            match (as_macro) {
+                Option::Some(meant) => {
+                    // The receiver and what is piped in come before them.
+                    const first: i64 = 1 + arguments.length();
+                    for (mut i: i64 = 0; i < n.arguments.length(); i++) { arguments.push(this.lower_member_argument(n.arguments[i], meant, first + i)); }
+                }
+                Option::None        => { arguments.append(&this.lower_expressions(&n.arguments)); }
+            }
             arguments.append(&after);
+            const site: Option<HirSite> = match (as_macro) {
+                Option::Some(_) => { Option::Some(this.site_on_value(e, receiver, member.member_span, method_arguments.clone(), &arguments)) }
+                Option::None    => { Option::None }
+            };
             const call: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
                 receiver: receiver,
                 method: HirSegment { name: member.member.spelling(), arguments: method_arguments, span: this.here(member.member_span) },
-                arguments: arguments, required_trait: required,
+                arguments: arguments, required_trait: required, as_macro: site,
             }), e.span, origin);
             this.nodes.wrote_expression(n.callee.id, call);
             return call;
