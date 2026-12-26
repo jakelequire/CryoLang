@@ -6,7 +6,9 @@
 namespace compiler::typeck::expressions;
 
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
-import compiler::hir::{ HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirLoop, HirLoopId, HirOrigin, HirStatement, HirStatementKind, UnaryOperator };
+import compiler::hir::{
+    HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirLoop, HirLoopId, HirOrigin, HirStatement, HirStatementKind, UnaryOperator,
+};
 import compiler::typeck::{ BodyChecker, DeclaredType, GivenTo, PastedValue, WrittenValue };
 import compiler::types::{ TypeKind, TypeRef };
 
@@ -57,6 +59,16 @@ implement struct BodyChecker {
                     Option::Some(pasted) => { this.expression(pasted, expected) }
                     Option::None         => { nothing }
                 }
+            }
+            HirExpressionKind::Choice(choice) => {
+                const chosen: HirExpressionId = match (this.choose(id, choice.id)) {
+                    Option::Some(chosen) => { chosen }
+                    Option::None         => { return nothing; }
+                };
+                this.chosen.push(chosen);
+                const given: TypeRef = this.expression(chosen, expected);
+                this.chosen.pop();
+                given
             }
             HirExpressionKind::Run(run)     => { this.compile_time_run(id, run.called, expected) }
             HirExpressionKind::If(condition, then_branch, else_branch) => {
@@ -197,11 +209,19 @@ implement struct BodyChecker {
             Option::None        => { id }
         };
         const block: &HirBlock = match (&this.owner.expression(code).kind) {
-            HirExpressionKind::Block(block) if (block.is_pasted && !block.statements.is_empty()) => { &block }
-            _                                                                                    => { return Option::None; }
+            HirExpressionKind::Block(block) if (block.is_pasted) => { &block }
+            _                                                    => { return Option::None; }
         };
+        if (block.statements.is_empty()) {
+            return if (this.is_choice(id)) { Option::Some(PastedValue::Nothing(this.owner.expression(id).span)) } else { Option::None };
+        }
         const last: &HirStatement = this.owner.statement(block.statements[block.statements.length() - 1]);
-        if (block.gives_value) { return Option::Some(PastedValue::LastLine(last.span)); }
+        if (block.gives_value) {
+            match (&last.kind) {
+                HirStatementKind::Expression(value) if (this.is_choice(value)) => { return this.pasted_value(value); }
+                _                                                              => { return Option::Some(PastedValue::LastLine(last.span)); }
+            }
+        }
         const dropped: TypeRef = match (&last.kind) {
             HirStatementKind::Expression(value) => { this.results.type_of(value) }
             _                                   => { TypeRef::invalid() }
@@ -239,6 +259,13 @@ implement struct BodyChecker {
     /// Check a `break`.  One the program writes leaves its loop wherever it
     /// stands; one a loop's lowering made, for the test that ends it, leaves
     /// it only where control reaches it.
+    private is_choice(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Choice(_) => { true }
+            _                            => { false }
+        };
+    }
+
     private break_type(mut &this, target: Option<HirLoopId>, written: &HirExpression) -> TypeRef {
         match (target) {
             Option::Some(id) => { if (this.reached || written.origin == HirOrigin::Written) { this.left[id.index as i64] = true; } }

@@ -545,7 +545,9 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    declared.  What nothing expands yet is refused where it is written (E0120):
    a macro or another item declared in a macro or in a function, a parameter
    with `...`, an insertion longer than a name, one that stands for a name,
-   and what `#` begins except `#return`, a call of the program's own function
+   and what `#` begins except `#return`, `#const` among statements, `#if`
+   among statements, the arms of a `match`, the elements of an array and the
+   arguments of a call that is no macro's, a call of the program's own function
    where a value is, and the types `#block`, `#loop`, `#expression` and
    `#type` of a macro's parameters.  *)
 

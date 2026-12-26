@@ -6,7 +6,10 @@
 
 namespace compiler::ast::compile_time;
 
-import compiler::ast::{ annotation_span, cryo_ast_arena_alloc, DeclarationNode, ExpressionNode, ExprKind, Node, Stmt, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName };
+import compiler::ast::{
+    annotation_span, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, Node, Stmt, StmtKind,
+    TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
+};
 import compiler::diag::{ SourceSpan };
 
 
@@ -269,6 +272,69 @@ type enum CompileTimeForm {
 }
 
 implement enum CompileTimeForm {
+    /// The form that stands in place of the entry `node` of a list; null for
+    /// an entry that is itself.
+    static in_place_of(node: Node) -> CompileTimeForm* {
+        if (node.is_null()) { return null; }
+        return match (node) {
+            Node::Stmt(statement)   => { match (statement.kind) { StmtKind::Form(form) => { form } _ => { null } } }
+            Node::Expr(value)       => { match (value.kind) { ExprKind::Form(form) => { form } _ => { null } } }
+            Node::Decl(declaration) => { match (declaration.kind) { DeclKind::Form(form) => { form } _ => { null } } }
+            Node::Arm(arm)          => { arm.form }
+            _                       => { null }
+        };
+    }
+
+    /// The `#if` that stands in place of the entry `node`; null where none
+    /// does.
+    static choice_in_place_of(node: Node) -> CompileTimeIf* {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(node);
+        if (form == null) { return null; }
+        return match (*form) {
+            CompileTimeForm::If(choice) => { choice }
+            _                           => { null }
+        };
+    }
+
+    /// The forms in place of an entry of the list that `e` is written with:
+    /// an array's elements, the arguments of a call, or a match's arms.
+    static written_in(e: ExpressionNode*) -> [CompileTimeForm*] {
+        return match (e.kind) {
+            ExprKind::Array(array)   => { CompileTimeForm::among_values(&array.elements) }
+            ExprKind::Call(call)     => { CompileTimeForm::among_values(&call.arguments) }
+            ExprKind::Pipe(pipe)     => { CompileTimeForm::written_in(pipe.callable) }
+            ExprKind::Match(matched) => { CompileTimeForm::among_arms(&matched.arms) }
+            _                        => { [] }
+        };
+    }
+
+    /// The forms that decide what the statement `s` is: itself, or those
+    /// among a match's arms.
+    static deciding(s: Stmt*) -> [CompileTimeForm*] {
+        return match (s.kind) {
+            StmtKind::Form(form)     => { [form] }
+            StmtKind::Match(matched) => { CompileTimeForm::among_arms(&matched.arms) }
+            _                        => { [] }
+        };
+    }
+
+    private static among_values(values: &[ExpressionNode*]) -> [CompileTimeForm*] {
+        mut forms: [CompileTimeForm*] = [];
+        for (mut i: i64 = 0; i < values.length(); i++) { CompileTimeForm::add_form(Node::Expr(values[i]), &forms); }
+        return forms;
+    }
+
+    private static among_arms(arms: &[MatchArmNode*]) -> [CompileTimeForm*] {
+        mut forms: [CompileTimeForm*] = [];
+        for (mut i: i64 = 0; i < arms.length(); i++) { CompileTimeForm::add_form(Node::Arm(arms[i]), &forms); }
+        return forms;
+    }
+
+    static add_form(entry: Node, forms: mut &[CompileTimeForm*]) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
+        if (form != null) { forms.push(form); }
+    }
+
     /// What the form holds, in source order; an absent part is a null node.
     children(&this) -> [Node] {
         mut held: [Node] = [];
@@ -306,6 +372,25 @@ type struct FormEntries {
     /// Whether the last of them is an expression among statements, written
     /// without its `;`, which makes it a value.
     ends_in_value: boolean;
+
+    /// Whether they are statements the last of which gives a value.
+    gives_value(&this) -> boolean {
+        if (this.ends_in_value || this.entries.is_empty()) { return this.ends_in_value; }
+        const last: Stmt* = this.entries[this.entries.length() - 1].as_stmt();
+        return last != null && last.ends_as_value();
+    }
+
+    /// The forms among them that say what the list around them holds.  One
+    /// among statements says it of its own place alone.
+    deciding(&this) -> [CompileTimeForm*] {
+        mut forms: [CompileTimeForm*] = [];
+        if (this.are_statements()) { return forms; }
+        for (mut i: i64 = 0; i < this.entries.length(); i++) { CompileTimeForm::add_form(this.entries[i], &forms); }
+        return forms;
+    }
+
+    /// Whether they are statements, which declare for each other alone.
+    are_statements(&this) -> boolean { return !this.entries.is_empty() && this.entries[0].as_stmt() != null; }
 }
 
 type struct CompileTimeIf {
@@ -314,6 +399,11 @@ type struct CompileTimeIf {
     /// What `#else` holds.  `#else #if` holds one entry, the second form.
     otherwise:     FormEntries;
     has_otherwise: boolean;
+
+    /// What stands in the list where the condition `is_met`, or is not.
+    entries(&this, is_met: boolean) -> &FormEntries { return if (is_met) { &this.chosen } else { &this.otherwise }; }
+
+    gives_value(&this) -> boolean { return this.chosen.gives_value() || this.otherwise.gives_value(); }
 }
 
 type struct CompileTimeFor {

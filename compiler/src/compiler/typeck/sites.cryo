@@ -7,11 +7,11 @@
 namespace compiler::typeck::sites;
 
 import compiler::declarations::{ DeclarationChecks, ItemScope };
-import compiler::diag::{ SourceSpan };
-import compiler::expansion::{ PastedSite };
-import compiler::hir::{ HirBlock, HirExpressionId, HirExtent, HirItemKind, HirLocal, HirOwner, HirSignature, HirSite, HirStatementKind };
+import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
+import compiler::expansion::{ ChoiceStep, PastedSite };
+import compiler::hir::{ HirBlock, HirChoiceId, HirExpressionId, HirExtent, HirItemKind, HirLocal, HirOwner, HirSignature, HirSite, HirStatementKind };
 import compiler::typeck::{ ArgumentPlace, BodyChecker, GenericFunction, PastedPiece, TypeArguments };
-import compiler::types::{ HeadUnifier, ResolutionContext, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeValue, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
 
 /// What a macro's call gives it: the type of each of its type parameters, and
 /// the one each value is held as.
@@ -31,6 +31,7 @@ implement struct BodyChecker {
             _                            => { return Option::None; }
         };
         const given: GivenToMacro = this.given_to_macro(id, site, head, signature)?;
+        const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const before: HirExtent = this.owner.extent();
         const pasted: PastedSite = this.ctx.pasting.expand(this.owner.id, site);
         this.make_room(&before);
@@ -41,9 +42,54 @@ implement struct BodyChecker {
             for (mut i: i64 = 0; i < signature.generics.length(); i++) { bound.add_binding(signature.generics[i].symbol, given.type_arguments[i]); }
             this.scope.paste_parameters(&pasted.type_parameters, head.item.generics(), bound);
         }
-        DeclarationChecks::pasted(this.ctx, this.program, this.owner, &before, &this.scope);
-        BodyChecker::check_what_is_read(this.ctx, this.program, this.owner.id, &before);
-        return Option::Some(pasted.root);
+        return if (this.holds_up(&before, said)) { Option::Some(pasted.root) } else { Option::None };
+    }
+
+    /// Hold what was pasted after `before` to what a body is held to before it
+    /// is checked, and say whether it is right: whether nothing of it was
+    /// refused since `said`.
+    private holds_up(&this, before: &HirExtent, said: DiagnosticSnapshot) -> boolean {
+        DeclarationChecks::pasted(this.ctx, this.program, this.owner, before, &this.scope);
+        BodyChecker::check_what_is_read(this.ctx, this.program, this.owner.id, before);
+        return this.ctx.diagnostics.errors_since(said) == 0;
+    }
+
+    /// Paste what `id`, the choice `choice`, is, each condition run in turn.
+    /// None where one is refused, or nothing runs in this build.
+    choose(mut &this, id: HirExpressionId, choice: HirChoiceId) -> Option<HirExpressionId> {
+        loop {
+            const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+            const before: HirExtent = this.owner.extent();
+            const step: ChoiceStep = this.ctx.pasting.choose(this.owner.id, choice);
+            this.make_room(&before);
+            if (!this.holds_up(&before, said)) { return Option::None; }
+            match (step) {
+                ChoiceStep::Condition(condition) => { this.ctx.pasting.decide(choice, this.is_met(condition)?); }
+                ChoiceStep::Code(code)           => {
+                    this.results.pasted.insert(id.index, PastedPiece { first: before.expressions as u32, root: code });
+                    return Option::Some(code);
+                }
+            }
+        }
+    }
+
+    /// Whether `condition`, which runs while compiling, is met; none where it
+    /// gives no answer.
+    private is_met(mut &this, condition: HirExpressionId) -> Option<boolean> {
+        this.condition(condition);
+        if (this.ctx.type_arena.kind_of(this.results.type_of(condition)) != TypeKind::Bool) { return Option::None; }
+        return match (this.ctx.const_table.given_by(this.owner.id, condition)) {
+            Option::Some(given) => {
+                match (given.value) {
+                    CompileTimeValue::Integer(number) => { Option::Some(number.bits != 0) }
+                    _                                 => { Option::None }
+                }
+            }
+            Option::None        => {
+                this.ctx.const_table.times_lacking += 1;
+                Option::None
+            }
+        };
     }
 
     /// Check what the call `id`, at `site`, gives the macro `head`, declared

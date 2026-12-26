@@ -14,14 +14,14 @@
 namespace compiler::hir::lower_bodies;
 
 import compiler::ast::{
-    AsmBlockStmt, AsmOperand, BlockStmt, CompileTimeForm, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, ExpressionNode, ForInStmt, Stmt,
-    StmtKind, VarDecl,
+    AsmBlockStmt, AsmOperand, BlockStmt, CompileTimeForm, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, ExpressionNode, ForInStmt,
+    FormEntries, Stmt, StmtKind, VarDecl,
 };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirFieldPattern, HirLocalId, HirLocalKind, HirLoop,
-    HirLoopId, HirLoopsAround, HirLowering, HirMethodCall, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind, HirSegment, HirStatement,
-    HirStatementId, HirStatementKind, HirTypeId, UnaryOperator,
+    HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirChosenCode, HirExpression, HirExpressionId, HirExpressionKind, HirFieldPattern, HirLocalId,
+    HirLocalKind, HirLoop, HirLoopId, HirLoopsAround, HirLowering, HirMethodCall, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind, HirSegment,
+    HirStatement, HirStatementId, HirStatementKind, HirTypeId, UnaryOperator,
 };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot };
 
@@ -108,15 +108,58 @@ implement struct HirLowering {
         };
     }
 
+    static origin_of_statement(s: Stmt*) -> HirOrigin { return if (s.generated) { HirOrigin::Generated } else { HirOrigin::Written }; }
+
+    /// The expression `s` is, a `match` or an `#if`: a choice until each `#if`
+    /// that says what it is has been decided.
+    lower_deciding(mut &this, s: Stmt*, origin: HirOrigin) -> HirExpressionId {
+        if (this.undecided_among(&CompileTimeForm::deciding(s), this.place.environment).is_some()) {
+            const gives_value: boolean = match (s.kind) {
+                StmtKind::Form(_) => { s.ends_as_value() }
+                _                 => { true }
+            };
+            return this.choice(HirChosenCode::Statement(s), gives_value, s.span, origin);
+        }
+        return match (s.kind) {
+            StmtKind::Match(m) => {
+                const matched: HirExpressionId = this.lower_expression(m.subject);
+                const arms: [HirArm] = this.lower_arms(&m.arms);
+                this.add_expression(HirExpressionKind::Match(matched, arms), s.span, origin)
+            }
+            StmtKind::Form(form) => {
+                match (*form) {
+                    CompileTimeForm::If(choice) => { this.lower_chosen_statements(this.entries_of(choice), s.span, origin) }
+                    _                           => {
+                        this.fail("a form nothing expanded", s.span);
+                        this.error_of([], s.span, origin)
+                    }
+                }
+            }
+            _ => {
+                this.fail("a statement nothing decides about", s.span);
+                this.error_of([], s.span, origin)
+            }
+        };
+    }
+
+    /// The statements an `#if` chose, as the block they are.
+    private lower_chosen_statements(mut &this, chosen: &FormEntries, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        mut statements: [HirStatementId] = [];
+        for (mut i: i64 = 0; i < chosen.entries.length(); i++) { this.lower_statement(chosen.entries[i].as_stmt(), &statements); }
+        return this.add_expression(HirExpressionKind::Block(HirBlock {
+            statements: statements, is_unsafe: false, is_pasted: true, gives_value: chosen.gives_value(),
+        }), span, origin);
+    }
+
     /// The statements `s` is, added to `into`.
     lower_statement(mut &this, s: Stmt*, into: mut &[HirStatementId]) -> void {
-        const origin: HirOrigin = if (s.generated) { HirOrigin::Generated } else { HirOrigin::Written };
+        const origin: HirOrigin = HirLowering::origin_of_statement(s);
         match (s.kind) {
             StmtKind::Block(_) | StmtKind::UnsafeBlock(_) => {
                 into.push(this.statement_of(this.lower_block_statement(s, origin), s.span, origin));
             }
             StmtKind::Expr(e) => { into.push(this.statement_of(this.lower_expression(e.expression), s.span, origin)); }
-            StmtKind::Decl(d) => { this.lower_local_declaration(d.declaration, into); }
+            StmtKind::Decl(d) => { this.lower_local_declaration(d.declaration, false, into); }
             StmtKind::Return(r) => {
                 mut value: Option<HirExpressionId> = Option::None;
                 if (r.expression != null) { value = Option::Some(this.lower_expression(r.expression)); }
@@ -130,16 +173,11 @@ implement struct HirLowering {
                 into.push(this.statement_of(this.add_expression(
                     HirExpressionKind::If(condition, then_branch, else_branch), s.span, origin), s.span, origin));
             }
-            StmtKind::Match(m) => {
-                const matched: HirExpressionId = this.lower_expression(m.subject);
-                const arms: [HirArm] = this.lower_arms(&m.arms);
-                into.push(this.statement_of(this.add_expression(HirExpressionKind::Match(matched, arms), s.span, origin),
-                    s.span, origin));
-            }
             StmtKind::StaticMatch(m) => {
                 const lowered: HirExpressionKind = this.lower_static_match(m.scrutinee, &m.arms);
                 into.push(this.statement_of(this.add_expression(lowered, s.span, origin), s.span, origin));
             }
+            StmtKind::Match(_) => { into.push(this.statement_of(this.lower_deciding(s, origin), s.span, origin)); }
             StmtKind::Asm(a) => {
                 const lowered: HirAssembly = this.lower_assembly(a);
                 into.push(this.statement_of(this.add_expression(HirExpressionKind::Assembly(lowered), s.span, origin),
@@ -157,7 +195,8 @@ implement struct HirLowering {
                         const value: Option<HirExpressionId> = if (returned == null) { Option::None } else { Option::Some(this.lower_expression(returned)) };
                         into.push(this.statement_of(this.leaving(HirExpressionKind::Return(value), "`#return`", s.span, origin), s.span, origin));
                     }
-                    _ => { this.fail("code nothing pasted", s.span); }
+                    CompileTimeForm::Const(declared) => { this.lower_local_declaration(declared, true, into); }
+                    _                                => { into.push(this.statement_of(this.lower_deciding(s, origin), s.span, origin)); }
                 }
             }
             StmtKind::StaticAssertion(_) => { this.fail("code nothing pasted", s.span); }
@@ -193,8 +232,15 @@ implement struct HirLowering {
     }
 
     /// `leaves`, which leaves the function `written` is in.  In a lambda that
-    /// its code is only pasted in, it would leave the lambda, and is refused.
+    /// its code is only pasted in, it would leave the lambda, and in code that
+    /// runs while compiling there is no function to leave: both are refused.
     leaving(mut &this, leaves: HirExpressionKind, written: string, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        if (this.place.return_runs < this.place.runs) {
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{written} cannot leave a function from code that runs while it is compiled");
+            d = d.at_with_label(this.here(span), "this runs in the compiler");
+            this.ctx.diagnostics.emit(d.help("what runs while compiling gives a value; the function it is in runs only later"));
+            return this.add_expression(HirExpressionKind::Error([]), span, origin);
+        }
         if (this.place.return_depth == this.place.lambda_depth) { return this.add_expression(leaves, span, origin); }
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{written} cannot leave a function from a lambda inside it");
         d = d.at_with_label(span, "in code a macro pastes in a lambda");
@@ -300,28 +346,34 @@ implement struct HirLowering {
         return this.statement_of(whole, span, origin);
     }
 
-    /// A declaration in a body: a local, or a destructure.
-    lower_local_declaration(mut &this, d: DeclarationNode*, into: mut &[HirStatementId]) -> void {
+    /// The declaration `d` in a body, a local or a destructure, whose value `runs` while compiling or is worked out
+    /// where it stands, added to `into`.
+    lower_local_declaration(mut &this, d: DeclarationNode*, runs: boolean, into: mut &[HirStatementId]) -> void {
         const origin: HirOrigin = HirLowering::origin_of(d);
         match (d.kind) {
-            DeclKind::Variable(v) => { into.push(this.lower_local(d, v, origin)); }
+            DeclKind::Variable(v) => { into.push(this.lower_local(d, v, runs, origin)); }
             DeclKind::Destructure(t) => {
                 const pattern: HirPatternId = this.lower_destructure_pattern(t);
                 mut written: Option<HirTypeId> = Option::None;
                 if (t.type_annotation != null) { written = Option::Some(this.lower_type(t.type_annotation)); }
-                mut value: Option<HirExpressionId> = Option::None;
-                if (t.initializer != null) { value = Option::Some(this.lower_expression(t.initializer)); }
+                const value: Option<HirExpressionId> = this.initial_value(t.initializer, runs);
                 into.push(this.add_statement(HirStatementKind::Let(pattern, written, value), d.span, origin));
             }
             _ => { this.fail("a declaration of this kind in a body", d.span); }
         }
     }
 
-    lower_local(mut &this, d: DeclarationNode*, v: VarDecl*, origin: HirOrigin) -> HirStatementId {
+    /// The value `written` that a declaration starts with, which `runs` while
+    /// compiling or not; none where it writes none.
+    private initial_value(mut &this, written: ExpressionNode*, runs: boolean) -> Option<HirExpressionId> {
+        if (written == null) { return Option::None; }
+        return Option::Some(if (runs) { this.run_of(written, written.span, HirOrigin::Written) } else { this.lower_expression(written) });
+    }
+
+    lower_local(mut &this, d: DeclarationNode*, v: VarDecl*, runs: boolean, origin: HirOrigin) -> HirStatementId {
         mut written: Option<HirTypeId> = Option::None;
         if (v.type_annotation != null) { written = Option::Some(this.lower_type(v.type_annotation)); }
-        mut value: Option<HirExpressionId> = Option::None;
-        if (v.initializer != null) { value = Option::Some(this.lower_expression(v.initializer)); }
+        const value: Option<HirExpressionId> = this.initial_value(v.initializer, runs);
         const local: HirLocalId = this.declare(this.answers.binding(d.id), v.name.spelling(), HirLocalKind::Variable, v.is_mutable,
             d.name_span, v.kw_span);
         const pattern: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), d.span, origin);

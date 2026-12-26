@@ -6,7 +6,8 @@ namespace compiler::expansion::pasting;
 import compiler::ast::{ NodeId };
 import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::hir::{
-    HirCode, HirExpressionId, HirLocalId, HirLowering, HirOwner, HirPlace, HirProgram, HirSite, HirSiteId, HirWrittenSite, LoweredPiece, OwnerId, PastedMacro,
+    HirChoiceId, HirCode, HirExpressionId, HirLocalId, HirLowering, HirOwner, HirPlace, HirProgram, HirSite, HirSiteId, HirWrittenSite, LoweredPiece, OwnerId,
+    PastedMacro,
 };
 import compiler::names::{ SymbolID };
 import compiler::resolver::{ NameContext };
@@ -24,6 +25,14 @@ type struct PastedSite {
     parameters:      [HirLocalId];
 }
 
+/// What comes next where code depends on `#if`.
+type enum ChoiceStep {
+    /// A condition, which has to run and be answered (`Pasting::decide`).
+    Condition(HirExpressionId);
+    /// The code, every condition answered.
+    Code(HirExpressionId);
+}
+
 type struct Pasting {
     program:  mut HirProgram*;
     lowering: HirLowering;
@@ -39,9 +48,14 @@ type struct Pasting {
 
     /// Paste `code` at `site` in the body of `owner`: what it is there.
     paste(mut &this, owner: OwnerId, code: &HirCode, site: &HirPlace) -> HirExpressionId {
-        const piece: LoweredPiece = this.lowering.lower_piece(this.program.owner(owner), code, site);
-        this.program.grow(owner, piece.nodes, piece.root);
-        return piece.root;
+        return this.add(owner, this.lowering.lower_piece(this.program.owner(owner), code, site));
+    }
+
+    /// Add `piece` to the body of `owner`: what it is there.
+    private add(&this, owner: OwnerId, piece: LoweredPiece) -> HirExpressionId {
+        const root: HirExpressionId = piece.root;
+        this.program.grow(owner, piece.nodes, root);
+        return root;
     }
 
     /// Paste what the macro called at `site` in the body of `owner` is
@@ -53,6 +67,20 @@ type struct Pasting {
         this.program.grow(owner, pasted.nodes, pasted.root);
         return PastedSite { root: pasted.root, type_parameters: pasted.type_parameters, parameters: pasted.parameters };
     }
+
+    /// Paste what comes next at the choice `choice` in the body of `owner`.
+    choose(mut &this, owner: OwnerId, choice: HirChoiceId) -> ChoiceStep {
+        const written: &HirOwner = this.program.owner(owner);
+        return match (this.lowering.lower_condition(written, choice)) {
+            Option::Some(condition) => {
+                ChoiceStep::Condition(this.add(owner, condition))
+            }
+            Option::None            => { ChoiceStep::Code(this.add(owner, this.lowering.lower_chosen(written, choice))) }
+        };
+    }
+
+    /// Say whether the condition pasted last at the choice `choice` is met.
+    decide(mut &this, choice: HirChoiceId, is_met: boolean) -> void { this.lowering.decide(choice, is_met); }
 
     /// Whether the macros around `site` are few enough for one more; where
     /// they are not they are refused (E0323), and so, without a word, is
@@ -88,7 +116,7 @@ type struct Pasting {
             taken.push(step.call);
             d = d.with_note_at(f"`{this.name_at(around[i + 1])}` calls `{this.name_at(around[i])}`", step.span);
         }
-        return d.help("a macro's code is pasted before the program runs, so a condition in it does not end the calls: write a function, which may call itself");
+        return d.help("a macro's code is pasted before the program runs, so an `if` in it does not end the calls: use `#if`, whose condition runs while compiling, or write a function, which may call itself");
     }
 
     private name_at(&this, site: HirSiteId) -> string { return this.lowering.macro_at(site).name.text(this.lowering.intern); }

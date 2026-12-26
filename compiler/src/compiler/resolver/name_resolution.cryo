@@ -19,13 +19,14 @@ import std::collections::string::{ String };
 import std::core::option::{ Option };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
-    AlignofExpr, annotation_span, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation, CodeExpr, CompileTimeForm,
+    AlignofExpr, annotation_span, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation, CodeExpr, CompileTimeForm,
     DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock,
-    FieldDecl, ForInStmt, FormatStringExpr, ForStmt, FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle,
-    InsertionExpr, IntrinsicDecl, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MemberAccessExpr, MethodDecl, NamedAnnotation, NewExpr, Node, NodeId,
-    ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation, RangeExpr, ReturnStmt, ScopeResolutionExpr, SizeofExpr,
-    StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt, StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr, TraitBound,
-    TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk, WhileStmt, WrittenName, WrittenPath,
+    FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl,
+    ImportStyle, InsertionExpr, IntrinsicDecl, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl,
+    NamedAnnotation, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation, RangeExpr,
+    ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt, StmtKind, StructDecl,
+    StructExpr, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk,
+    WhileStmt, WrittenName, WrittenPath,
 };
 import compiler::modules::{ CRecordRef, ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch };
 import compiler::utils::{ Log, LogArea, LogLevel };
@@ -39,8 +40,8 @@ type struct ParamProjection {
     param:  SymbolID;
     ann:    NamedAnnotation*;
     proj:   ProjectionAnnotation*;
-    /// Whether it is written in a macro (`Resolutions::enter_macro`).
-    in_macro: boolean;
+    /// Whether it is in code that is lowered later (`Resolutions::defer`).
+    deferred: boolean;
 }
 
 /// What `This` stands for where a piece of source is written.
@@ -100,6 +101,9 @@ type struct NameResolver {
     walked_macro: MacroDecl*;
     /// The macros called so far in the body being walked.
     macros_called: [MacroDecl*];
+    /// What the statements in the braces of each `#if` before declared, in
+    /// that body.
+    declared_in_choices: [DeclarationNode*];
     /// The name a type alias binds, while its target annotation is stamped:
     /// barred from the did-you-mean, since rewriting the target to it would
     /// make the alias its own meaning.  Empty elsewhere.
@@ -135,6 +139,7 @@ type struct NameResolver {
             returns_from_macro: false,
             walked_macro:      null,
             macros_called:     [],
+            declared_in_choices: [],
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
             this_sym:          resolver.intern_table.intern("this"),
@@ -1268,12 +1273,17 @@ type struct NameResolver {
             }
         } else {
             const hidden: DeclarationNode* = this.declared_by_called(node.name);
+            const ended: SourceSpan = this.declared_in_choice(node.name);
             const seen: [string] = this.visible_local_names();
             mut spellings: [Str] = [];
             for (mut i: i64 = 0; i < seen.length(); i++) { spellings.push(seen[i]); }
             match (find_best_candidate(name, &spellings)) {
                 _ if (hidden != null) => {
                     d = d.with_note_at(f"a macro called above declares `{name}` here, and only that macro's code sees it", hidden.name_span);
+                }
+                _ if (ended.has_location()) => {
+                    d = d.with_note_at(f"`{name}` is declared here, in the braces of `#if`, and ends where they close", ended);
+                    d = d.help(f"declare `{name}` before the `#if`, and assign to it in the braces");
                 }
                 Option::Some(best)                        => { d = d.similar_name(seen[best], "local", e.span, true); }
                 Option::None if (this.walked_macro != null) => { d = d.help(this.name_of_a_caller(e, name)); }
@@ -2303,7 +2313,7 @@ type struct NameResolver {
                         const p: SymbolID = this.ctx.resolutions.name(bn.id).generic_param_sym();
                         if (p.is_valid()) {
                             this.param_projections.push(ParamProjection {
-                                param: p, ann: null, proj: pj, in_macro: this.ctx.resolutions.is_in_macro(),
+                                param: p, ann: null, proj: pj, deferred: this.ctx.resolutions.is_deferred(),
                             });
                         }
                     }
@@ -3027,7 +3037,7 @@ type struct NameResolver {
                 match (r) {
                     Res::TypeRelative(ResBase::GenericParam(p), 1) => {
                         this.param_projections.push(ParamProjection {
-                            param: p, ann: n, proj: null, in_macro: this.ctx.resolutions.is_in_macro(),
+                            param: p, ann: n, proj: null, deferred: this.ctx.resolutions.is_deferred(),
                         });
                     }
                     _ => {}
@@ -3134,10 +3144,10 @@ type struct NameResolver {
                 fmt::format("no bound of `%s` declares `%s`", param, member)
             });
             this.ctx.diagnostics.emit(d);
-            const outside: boolean = this.ctx.resolutions.enter_macro(pp.in_macro);
+            const outside: boolean = this.ctx.resolutions.defer(pp.deferred);
             if (pp.ann != null) { this.ctx.resolutions.restate(pp.ann.id, Res::Err); }
             if (pp.proj != null) { this.ctx.resolutions.refuse(pp.proj.id); }
-            this.ctx.resolutions.enter_macro(outside);
+            this.ctx.resolutions.defer(outside);
         }
         this.param_projections = [];
     }
@@ -3246,8 +3256,10 @@ type struct NameResolver {
         this.resolver.restore_scope(place.module, place.scope);
         this.this_means = place.this_means;
         const called_outside: i64 = this.macros_called.length();
+        const declared_outside: i64 = this.declared_in_choices.length();
         this.visit_block_contents(body);
         this.macros_called.truncate(called_outside);
+        this.declared_in_choices.truncate(declared_outside);
         this.resolver.restore_scope(outside.module, outside.scope);
         this.this_means = outside.this_means;
     }
@@ -4467,7 +4479,42 @@ implement trait Walk for struct NameResolver {
         }
     }
 
-    walk_call(mut &this, e: ExpressionNode*, node: CallExpr*) -> void { this.walk_called(e, node, &node.arguments); }
+    /// A `#` runs a function: a macro has no code of its own to run.
+    walk_run(mut &this, e: ExpressionNode*, node: RunExpr*) -> void {
+        RunExpr::walk_children(node, this);
+        const callee: ExpressionNode* = ExpressionNode::call_of(node.call).callee;
+        const called: DefId = this.macro_called(callee);
+        if (!called.is_valid()) { return; }
+        const name: string = ExpressionNode::spell(callee, this.resolver.intern_table);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`#` runs a function, and `{name}` is a macro");
+        d = d.at_with_label(callee.span, "a macro, whose code is pasted here");
+        d = d.with_note_at(f"`{name}` is declared here", this.ctx.declared.declaration_of(called).name_span);
+        this.ctx.diagnostics.emit(d.help(f"write `{name}(...)` to paste its code; to run that while compiling, name its value: `#const value = {name}(...);`"));
+    }
+
+    walk_call(mut &this, e: ExpressionNode*, node: CallExpr*) -> void {
+        const outside: boolean = this.defer_for(&CompileTimeForm::written_in(e));
+        this.walk_called(e, node, &node.arguments);
+        this.ctx.resolutions.defer(outside);
+    }
+
+    walk_array_literal(mut &this, e: ExpressionNode*, node: ArrayExpr*) -> void {
+        const outside: boolean = this.defer_for(&CompileTimeForm::written_in(e));
+        ArrayExpr::walk_children(node, this);
+        this.ctx.resolutions.defer(outside);
+    }
+
+    walk_match_expr(mut &this, e: ExpressionNode*, node: MatchExpr*) -> void {
+        const outside: boolean = this.defer_for(&CompileTimeForm::written_in(e));
+        MatchExpr::walk_children(node, this);
+        this.ctx.resolutions.defer(outside);
+    }
+
+    walk_match_stmt(mut &this, s: Stmt*, node: MatchStmt*) -> void {
+        const outside: boolean = this.defer_for(&CompileTimeForm::deciding(s));
+        MatchStmt::walk_children(node, this);
+        this.ctx.resolutions.defer(outside);
+    }
 
     /// A pipe into a call is that call, its value one more argument.
     walk_pipe(mut &this, e: ExpressionNode*, node: PipeExpr*) -> void {
@@ -4476,7 +4523,9 @@ implement trait Walk for struct NameResolver {
             PipeExpr::walk_children(node, this);
             return;
         }
+        const outside: boolean = this.defer_for(&CompileTimeForm::written_in(e));
         this.walk_called(node.callable, call, &node.arguments_of(call));
+        this.ctx.resolutions.defer(outside);
     }
 
     /// A piece of code: a block's names are its own, those of the values it
@@ -4510,14 +4559,15 @@ implement trait Walk for struct NameResolver {
             if (taken != null) { this.code_parameters.push(Pair::new(this.ctx.resolutions.binding(node.parameters[i].id), taken)); }
         }
         this.stamp_trait_bounds(&node.trait_bounds);
-        const outside: boolean = this.ctx.resolutions.enter_macro(true);
+        const outside: boolean = this.ctx.resolutions.defer(true);
         this.returns_from_macro = true;
         this.walked_macro = node;
         this.visit_block_contents(node.body);
         this.walked_macro = null;
         this.macros_called.clear();
+        this.declared_in_choices.clear();
         this.returns_from_macro = false;
-        this.ctx.resolutions.enter_macro(outside);
+        this.ctx.resolutions.defer(outside);
         this.code_parameters.clear();
         this.resolver.exit_scope();
     }
@@ -4718,8 +4768,16 @@ implement trait Walk for struct NameResolver {
         match (*node) {
             CompileTimeForm::Return(_) if (!this.returns_from_macro) => {
                 mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#return` stands only in a macro's own code");
-                d = d.at_with_label(span, if (this.ctx.resolutions.is_in_macro()) { "not directly in a macro's code" } else { "in no macro's code" });
+                d = d.at_with_label(span, "not a macro's own code");
                 this.ctx.diagnostics.emit(d.help("it returns from the function the macro is called in; everywhere else, write `return`"));
+            }
+            CompileTimeForm::If(choice) => {
+                const outside: boolean = this.ctx.resolutions.defer(true);
+                this.walk_expr(choice.condition);
+                this.walk_entries(&choice.chosen);
+                this.walk_entries(&choice.otherwise);
+                this.ctx.resolutions.defer(outside);
+                return;
             }
             _ => { }
         }
@@ -4871,6 +4929,10 @@ implement trait Walk for struct NameResolver {
 
 
     walk_match_arm(mut &this, node: MatchArmNode*) -> void {
+        if (node.form != null) {
+            this.walk_form(node.span, node.form);
+            return;
+        }
         // Each arm gets its own scope for pattern bindings
         this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", node.span);
 
@@ -5208,9 +5270,9 @@ type struct NameResolutionPass {
                     _ => { }
                 }
                 if (with_arguments && node.scope.leaf_argument_count() == 0) {
-                    const outside: boolean = ctx.resolutions.enter_macro(ctx.alias_paths[i].in_macro);
+                    const outside: boolean = ctx.resolutions.defer(ctx.alias_paths[i].deferred);
                     ctx.resolutions.read_as(node_e.id, Reading::AliasArguments(target));
-                    ctx.resolutions.enter_macro(outside);
+                    ctx.resolutions.defer(outside);
                 }
                 if (with_arguments || !next.is_valid()) { break; }
                 alias = NameResolutionPass::alias_decl(ctx, next);

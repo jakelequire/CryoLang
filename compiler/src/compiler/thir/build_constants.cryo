@@ -4,8 +4,9 @@
 namespace compiler::thir::build_constants;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirPatternId, HirPatternKind, HirStatementKind };
 import compiler::thir::{ ExpressionId, LoweringFailure, ScopeId, ScopeKind, ThirBlock, ThirBuilder, ThirExpressionKind, ThirLiteral };
+import compiler::typeck::{ MemberAnswer };
 import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, TypeKind, TypeRef };
 
 implement struct ThirBuilder {
@@ -54,6 +55,10 @@ implement struct ThirBuilder {
             Option::Some(value) => { return Result::Ok(this.add(value, held, span)); }
             Option::None        => { }
         }
+        match (this.known_part(local, span)) {
+            Option::Some(part) => { return Result::Ok(part); }
+            Option::None       => { }
+        }
         const declared: &HirLocal = this.owner.local(local);
         const name: string = this.ctx.resolve_str(declared.name);
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"this code runs while the program is compiled, and `{name}` is not known until it runs");
@@ -69,6 +74,65 @@ implement struct ThirBuilder {
         refusal = refusal.help("give it a number, a string literal or a constant, or a `const` that holds one");
         this.ctx.emit_diagnostic(refusal);
         return Result::Err(LoweringFailure { reason: "local not known while compiling", span: span, is_refused: true });
+    }
+
+    /// The part `local` names of what code gave while it was compiled, where a
+    /// declaration takes that apart; none for any other local.
+    private known_part(mut &this, local: HirLocalId, span: SourceSpan) -> Option<ExpressionId> {
+        if (this.owner.local(local).mutable) { return Option::None; }
+        for (mut i: i64 = 0; i < this.owner.statements.length(); i++) {
+            match (&this.owner.statements[i].kind) {
+                HirStatementKind::Let(pattern, _, Option::Some(value)) if (this.position_in(pattern, local).is_some()) => {
+                    // A step the check recorded makes another value of it.
+                    if (this.results.adjustments.contains_key(&value.index)) { return Option::None; }
+                    const constant: CompileTimeConstant = this.ctx.const_table.given_by(this.owner.id, value)?;
+                    return Option::Some(this.part_of(this.constant(&constant, this.checked_type(value), span), pattern, local, span));
+                }
+                _ => { }
+            }
+        }
+        return Option::None;
+    }
+
+    /// The part that `local` names of `whole`, which `pattern` takes apart.
+    private part_of(mut &this, whole: ExpressionId, pattern: HirPatternId, local: HirLocalId, span: SourceSpan) -> ExpressionId {
+        const at: (i64, HirPatternId) = match (this.position_in(pattern, local)) {
+            Option::Some(at) => { at }
+            Option::None     => { return whole; }
+        };
+        const (position, part) = at;
+        const held: TypeRef = this.decided_type(match (&this.owner.pattern(part).kind) {
+            HirPatternKind::Binding(_) => { this.results.local_type(local) }
+            _                          => { this.answer_of(part).value }
+        });
+        return this.part_of(this.add(ThirExpressionKind::Field(whole, position), held, span), part, local, span);
+    }
+
+    /// The part of what `pattern` takes apart that is `local` or holds it, and
+    /// its position; none where no part does.
+    private position_in(&this, pattern: HirPatternId, local: HirLocalId) -> Option<(i64, HirPatternId)> {
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Tuple(parts)  => {
+                for (mut i: i64 = 0; i < parts.length(); i++) { if (this.names_local(parts[i], local)) { return Option::Some((i, parts[i])); } }
+            }
+            HirPatternKind::Fields(parts) => {
+                for (part in parts.iterate_references()) {
+                    match (&this.answer_of(part.pattern).named) {
+                        Option::Some(MemberAnswer::Field(field)) if (this.names_local(part.pattern, local)) => { return Option::Some((field, part.pattern)); }
+                        _                                                                                   => { }
+                    }
+                }
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
+    private names_local(&this, pattern: HirPatternId, local: HirLocalId) -> boolean {
+        return match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(bound) => { bound == local }
+            _                              => { this.position_in(pattern, local).is_some() }
+        };
     }
 
     private known_value(&this, local: HirLocalId, held: TypeRef) -> Option<ThirExpressionKind> {

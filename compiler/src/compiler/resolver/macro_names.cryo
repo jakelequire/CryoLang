@@ -6,13 +6,13 @@
 
 namespace compiler::resolver::macro_names;
 
-import compiler::resolver::{ MacroArgument, MacroCall, NameResolver };
-import compiler::names::{ DefId, DefKind, Res, ResSlot };
+import compiler::resolver::{ MacroArgument, MacroCall, NameResolver, ScopeKind };
+import compiler::names::{ DefId, DefKind, Res, ResSlot, SymbolStr };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import std::core::option::{ Option };
 import compiler::ast::{
-    BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, DeclarationNode, ExpressionNode, ExprKind, IdentifierExpr, InsertionExpr, MacroDecl, PieceOfCode,
-    Stmt, TypeAnnotation, VarDecl,
+    BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr,
+    InsertionExpr, MacroDecl, Node, PieceOfCode, Stmt, TypeAnnotation, VarDecl,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -91,6 +91,46 @@ implement struct NameResolver {
         return if (this.names_macro(named)) { named } else { DefId::invalid() };
     }
 
+    /// Statements in the braces of a form are a block's, whose names end
+    /// with it.
+    walk_entries(mut &this, held: &FormEntries) -> void {
+        if (!held.are_statements()) {
+            for (mut i: i64 = 0; i < held.entries.length(); i++) { this.walk_node(held.entries[i]); }
+            return;
+        }
+        this.resolver.enter_scope(ScopeKind::Block, "<block>", held.entries[0].span());
+        for (mut i: i64 = 0; i < held.entries.length(); i++) { this.walk_node(held.entries[i]); }
+        this.resolver.exit_scope();
+        for (mut i: i64 = 0; i < held.entries.length(); i++) {
+            const declared: DeclarationNode* = held.entries[i].as_stmt().declares();
+            if (declared != null) { this.declared_in_choices.push(declared); }
+        }
+    }
+
+    /// Where the braces of an `#if` before declare the variable `name`; no place
+    /// where none do.
+    declared_in_choice(&this, name: SymbolStr) -> SourceSpan {
+        for (mut i: i64 = this.declared_in_choices.length() - 1; i >= 0; i--) {
+            const declared: DeclarationNode* = this.declared_in_choices[i];
+            match (declared.kind) {
+                DeclKind::Variable(variable)  => { if (variable.name.spelling() == name) { return declared.name_span; } }
+                DeclKind::Destructure(parted) => {
+                    for (binding in parted.bindings.iterate_references()) { if (binding.local_name.spelling() == name) { return binding.name_span; } }
+                }
+                _ => { }
+            }
+        }
+        return SourceSpan::none();
+    }
+
+
+    /// Say that what is resolved next is lowered once it is known which of its
+    /// entries it has, where one of `forms` decides that; what was said before
+    /// is returned.
+    defer_for(&this, forms: &[CompileTimeForm*]) -> boolean {
+        return this.ctx.resolutions.defer(this.ctx.resolutions.is_deferred() || !forms.is_empty());
+    }
+
     names_macro(&this, d: DefId) -> boolean { return d.is_valid() && this.resolver.defs.kind_of(d) == DefKind::Macro; }
 
     /// Resolve the names in the call `e` of the macro `called`, those of its
@@ -106,6 +146,14 @@ implement struct NameResolver {
         mut giving: [i64] = [];
         for (mut i: i64 = 0; i < taken.parameters.length(); i++) { giving.push(-1); }
         for (mut i: i64 = 0; i < written.length(); i++) {
+            if (CompileTimeForm::in_place_of(Node::Expr(written[i])) != null) {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "`#if` among what a macro is given is not available yet");
+                d = d.at_with_label(written[i].span, "written correctly, but nothing expands it");
+                this.ctx.diagnostics.emit(d.help("write `#if` around the call, or in the code the macro is given"));
+                read.push(Option::None);
+                is_refused = true;
+                continue;
+            }
             match (this.parameter_given(written, i, taken, &giving)) {
                 Option::Some(parameter) => {
                     giving[parameter] = i;
@@ -119,7 +167,7 @@ implement struct NameResolver {
         if (!is_refused) { is_refused = this.refuse_missing_arguments(written.length(), taken, &giving, e.span); }
         // What a refused call is given is never read, and code is where it is
         // pasted; the rest is read here, once.
-        const outside: boolean = this.ctx.resolutions.enter_macro(is_refused || this.ctx.resolutions.is_in_macro());
+        const outside: boolean = this.ctx.resolutions.defer(is_refused || this.ctx.resolutions.is_deferred());
         this.stamp_type_argument_list(&node.generic_args);
         mut arguments: [MacroArgument] = [];
         for (mut i: i64 = 0; i < written.length(); i++) {
@@ -127,15 +175,15 @@ implement struct NameResolver {
             match (read[i]) {
                 Option::Some(argument) => {
                     const code: CodeAnnotation* = DeclarationNode::var_of(taken.parameters[argument.parameter]).code_taken();
-                    const around: boolean = this.ctx.resolutions.enter_macro(code != null || this.ctx.resolutions.is_in_macro());
+                    const around: boolean = this.ctx.resolutions.defer(code != null || this.ctx.resolutions.is_deferred());
                     this.walk_given(value, argument.given, code);
-                    this.ctx.resolutions.enter_macro(around);
+                    this.ctx.resolutions.defer(around);
                     arguments.push(argument);
                 }
                 Option::None => { this.walk_unplaced_argument(value); }
             }
         }
-        this.ctx.resolutions.enter_macro(outside);
+        this.ctx.resolutions.defer(outside);
         if (is_refused) {
             this.ctx.resolutions.restate(node.callee.id, Res::Err);
             this.ctx.resolutions.refuse(e.id);
@@ -479,9 +527,9 @@ implement struct NameResolver {
                     mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"only a macro is given {what}");
                     this.ctx.diagnostics.emit(d.at_with_label(argument.span, f"{what}, and the callee is no macro"));
                 }
-                const outside: boolean = this.ctx.resolutions.enter_macro(true);
+                const outside: boolean = this.ctx.resolutions.defer(true);
                 this.walk_expr(argument);
-                this.ctx.resolutions.enter_macro(outside);
+                this.ctx.resolutions.defer(outside);
             }
             _ => { this.walk_expr(argument); }
         }
