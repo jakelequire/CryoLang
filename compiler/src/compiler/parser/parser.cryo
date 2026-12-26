@@ -45,14 +45,18 @@ implement struct Parser {
     /// table, diagnostics).  Used by f-string hole desugaring.  A separate
     /// parser is used so the hole's token stream never displaces this
     /// parser's own (owned) tokens.
-    parse_expr_from_tokens(&this, toks: [Token]) -> mut ExpressionNode* {
+    /// Its errors and the forms it read are this parser's.
+    parse_expr_from_tokens(mut &this, toks: [Token]) -> mut ExpressionNode* {
         mut sub: Parser = Parser::new(toks, this.source_file, this.ctx);
-        return sub.parse_expression();
+        const parsed: mut ExpressionNode* = sub.parse_expression();
+        this.error_count += sub.error_count;
+        this.unavailable_forms.append(&sub.unavailable_forms);
+        return parsed;
     }
 
-    /// The braced body of a match arm or a lambda, which may hold any
-    /// statement (for, if, while, etc.).  Unlike parse_block_statement(),
-    /// the final expression may go without its `;` (it is the arm's value).
+    /// The braced body of a match arm, a lambda or a macro, which may hold
+    /// any statement (for, if, while, etc.).  Unlike parse_block_statement(),
+    /// the final expression may go without its `;` (it is the body's value).
     parse_inner_block(mut &this) -> Stmt* {
         // BRACE_DEPTH_LIMIT: nested blocks (`{{{...}}}`, and the block bodies
         // of nested `if`/`match`/`while`/`for`) recurse through here with no
@@ -84,6 +88,10 @@ implement struct Parser {
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
             }
 
+            this.collect_doc_comments();
+            if (this.check(TokenType::RBrace)) { break; }
+            const doc: string = this.take_documentation();
+
             // `static match` is a statement, not a declaration, even though
             // `is_declaration_start()` reports `static` (for `static function`).
             const is_static_match: boolean =
@@ -91,12 +99,12 @@ implement struct Parser {
                 this.peek_at(1).kind == TokenType::KwMatch;
             if (this.is_declaration_start() && !is_static_match) {
                 const no_directives: [DirectiveNode*] = [];
-                const item: Stmt* = Parser::block_item(this.parse_declaration(Visibility::Private, "",
+                const item: Stmt* = Parser::block_item(this.parse_declaration(Visibility::Private, doc,
                     &no_directives, SourceSpan::none()));
                 if (item != null) {
                     body.add_statement(item);
                 }
-            } else if (is_static_match || this.is_statement_keyword()) {
+            } else if (is_static_match || this.is_statement_keyword() || this.opens_block_statement()) {
                 const stmt: Stmt* = this.parse_statement();
                 if (stmt != null) {
                     body.add_statement(stmt);
@@ -108,8 +116,9 @@ implement struct Parser {
                 if (expr != null) {
                     body.add_statement(Stmt::expr_stmt(expr, expr.span));
                 }
-                if (!this.match_tok(TokenType::Semicolon) && !this.check(TokenType::RBrace)) {
-                    this.consume(TokenType::Semicolon, "`;`");
+                if (!this.match_tok(TokenType::Semicolon)) {
+                    body.ends_in_value = expr != null && this.check(TokenType::RBrace);
+                    if (!this.check(TokenType::RBrace)) { this.consume(TokenType::Semicolon, "`;`"); }
                 }
             }
 
@@ -293,6 +302,8 @@ implement struct Parser {
             program.add_static_assert(this.static_assert_items[sa]);
         }
 
+        this.refuse_unavailable_forms();
+
         return program;
     }
 
@@ -450,6 +461,12 @@ implement struct Parser {
                 func_decl.set_documentation(doc_text);
             }
             return Parser::declared(func_decl, directives, modifier);
+        }
+
+        if (tok.kind == TokenType::KwMacro) {
+            const macro_decl: mut DeclarationNode* = this.parse_macro_declaration(visibility);
+            if (doc != "") { macro_decl.set_documentation(doc_text); }
+            return Parser::declared(macro_decl, directives, modifier);
         }
 
         // `async function` - an async fn is parsed as an ordinary function

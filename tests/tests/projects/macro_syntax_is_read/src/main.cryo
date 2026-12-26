@@ -1,0 +1,120 @@
+///! What the parser makes of macros and of the forms written with `#` and `$`:
+///! the tree of each, and what of it is refused because nothing expands it.
+
+namespace Main;
+
+import compiler::ast::{ ASTDumper, ProgramNode };
+import compiler::host_llvm::{ HostLlvm };
+import compiler::lex::{ Lexer };
+import compiler::modules::{ SourceContext };
+import compiler::options::{ BuildOptions, CompileMode };
+import compiler::parser::{ Parser };
+import std::fmt;
+
+/// A tree's text with each node's children in `[ ]` after it, on one line
+/// and without its places in the file.
+type struct Outline {
+    text:  String;
+    depth: i64;
+
+    static of(tree: Str) -> String {
+        mut outline: Outline = Outline { text: String::new(), depth: 0 };
+        // The first line is the file.
+        for (line in tree.lines().skip(1)) { outline.add(line); }
+        outline.close(1);
+        return outline.text;
+    }
+
+    add(mut &this, line: Str) -> void {
+        mut start: i64 = 0;
+        while (start < line.length()) {
+            const drawn: u8 = line.byte_at(start).unwrap();
+            if (drawn != '|' as u8 && drawn != '`' as u8 && drawn != '-' as u8 && drawn != ' ' as u8) { break; }
+            start += 1;
+        }
+        const depth: i64 = start / 2;
+        if (depth > this.depth) {
+            if (this.depth > 0) { this.text.append(" ["); }
+            this.depth = depth;
+        } else {
+            this.close(depth);
+            this.text.append("; ");
+        }
+        const node: Str = line.byte_substring(start, line.length());
+        match (node.split_once(Str::new(" <line:"))) {
+            Option::Some(parts) => {
+                const rest = parts.second.split_once(Str::new(">")).unwrap();
+                this.text.append(f"{parts.first}{rest.second}");
+            }
+            Option::None => { this.text.append(node); }
+        }
+    }
+
+    close(mut &this, depth: i64) -> void {
+        while (this.depth > depth) {
+            this.text.append("]");
+            this.depth -= 1;
+        }
+    }
+}
+
+type struct Forms {
+    read:   i32;
+    failed: i32;
+
+    /// Read `source`, whose items are to give `tree`, and of which `refused`
+    /// is to be refused.
+    give(mut &this, source: string, tree: string, refused: string) -> void {
+        this.read += 1;
+        mut context: SourceContext = SourceContext::new(BuildOptions::defaults(CompileMode::SingleFile, HostLlvm::default_triple()), "<form>");
+        mut lexer: Lexer = Lexer::new("<form>", source, context.diagnostics);
+        mut parser: Parser = Parser::new(lexer.lex_for_parsing(), "<form>", &context);
+        const root: ProgramNode* = parser.parse();
+        const outline: String = Outline::of(ASTDumper::text(root, context.intern_table, false).as_str());
+        mut found: String = String::new();
+        for (mut i: i64 = 0; i < parser.unavailable_forms.length(); i++) {
+            if (i > 0) { found.append(", "); }
+            found.append(parser.unavailable_forms[i].what);
+        }
+        if (outline.as_str() == Str::new(tree) && found.as_str() == Str::new(refused)) { return; }
+        this.failed += 1;
+        fmt::println(f"FAIL {source}");
+        fmt::println(f"  tree    {outline}");
+        fmt::println(f"  refused {found}");
+    }
+
+    declarations(mut &this) -> void {
+        this.give("macro a() { }",
+            "MacroDecl 'a' [CompoundStmt]",
+            "declaring a macro");
+        this.give("macro a(label: string, body: #block) { f(); g() }",
+            "MacroDecl 'a' [VarDecl 'label' 'string' const; VarDecl 'body' '#block' const; CompoundStmt gives its last [ExprStmt [CallExpr [DeclRefExpr 'f']]; ExprStmt [CallExpr [DeclRefExpr 'g']]]]",
+            "declaring a macro");
+        this.give("macro a<T, U: Copy>(x: #expression, k: #type,) where T: Copy { x }",
+            "MacroDecl 'a' [GenericParam 'T'; GenericParam 'U'; VarDecl 'x' '#expression' const; VarDecl 'k' '#type' const; CompoundStmt gives its last [ExprStmt [DeclRefExpr 'x']]]",
+            "declaring a macro");
+        this.give("macro a(b: #block(i32, i32), l: #loop(Array<i32>), n: #block()) { }",
+            "MacroDecl 'a' [VarDecl 'b' '#block(i32, i32)' const; VarDecl 'l' '#loop(Array<i32>)' const; VarDecl 'n' '#block()' const; CompoundStmt]",
+            "declaring a macro");
+        this.give("macro a(values: #expression..., names: string...) { }",
+            "MacroDecl 'a' [VarDecl 'values' '#expression...' const; VarDecl 'names' 'string...' const; CompoundStmt]",
+            "declaring a macro");
+        this.give("macro a(s: #struct, e: #enum, f: #function, d: #field, l: #loop) { }",
+            "MacroDecl 'a' [VarDecl 's' '#struct' const; VarDecl 'e' '#enum' const; VarDecl 'f' '#function' const; VarDecl 'd' '#field' const; VarDecl 'l' '#loop' const; CompoundStmt]",
+            "declaring a macro");
+        this.give("function f(code: #block?) -> #type { macro local() { } }",
+            "FunctionDecl 'f' '(#block?) -> #type' [VarDecl 'code' '#block?' const; CompoundStmt [DeclStmt [MacroDecl 'local' [CompoundStmt]]]]",
+            "`#block`, `#type`, declaring a macro");
+        this.give("macro a() { { 1; } unsafe { 2; } macro b() { 3 } 4 }",
+            "MacroDecl 'a' [CompoundStmt gives its last [CompoundStmt [ExprStmt [IntegerLiteral 1 'int']]; UnsafeBlockStmt [CompoundStmt [ExprStmt [IntegerLiteral 2 'int']]]; DeclStmt [MacroDecl 'b' [CompoundStmt gives its last [ExprStmt [IntegerLiteral 3 'int']]]]; ExprStmt [IntegerLiteral 4 'int']]]",
+            "declaring a macro");
+    }
+}
+
+function main() -> i32 {
+    mut forms: Forms = Forms { read: 0, failed: 0 };
+    forms.declarations();
+    if (forms.failed > 0) { return 1; }
+    fmt::println(f"{forms.read} forms read as they are written");
+    return 0;
+}

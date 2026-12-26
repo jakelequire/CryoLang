@@ -1,0 +1,254 @@
+///! CompileTime
+///!
+///! `Parser`'s reading of macros and of the forms written with `#`, and the
+///! refusal of those nothing expands.
+
+namespace compiler::parser::compile_time;
+
+import compiler::lex::{ Token, TokenType };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::ast::{
+    annotation_span, CodeAnnotation, CodeKind, DeclarationNode, DeclKind, Expansion, MacroDecl, SeveralAnnotation, TraitBound, TypeAnnotation, VarDecl, Visibility, WrittenName,
+};
+import compiler::parser::{ GenericParameterList, Parser };
+
+
+/// A form that was read and that nothing expands.
+type struct UnavailableForm {
+    /// What it is, as the refusal names it.
+    what:    string;
+    /// All of it.
+    written: SourceSpan;
+    /// The part of it the refusal points at.
+    head:    SourceSpan;
+}
+
+implement struct Parser {
+
+    // Forms nothing expands
+
+    /// Keep the form just read, for `refuse_unavailable_forms`.  The forms
+    /// written inside it are dropped: they are refused with it.
+    note_unavailable(mut &this, what: string, written: SourceSpan, head: SourceSpan) -> void {
+        while (this.unavailable_forms.length() > 0
+                && this.unavailable_forms[this.unavailable_forms.length() - 1].written.within(&written)) {
+            this.unavailable_forms.pop();
+        }
+        this.unavailable_forms.push(UnavailableForm { what: what, written: written, head: head });
+    }
+
+    /// Refuse each form of the file that nothing expands (E0120).  A file
+    /// with a syntax error says only that.
+    refuse_unavailable_forms(mut &this) -> void {
+        if (this.error_count > 0) { return; }
+        for (mut i: i64 = 0; i < this.unavailable_forms.length(); i++) {
+            const form: UnavailableForm* = &this.unavailable_forms[i];
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"{form.what} is not available yet");
+            diag = diag.at_with_label(form.head, "written correctly, but nothing expands it");
+            this.ctx.diagnostics.emit(diag);
+        }
+    }
+
+
+    /// Whether `written`, the construct just read, holds such a form.
+    holds_unavailable_form(&this, written: SourceSpan) -> boolean {
+        const count: i64 = this.unavailable_forms.length();
+        return count > 0 && this.unavailable_forms[count - 1].written.within(&written);
+    }
+
+
+    // Macro declarations
+
+    /// Parse `macro name<T>(parameters) where T: Trait { body }`.
+    parse_macro_declaration(mut &this, visibility: Visibility) -> mut DeclarationNode* {
+        const start: Token = this.advance(); // consume 'macro'
+        const name_token: Token = this.current();
+        const named: boolean = name_token.kind == TokenType::Identifier || name_token.kind.is_keyword();
+        const declared: mut MacroDecl* = MacroDecl::new(WrittenName::Spelling(this.intern_lexeme(name_token)));
+        const declaration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Macro(declared), this.span_from_token(start));
+        declared.visibility = visibility;
+        if (!named) {
+            this.error_expected("a macro name");
+            return declaration;
+        }
+        this.refuse_declaration_keyword_name(name_token, "a macro name");
+        this.advance();
+        declaration.set_name_span(this.span_from_token(name_token));
+
+        if (this.check(TokenType::LAngle)) {
+            const generics: GenericParameterList = this.parse_generic_params();
+            for (mut i: i64 = 0; i < generics.parameters.length(); i++) { declared.generic_params.push(generics.parameters[i]); }
+            for (mut i: i64 = 0; i < generics.bounds.length(); i++) { declared.trait_bounds.push(generics.bounds[i].clone()); }
+        }
+        const head: SourceSpan = this.span_from(start);
+        this.parse_macro_parameters(declared);
+        this.refuse_macro_return_type();
+        if (this.check(TokenType::KwWhere)) {
+            const bounds: [TraitBound] = this.parse_trait_bounds();
+            for (mut i: i64 = 0; i < bounds.length(); i++) { declared.trait_bounds.push(bounds[i].clone()); }
+        }
+        this.parse_macro_body(declared, start, name_token);
+
+        declaration.span = this.span_from(start);
+        this.note_unavailable("declaring a macro", declaration.span, head);
+        return declaration;
+    }
+
+    /// Parse `(parameters)` into `declared`.  After a mistake in them the
+    /// body is still read where it is there to read.
+    private parse_macro_parameters(mut &this, declared: mut MacroDecl*) -> void {
+        this.consume(TokenType::LParen, "`(`");
+        while (!this.panic_mode && !this.check(TokenType::RParen) && !this.is_at_end()) {
+            const parameter: DeclarationNode* = this.parse_macro_parameter();
+            if (parameter != null) { declared.parameters.push(parameter); }
+            if (!this.match_tok(TokenType::Comma)) { break; }
+        }
+        if (!this.panic_mode) { this.consume(TokenType::RParen, "`)`"); }
+        if (this.check(TokenType::LBrace)) { this.panic_mode = false; }
+    }
+
+    /// Parse one parameter of a macro: a function's, whose type may be a
+    /// kind of code, and may be followed by `...`.
+    private parse_macro_parameter(mut &this) -> DeclarationNode* {
+        const start: Token = this.current();
+        const opens_name: boolean = start.kind == TokenType::Identifier || start.kind.is_keyword() || start.kind == TokenType::Amp;
+        if (!opens_name) {
+            this.error_expected("a parameter name");
+            return null;
+        }
+        this.pending_named_variadic = false;
+        const declaration: mut DeclarationNode* = Expansion::writable(this.parse_parameter());
+        const parameter: mut VarDecl* = Expansion::writable(DeclarationNode::var_of(declaration));
+        const untyped: boolean = this.pending_named_variadic;
+        this.pending_named_variadic = false;
+        if (parameter.is_receiver()) {
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro has no receiver");
+            diag = diag.at_with_label(declaration.span, "a method's parameter");
+            diag = diag.help("give the parameter a name and a type, and pass the value to the macro");
+            this.error_count += 1;
+            this.ctx.diagnostics.emit(diag);
+        } else if (untyped) {
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
+                f"parameter `{parameter.name.text(this.ctx.intern_table)}` has no type");
+            diag = diag.at_with_label(this.span_from(start), "no type before the `...`");
+            diag = diag.help_with_example("write the type of each argument before the `...`", "values: #expression...");
+            this.error_count += 1;
+            this.ctx.diagnostics.emit(diag);
+        } else if (this.check(TokenType::Ellipsis) && parameter.type_annotation != null) {
+            this.advance();
+            const each: TypeAnnotation* = parameter.type_annotation;
+            const span: SourceSpan = SourceSpan::covering(annotation_span(each), this.end_of_last_consumed());
+            parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
+            declaration.span = this.span_from(start);
+        }
+        return declaration;
+    }
+
+    /// Refuse `-> T` after a macro's parameters, and read past it.
+    private refuse_macro_return_type(mut &this) -> void {
+        if (!this.check(TokenType::Arrow)) { return; }
+        const arrow: Token = this.advance();
+        const written: TypeAnnotation* = this.parse_type_annotation();
+        if (written == null) { return; }
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro writes no return type");
+        diag = diag.at_with_label(this.span_from(arrow), "not part of a macro");
+        diag = diag.help("a macro's value is its last expression, written without `;`");
+        this.ctx.diagnostics.emit(diag);
+    }
+
+    /// Parse the body of the macro begun at `start` into `declared`.  A body
+    /// with no closing brace is refused at its opening one, and reading goes
+    /// on at the next declaration written as far left as the macro, so that
+    /// the rest of the file is not taken for the body.
+    private parse_macro_body(mut &this, declared: mut MacroDecl*, start: Token, name_token: Token) -> void {
+        if (this.panic_mode) { return; }
+        if (!this.check(TokenType::LBrace)) {
+            this.error_expected("`{`");
+            return;
+        }
+        if (this.closes_brace()) {
+            declared.body = this.parse_inner_block();
+            return;
+        }
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0108_EXPECTED_BRACE,
+            f"the body of the macro `{name_token.lexeme}` has no closing `}}`");
+        diag = diag.at_with_label(this.current_span(), "opened here");
+        this.ctx.diagnostics.emit(diag);
+        this.skip_unclosed_body(start);
+    }
+
+    /// Whether the `{` at the cursor is closed before the file ends.
+    private closes_brace(&this) -> boolean {
+        mut depth: i64 = 0;
+        for (mut i: i64 = this.pos; i < this.tokens.length(); i++) {
+            const kind: TokenType = this.tokens[i].kind;
+            if (kind == TokenType::LBrace) { depth += 1; }
+            if (kind == TokenType::RBrace) {
+                depth -= 1;
+                if (depth == 0) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// Step over a body no brace closes, to the first declaration that opens
+    /// a line no further right than `start` does.
+    private skip_unclosed_body(mut &this, start: Token) -> void {
+        const braces: int = this.brace_depth;
+        const parentheses: int = this.paren_depth;
+        const brackets: int = this.bracket_depth;
+        mut line: int = this.advance().line;
+        while (!this.is_at_end()) {
+            const token: Token = this.current();
+            const opens: boolean = Parser::opens_declaration(token.kind) || token.kind == TokenType::BangBracket;
+            if (opens && token.line != line && token.column <= start.column) { break; }
+            line = this.advance().line;
+        }
+        this.brace_depth = braces;
+        this.paren_depth = parentheses;
+        this.bracket_depth = brackets;
+    }
+
+
+    // Kinds of code
+
+    /// Parse `#block`, `#block(i32, i32)`, `#expression` and the other kinds
+    /// of code, written where a type is.
+    parse_code_type(mut &this) -> TypeAnnotation* {
+        const start: Token = this.advance(); // consume '#'
+        const word: Token = this.current();
+        const kind: CodeKind = match (CodeKind::named(word.lexeme)) {
+            Option::Some(kind) => { kind }
+            Option::None => {
+                this.report_error(ErrorCode::E0104_EXPECTED_TYPE, f"expected a kind of code after `#`, found `{word.lexeme}`");
+                return null;
+            }
+        };
+        this.advance();
+
+        mut parameters: [TypeAnnotation*] = [];
+        const lists_parameters: boolean = this.check(TokenType::LParen);
+        if (lists_parameters) {
+            this.advance();
+            while (!this.check(TokenType::RParen) && !this.is_at_end()) {
+                const parameter: TypeAnnotation* = this.parse_type_annotation();
+                if (parameter == null) { return null; }
+                parameters.push(parameter);
+                if (!this.match_tok(TokenType::Comma)) { break; }
+            }
+            this.consume(TokenType::RParen, "`)`");
+        }
+        const span: SourceSpan = this.span_from(start);
+        if (lists_parameters && !kind.takes_values()) {
+            this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX,
+                f"`#{kind.word()}` is given no values where it is pasted, so it lists no types", span);
+        }
+        this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span);
+        return new TypeAnnotation::Code(new CodeAnnotation {
+            kind: kind, parameters: parameters, lists_parameters: lists_parameters, span: span,
+        });
+    }
+}
