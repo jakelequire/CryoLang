@@ -1,0 +1,86 @@
+/// The shape of a test: what the test runner calls a function marked
+/// `![test]` or `![test_child]` as.  It holds each by the type the library's
+/// table of tests gives it, takes none of its own arguments to a call and
+/// reads whether the test passed off the result, so a function of another
+/// shape is refused where it is written (E0151).  An `async` one is the test
+/// its future's value makes it.
+
+namespace compiler::declarations::test_shapes;
+
+import compiler::ast::{ Directive };
+import compiler::declarations::{ ItemScope };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirOwner, HirProgram, HirSignature };
+import compiler::names::{ DefId, LangItem };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OverloadId, StructType, Type, TypeKind, TypeRef };
+import std::fmt::display::{ Display };
+
+type struct TestShape {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    /// The function marked, and its signature.
+    owner:     &HirOwner;
+    signature: &HirSignature;
+    marked:    &Directive;
+
+    /// Refuse the function where the runner cannot call it.
+    check(&this) -> void {
+        const name: string = this.ctx.resolve_str(this.owner.item.name);
+        const what: string = if (this.marked.is("test")) { "test" } else { "test child" };
+        if (!this.signature.generics.is_empty()) {
+            this.refuse(f"the {what} `{name}` has type parameters, and nothing says which types to run it with", this.signature.generics[0].span,
+                "no type is given here", "write a test for each type, and share what they do in a generic function without the directive");
+            return;
+        }
+        if (!this.signature.parameters.is_empty()) {
+            this.refuse(f"the {what} `{name}` takes parameters, and nothing gives it any", this.owner.local(this.signature.parameters[0].local).span,
+                "no value is given here", "make what it takes in the test itself, or call a function that takes it from one test for each case");
+            return;
+        }
+        const expected: TypeRef = this.expected_result();
+        if (!expected.is_valid()) { return; }
+        const found: TypeRef = match (this.signature.result) {
+            Option::Some(written) => {
+                this.ctx.type_resolver.resolve_written(this.program, this.owner, written, &ItemScope::of(this.ctx, this.program, this.owner.id))
+            }
+            Option::None          => { this.ctx.type_arena.get_void() }
+        };
+        // A result that names no type is refused as that.
+        if (!found.is_valid() || found == expected) { return; }
+        const wanted: string = this.ctx.type_resolver.message_display(expected);
+        const declared: string = if (this.signature.is_async) { "async function" } else { "function" };
+        const given: string = this.ctx.type_resolver.message_display(found);
+        const at: SourceSpan = match (this.signature.result) {
+            Option::Some(written) => { this.owner.type_at(written).span }
+            Option::None          => { this.owner.item.name_span }
+        };
+        const gives_nothing: boolean = found == this.ctx.type_arena.get_void();
+        this.refuse(if (gives_nothing) { f"the {what} `{name}` gives no result, so nothing says whether it passed" }
+                else { f"the {what} `{name}` returns `{given}`, where the test runner reads `{wanted}`" },
+            at, f"not `{wanted}`",
+            f"declare it `{declared} {name}() -> {wanted}`, and end it with `return Result::Ok(());` where it passed");
+    }
+
+    /// What a test returns, by the table of tests the library's runner is
+    /// given; invalid in a build without the runner.
+    private expected_result(&this) -> TypeRef {
+        const runner: DefId = this.ctx.declared.wellknown(LangItem::RunAll);
+        if (!runner.is_valid()) { return TypeRef::invalid(); }
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(runner);
+        const signature: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.entry_signature(entry));
+        const table: Type* = this.ctx.type_arena.lookup(signature.as_function().param_types[2]);
+        const row: StructType* = this.ctx.type_arena.lookup(table.as_pointer().pointee).as_struct();
+        for (mut i: i64 = 0; i < row.fields.length(); i++) {
+            const held: Type* = this.ctx.type_arena.lookup(row.fields[i].field_type);
+            if (held.kind == TypeKind::Function) { return held.as_function().return_type; }
+        }
+        return TypeRef::invalid();
+    }
+
+    private refuse<M, L, H>(&this, message: M, at: SourceSpan, label: L, help: H) -> void where M: Display, L: Display, H: Display {
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, message);
+        refusal = refusal.at_with_label(at, label).also_at(this.marked.span, "run by the test runner because of this");
+        this.ctx.emit_diagnostic(refusal.help(help));
+    }
+}

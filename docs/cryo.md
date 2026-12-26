@@ -1334,7 +1334,7 @@ function size_for(items: i64) -> i64 { return items * 16; }
 
 **What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
 
-**What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program. Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do.
+**What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, `Rc`, `Arc` and their `Weak`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program. Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do.
 
 ```cryo
 import std::collections::string::{ String };
@@ -1357,6 +1357,8 @@ function main() -> i32 {
 ```
 
 A constant `HashMap` or `HashSet` hashes under a key that is chosen while compiling, the same in each build of the same program. Anyone can read that key in the program, which does no harm in a map that takes no more entries; a copy of it, which does, draws a random key of its own where it hashes with `SipHasher`, as a map does by default.
+
+A constant `Rc` or `Arc` leads to its value in the program, which nothing releases. Each copy of it is a handle to that same value, so using one anywhere allocates nothing, and nothing counts them: `strong_count` gives the greatest `u64`, and `get_mutable` gives `None`. A `Weak` in a constant keeps its value there with it, and one whose value was dropped by the end of the call upgrades to `None`.
 
 The trait's one method, `prepare_constant(mut &this)`, runs while compiling on each value about to be kept, the outer one first: it gives back what a constant has no use for, as `String` and `Array` do with spare capacity. A type implements the trait where its fields, and what they lead to, are all there is to a value. Memory it allocated is; an open file, a lock or a thread is not. Where such a type holds a raw pointer to memory, everything from there to the end of the block goes with it: room nothing was written to stays empty, and `prepare_constant` clears out a value that was released and still lies there. Where what lies there is raw pointers, as in the buckets of a table, the same holds of what each leads to. A `mut &` borrow is refused in such a type as in any other: the type answers for its raw pointers only.
 
@@ -6185,7 +6187,7 @@ The test framework introduces a small set of directives recognised by the compil
 | Directive            | Description                                                        |
 | -------------------- | ------------------------------------------------------------------ |
 | `![config(testing)]` | Marks a file as a test source. May appear next to its `namespace`. |
-| `![test]`            | Marks a function as a discoverable test.                           |
+| `![test]`            | Marks a function, `async` or not, as a discoverable test. One that takes parameters or returns anything but `Result<(), TestError>` is refused (`E0151`). |
 | `![ignore]`          | Skips the test unless `cryo test --ignored` is passed.             |
 | `![should_panic]`    | Asserts the test panics; passing the test means observing a panic. |
 | `![test_child]`      | Not a test: a function a test starts as a child process by name, through `std::test::test_child::TestChild::command`. The runner neither runs nor lists it. |
@@ -7197,7 +7199,7 @@ function unwrap_none_panics() -> Result<(), TestError> {
 }
 ```
 
-A test function returns `Result<(), TestError>`. `Ok(())` is success; `Err(...)` is failure with a message. The `assert` module provides:
+A test function takes no parameters and returns `Result<(), TestError>`; one of another shape is refused (`E0151`). `Ok(())` is success; `Err(...)` is failure with a message. An `async` one is driven to its end on an `Executor` of its own, as an [`async function main`](#188-async-function-main) is, and what it returns decides. The `assert` module provides:
 
 - `expect(condition, message)`: fails if the condition is false.
 - `expect_equal(a, b)`: fails if `a != b` (requires `T: Eq + Display`).

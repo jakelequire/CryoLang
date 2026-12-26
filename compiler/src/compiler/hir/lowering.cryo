@@ -204,6 +204,7 @@ type struct HirLowering {
             if (written != null) { this.lower_module(i, this.ctx.module_graph.get_module(i as i64).def, written); }
         }
         this.start_async_main();
+        this.start_async_tests();
         if (!this.report_failures()) { this.answers.require_all_read("HIR lowering"); }
     }
 
@@ -886,7 +887,61 @@ type struct HirLowering {
             return;
         }
         this.module_index = this.program.owner(main).module_index;
-        this.program.add_beside(main, this.lower_start(executor, span, gives_nothing));
+        const exit_code: HirPath = HirPath::unwritten(ResBase::PrimTy(this.intern.intern("i32")), [], [], span);
+        const gives: Option<HirTypeId> = if (gives_nothing) { Option::None }
+            else { Option::Some(this.add_type(HirTypeKind::Path(exit_code), span, HirOrigin::AsyncStart)) };
+        const start: HirItem = this.start_item(written, this.intern.intern("main$start"), gives, span);
+        this.ctx.entry_fn = start.definition;
+        this.program.add_beside(main, this.lower_start(start, written, executor));
+    }
+
+    /// Make the function the test runner calls for each test, and each test
+    /// child, that is `async`, as for an `async` `main`: a call of the test
+    /// itself only makes a future.  One the runner could not call is refused
+    /// after this, and nothing is made for it.
+    private start_async_tests(mut &this) -> void {
+        const executor: DefId = this.declared.wellknown(LangItem::Executor);
+        const written: u32 = this.program.owner_count() as u32;
+        for (mut i: u32 = 0; i < written; i++) {
+            const test: OwnerId = OwnerId { index: i };
+            const owner: &HirOwner = this.program.owner(test);
+            const item: &HirItem = &owner.item;
+            const is_started: boolean = match (&item.kind) {
+                HirItemKind::Function(signature) => {
+                    signature.is_async && signature.generics.is_empty() && signature.parameters.is_empty()
+                        && (item.has_directive("test") || item.has_directive("test_child")) && !HirLowering::hides_result(owner, &signature)
+                }
+                _ => { false }
+            };
+            if (!is_started) { continue; }
+            const definition: DefId = item.definition;
+            const name: string = this.intern.resolve(item.name);
+            const span: SourceSpan = item.span;
+            if (!executor.is_valid()) {
+                this.ctx.diagnostics.error_at(ErrorCode::E0233_UNDEFINED_SYMBOL, "an `async` test is driven by an `Executor`; add `import std::future;`", span);
+                continue;
+            }
+            this.module_index = owner.module_index;
+            const result: TypeAnnotation* = DeclarationNode::fn_of(this.declared.declaration_of(definition)).return_type_annotation;
+            const gives: Option<HirTypeId> = if (result == null) { Option::None } else { Option::Some(this.lower_type(result)) };
+            const start: HirItem = this.start_item(definition, this.intern.intern(f"{name}$start"), gives, span);
+            this.ctx.test_starts.insert(this.defs.table_key(definition), start.definition);
+            this.program.add_beside(test, this.lower_start(start, definition, executor));
+        }
+    }
+
+    /// Whether `signature`, of `owner`, says of its result only what it
+    /// implements.
+    private static hides_result(owner: &HirOwner, signature: &HirSignature) -> boolean {
+        return match (signature.result) {
+            Option::Some(result) => {
+                match (&owner.type_at(result).kind) {
+                    HirTypeKind::ImplementationOf(_) => { true }
+                    _                                => { false }
+                }
+            }
+            Option::None         => { false }
+        };
     }
 
     /// The primitive the type `id` of `owner` is, by its name or an alias's;
@@ -914,36 +969,41 @@ type struct HirLowering {
         return Option::None;
     }
 
-    /// The function at `span` that drives the program's `main` on the type
-    /// `executor`.
-    private lower_start(mut &this, executor: DefId, span: SourceSpan, gives_nothing: boolean) -> OwnerId {
-        const origin: HirOrigin = HirOrigin::AsyncMain;
-        const main: DefId = this.ctx.written_main;
-        const name: SymbolStr = this.intern.intern("main$start");
-        const definition: DefId = this.ctx.register_in_module(this.ctx.declaring_module(main), name, DefKind::Function, span);
-        const exit_code: HirPath = HirPath::unwritten(ResBase::PrimTy(this.intern.intern("i32")), [], [], span);
-        const result: Option<HirTypeId> = if (gives_nothing) { Option::None } else { Option::Some(this.add_type(HirTypeKind::Path(exit_code), span, origin)) };
+    /// The function `name` that is called in place of the `async` function
+    /// `driven`, written at `span`, and gives what it gives.
+    private start_item(mut &this, driven: DefId, name: SymbolStr, gives: Option<HirTypeId>, span: SourceSpan) -> HirItem {
         const signature: HirSignature = HirSignature {
-            generics: [], parameters: [], receiver: ReceiverForm::NotReceiver, result: result, bounds: [], bounds_anchor: SourceSpan::none(),
+            generics: [], parameters: [], receiver: ReceiverForm::NotReceiver, result: gives, bounds: [], bounds_anchor: SourceSpan::none(),
             visibility: Visibility::Private, is_static: true, is_async: false, is_variadic: false, is_extern: false,
+        };
+        return HirItem {
+            definition: this.ctx.register_in_module(this.ctx.declaring_module(driven), name, DefKind::Function, span), name: name,
+            kind: HirItemKind::Function(signature), directives: [], documentation: "", span: span, name_span: SourceSpan::none(),
+        };
+    }
+
+    /// `start` with its body, which drives `driven` on the type `executor`.
+    private lower_start(mut &this, start: HirItem, driven: DefId, executor: DefId) -> OwnerId {
+        const origin: HirOrigin = HirOrigin::AsyncStart;
+        const span: SourceSpan = start.span;
+        const gives_nothing: boolean = match (&start.kind) {
+            HirItemKind::Function(signature) => { signature.result.is_none() }
+            _                                => { true }
         };
         const held: HirLocalId = this.declare(SymbolID::invalid(), this.intern.intern("executor"), HirLocalKind::Generated, true, span, SourceSpan::none());
         const constructor: HirExpressionId = this.unwritten_path(executor, [HirSegment::written(this.intern.intern("new"), [], span)], span, origin);
         const made: HirExpressionId = this.add_expression(HirExpressionKind::Call(constructor, []), span, origin);
         const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(held), span, origin);
-        const root: HirExpressionId = this.add_expression(HirExpressionKind::Call(this.unwritten_path(main, [], span, origin), []), span, origin);
-        const driven: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
+        const root: HirExpressionId = this.add_expression(HirExpressionKind::Call(this.unwritten_path(driven, [], span, origin), []), span, origin);
+        const outcome: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
             receiver: this.add_expression(HirExpressionKind::Local(held), span, origin),
             method: HirSegment::written(this.intern.intern("block_on"), [], span), arguments: [root], required_trait: DefId::invalid(),
         }), span, origin);
-        const last: HirExpressionId = if (gives_nothing) { driven } else { this.add_expression(HirExpressionKind::Return(Option::Some(driven)), span, origin) };
+        const last: HirExpressionId = if (gives_nothing) { outcome } else { this.add_expression(HirExpressionKind::Return(Option::Some(outcome)), span, origin) };
         const body: HirExpressionId = this.block_of([
             this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(made)), span, origin), this.statement_of(last, span, origin),
         ], span, origin);
-        this.ctx.entry_fn = definition;
-        return this.finish(HirItem {
-            definition: definition, name: name, kind: HirItemKind::Function(signature), directives: [], documentation: "", span: span, name_span: SourceSpan::none(),
-        }, origin, Option::Some(body));
+        return this.finish(start, origin, Option::Some(body));
     }
 
     /// The path to `definition` and from it by `relative`, as an expression.
