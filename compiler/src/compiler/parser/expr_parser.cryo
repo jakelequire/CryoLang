@@ -12,14 +12,14 @@ import std::collections::str::{ Str };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, DeclarationNode, DeclKind, EnumPattern, Expansion, ExpressionNode, FieldInit,
-    FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation, LambdaExpr, LiteralKind, LiteralPattern,
+    FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation, InsertionExpr, LambdaExpr, LiteralKind, LiteralPattern,
     MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, NamedAnnotation, NewExpr, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation,
     PathSegment, Pattern, PatternBinding, PatternElement, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation,
     PointerMark, PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt,
     StmtKind, StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenPath,
     WrittenName,
 };
-import compiler::parser::{ Parser };
+import compiler::parser::{ Parser, ReadName };
 import compiler::utils::{ Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, SymbolStr };
 import std::fmt;
@@ -372,7 +372,9 @@ implement struct Parser {
             // `(T, U)`, unit `()`, grouping `(T)` - is read by the paren
             // parser the annotation grammar uses; parse_base_type has no
             // `(` branch.  A bracketed array type `[T; N]` likewise.
-            if (mark.is_written() && this.check(TokenType::LParen)) {
+            if (this.insertion_length(0) > 0) {
+                target = this.parse_base_type();
+            } else if (mark.is_written() && this.check(TokenType::LParen)) {
                 target = this.parse_pointee_group(mark);
                 // A group no `*` follows is refused there; its mark binds
                 // nothing.
@@ -535,7 +537,7 @@ implement struct Parser {
                     }
                     scope = this.continued_scope(psr);
                 } else {
-                    scope.push(WrittenName::Spelling(this.get_expr_name(expr)), expr.span, []);
+                    scope.push(this.get_expr_name(expr), expr.span, []);
                 }
                 const head_id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
                 const this_type_head: boolean = head_id != null && head_id.is_this_type_keyword;
@@ -732,14 +734,15 @@ implement struct Parser {
             return inner;
         }
 
+        // A name, written or inserted (including scope resolution, generic
+        // calls, struct literals)
+        if (this.name_length(0) > 0) {
+            return this.parse_identifier_or_call();
+        }
+
         // Parenthesized expression, tuple, or lambda
         if (tok.kind == TokenType::LParen) {
             return this.parse_paren_expr_or_lambda();
-        }
-
-        // Identifier (including scope resolution, generic calls, struct literals)
-        if (tok.kind == TokenType::Identifier) {
-            return this.parse_identifier_or_call();
         }
 
         // Primitive type used as identifier (e.g., i32::MAX)
@@ -1094,76 +1097,70 @@ implement struct Parser {
         return this.check(TokenType::ColonColon) && this.peek_at(1).kind == TokenType::LAngle;
     }
 
-    /// Parse an identifier, handling scope resolution, generic calls, and struct literals.
+    /// Parse a name, handling scope resolution, generic calls, and struct literals.
     parse_identifier_or_call(mut &this) -> mut ExpressionNode* {
-        const tok: Token = this.advance();
-        const name: SymbolStr = this.intern_lexeme(tok);
-        mut expr: mut ExpressionNode* = ExpressionNode::identifier_expr(name, this.span_from_token(tok));
+        const name: ReadName = this.take_name();
+        const expr: mut ExpressionNode* = ExpressionNode::named(name.name, name.span);
 
         // Generic arguments on the name: `Name::<T, U>`.  A bare `<` after a
         // name is a comparison, whatever the name binds.
         if (this.at_turbofish()) {
             this.advance(); // consume '::'
-            return this.parse_generic_head(expr, name, tok);
+            return this.parse_generic_head(expr, &name);
         }
-        return this.parse_identifier_tail(expr, name, tok);
+        return this.parse_identifier_tail(expr, &name);
     }
 
     /// The generic-argument list on a name and what follows it: a call
     /// `f::<T>(..)`, a struct literal `Name::<T> { .. }`, a scope step
     /// `Name::<T>::member`, or the generic function itself as a value
     /// (`tramp::<i32>` passed, cast or assigned).  The cursor is on the `<`.
-    parse_generic_head(mut &this, expr: mut ExpressionNode*, name: SymbolStr, tok: Token) -> mut ExpressionNode* {
+    parse_generic_head(mut &this, expr: mut ExpressionNode*, name: &ReadName) -> mut ExpressionNode* {
         mut head: mut ExpressionNode* = expr;
         const gen_args: [TypeAnnotation*] = this.parse_generic_args();
 
         if (this.check(TokenType::LParen)) {
-            mut call: mut ExpressionNode* = ExpressionNode::call_expr(head, head.span);
-            Expansion::writable(ExpressionNode::call_of(call)).set_generic_args(gen_args);
+            const call: mut ExpressionNode* = ExpressionNode::call_expr(head, head.span);
+            const written: mut CallExpr* = Expansion::writable(ExpressionNode::call_of(call));
+            written.set_generic_args(gen_args);
             this.advance(); // consume '('
-            if (!this.check(TokenType::RParen)) {
-                while (true) {
-                    const arg: mut ExpressionNode* = this.parse_expression();
-                    if (arg != null) {
-                        Expansion::writable(ExpressionNode::call_of(call)).add_argument(arg);
-                    }
-                    if (!this.match_tok(TokenType::Comma)) {
-                        break;
-                    }
-                }
-            }
-            this.consume(TokenType::RParen, "`)`");
-            call.span = this.span_from(tok);
+            this.parse_arguments(written);
+            call.span = this.span_from(name.token);
             return call;
         } else if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed()) {
-            return this.parse_struct_literal_body(WrittenPath::single(WrittenName::Spelling(name), this.span_from_token(tok)), gen_args, tok);
+            return this.parse_struct_literal_body(WrittenPath::single(name.name, name.span), gen_args, name.token);
         } else if (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
             mut scope: WrittenPath = WrittenPath::empty();
-            scope.push(WrittenName::Spelling(name), this.span_from_token(tok), gen_args);
-            head = this.parse_scope_member(scope, this.span_from_token(tok));
+            scope.push(name.name, name.span, gen_args);
+            head = this.parse_scope_member(scope, name.span);
         } else {
-            // The args are attached to the identifier, whose template they
-            // instantiate.  `head` is the identifier
-            // built by the caller; nothing else has consumed it yet.
-            Expansion::writable(ExpressionNode::identifier_of(head)).set_generic_args(gen_args);
+            // The args are attached to the name, whose template they
+            // instantiate.  `head` is the node built by the caller; nothing
+            // else has consumed it yet.
+            const inserted: mut InsertionExpr* = Expansion::writable(ExpressionNode::insertion_of(head));
+            if (inserted != null) {
+                inserted.generic_args = gen_args;
+            } else {
+                Expansion::writable(ExpressionNode::identifier_of(head)).set_generic_args(gen_args);
+            }
         }
-        return this.parse_identifier_tail(head, name, tok);
+        return this.parse_identifier_tail(head, name);
     }
 
     /// What may follow a name, with or without generic arguments: a scope
     /// step `Name::member`, unless `expr_in` has taken one, and a struct
     /// literal `Name { field: value }`.  Each further step continues the
     /// path as any postfix does.
-    parse_identifier_tail(mut &this, expr_in: mut ExpressionNode*, name: SymbolStr, tok: Token) -> mut ExpressionNode* {
+    parse_identifier_tail(mut &this, expr_in: mut ExpressionNode*, name: &ReadName) -> mut ExpressionNode* {
         mut expr: mut ExpressionNode* = expr_in;
 
         // Check for scope resolution without generic args: Name::member
         if (this.check(TokenType::ColonColon) && ExpressionNode::scope_resolution_of(expr) == null) {
             this.advance(); // consume '::'
             mut scope: WrittenPath = WrittenPath::empty();
-            scope.push(WrittenName::Spelling(name), this.span_from_token(tok), []);
-            expr = this.parse_scope_member(scope, this.span_from_token(tok));
+            scope.push(name.name, name.span, []);
+            expr = this.parse_scope_member(scope, name.span);
         }
 
         // Check for struct literal: Name { field: value }
@@ -1177,7 +1174,7 @@ implement struct Parser {
         // `ModB::Widget { ... }` work for same-leaf-name types in different
         // modules (member generic args carry through for `Module::Type<T> {}`).
         if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed() && this.is_struct_literal_ahead()) {
-            mut lit_path: WrittenPath = WrittenPath::single(WrittenName::Spelling(name), this.span_from_token(tok));
+            mut lit_path: WrittenPath = WrittenPath::single(name.name, name.span);
             mut lit_gen: [TypeAnnotation*] = [];
             const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
             if (sr != null) {
@@ -1189,7 +1186,7 @@ implement struct Parser {
                     lit_gen.push(TypeAnnotation::clone_ptr(sr.generic_args[gi]));
                 }
             }
-            return this.parse_struct_literal_body(lit_path, lit_gen, tok);
+            return this.parse_struct_literal_body(lit_path, lit_gen, name.token);
         }
 
         return expr;
@@ -1199,28 +1196,19 @@ implement struct Parser {
     is_struct_literal_ahead(&this) -> boolean {
         // Look for pattern: { identifier : expr
         if (!this.check(TokenType::LBrace)) { return false; }
-        const tok1: Token = this.peek_at(1);
-        const tok2: Token = this.peek_at(2);
-        if (tok1.kind == TokenType::Identifier && tok2.kind == TokenType::Colon) {
+        // Empty struct literal: {}
+        if (this.peek_at(1).kind == TokenType::RBrace) {
             return true;
         }
         // A keyword can name a field (`type: 1`), so it opens a literal too.
         // Only the `keyword :` form: a keyword binds no local, so the
         // shorthand below could never refer to one, and leaving it out keeps
         // a block whose first statement begins with a keyword unambiguous.
-        if (tok1.kind.is_keyword() && tok2.kind == TokenType::Colon) {
-            return true;
-        }
+        const name_length: i64 = this.name_length(1);
+        const after: TokenType = this.peek_at(1 + this.member_name_length(1)).kind;
+        if (after == TokenType::Colon) { return this.member_name_length(1) > 0; }
         // Shorthand field init: { ident , ... } or { ident }
-        if (tok1.kind == TokenType::Identifier &&
-            (tok2.kind == TokenType::Comma || tok2.kind == TokenType::RBrace)) {
-            return true;
-        }
-        // Empty struct literal: {}
-        if (tok1.kind == TokenType::RBrace) {
-            return true;
-        }
-        return false;
+        return name_length > 0 && (after == TokenType::Comma || after == TokenType::RBrace);
     }
 
     /// Parse the body of a struct literal after the name and optional generic args.
@@ -1238,14 +1226,7 @@ implement struct Parser {
             // struct's member names are not the language's to choose.  Inside
             // a literal body the token is unambiguously a field name, which is
             // the same reason `.` and `::` already accept one.
-            mut field_tok: Token = this.current();
-            if (field_tok.kind == TokenType::Identifier
-                    || field_tok.kind.is_keyword()) {
-                this.advance();
-            } else {
-                field_tok = this.consume(TokenType::Identifier, "field name");
-            }
-            const field_name: SymbolStr = this.intern_lexeme(field_tok);
+            const field: ReadName = this.read_member_name("field name");
 
             // Shorthand field init: { field } is sugar for { field: field }
             mut value: mut ExpressionNode* = null;
@@ -1253,13 +1234,13 @@ implement struct Parser {
                 this.advance(); // consume ':'
                 value = this.parse_expression();
             } else {
-                // Shorthand: create an identifier expression referencing the same name
-                value = ExpressionNode::identifier_expr(field_name, this.span_from_token(field_tok));
+                // Shorthand: an expression that is the same name
+                value = ExpressionNode::named(this.read_again(&field.name), field.span);
             }
 
-            const field_span: SourceSpan = this.span_from(field_tok);
+            const field_span: SourceSpan = this.span_from(field.token);
             const init: FieldInit = FieldInit {
-                field_name: WrittenName::Spelling(field_name),
+                field_name: field.name,
                 value:      value,
                 span:        field_span,
             };
@@ -1309,7 +1290,8 @@ implement struct Parser {
 
         // Check for lambda: (name: Type, ...) -> body
         // Lambda pattern: identifier ':' means parameter declaration
-        if (this.check(TokenType::Identifier) && this.peek_at(1).kind == TokenType::Colon) {
+        const name_length: i64 = this.name_length(0);
+        if (name_length > 0 && this.peek_at(name_length).kind == TokenType::Colon) {
             return this.parse_lambda_expression(start);
         }
 
@@ -1321,7 +1303,7 @@ implement struct Parser {
         // operator, so a `( ... ) ->` shape is unambiguously a lambda
         // parameter list; route it to the lambda parser, which reports the
         // missing annotations precisely and recovers.
-        if (this.check(TokenType::Identifier) && this.looks_like_lambda_params()) {
+        if (name_length > 0 && this.looks_like_lambda_params()) {
             return this.parse_lambda_expression(start);
         }
 
@@ -1490,10 +1472,9 @@ implement struct Parser {
         mut params: [DeclarationNode*] = [];
         mut reported_untyped: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-            const name_tok: Token = this.consume(TokenType::Identifier, "parameter name");
-            const pname: SymbolStr = this.intern_lexeme(name_tok);
-            mut param: mut VarDecl* = VarDecl::new(WrittenName::Spelling(pname));
-            const param_decl: DeclarationNode* = DeclarationNode::of(DeclKind::Variable(param), this.span_from_token(name_tok));
+            const name: ReadName = this.read_name("parameter name");
+            mut param: mut VarDecl* = VarDecl::new(name.name);
+            const param_decl: DeclarationNode* = DeclarationNode::of(DeclKind::Variable(param), name.span);
 
             if (this.match_tok(TokenType::Colon)) {
                 const ptype: TypeAnnotation* = this.parse_type_annotation();
@@ -1510,7 +1491,7 @@ implement struct Parser {
                 mut diag: Diagnostic = Diagnostic::error(
                     ErrorCode::E0104_EXPECTED_TYPE,
                     "lambda parameters need explicit type annotations");
-                diag = diag.at(this.span_from_token(name_tok));
+                diag = diag.at(name.span);
                 diag = diag.with_note("annotate each parameter, e.g. `(x: T) -> ...`; Cryo does not infer lambda parameter types");
                 this.ctx.diagnostics.emit(diag);
                 reported_untyped = true;
@@ -1560,7 +1541,7 @@ implement struct Parser {
         // call.  Until the form is properly desugared to `{ return expr; }`,
         // reject it with a clear diagnostic pointing at the braced form.
         if (this.check(TokenType::LBrace)) {
-            const block: Stmt* = this.parse_inner_block();
+            const block: Stmt* = this.parse_inner_block(false);
             lambda.set_body(block);
         } else {
             this.report_error(ErrorCode::E0108_EXPECTED_BRACE,
@@ -1632,12 +1613,10 @@ implement struct Parser {
     /// A keyword is accepted as a segment because `new Enum::new` is legal -
     /// a variant may be spelled with one.
     append_path_segments(mut &this, path: mut &WrittenPath) -> void {
-        while (this.check(TokenType::ColonColon)
-               && (this.peek_at(1).kind == TokenType::Identifier
-                   || this.peek_at(1).kind.is_keyword())) {
+        while (this.check(TokenType::ColonColon) && this.member_name_length(1) > 0) {
             this.advance();
-            const seg_tok: Token = this.advance();
-            path.push(WrittenName::Spelling(this.intern_lexeme(seg_tok)), this.span_from_token(seg_tok), []);
+            const segment: ReadName = this.take_name();
+            path.push(segment.name, segment.span, []);
         }
     }
 
@@ -1650,12 +1629,7 @@ implement struct Parser {
         // either: a primitive keyword's lexeme ("int", "u8", ...) interns the
         // same way an identifier would, and resolve_new_expr falls back to
         // primitive resolution for it.
-        mut type_tok: Token = this.current();
-        if (this.is_primitive_type_token()) {
-            this.advance();
-        } else {
-            type_tok = this.consume(TokenType::Identifier, "type name");
-        }
+        const type_name: ReadName = if (this.is_primitive_type_token()) { this.take_name() } else { this.read_name("type name") };
         // The WHOLE path is recorded and nothing is decided here.  `new A::B`
         // can name a type `B` in module `A` or variant `B` of enum `A`, and
         // the two are told apart by what the path resolves to, not by how it
@@ -1663,7 +1637,7 @@ implement struct Parser {
         // Deciding at the parser is what made `new Lib::Widget` take `Lib` as
         // the type and fail in codegen.
         mut path: WrittenPath = WrittenPath::empty();
-        path.push(WrittenName::Spelling(this.intern_lexeme(type_tok)), this.span_from_token(type_tok), []);
+        path.push(type_name.name, type_name.span, []);
         this.append_path_segments(&path);
         mut new_e: mut ExpressionNode* = ExpressionNode::new_expr(this.span_from_token(start));
         mut node: mut NewExpr* = Expansion::writable(ExpressionNode::new_of(new_e));
@@ -1691,7 +1665,7 @@ implement struct Parser {
             // method, a function.  Generic arguments written before the last
             // segment are the segment's they follow (`Option<i64>::Some`),
             // on the last segment the callee's.
-            const leaf_span: SourceSpan = path.segments[path.length() - 1].span;
+            const leaf: PathSegment* = &path.segments[path.length() - 1];
             const type_span: SourceSpan = path.span();
             mut callee: mut ExpressionNode* = null;
             mut call_gen_args: [TypeAnnotation*] = [];
@@ -1702,31 +1676,21 @@ implement struct Parser {
                 }
                 if (args_on_scope) {
                     scope.segments[before_tail - 1].type_args = gen_args;
-                    callee = ExpressionNode::written_path_expr(scope, WrittenName::Spelling(path.leaf()), leaf_span, type_span);
+                    callee = ExpressionNode::written_path_expr(scope, leaf.name, leaf.span, type_span);
                 } else {
-                    callee = ExpressionNode::written_path_expr(scope, WrittenName::Spelling(path.leaf()), leaf_span, type_span);
+                    callee = ExpressionNode::written_path_expr(scope, leaf.name, leaf.span, type_span);
                     Expansion::writable(ExpressionNode::scope_resolution_of(callee)).set_generic_args(gen_args);
                 }
             } else {
-                callee = ExpressionNode::identifier_expr(path.head(), type_span);
+                callee = ExpressionNode::named(leaf.name, type_span);
                 call_gen_args = gen_args;
             }
-            mut call: mut ExpressionNode* = ExpressionNode::call_expr(callee, type_span);
-            Expansion::writable(ExpressionNode::call_of(call)).set_generic_args(call_gen_args);
+            const call: mut ExpressionNode* = ExpressionNode::call_expr(callee, type_span);
+            const written: mut CallExpr* = Expansion::writable(ExpressionNode::call_of(call));
+            written.set_generic_args(call_gen_args);
             this.advance(); // consume '('
-            if (!this.check(TokenType::RParen)) {
-                while (true) {
-                    const arg: mut ExpressionNode* = this.parse_expression();
-                    if (arg != null) {
-                        Expansion::writable(ExpressionNode::call_of(call)).add_argument(arg);
-                    }
-                    if (!this.match_tok(TokenType::Comma)) {
-                        break;
-                    }
-                }
-            }
-            this.consume(TokenType::RParen, "`)`");
-            call.span = this.span_from(type_tok);
+            this.parse_arguments(written);
+            call.span = this.span_from(type_name.token);
             node.value = call;
         } else if (this.check(TokenType::LBrace)) {
             // `new Type<A> { field: value }` places the struct literal it
@@ -1946,7 +1910,7 @@ implement struct Parser {
         this.consume(TokenType::FatArrow, "`=>`");
 
         if (this.check(TokenType::LBrace)) {
-            const block: Stmt* = this.parse_inner_block();
+            const block: Stmt* = this.parse_inner_block(false);
             arm.set_body(block);
         } else {
             const body_expr: mut ExpressionNode* = this.parse_expression();
@@ -2006,7 +1970,7 @@ implement struct Parser {
         // Body is either a block, which may hold any statement, or a single
         // expression.
         if (this.check(TokenType::LBrace)) {
-            mut block: Stmt* = this.parse_inner_block();
+            mut block: Stmt* = this.parse_inner_block(false);
             this.promote_value_block_tail(block);
             arm.set_body(block);
         } else {
@@ -2094,6 +2058,11 @@ implement struct Parser {
             return this.parse_enum_pattern_internal();
         }
 
+        if (this.insertion_length(0) > 0) {
+            const inserted: ExpressionNode* = this.parse_insertion();
+            return Pattern::of(PatternKind::Pasted(inserted), inserted.span);
+        }
+
         if (this.check(TokenType::LParen)) {
             return this.parse_tuple_pattern_internal();
         }
@@ -2142,8 +2111,8 @@ implement struct Parser {
     /// Whether a path pattern starts here: a name or a primitive type
     /// (`u32::MAX`) followed by `::`.
     at_path_pattern(&this) -> boolean {
-        return (this.check(TokenType::Identifier) || this.is_primitive_type_token())
-            && this.peek_at(1).kind == TokenType::ColonColon;
+        const length: i64 = if (this.is_primitive_type_token()) { 1 } else { this.name_length(0) };
+        return length > 0 && this.peek_at(length).kind == TokenType::ColonColon;
     }
 
     /// If the next token is `..=`, extend a just-parsed literal pattern into
@@ -2241,9 +2210,9 @@ implement struct Parser {
     /// variant name.
     parse_enum_pattern_internal(mut &this) -> mut Pattern* {
         const start: Token = this.current();
-        const first_tok: Token = this.advance(); // first identifier
+        const first: ReadName = this.take_name();
         this.consume(TokenType::ColonColon, "`::`");
-        mut variant_tok: Token = this.consume(TokenType::Identifier, "variant name");
+        mut variant: ReadName = this.read_name("variant name");
 
         // Walk extra `::` segments.  Once we see `Foo::Bar`, if `Bar` is
         // followed by another `::` then `Bar` is just another namespace
@@ -2253,17 +2222,16 @@ implement struct Parser {
         // the LSP can span the path (`Option` / `A::B`) apart from the
         // variant (`Some` / `C`).
         mut enum_path: WrittenPath = WrittenPath::empty();
-        enum_path.push(WrittenName::Spelling(this.intern_lexeme(first_tok)), this.span_from_token(first_tok), []);
+        enum_path.push(first.name, first.span, []);
         while (this.check(TokenType::ColonColon)) {
-            enum_path.push(WrittenName::Spelling(this.intern_lexeme(variant_tok)), this.span_from_token(variant_tok), []);
+            enum_path.push(variant.name, variant.span, []);
             this.advance(); // consume '::'
-            variant_tok = this.consume(TokenType::Identifier, "variant name");
+            variant = this.read_name("variant name");
         }
 
-        mut node: mut Pattern* = Pattern::enum_variant(
-            WrittenName::Spelling(this.intern_lexeme(variant_tok)), this.span_from_token(start));
+        mut node: mut Pattern* = Pattern::enum_variant(variant.name, this.span_from_token(start));
         mut pat: mut EnumPattern* = Expansion::writable(node.enum_payload());
-        pat.set_segment_spans(enum_path.span(), this.span_from_token(variant_tok));
+        pat.set_segment_spans(enum_path.span(), variant.span);
         pat.enum_path = enum_path;
 
         // Optional destructuring: Variant(a, b, _)
@@ -2294,17 +2262,15 @@ implement struct Parser {
                         span:    sub.span,
                     };
                     pat.add_element(PatternElement::Sub(ps));
-                } else if (this.check(TokenType::LParen)) {
-                    const sub: mut Pattern* = this.parse_tuple_pattern_internal();
+                } else if (if (this.insertion_length(0) > 0) { !bind_mut } else { this.check(TokenType::LParen) }) {
+                    const sub: mut Pattern* = this.parse_pattern_internal();
                     pat.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
-                } else if (this.check(TokenType::Identifier) || this.current().kind.is_keyword()) {
+                } else if (this.member_name_length(0) > 0) {
                     this.refuse_value_name(this.current(), "a binding name");
-                    const bind_tok: Token = this.advance();
-                    const bs: SourceSpan = this.span_from_token(bind_tok);
-                    const bn: SymbolStr = this.intern_lexeme(bind_tok);
+                    const binding: ReadName = this.take_name();
                     const pb: mut PatternBinding* = new PatternBinding {
                         id: NodeNumbering::take(),
-                        name: bn, span: bs,
+                        name: binding.name, span: binding.span,
                         written_mut: bind_mut,
                         generated: false
                     };
@@ -2361,27 +2327,26 @@ implement struct Parser {
         mut trailing_comma: boolean = false;
         mut refused: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-            if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern()) {
+            if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern() || this.insertion_length(0) > 0) {
                 const sub: mut Pattern* = this.parse_pattern_internal();
                 tuple_pattern.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
             } else {
                 const element_mut: boolean = this.match_tok(TokenType::KwMut);
                 const name_tok: Token = this.current();
-                if (name_tok.kind != TokenType::Identifier && !name_tok.kind.is_keyword()) {
+                if (this.member_name_length(0) == 0) {
                     this.refuse_tuple_pattern_element(name_tok, true);
                     refused = true;
                     break;
                 }
-                const name_span: SourceSpan = this.span_from_token(name_tok);
                 if (name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_") {
                     this.advance();
-                    tuple_pattern.add_element(PatternElement::Wildcard(new PatternWildcard { span: name_span }));
+                    tuple_pattern.add_element(PatternElement::Wildcard(new PatternWildcard { span: this.span_from_token(name_tok) }));
                 } else {
                     this.refuse_value_name(name_tok, "a binding name");
-                    this.advance();
+                    const binding: ReadName = this.take_name();
                     tuple_pattern.add_element(PatternElement::Binding(new PatternBinding {
                         id: NodeNumbering::take(),
-                        name: this.intern_lexeme(name_tok), span: name_span,
+                        name: binding.name, span: binding.span,
                         written_mut: element_mut,
                         generated: false
                     }));
@@ -2430,19 +2395,7 @@ implement struct Parser {
             }
         }
 
-        if (!this.check(TokenType::RParen)) {
-            while (true) {
-                const arg: mut ExpressionNode* = this.parse_expression();
-                if (arg != null) {
-                    Expansion::writable(ExpressionNode::call_of(call)).add_argument(arg);
-                }
-                if (!this.match_tok(TokenType::Comma)) {
-                    break;
-                }
-            }
-        }
-
-        const end: Token = this.consume(TokenType::RParen, "`)`");
+        const end: Token = this.parse_arguments(Expansion::writable(ExpressionNode::call_of(call)));
         call.span = Parser::merge_spans(callee.span, this.span_from_token(end));
         return call;
     }
@@ -2487,16 +2440,11 @@ implement struct Parser {
         // is unambiguously a member name, never the cast operator or a
         // declaration, so this mirrors what `parse_scope_member` already
         // allows after `::`.
-        mut member_tok: Token = this.current();
-        if (member_tok.kind == TokenType::Identifier
-                || member_tok.kind == TokenType::NumericConstant
-                || member_tok.kind.is_keyword()) {
-            this.advance();
-        } else {
-            member_tok = this.consume(TokenType::Identifier, "member name");
-        }
+        const numbered: boolean = this.check(TokenType::NumericConstant);
+        const member: ReadName = if (numbered) { this.take_name() } else { this.read_member_name("member name") };
 
-        if (member_tok.kind == TokenType::NumericConstant) {
+        if (numbered) {
+            const member_tok: Token = member.token;
             const dot_pos: i64 = Parser::lexeme_first_dot(member_tok.lexeme);
             if (dot_pos >= 0) {
                 const lex_len: i64 = member_tok.lexeme.length() as i64;
@@ -2514,10 +2462,8 @@ implement struct Parser {
             }
         }
 
-        const member: SymbolStr = this.intern_lexeme(member_tok);
-        const member_span: SourceSpan = this.span_from_token(member_tok);
-        const span: SourceSpan = Parser::merge_spans(object.span, member_span);
-        const node: mut ExpressionNode* = ExpressionNode::member_access_expr(object, WrittenName::Spelling(member), member_span, span);
+        const span: SourceSpan = Parser::merge_spans(object.span, member.span);
+        const node: mut ExpressionNode* = ExpressionNode::member_access_expr(object, member.name, member.span, span);
 
         // Explicit type arguments on the member: `obj.method::<T, U>(...)`.
         if (this.at_turbofish()) {
@@ -2548,7 +2494,10 @@ implement struct Parser {
     /// copied, since `psr` owns its own.
     continued_scope(&this, psr: ScopeResolutionExpr*) -> WrittenPath {
         mut scope: WrittenPath = WrittenPath::empty();
-        const unnamed: boolean = psr.scope.length() == 1 && !psr.scope.head().is_valid();
+        const unnamed: boolean = psr.scope.length() == 1 && match (psr.scope.segments[0].name) {
+            WrittenName::Spelling(name) => { !name.is_valid() }
+            WrittenName::Insertion(_)   => { false }
+        };
         if (!unnamed) {
             for (mut i: i64 = 0; i < psr.scope.length(); i++) {
                 const segment: PathSegment* = &psr.scope.segments[i];
@@ -2568,16 +2517,9 @@ implement struct Parser {
         // Accept identifiers and any keyword as member names after '::'.
         // Keywords like `new`, `default`, `function`, `optional`, `type`
         // can all be used as static method / variant names.
-        const member_tok: Token = if (this.check(TokenType::Identifier) ||
-                                      this.current().kind.is_keyword()) {
-            this.advance()
-        } else {
-            this.consume(TokenType::Identifier, "member name after `::`")
-        };
-        const member_name: SymbolStr = this.intern_lexeme(member_tok);
-        const member_span: SourceSpan = this.span_from_token(member_tok);
-        const span: SourceSpan = Parser::merge_spans(start_span, member_span);
-        const sr_e: mut ExpressionNode* = ExpressionNode::written_path_expr(scope, WrittenName::Spelling(member_name), member_span, span);
+        const member: ReadName = this.read_member_name("member name after `::`");
+        const span: SourceSpan = Parser::merge_spans(start_span, member.span);
+        const sr_e: mut ExpressionNode* = ExpressionNode::written_path_expr(scope, member.name, member.span, span);
         mut sr: mut ScopeResolutionExpr* = Expansion::writable(ExpressionNode::scope_resolution_of(sr_e));
 
         // Generic args on the member itself: `Foo::bar::<U>`.
@@ -2758,7 +2700,7 @@ implement struct Parser {
         // comma (grouping vs 1-tuple) and a following `->` (function type).
         // The suffixes after the `)` apply to the whole group: `(&T)*`,
         // `(&T)?`.
-        if (this.check(TokenType::LParen)) {
+        if (this.check(TokenType::LParen) && this.insertion_length(0) == 0) {
             const open: Token = this.current();
             const group: TypeAnnotation* = this.parse_paren_type();
             if (group == null) { return null; }
@@ -2806,7 +2748,7 @@ implement struct Parser {
         if (this.check(TokenType::KwConst) || this.check(TokenType::KwMut)) {
             const mark_tok: Token = this.current();
             const mark: PointerMark = this.parse_pointer_mark();
-            if (this.check(TokenType::LParen)) {
+            if (this.check(TokenType::LParen) && this.insertion_length(0) == 0) {
                 return this.parse_marked_pointer_to_group(mark, mark_tok);
             }
             const marked_base: TypeAnnotation* = if (this.check(TokenType::LSquare)) {
@@ -2959,24 +2901,16 @@ implement struct Parser {
         // `This::Item` already builds a Projection chain.
         if (this.check(TokenType::KwThisType)) { return this.parse_base_type(); }
 
-        const head_tok: Token = this.consume(TokenType::Identifier, "type parameter");
-        mut base_ann: TypeAnnotation* = new TypeAnnotation::Named(
-            new NamedAnnotation {
-                id: NodeNumbering::take(),
-                path:         WrittenPath::single(WrittenName::Spelling(this.intern_lexeme(head_tok)), this.span_from_token(head_tok)),
-                span:         this.span_from_token(head_tok),
-                language_item: Option::None,
-            }
-        );
+        const head: ReadName = this.read_name("type parameter");
+        mut base_ann: TypeAnnotation* = TypeAnnotation::written(head.name, head.span);
         while (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
-            const mem_tok: Token = this.consume(TokenType::Identifier,
-                "associated type name after `::`");
+            const member: ReadName = this.read_name("associated type name after `::`");
             const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
                 id: NodeNumbering::take(),
                 base:         base_ann,
-                member:       WrittenName::Spelling(this.intern_lexeme(mem_tok)),
-                span:         this.span_from(head_tok),
+                member:       member.name,
+                span:         this.span_from(head.token),
             };
             base_ann = new TypeAnnotation::Projection(pj);
         }
@@ -3018,12 +2952,11 @@ implement struct Parser {
             );
             while (this.check(TokenType::ColonColon)) {
                 this.advance(); // consume '::'
-                const mem_tok: Token = this.consume(TokenType::Identifier,
-                    "associated type name after `::`");
+                const member: ReadName = this.read_name("associated type name after `::`");
                 const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
                     id: NodeNumbering::take(),
                     base:         base_ann,
-                    member:       WrittenName::Spelling(this.ctx.intern_table.intern(mem_tok.lexeme)),
+                    member:       member.name,
                     span:         this.span_from(tok),
                 };
                 base_ann = new TypeAnnotation::Projection(pj);
@@ -3061,62 +2994,56 @@ implement struct Parser {
         }
 
         // Named type (user-defined)
-        if (tok.kind == TokenType::Identifier) {
-            this.advance();
-            mut path: WrittenPath = WrittenPath::single(WrittenName::Spelling(this.intern_lexeme(tok)), this.span_from_token(tok));
+        if (this.name_length(0) > 0) {
+            const head: ReadName = this.take_name();
+            mut path: WrittenPath = WrittenPath::single(head.name, head.span);
 
             // Handle qualified names: A::B::C
             while (this.check(TokenType::ColonColon)) {
                 this.advance();
-                const next: Token = this.current();
                 // The segment after `::` must be an identifier. Without this
                 // check, `Foo::123` / `Foo::*` silently absorb the bogus token
                 // into the qualified name, producing a confusing "type
                 // `Foo::123` not found" later instead of pointing at the
                 // offending token.
-                if (next.kind != TokenType::Identifier) {
+                if (this.name_length(0) == 0) {
                     this.report_error(ErrorCode::E0104_EXPECTED_TYPE,
                         fmt::format("expected an identifier after `::`, found `%s`",
-                            next.lexeme));
+                            this.current().lexeme));
                     break;
                 }
-                path.push(WrittenName::Spelling(this.intern_lexeme(next)), this.span_from_token(next), []);
-                this.advance();
+                const segment: ReadName = this.take_name();
+                path.push(segment.name, segment.span, []);
             }
 
             // The name's span covers its whole path, `A::B::C`, as written.
             const path_span: SourceSpan = this.span_from(tok);
+            const named: TypeAnnotation* = if (path.length() == 1) {
+                TypeAnnotation::written(head.name, path_span)
+            } else {
+                new TypeAnnotation::Named(new NamedAnnotation {
+                    id: NodeNumbering::take(),
+                    path: path,
+                    span: path_span,
+                    language_item: Option::None,
+                })
+            };
 
             // Generic arguments: `Type<A, B>`.  Type position - a `<` after a
             // type name is never a comparison.
             if (this.check(TokenType::LAngle)) {
-                const base_ann: TypeAnnotation* = new TypeAnnotation::Named(
-                    new NamedAnnotation {
-                        id: NodeNumbering::take(),
-                        path: path,
-                        span: path_span,
-                        language_item: Option::None,
-                    }
-                );
-
                 const type_args: [TypeAnnotation*] = this.parse_generic_args();
 
                 const gen_ann: mut GenericAnnotation* = new GenericAnnotation {
                     id: NodeNumbering::take(),
-                    base: base_ann,
+                    base: named,
                     args: type_args,
                     span: this.span_from(tok),
                 };
                 return new TypeAnnotation::Generic(gen_ann);
             }
 
-            const named_ann: mut NamedAnnotation* = new NamedAnnotation {
-                id: NodeNumbering::take(),
-                path: path,
-                span: path_span,
-                language_item: Option::None,
-            };
-            return new TypeAnnotation::Named(named_ann);
+            return named;
         }
 
         this.report_error(ErrorCode::E0104_EXPECTED_TYPE,
@@ -3495,21 +3422,22 @@ implement struct Parser {
 
 
     /// Try to extract the name from an expression node (for scope resolution).
-    get_expr_name(&this, expr: ExpressionNode*) -> SymbolStr {
+    get_expr_name(&this, expr: ExpressionNode*) -> WrittenName {
         const node: ExpressionNode* = expr;
         const id: IdentifierExpr* = ExpressionNode::identifier_of(node);
         if (id != null) {
-            return id.name;
+            return WrittenName::Spelling(id.name);
         }
+        if (ExpressionNode::insertion_of(node) != null) { return WrittenName::Insertion(node); }
         const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(node);
         if (sr != null) {
-            return sr.member_name.spelling();
+            return sr.member_name;
         }
         if (ExpressionNode::call_of(node) != null) {
             const call: CallExpr* = ExpressionNode::call_of(expr);
             return this.get_expr_name(call.callee);
         }
-        return SymbolStr::empty();
+        return WrittenName::Spelling(SymbolStr::empty());
     }
 
     // Find the first '.' in a numeric lexeme like "1.0": returns its byte

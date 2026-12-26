@@ -5,8 +5,8 @@
 namespace compiler::ast::expression;
 
 import compiler::ast::{
-    cryo_ast_arena_alloc, DeclarationNode, LiteralKind, MatchArmNode, Node, NodeId, NodeNumbering, StaticMatchArmNode, Stmt, TypeAnnotation, Walk, WrittenPath,
-    WrittenName,
+    CodeExpr, cryo_ast_arena_alloc, DeclarationNode, Expansion, InsertionExpr, LiteralKind, MatchArmNode, NamedArgumentExpr, Node, NodeId, NodeNumbering,
+    StaticMatchArmNode, Stmt, TypeAnnotation, Walk, WrittenName, WrittenPath,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Token };
@@ -303,6 +303,7 @@ type struct ExpressionNode {
             arguments:          [],
             generic_args:       [],
             turbofish_left_out: SourceSpan::none(),
+            trailing_comma:     SourceSpan::none(),
         }), span);
     }
 
@@ -428,6 +429,23 @@ type struct ExpressionNode {
         };
     }
 
+    /// The insertion `e` is, or null.
+    static insertion_of(e: ExpressionNode*) -> InsertionExpr* {
+        if (e == null) { return null; }
+        return match (e.kind) {
+            ExprKind::Insertion(i) => { i }
+            _                      => { null }
+        };
+    }
+
+    /// `name` at `span` as a value: a bare name, or what an insertion gives.
+    static named(name: WrittenName, span: SourceSpan) -> mut ExpressionNode* {
+        return match (name) {
+            WrittenName::Spelling(spelled)   => { ExpressionNode::identifier_expr(spelled, span) }
+            WrittenName::Insertion(inserted) => { Expansion::writable(inserted) }
+        };
+    }
+
     /// The call `e` is, or null.
     static call_of(e: ExpressionNode*) -> CallExpr* {
         if (e == null) { return null; }
@@ -457,8 +475,9 @@ type struct ExpressionNode {
 
     /// The source spelling of an expression the constant folder reads -
     /// a literal, a name, a path, a cast, a prefix or a binary operator -
-    /// for a diagnostic that proposes a rewrite.  A binary operand is
-    /// parenthesized; a shape this does not spell reads as `..`.
+    /// for a diagnostic that proposes a rewrite, and of what `$` inserts.  A
+    /// binary operand is parenthesized; a shape this does not spell reads as
+    /// `..`.
     static spell(e: ExpressionNode*, intern: InternTable*) -> string {
         if (e == null) { return ".."; }
         return match (e.kind) {
@@ -477,6 +496,11 @@ type struct ExpressionNode {
             ExprKind::Binary(b) => {
                 fmt::format("%s %s %s", ExpressionNode::spell_operand(b.left, intern), b.op.kind.to_string(),
                     ExpressionNode::spell_operand(b.right, intern)).into_raw()
+            }
+            ExprKind::MemberAccess(m) => { ExpressionNode::spell_operand(m.object, intern) + "." + m.member.text(intern) }
+            ExprKind::Insertion(i) => {
+                const written: string = "$" + ExpressionNode::spell(i.value, intern);
+                i.parenthesized ? "(" + written + ")" : written
             }
             _ => { ".." }
         };
@@ -511,11 +535,14 @@ type enum ExprKind {
     Delete(DeleteExpr*);
     Identifier(IdentifierExpr*);
     If(IfExpr*);
+    Insertion(InsertionExpr*);
     Lambda(LambdaExpr*);
     Literal(LiteralExpr*);
     Match(MatchExpr*);
     MemberAccess(MemberAccessExpr*);
+    NamedArgument(NamedArgumentExpr*);
     New(NewExpr*);
+    Code(CodeExpr*);
     Coalesce(CoalesceExpr*);
     FormatString(FormatStringExpr*);
     Pipe(PipeExpr*);
@@ -935,6 +962,9 @@ type struct CallExpr {
     /// spelling there.  No location on every other call.
     turbofish_left_out: SourceSpan;
 
+    /// The comma after the last argument; no location with none written.
+    trailing_comma: SourceSpan;
+
     static walk_children<V>(n: CallExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.callee);
         for (mut i: i64 = 0; i < n.arguments.length(); i++) { v.walk_expr(n.arguments[i]); }
@@ -975,6 +1005,8 @@ type struct NewExpr {
     struct_init:  ExpressionNode*;
 
     static walk_children<V>(n: NewExpr*, v: mut &V) -> void where V: Walk {
+        // The call or the literal placed holds the same path.
+        if (n.value == null && n.struct_init == null) { WrittenPath::walk_children(&n.type_path, v); }
         v.walk_annotations(&n.generic_args);
         v.walk_expr(n.value);
         v.walk_expr(n.array_size);

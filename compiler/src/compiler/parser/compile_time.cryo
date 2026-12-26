@@ -8,9 +8,12 @@ namespace compiler::parser::compile_time;
 import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::ast::{
-    annotation_span, CodeAnnotation, CodeKind, DeclarationNode, DeclKind, Expansion, MacroDecl, SeveralAnnotation, TraitBound, TypeAnnotation, VarDecl, Visibility, WrittenName,
+    annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, Expansion,
+    ExpressionNode, ExprKind, InsertionExpr, MacroDecl, NamedArgumentExpr, Node, PieceOfCode, SeveralAnnotation, Stmt, TraitBound, TypeAnnotation, VarDecl,
+    Visibility, WrittenName,
 };
-import compiler::parser::{ GenericParameterList, Parser };
+import compiler::names::{ SymbolStr };
+import compiler::parser::{ GenericParameterList, Parser, ReadName };
 
 
 /// A form that was read and that nothing expands.
@@ -63,18 +66,14 @@ implement struct Parser {
     /// Parse `macro name<T>(parameters) where T: Trait { body }`.
     parse_macro_declaration(mut &this, visibility: Visibility) -> mut DeclarationNode* {
         const start: Token = this.advance(); // consume 'macro'
-        const name_token: Token = this.current();
-        const named: boolean = name_token.kind == TokenType::Identifier || name_token.kind.is_keyword();
-        const declared: mut MacroDecl* = MacroDecl::new(WrittenName::Spelling(this.intern_lexeme(name_token)));
+        this.refuse_declaration_keyword_name(this.current(), "a macro name");
+        const named: boolean = this.member_name_length(0) > 0;
+        const name: ReadName = this.read_member_name("a macro name");
+        const declared: mut MacroDecl* = MacroDecl::new(name.name);
         const declaration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Macro(declared), this.span_from_token(start));
         declared.visibility = visibility;
-        if (!named) {
-            this.error_expected("a macro name");
-            return declaration;
-        }
-        this.refuse_declaration_keyword_name(name_token, "a macro name");
-        this.advance();
-        declaration.set_name_span(this.span_from_token(name_token));
+        if (!named) { return declaration; }
+        declaration.set_name_span(name.span);
 
         if (this.check(TokenType::LAngle)) {
             const generics: GenericParameterList = this.parse_generic_params();
@@ -88,7 +87,7 @@ implement struct Parser {
             const bounds: [TraitBound] = this.parse_trait_bounds();
             for (mut i: i64 = 0; i < bounds.length(); i++) { declared.trait_bounds.push(bounds[i].clone()); }
         }
-        this.parse_macro_body(declared, start, name_token);
+        this.parse_macro_body(declared, start);
 
         declaration.span = this.span_from(start);
         this.note_unavailable("declaring a macro", declaration.span, head);
@@ -112,7 +111,7 @@ implement struct Parser {
     /// kind of code, and may be followed by `...`.
     private parse_macro_parameter(mut &this) -> DeclarationNode* {
         const start: Token = this.current();
-        const opens_name: boolean = start.kind == TokenType::Identifier || start.kind.is_keyword() || start.kind == TokenType::Amp;
+        const opens_name: boolean = this.member_name_length(0) > 0 || start.kind == TokenType::Amp;
         if (!opens_name) {
             this.error_expected("a parameter name");
             return null;
@@ -162,19 +161,19 @@ implement struct Parser {
     /// with no closing brace is refused at its opening one, and reading goes
     /// on at the next declaration written as far left as the macro, so that
     /// the rest of the file is not taken for the body.
-    private parse_macro_body(mut &this, declared: mut MacroDecl*, start: Token, name_token: Token) -> void {
+    private parse_macro_body(mut &this, declared: mut MacroDecl*, start: Token) -> void {
         if (this.panic_mode) { return; }
         if (!this.check(TokenType::LBrace)) {
             this.error_expected("`{`");
             return;
         }
         if (this.closes_brace()) {
-            declared.body = this.parse_inner_block();
+            declared.body = this.parse_inner_block(true);
             return;
         }
         this.error_count += 1;
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0108_EXPECTED_BRACE,
-            f"the body of the macro `{name_token.lexeme}` has no closing `}}`");
+            f"the body of the macro `{declared.name.text(this.ctx.intern_table)}` has no closing `}}`");
         diag = diag.at_with_label(this.current_span(), "opened here");
         this.ctx.diagnostics.emit(diag);
         this.skip_unclosed_body(start);
@@ -210,6 +209,383 @@ implement struct Parser {
         this.brace_depth = braces;
         this.paren_depth = parentheses;
         this.bracket_depth = brackets;
+    }
+
+
+    // Insertions
+
+    /// How many tokens the insertion `offset` tokens ahead takes, `$name` or
+    /// `($...)`; 0 when none is there.  Parentheses that open with a `$` hold
+    /// something else when what they enclose is a list, a parameter, a trait
+    /// and its type, or a type no expression ends like, or when an `->`
+    /// after them makes them a function type's parameters.
+    insertion_length(&this, offset: i64) -> i64 {
+        const first: TokenType = this.peek_at(offset).kind;
+        if (first == TokenType::Dollar) { return 2; }
+        if (first != TokenType::LParen || this.peek_at(offset + 1).kind != TokenType::Dollar
+                || this.peek_at(offset + 3).kind == TokenType::Colon) {
+            return 0;
+        }
+        mut depth: i64 = 0;
+        mut at: i64 = offset;
+        while (true) {
+            match (this.peek_at(at).kind) {
+                TokenType::EOF                                                => { return 0; }
+                TokenType::LParen | TokenType::LSquare | TokenType::LBrace    => { depth += 1; }
+                TokenType::RParen | TokenType::RSquare | TokenType::RBrace    => { depth -= 1; }
+                TokenType::Comma | TokenType::Semicolon | TokenType::KwFor => { if (depth == 1) { return 0; } }
+                _                                                             => { }
+            }
+            at += 1;
+            if (depth == 0) { break; }
+        }
+        const ends_a_type: boolean = Parser::ends_only_a_type(this.peek_at(at - 2).kind);
+        return if (ends_a_type || this.peek_at(at).kind == TokenType::Arrow) { 0 } else { at - offset };
+    }
+
+    /// Whether a token of `kind` may be a type's last and never an
+    /// expression's.
+    private static ends_only_a_type(kind: TokenType) -> boolean {
+        return kind == TokenType::Star || kind == TokenType::RAngle || kind == TokenType::GreaterGreater;
+    }
+
+    /// Parse the insertion at the cursor.  After a mistake in it, what it
+    /// inserts is the name found there.
+    parse_insertion(mut &this) -> ExpressionNode* {
+        const start: Token = this.current();
+        const from: i64 = this.pos;
+        const parenthesized: boolean = this.match_tok(TokenType::LParen);
+        this.advance(); // consume '$'
+
+        mut value: ExpressionNode* = null;
+        if (this.paren_depth > 256) {
+            this.report_error(ErrorCode::E0111_INVALID_SYNTAX, "expression nesting too deep (parenthesis recursion limit exceeded)");
+        } else if (parenthesized) {
+            value = this.parse_expression();
+            this.consume(TokenType::RParen, "`)`");
+        } else {
+            this.refuse_value_name(this.current(), "a name after `$`");
+            const name: Token = if (this.current().kind.is_keyword()) { this.advance() } else { this.consume(TokenType::Identifier, "a name after `$`") };
+            value = ExpressionNode::identifier_expr(this.intern_lexeme(name), this.span_from_token(name));
+        }
+        if (value == null) { value = ExpressionNode::identifier_expr(this.intern_lexeme(start), this.span_from_token(start)); }
+
+        const span: SourceSpan = this.span_from(start);
+        this.note_unavailable(f"inserting `{this.tokens_text(from, this.last_consumed_index() + 1)}`".into_raw(), span, span);
+        return ExpressionNode::of(ExprKind::Insertion(new InsertionExpr {
+            value: value, parenthesized: parenthesized, generic_args: [],
+        }), span);
+    }
+
+    /// `name`, read already, for a second place in the tree that one
+    /// spelling fills: an insertion is a node of its own in each.
+    read_again(mut &this, name: &WrittenName) -> WrittenName {
+        return match (name) {
+            WrittenName::Spelling(_)         => { *name }
+            WrittenName::Insertion(inserted) => {
+                // Its mistakes are said once.
+                if (this.error_count > 0) { return *name; }
+                const resume: i64 = this.pos;
+                const first: SourceSpan = inserted.span;
+                this.pos = this.consumed_index_of(Token::new(TokenType::Dollar, "$", first.start_line as int, first.start_col as int));
+                const again: ExpressionNode* = this.parse_insertion();
+                this.pos = resume;
+                WrittenName::Insertion(again)
+            }
+        };
+    }
+
+    /// Whether `$name;` is at the cursor, where a list of declarations holds
+    /// one, with or without the keywords that mark one declaration before it.
+    at_inserted_items(&this) -> boolean {
+        mut at: i64 = 0;
+        while (Parser::marks_a_declaration(this.peek_at(at).kind)) { at += 1; }
+        const length: i64 = this.insertion_length(at);
+        return length > 0 && this.peek_at(at + length).kind == TokenType::Semicolon;
+    }
+
+    /// Whether `kind` is a keyword written before one declaration, which says
+    /// something of that declaration alone.
+    private static marks_a_declaration(kind: TokenType) -> boolean {
+        return match (kind) {
+            TokenType::KwPublic | TokenType::KwInternal | TokenType::KwPrivate | TokenType::KwStatic | TokenType::KwAsync => { true }
+            _ => { false }
+        };
+    }
+
+    /// Parse `$name;` where a declaration stands: the items it gives, with
+    /// the directives and the documentation written above it.
+    parse_inserted_items(mut &this, directives: &[DirectiveNode*], doc: string) -> DeclarationNode* {
+        const start: Token = this.current();
+        const marked: boolean = Parser::marks_a_declaration(start.kind);
+        while (Parser::marks_a_declaration(this.current().kind)) { this.advance(); }
+        const modifier: SourceSpan = if (marked) { this.span_from(start) } else { SourceSpan::none() };
+        const items: ExpressionNode* = this.parse_insertion();
+        this.consume(TokenType::Semicolon, "`;`");
+        if (marked) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a keyword here marks one declaration, and what is inserted may be any number");
+            diag = diag.at_with_label(modifier, "marks nothing");
+            this.ctx.diagnostics.emit(diag.help("write it on the declarations in the code that is inserted"));
+        }
+        const declaration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Form(new CompileTimeForm::Code(items)), this.span_from(start));
+        for (mut i: i64 = 0; i < directives.length(); i++) { declaration.add_directive(directives[i]); }
+        if (doc != "") { declaration.set_documentation(doc); }
+        return declaration;
+    }
+
+
+    // Items in code
+
+    /// Whether an item opens at the cursor, in code that may be pasted where
+    /// items stand.  A `const` or a `mut` is read as a local, which a global
+    /// is written like.
+    opens_item(&this) -> boolean {
+        const kind: TokenType = this.current().kind;
+        if (kind == TokenType::KwStatic) { return this.peek_at(1).kind != TokenType::KwMatch; }
+        if (kind == TokenType::KwConst || kind == TokenType::KwMut) { return false; }
+        return Parser::opens_declaration(kind) || this.opens_directed_item();
+    }
+
+    /// Whether `![...]` is at the cursor, on an item and not on a block.
+    private opens_directed_item(&this) -> boolean {
+        mut at: i64 = 0;
+        while (this.peek_at(at).kind == TokenType::BangBracket) {
+            mut depth: i64 = 0;
+            while (true) {
+                const kind: TokenType = this.peek_at(at).kind;
+                if (kind == TokenType::EOF) { return false; }
+                if (kind == TokenType::BangBracket || kind == TokenType::LSquare) { depth += 1; }
+                if (kind == TokenType::RSquare) { depth -= 1; }
+                at += 1;
+                if (depth == 0) { break; }
+            }
+            while (Parser::is_comment(this.peek_at(at).kind)) { at += 1; }
+        }
+        return at > 0 && Parser::opens_declaration(this.peek_at(at).kind);
+    }
+
+    /// Parse the item at the cursor into `body`, a piece of code, as a file
+    /// holds it.
+    parse_item_of_code(mut &this, body: mut BlockStmt*) -> void {
+        const depth: int = this.scope_depth;
+        this.scope_depth = 0;
+        mut directives: [DirectiveNode*] = [];
+        while (this.check(TokenType::BangBracket)) {
+            const directive: DirectiveNode* = this.parse_directive();
+            if (directive != null) { directives.push(directive); }
+            this.collect_doc_comments();
+        }
+        const item: Stmt* = Parser::block_item(this.parse_top_level(&directives));
+        if (item != null) { body.add_statement(item); }
+        for (mut i: i64 = 0; i < this.derived_implementations.length(); i++) {
+            const derived: DeclarationNode* = this.derived_implementations[i];
+            body.add_statement(Stmt::decl_stmt(derived, derived.span));
+        }
+        while (this.derived_implementations.length() > 0) { this.derived_implementations.pop(); }
+        this.scope_depth = depth;
+    }
+
+
+    // Arguments
+
+    /// Parse the arguments of `call` through the `)` that ends them, which
+    /// is returned; the cursor is after their `(`.
+    parse_arguments(mut &this, call: mut CallExpr*) -> Token {
+        while (!this.check(TokenType::RParen)) {
+            const argument: ExpressionNode* = this.parse_argument();
+            if (argument != null) { call.add_argument(argument); }
+            if (!this.check(TokenType::Comma)) { break; }
+            const comma: SourceSpan = this.span_from_token(this.advance());
+            if (this.check(TokenType::RParen)) {
+                call.trailing_comma = comma;
+                this.note_unavailable("a comma after the last argument", comma, comma);
+            }
+        }
+        return this.consume(TokenType::RParen, "`)`");
+    }
+
+    /// Parse one argument: a value, or `name: value`.
+    private parse_argument(mut &this) -> ExpressionNode* {
+        const length: i64 = this.member_name_length(0);
+        if (length == 0 || this.peek_at(length).kind != TokenType::Colon) { return this.parse_argument_value(); }
+        const name: ReadName = this.take_name();
+        const head: SourceSpan = this.span_from(name.token);
+        this.advance(); // consume ':'
+        const value: ExpressionNode* = this.parse_argument_value();
+        if (value == null) { return null; }
+        const span: SourceSpan = this.span_from(name.token);
+        this.note_unavailable("an argument given by name", span, head);
+        return ExpressionNode::of(ExprKind::NamedArgument(new NamedArgumentExpr { name: name.name, name_span: name.span, value: value }), span);
+    }
+
+    /// Parse what an argument gives: an expression, a block, a block that
+    /// names the values it is given, or a type no expression is spelled like.
+    private parse_argument_value(mut &this) -> ExpressionNode* {
+        const start: Token = this.current();
+        if (this.check(TokenType::LBrace)) { return this.parse_block_argument([], false, start); }
+        const parameters_length: i64 = this.block_parameters_length();
+        if (parameters_length > 0) {
+            const parameters: [DeclarationNode*] = this.parse_block_parameters(parameters_length);
+            return this.parse_block_argument(parameters, true, start);
+        }
+        if (this.at_type_argument()) {
+            const annotation: TypeAnnotation* = this.parse_type_annotation();
+            if (annotation == null) { return null; }
+            const span: SourceSpan = this.span_from(start);
+            this.note_unavailable("a type as an argument", span, span);
+            return ExpressionNode::of(ExprKind::Code(new CodeExpr {
+                code: PieceOfCode::Type(annotation), parameters: [], lists_parameters: false,
+            }), span);
+        }
+        return this.parse_expression();
+    }
+
+    /// How many tokens the `(names)` of a block at the cursor takes; 0 when
+    /// no `{` follows parentheses there.
+    private block_parameters_length(&this) -> i64 {
+        if (!this.check(TokenType::LParen)) { return 0; }
+        mut depth: i64 = 0;
+        mut at: i64 = 0;
+        loop {
+            const kind: TokenType = this.peek_at(at).kind;
+            if (kind == TokenType::EOF) { return 0; }
+            if (kind == TokenType::LParen) { depth += 1; }
+            if (kind == TokenType::RParen) { depth -= 1; }
+            at += 1;
+            if (depth == 0) { return if (this.peek_at(at).kind == TokenType::LBrace) { at } else { 0 }; }
+        }
+    }
+
+    /// Parse `(column, row)` before a block, `length` tokens.  Reading goes
+    /// on after them whatever is wrong inside.
+    private parse_block_parameters(mut &this, length: i64) -> [DeclarationNode*] {
+        mut parameters: [DeclarationNode*] = [];
+        const close: i64 = this.pos + length - 1;
+        this.advance(); // consume '('
+        while (this.pos < close) {
+            this.refuse_value_name(this.current(), "a parameter name");
+            const named: boolean = this.member_name_length(0) > 0;
+            const name: ReadName = this.read_member_name("a parameter name");
+            if (!named) { break; }
+            const parameter: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(VarDecl::new(name.name)), name.span);
+            parameter.set_name_span(name.span);
+            parameters.push(parameter);
+            if (this.check(TokenType::Colon)) {
+                const colon: Token = this.advance();
+                this.parse_type_annotation();
+                this.error_count += 1;
+                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a block writes no type for the values it is given");
+                diag = diag.at_with_label(this.span_from(colon), "not part of a block");
+                this.ctx.diagnostics.emit(diag.help("the macro's parameter says the types, `#block(i32, i32)`; write only the name"));
+            }
+            if (this.pos < close && !this.match_tok(TokenType::Comma)) {
+                this.error_expected("`,` or `)`");
+                break;
+            }
+        }
+        this.pos = close;
+        this.advance(); // consume ')'
+        return parameters;
+    }
+
+    /// Parse the braces of a block given as an argument, which begins at
+    /// `start`.  One that is not closed before the call is, is refused at its
+    /// `{`, and reading goes on where the call closes.
+    private parse_block_argument(mut &this, parameters: [DeclarationNode*], lists_parameters: boolean, start: Token) -> ExpressionNode* {
+        if (!this.check(TokenType::LBrace)) { return null; }
+        const brace: Token = this.current();
+        const head: SourceSpan = SourceSpan::covering(this.span_from_token(start), this.span_from_token(brace));
+        const unclosed_until: i64 = this.unclosed_block_end();
+        if (unclosed_until >= 0) {
+            this.report_invalid_at(ErrorCode::E0108_EXPECTED_BRACE, "this block has no closing `}`", this.span_from_token(brace));
+            if (unclosed_until < this.tokens.length()) { this.pos = unclosed_until; } else { this.skip_unclosed_body(start); }
+            return null;
+        }
+        const block: Stmt* = this.parse_inner_block(true);
+        const span: SourceSpan = this.span_from(start);
+        this.note_unavailable("a block as an argument", span, head);
+        return ExpressionNode::of(ExprKind::Code(new CodeExpr {
+            code: PieceOfCode::Block(block), parameters: parameters, lists_parameters: lists_parameters,
+        }), span);
+    }
+
+    /// Where the `{` at the cursor is left open: the token that closes what
+    /// encloses it, or the number of tokens when the file ends first.  -1
+    /// when it is closed.
+    private unclosed_block_end(&this) -> i64 {
+        mut open: [TokenType] = [];
+        for (mut i: i64 = this.pos; i < this.tokens.length(); i++) {
+            const kind: TokenType = this.tokens[i].kind;
+            match (kind) {
+                TokenType::LBrace  => { open.push(TokenType::RBrace); }
+                TokenType::LParen  => { open.push(TokenType::RParen); }
+                TokenType::LSquare | TokenType::BangBracket => { open.push(TokenType::RSquare); }
+                TokenType::RParen | TokenType::RSquare => {
+                    if (open[open.length() - 1] == kind) {
+                        open.pop();
+                    } else if (open[open.length() - 1] == TokenType::RBrace) {
+                        return i;
+                    }
+                }
+                TokenType::RBrace => {
+                    // One left open inside the braces is said where it is read.
+                    while (open[open.length() - 1] != TokenType::RBrace) { open.pop(); }
+                    open.pop();
+                    if (open.length() == 0) { return -1; }
+                }
+                _ => { }
+            }
+        }
+        return this.tokens.length();
+    }
+
+    /// Whether the argument at the cursor is a type that no expression is
+    /// spelled like: one marked `const`, `mut` or `virtual`, or one that ends
+    /// as only a type does, `Player*`.  The first token no type has there
+    /// decides, so an expression is told from its first few.
+    private at_type_argument(&this) -> boolean {
+        const first: TokenType = this.current().kind;
+        if (first == TokenType::KwConst || first == TokenType::KwMut || first == TokenType::KwVirtual) { return true; }
+        mut angles: i64 = 0;
+        mut groups: i64 = 0;
+        mut after_type: boolean = false;
+        mut at: i64 = 0;
+        loop {
+            const kind: TokenType = this.peek_at(at).kind;
+            const enclosed: boolean = angles + groups > 0;
+            const inserted: i64 = this.insertion_length(at);
+            if (inserted > 0 || kind == TokenType::Identifier || kind == TokenType::KwThisType || kind.is_primitive_type()) {
+                if (after_type) { return false; }
+                after_type = true;
+                at += if (inserted > 0) { inserted } else { 1 };
+                continue;
+            }
+            match (kind) {
+                TokenType::ColonColon                  => { if (!after_type) { return false; } after_type = false; }
+                TokenType::Star | TokenType::Question  => { if (!after_type) { return false; } }
+                TokenType::LAngle                      => { if (!after_type) { return false; } angles += 1; after_type = false; }
+                TokenType::RAngle                      => { if (!after_type || angles < 1) { return false; } angles -= 1; }
+                TokenType::GreaterGreater              => { if (!after_type || angles < 2) { return false; } angles -= 2; }
+                TokenType::Amp | TokenType::KwMut | TokenType::KwConst => { if (after_type) { return false; } }
+                TokenType::LParen | TokenType::LSquare => { if (after_type) { return false; } groups += 1; }
+                TokenType::RSquare                     => { if (groups < 1) { return false; } groups -= 1; after_type = true; }
+                TokenType::RParen                      => {
+                    if (!enclosed) { return after_type && Parser::ends_only_a_type(this.peek_at(at - 1).kind); }
+                    if (groups < 1) { return false; }
+                    groups -= 1;
+                    after_type = true;
+                }
+                TokenType::Comma                       => {
+                    if (!enclosed) { return after_type && Parser::ends_only_a_type(this.peek_at(at - 1).kind); }
+                    after_type = false;
+                }
+                TokenType::Arrow                       => { if (!enclosed || !after_type) { return false; } after_type = false; }
+                TokenType::Semicolon | TokenType::NumericConstant => { if (groups < 1) { return false; } after_type = false; }
+                _                                      => { return false; }
+            }
+            at += 1;
+        }
     }
 
 

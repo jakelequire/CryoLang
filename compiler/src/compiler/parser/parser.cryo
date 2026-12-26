@@ -15,7 +15,7 @@ import compiler::ast::{
     StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound, TraitDecl, TraitRef, TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl,
     VarDecl, Visibility, WrittenName, WrittenPath,
 };
-import compiler::parser::{ DeriveClause, Parser };
+import compiler::parser::{ DeriveClause, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, QualifiedName, SymbolStr };
 import std::ffi::libc;
@@ -54,10 +54,12 @@ implement struct Parser {
         return parsed;
     }
 
-    /// The braced body of a match arm, a lambda or a macro, which may hold
-    /// any statement (for, if, while, etc.).  Unlike parse_block_statement(),
-    /// the final expression may go without its `;` (it is the body's value).
-    parse_inner_block(mut &this) -> Stmt* {
+    /// The braced body of a match arm or a lambda, or a piece of code, which
+    /// may hold any statement (for, if, while, etc.).  Unlike
+    /// parse_block_statement(), the final expression may go without its `;`
+    /// (it is the body's value).  `is_code` says it is a piece of code: it
+    /// may be pasted where items stand, so it may hold any item.
+    parse_inner_block(mut &this, is_code: boolean) -> Stmt* {
         // BRACE_DEPTH_LIMIT: nested blocks (`{{{...}}}`, and the block bodies
         // of nested `if`/`match`/`while`/`for`) recurse through here with no
         // expression-level bracketing for the unary/expr/type guards to catch,
@@ -90,6 +92,12 @@ implement struct Parser {
 
             this.collect_doc_comments();
             if (this.check(TokenType::RBrace)) { break; }
+
+            if (is_code && this.opens_item()) {
+                this.parse_item_of_code(body);
+                if (this.pos == before_pos) { this.advance(); }
+                continue;
+            }
             const doc: string = this.take_documentation();
 
             // `static match` is a statement, not a declaration, even though
@@ -345,6 +353,8 @@ implement struct Parser {
         const tok: Token = this.current();
         const doc: string = this.take_documentation();
 
+        if (this.at_inserted_items()) { return Node::Decl(this.parse_inserted_items(directives, doc)); }
+
         // Namespace declaration.  A `///!` banner immediately above the
         // `namespace X::Y;` line is the module's documentation; attach
         // it so the LSP can surface it on hover.
@@ -489,7 +499,7 @@ implement struct Parser {
         // `const (a, b) = expr;`); these are body-only (no global
         // destructures), so the global path stays on the VarDecl form.
         if (tok.kind == TokenType::KwConst || tok.kind == TokenType::KwMut) {
-            if (Parser::opens_destructure_pattern(this.peek_at(1).kind) && this.scope_depth > 0) {
+            if (this.opens_destructure_pattern(1) && this.scope_depth > 0) {
                 return Parser::declared(this.parse_destructure_decl(), directives, modifier);
             }
             const vd: mut DeclarationNode* = this.parse_variable_declaration();
@@ -663,18 +673,12 @@ implement struct Parser {
         const is_mutable: boolean = this.current().kind == TokenType::KwMut;
         this.advance(); // consume 'const' or 'mut'
 
-        mut name_tok: Token = this.current();
-        if (name_tok.kind == TokenType::Identifier || name_tok.kind.is_keyword()) {
-            this.refuse_value_name(name_tok, "a variable name");
-            this.advance();
-        } else {
-            name_tok = this.consume(TokenType::Identifier, "variable name");
-        }
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        mut node: mut VarDecl* = VarDecl::new(WrittenName::Spelling(name));
+        this.refuse_value_name(this.current(), "a variable name");
+        const name: ReadName = this.read_member_name("variable name");
+        mut node: mut VarDecl* = VarDecl::new(name.name);
         const node_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(node), this.span_from_token(start));
         node.set_mutable(is_mutable);
-        node_decl.set_name_span(this.span_from_token(name_tok));
+        node_decl.set_name_span(name.span);
         // The leading `const`/`mut` keyword's exact span - recorded
         // separately from the whole-declaration span so E0218 can emit a
         // precise replace-keyword quickfix.
@@ -702,10 +706,11 @@ implement struct Parser {
         return node_decl;
     }
 
-    /// Whether a token of `kind` after `const` or `mut` opens a destructure
-    /// pattern rather than a local's name.
-    static opens_destructure_pattern(kind: TokenType) -> boolean {
-        return kind == TokenType::LBrace || kind == TokenType::LParen;
+    /// Whether what is `offset` tokens ahead, after `const` or `mut`, opens
+    /// a destructure pattern rather than a local's name.
+    opens_destructure_pattern(&this, offset: i64) -> boolean {
+        const kind: TokenType = this.peek_at(offset).kind;
+        return kind == TokenType::LBrace || (kind == TokenType::LParen && this.insertion_length(offset) == 0);
     }
 
     /// Parse a destructure declaration: a struct pattern,
@@ -765,37 +770,25 @@ implement struct Parser {
             }
 
             // Source field name
-            mut field_tok: Token = this.current();
-            if (field_tok.kind == TokenType::Identifier || field_tok.kind.is_keyword()) {
-                this.advance();
-            } else {
-                field_tok = this.consume(TokenType::Identifier, "field name");
-            }
-            const source_field: SymbolStr = this.intern_lexeme(field_tok);
-            const field_span: SourceSpan = this.span_from_token(field_tok);
+            const field: ReadName = this.read_member_name("field name");
 
             // Optional `: alias` rename
-            mut local_name: SymbolStr = source_field;
-            mut name_span: SourceSpan = field_span;
+            mut local_name: WrittenName = field.name;
+            mut name_span: SourceSpan = field.span;
             const renamed: boolean = this.match_tok(TokenType::Colon);
             if (renamed) {
-                mut alias_tok: Token = this.current();
-                if (alias_tok.kind == TokenType::Identifier || alias_tok.kind.is_keyword()) {
-                    this.advance();
-                } else {
-                    alias_tok = this.consume(TokenType::Identifier, "rename target");
-                }
-                this.refuse_value_name(alias_tok, "a variable name");
-                local_name = this.intern_lexeme(alias_tok);
-                name_span = this.span_from_token(alias_tok);
+                const alias: ReadName = this.read_member_name("rename target");
+                this.refuse_value_name(alias.token, "a variable name");
+                local_name = alias.name;
+                name_span = alias.span;
             } else {
                 // The shorthand binds the field's own name as the local.
-                this.refuse_value_name(field_tok, "a variable name");
+                this.refuse_value_name(field.token, "a variable name");
             }
 
             const entry_span: SourceSpan = this.span_from(entry_start);
             mut binding: DestructureBinding = DestructureBinding::new(
-                WrittenName::Spelling(source_field), WrittenName::Spelling(local_name), entry_mut || is_mutable,
+                field.name, local_name, entry_mut || is_mutable,
                 entry_span, name_span);
             binding.renamed = renamed;
             node.bindings.push(binding);
@@ -840,21 +833,19 @@ implement struct Parser {
         mut refused: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
             const element_start: Token = this.current();
-            if (this.check(TokenType::LParen)) {
+            if (this.check(TokenType::LParen) && this.insertion_length(0) == 0) {
                 this.parse_tuple_destructure_pattern(node, index, arity);
             } else {
                 const element_mut: boolean = this.match_tok(TokenType::KwMut);
                 const name_tok: Token = this.current();
                 const discards: boolean = name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_";
-                if (this.at_literal_pattern()
-                        || (name_tok.kind != TokenType::Identifier && !name_tok.kind.is_keyword())) {
+                if (this.at_literal_pattern() || this.member_name_length(0) == 0) {
                     this.refuse_tuple_pattern_element(name_tok, false);
                     refused = true;
                     break;
                 }
                 if (!discards) { this.refuse_value_name(name_tok, "a variable name"); }
-                this.advance();
-                node.bindings.push(DestructureBinding::element(WrittenName::Spelling(this.intern_lexeme(name_tok)),
+                node.bindings.push(DestructureBinding::element(this.take_name().name,
                     element_mut || node.is_mutable, discards, index, arity,
                     this.span_from(element_start)));
             }
@@ -933,20 +924,14 @@ implement struct Parser {
         if (this.check(TokenType::KwFunction)) {
             this.advance(); // consume 'function'
         }
-        mut name_tok: Token = this.current();
-        if (name_tok.kind == TokenType::Identifier || name_tok.kind.is_keyword()) {
-            if (!names_a_member) {
-                this.refuse_declaration_keyword_name(name_tok, "a function name");
-            }
-            this.advance();
-        } else {
-            name_tok = this.consume(TokenType::Identifier, "function name");
+        if (!names_a_member) {
+            this.refuse_declaration_keyword_name(this.current(), "a function name");
         }
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        mut func: mut FunctionDecl* = FunctionDecl::new(WrittenName::Spelling(name));
+        const name: ReadName = this.read_member_name("function name");
+        mut func: mut FunctionDecl* = FunctionDecl::new(name.name);
         const func_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Function(func), this.span_from_token(start));
         func.set_visibility(visibility);
-        func_decl.set_name_span(this.span_from_token(name_tok));
+        func_decl.set_name_span(name.span);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -1261,26 +1246,19 @@ implement struct Parser {
 
         // A keyword that opens nothing (`default`, `string`) is a legal
         // parameter name; `this` is the by-value receiver.
-        mut name_tok: Token = this.current();
-        if (name_tok.kind == TokenType::Identifier || name_tok.kind.is_keyword()) {
-            if (name_tok.kind != TokenType::KwThis) {
-                this.refuse_value_name(name_tok, "a parameter name");
-            }
-            this.advance();
-        } else {
-            name_tok = this.consume(TokenType::Identifier, "parameter name");
-        }
-        const pname: SymbolStr = this.intern_lexeme(name_tok);
-        mut param: mut VarDecl* = VarDecl::new(WrittenName::Spelling(pname));
-        const param_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(param), this.span_from_token(name_tok));
+        const by_value: boolean = this.check(TokenType::KwThis);
+        if (!by_value) { this.refuse_value_name(this.current(), "a parameter name"); }
+        const name: ReadName = this.read_member_name("parameter name");
+        mut param: mut VarDecl* = VarDecl::new(name.name);
+        const param_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(param), name.span);
         param.set_mutable(is_mutable);
         // A parameter written `this` is the by-value receiver: `this` is a
         // keyword, so nothing else can be spelled that way.  The other half of
         // the read above.
-        if (name_tok.kind == TokenType::KwThis) {
+        if (by_value) {
             param.set_receiver(ReceiverForm::ByValue);
         }
-        param_decl.set_name_span(this.span_from_token(name_tok));
+        param_decl.set_name_span(name.span);
         param.set_kw_span(kw_span);
 
         // Variadic parameter: name... (e.g., args...). Signal the caller
@@ -1302,7 +1280,7 @@ implement struct Parser {
             param.set_type_annotation(type_ann);
             // `this: &Type` borrows the receiver, as `&this` does, and its
             // type says whether it may write.
-            if (name_tok.kind == TokenType::KwThis && type_ann != null) {
+            if (by_value && type_ann != null) {
                 match (*type_ann) {
                     TypeAnnotation::Reference(borrowed) => {
                         param.set_receiver(ReceiverForm::ByReference);
@@ -1312,13 +1290,12 @@ implement struct Parser {
                     _ => { }
                 }
             }
-        } else if (name_tok.kind != TokenType::KwThis) {
-            const name_span: SourceSpan = this.span_from_token(name_tok);
+        } else if (!by_value) {
             this.error_count += 1;
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
-                fmt::format("parameter `%s` has no type", name_tok.lexeme));
-            diag = diag.at_with_label(name_span, "no `: Type` written");
-            diag = diag.suggest(Suggestion::single(name_span.end_point(), ": <type>",
+                fmt::format("parameter `%s` has no type", name.name.text(this.ctx.intern_table)));
+            diag = diag.at_with_label(name.span, "no `: Type` written");
+            diag = diag.suggest(Suggestion::single(name.span.end_point(), ": <type>",
                 "write the parameter's type", Applicability::HasPlaceholders));
             this.ctx.diagnostics.emit(diag);
         }
@@ -1331,7 +1308,7 @@ implement struct Parser {
             if (written != null) {
                 this.error_count += 1;
                 mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
-                    f"the parameter `{name_tok.lexeme}` is given a default value, and a parameter takes none");
+                    f"the parameter `{name.name.text(this.ctx.intern_table)}` is given a default value, and a parameter takes none");
                 diag = diag.at_with_label(SourceSpan::covering(this.span_from_token(equal), written.span), "every call gives a value for each parameter");
                 this.ctx.diagnostics.emit(diag.help("write a second function that calls this one with the value"));
             }
@@ -1353,12 +1330,11 @@ implement struct Parser {
                 "type class", "a class", "declare a struct and implement a trait", "type struct", false, "");
         }
 
-        const name_tok: Token = this.consume(TokenType::Identifier, "struct name");
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        const node: mut StructDecl* = StructDecl::new(WrittenName::Spelling(name));
+        const name: ReadName = this.read_name("struct name");
+        const node: mut StructDecl* = StructDecl::new(name.name);
         const decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Struct(node), this.span_from_token(start));
-        decl.set_name_span(this.span_from_token(name_tok));
-        this.current_type_name = name_tok.lexeme;
+        decl.set_name_span(name.span);
+        this.current_type_name = name.name.text(this.ctx.intern_table);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -1405,12 +1381,11 @@ implement struct Parser {
         this.match_tok(TokenType::KwType); // absent when reported missing
         this.advance(); // consume 'union'
 
-        const name_tok: Token = this.consume(TokenType::Identifier, "union name");
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        const node: mut UnionDecl* = UnionDecl::new(WrittenName::Spelling(name));
+        const name: ReadName = this.read_name("union name");
+        const node: mut UnionDecl* = UnionDecl::new(name.name);
         const decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Union(node), this.span_from_token(start));
-        decl.set_name_span(this.span_from_token(name_tok));
-        this.current_type_name = name_tok.lexeme;
+        decl.set_name_span(name.span);
+        this.current_type_name = name.name.text(this.ctx.intern_table);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -1484,6 +1459,13 @@ implement struct Parser {
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
             }
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
+
+            if (this.at_inserted_items()) {
+                const items: DeclarationNode* = this.parse_inserted_items(&pending_dirs, doc);
+                if (struct_node != null) { struct_node.fields.push(items); }
+                if (union_node != null) { union_node.fields.push(items); }
+                continue;
+            }
 
             // Inline visibility for the next member: `private foo()`,
             // `public bar: T;`, written after the member's directives as it
@@ -1573,10 +1555,11 @@ implement struct Parser {
             // and the binding generator cannot rename it without breaking the
             // ABI it exists to preserve, so a member position that rejects
             // keywords makes such a field unreachable from the language.
-            if (this.check(TokenType::Identifier) || this.current().kind.is_keyword()) {
+            const name_length: i64 = this.member_name_length(0);
+            if (name_length > 0) {
                 // Disambiguate: method vs field
                 // Method pattern: name ( or name < (generic method)
-                const next: Token = this.peek_at(1);
+                const next: Token = this.peek_at(name_length);
                 if (next.kind == TokenType::LParen || next.kind == TokenType::LAngle) {
                     const method_decl: mut DeclarationNode* = this.parse_method(member_visibility);
                     const method: MethodDecl* = DeclarationNode::method_of(method_decl);
@@ -1590,7 +1573,7 @@ implement struct Parser {
                         if (struct_node != null) { struct_node.methods.push(method_decl); }
                         if (union_node != null) { union_node.methods.push(method_decl); }
                     }
-                } else if (this.check(TokenType::Identifier)
+                } else if (this.name_length(0) > 0
                            || next.kind == TokenType::Colon) {
                     if (member_is_async) {
                         this.report_invalid_at(ErrorCode::E0364_INVALID_ASYNC_MEMBER,
@@ -1682,7 +1665,7 @@ implement struct Parser {
     at_method_modifier(&this) -> boolean {
         if (!this.check(TokenType::KwStatic) && !this.check(TokenType::KwAsync)) { return false; }
         const next: TokenType = this.peek_at(1).kind;
-        return next != TokenType::LParen && next != TokenType::LAngle;
+        return this.insertion_length(1) > 0 || (next != TokenType::LParen && next != TokenType::LAngle);
     }
 
     /// Consume the run of `static` / `async` keywords at the cursor. They may
@@ -1709,8 +1692,7 @@ implement struct Parser {
     /// too, refused for its name where the declaration is parsed.
     at_member_constant(&this, offset: i64) -> boolean {
         if (this.peek_at(offset).kind != TokenType::KwConst) { return false; }
-        const name: TokenType = this.peek_at(offset + 1).kind;
-        return name == TokenType::Identifier || name.is_keyword();
+        return this.member_name_length(offset + 1) > 0;
     }
 
     /// Parse a type's constant, `const NAME: T = value;`, with the cursor
@@ -1720,13 +1702,13 @@ implement struct Parser {
     /// constant is not, because nothing could give a type's constant its
     /// value later.  Null when the declaration does not parse.
     parse_member_constant(mut &this, visibility: Visibility) -> mut DeclarationNode* {
-        const name: string = this.peek_at(1).lexeme;
         const decl: mut DeclarationNode* = this.parse_variable_declaration();
         const constant: mut VarDecl* = Expansion::writable(DeclarationNode::var_of(decl));
         if (constant == null) { return null; }
         constant.set_global(true);
         constant.visibility = visibility;
         if (constant.initializer == null) {
+            const name: string = constant.name.text(this.ctx.intern_table);
             this.report_invalid_at(ErrorCode::E0248_CONSTANT_WITHOUT_VALUE,
                 fmt::format("the constant `%s` has no value; a type's constant is written with one, `const %s: T = value;`",
                     name, name),
@@ -1787,12 +1769,11 @@ implement struct Parser {
     /// Parse a method: name<T>(params) -> RetType { body }
     parse_method(mut &this, visibility: Visibility) -> mut DeclarationNode* {
         const start: Token = this.current();
-        const name_tok: Token = this.advance(); // consume method name
-        const name: SymbolStr = this.intern_lexeme(name_tok);
+        const name: ReadName = this.take_name();
 
-        mut func: mut FunctionDecl* = FunctionDecl::new(WrittenName::Spelling(name));
+        mut func: mut FunctionDecl* = FunctionDecl::new(name.name);
         const func_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Function(func), this.span_from_token(start));
-        func_decl.set_name_span(this.span_from_token(name_tok));
+        func_decl.set_name_span(name.span);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -1846,10 +1827,10 @@ implement struct Parser {
     /// Parse a field declaration: name: Type [= default];
     parse_field_declaration(mut &this) -> mut DeclarationNode* {
         const start: Token = this.current();
-        const name_tok: Token = this.advance(); // consume field name
-        const f: mut FieldDecl* = FieldDecl::new(WrittenName::Spelling(this.intern_lexeme(name_tok)));
+        const name: ReadName = this.take_name();
+        const f: mut FieldDecl* = FieldDecl::new(name.name);
         mut field: mut DeclarationNode* = DeclarationNode::of(DeclKind::Field(f), this.span_from_token(start));
-        field.set_name_span(this.span_from_token(name_tok));
+        field.set_name_span(name.span);
 
         // Type annotation
         this.consume(TokenType::Colon, "`:`");
@@ -1872,11 +1853,10 @@ implement struct Parser {
         this.match_tok(TokenType::KwType); // absent when reported missing
         this.advance(); // consume 'enum'
 
-        const name_tok: Token = this.consume(TokenType::Identifier, "enum name");
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        const en: mut EnumDecl* = EnumDecl::new(WrittenName::Spelling(name));
+        const name: ReadName = this.read_name("enum name");
+        const en: mut EnumDecl* = EnumDecl::new(name.name);
         const node: mut DeclarationNode* = DeclarationNode::of(DeclKind::Enum(en), this.span_from_token(start));
-        node.set_name_span(this.span_from_token(name_tok));
+        node.set_name_span(name.span);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -1925,6 +1905,11 @@ implement struct Parser {
             }
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
 
+            if (this.at_inserted_items()) {
+                en.variants.push(this.parse_inserted_items(&pending_dirs, doc));
+                continue;
+            }
+
             const variant: mut DeclarationNode* = this.parse_enum_variant();
             if (variant != null) {
                 if (doc != "") { variant.set_documentation(doc); }
@@ -1968,9 +1953,8 @@ implement struct Parser {
     /// Parse an enum variant: Name; or Name(Type); or Name = value;
     parse_enum_variant(mut &this) -> mut DeclarationNode* {
         const start: Token = this.current();
-        const name_tok: Token = this.consume(TokenType::Identifier, "variant name");
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        const variant: mut EnumVariant* = EnumVariant::new(WrittenName::Spelling(name));
+        const name: ReadName = this.read_name("variant name");
+        const variant: mut EnumVariant* = EnumVariant::new(name.name);
 
         // Associated types: Variant(Type1, Type2)
         // Uses parse_type_annotation() so generics, pointers, arrays, etc.
@@ -1995,7 +1979,7 @@ implement struct Parser {
         }
 
         const d: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variant(variant), this.span_from(start));
-        d.set_name_span(this.span_from_token(name_tok));
+        d.set_name_span(name.span);
         return d;
     }
 
@@ -2005,11 +1989,10 @@ implement struct Parser {
         this.match_tok(TokenType::KwType); // absent when reported missing
         this.advance(); // consume 'trait'
 
-        const name_tok: Token = this.consume(TokenType::Identifier, "trait name");
-        const name: SymbolStr = this.intern_lexeme(name_tok);
-        const tr: mut TraitDecl* = TraitDecl::new(WrittenName::Spelling(name));
+        const name: ReadName = this.read_name("trait name");
+        const tr: mut TraitDecl* = TraitDecl::new(name.name);
         mut node: mut DeclarationNode* = DeclarationNode::of(DeclKind::Trait(tr), this.span_from_token(start));
-        node.set_name_span(this.span_from_token(name_tok));
+        node.set_name_span(name.span);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -2074,6 +2057,11 @@ implement struct Parser {
                 continue;
             }
 
+            if (this.at_inserted_items()) {
+                tr.methods.push(this.parse_inserted_items(&pending_dirs, doc));
+                continue;
+            }
+
             // An `async` trait method IS allowed: it desugars to an implicit
             // associated type plus a projection return (`type ReadFut;` and
             // `read(&this, n) -> This::ReadFut`), which each impl binds to its
@@ -2085,9 +2073,7 @@ implement struct Parser {
             // Method name can be an identifier OR a keyword used as a name
             // (e.g. `from`, `default`, `into`). The leading `function`
             // keyword is also accepted for explicit declarations.
-            const head: TokenType = this.current().kind;
-            if (head == TokenType::Identifier || head == TokenType::KwFunction
-                || head.is_keyword()) {
+            if (this.member_name_length(0) > 0) {
                 const func_decl: mut DeclarationNode* = this.parse_function_declaration(Visibility::Private, true);
                 const func: mut FunctionDecl* = Expansion::writable(DeclarationNode::fn_of(func_decl));
                 if (func != null) {
@@ -2117,7 +2103,7 @@ implement struct Parser {
     /// (empty for the unbounded form).
     parse_assoc_type_decl(mut &this) -> mut AssocTypeDeclNode* {
         const start: Token = this.advance(); // consume 'type'
-        const name_tok: Token = this.consume(TokenType::Identifier, "associated type name");
+        const name: ReadName = this.read_name("associated type name");
 
         mut bounds: [TraitRef] = [];
         if (this.match_tok(TokenType::Colon)) {
@@ -2131,7 +2117,7 @@ implement struct Parser {
 
         mut node: mut AssocTypeDeclNode* = libc::malloc(sizeof(AssocTypeDeclNode)) as mut AssocTypeDeclNode*;
         *node = AssocTypeDeclNode {
-            name:   WrittenName::Spelling(this.intern_lexeme(name_tok)),
+            name:   name.name,
             bounds: bounds,
             span:   this.span_from(start),
         };
@@ -2141,10 +2127,10 @@ implement struct Parser {
     /// Parse a type alias: type Alias = Target; or type Alias<T> = Target;
     parse_type_alias_declaration(mut &this) -> mut DeclarationNode* {
         const start: Token = this.advance(); // consume 'type'
-        const name_tok: Token = this.consume(TokenType::Identifier, "type alias name");
-        const alias: mut TypeAliasDecl* = TypeAliasDecl::new(WrittenName::Spelling(this.intern_lexeme(name_tok)));
+        const name: ReadName = this.read_name("type alias name");
+        const alias: mut TypeAliasDecl* = TypeAliasDecl::new(name.name);
         mut node: mut DeclarationNode* = DeclarationNode::of(DeclKind::TypeAlias(alias), this.span_from_token(start));
-        node.set_name_span(this.span_from_token(name_tok));
+        node.set_name_span(name.span);
 
         // Optional generic parameters
         if (this.check(TokenType::LAngle)) {
@@ -2474,13 +2460,13 @@ implement struct Parser {
             had_kind_tag = true;
             off = 1;
         }
-        if (this.peek_at(off).kind != TokenType::Identifier) { return 0; }
-        off += 1;
+        if (this.name_length(off) == 0) { return 0; }
+        off += this.name_length(off) as int;
         // Walk `Ident (:: Ident)*` for paths like `module::Trait`.
         while (true) {
             if (this.peek_at(off).kind != TokenType::ColonColon) { break; }
-            if (this.peek_at(off + 1).kind != TokenType::Identifier) { break; }
-            off += 2;
+            if (this.name_length(off + 1) == 0) { break; }
+            off += 1 + this.name_length(off + 1) as int;
         }
         // Optional `< ... >` generic args. The walk terminates on `depth == 0`
         // (balanced) or EOF (giving up); no artificial step cap needed since
@@ -2623,34 +2609,20 @@ implement struct Parser {
         //   * `()` lets stdlib give the unit type a Drop impl so generic
         //     containers bound `V: Drop` work for `V = ()` instantiations
         //     (e.g. `HashMap<T, ()>` underpinning `HashSet<T>`).
-        mut type_tok: Token = this.current();
-        mut type_name: SymbolStr = SymbolStr::empty();
-        // Spelling of the target, which is NOT the target token's lexeme for the
-        // unit type: `()` is two tokens and `type_tok` keeps only the `(`.  This
-        // is what types the `&this` receiver below, so taking the lexeme gives
-        // that receiver the name `(`, which names nothing and resolves to an
-        // invalid type - while `()` is a registered type name.
-        mut type_text: string = "";
-        if (type_tok.kind == TokenType::LParen
-                && this.peek_at(1).kind == TokenType::RParen) {
-            const lparen: Token = this.advance();         // consume '('
-            const _rparen: Token = this.advance();         // consume ')'
-            type_tok = lparen;
-            type_name = this.ctx.intern_table.intern("()");
-            type_text = "()";
-        } else if (type_tok.kind == TokenType::Identifier
-                || type_tok.kind.is_keyword()) {
-            this.advance();
-            type_name = this.intern_lexeme(type_tok);
-            type_text = type_tok.lexeme;
-        } else {
-            type_tok = this.consume(TokenType::Identifier, "type name");
-            type_name = this.intern_lexeme(type_tok);
-            type_text = type_tok.lexeme;
+        //   * `$name` is the type it gives.
+        const is_unit: boolean = this.check(TokenType::LParen) && this.peek_at(1).kind == TokenType::RParen;
+        const target: ReadName = if (is_unit) { this.take_name() } else { this.read_member_name("type name") };
+        mut type_name: WrittenName = target.name;
+        // `()` is two tokens, and the name of the type is both.  It types the
+        // `&this` receiver below: `(` alone names nothing.
+        if (is_unit) {
+            this.advance(); // consume ')'
+            type_name = WrittenName::Spelling(this.ctx.intern_table.intern("()"));
         }
+        const type_text: string = type_name.text(this.ctx.intern_table);
         const node: mut ImplBlock* = ImplBlock::new(type_name);
         const decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Impl(node), this.span_from_token(start));
-        node.target_type_span = this.span_from_token(type_tok);
+        node.target_type_span = target.span;
         node.kind_keyword = kind_keyword;
         node.kind_keyword_span = kind_keyword_span;
         // References are implemented for through a parameter of the head's
@@ -2660,13 +2632,13 @@ implement struct Parser {
             mut names_own_parameter: boolean = false;
             for (mut pi: i64 = 0; pi < leading_gen_params.length(); pi++) {
                 const gp: GenericParamDecl* = DeclarationNode::generic_param_of(leading_gen_params[pi]);
-                if (gp != null && gp.name.spelling() == type_name) { names_own_parameter = true; }
+                if (gp != null && gp.name.text(this.ctx.intern_table) == type_text) { names_own_parameter = true; }
             }
             if (!names_own_parameter || this.check(TokenType::LAngle)) {
                 mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
                     fmt::format("a trait implementation for references names a type parameter of its own after `&`, found `%s`",
                         type_text));
-                diag = diag.at_with_label(this.span_from_token(type_tok), "not a type parameter of this implementation");
+                diag = diag.at_with_label(target.span, "not a type parameter of this implementation");
                 diag = diag.help("an implementation for references is written for every reference, `for &T` with `T` a type parameter of the implementation, bounded where its methods need it");
                 this.ctx.diagnostics.emit(diag);
                 this.error_count += 1;
@@ -2710,13 +2682,7 @@ implement struct Parser {
                     const gp_decl: DeclarationNode* = gen_list.parameters[gi];
                     const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
                     node.generic_params.push(gp_decl);
-                    const arg: mut NamedAnnotation* = new NamedAnnotation {
-                        id: NodeNumbering::take(),
-                        path: WrittenPath::single(gp.name, gp_decl.span),
-                        span: gp_decl.span,
-                        language_item: Option::None,
-                    };
-                    inherent_args.push(new TypeAnnotation::Named(arg));
+                    inherent_args.push(TypeAnnotation::written(this.read_again(&gp.name), gp_decl.span));
                 }
                 node.target_args = inherent_args;
             } else {
@@ -2758,12 +2724,12 @@ implement struct Parser {
             // binding).
             if (this.check(TokenType::KwType)) {
                 this.advance(); // consume 'type'
-                const an_tok: Token = this.consume(TokenType::Identifier, "associated type name");
+                const name: ReadName = this.read_name("associated type name");
                 this.consume(TokenType::Equal, "`=`");
                 const bound_ann: TypeAnnotation* = this.parse_type_annotation();
                 this.consume(TokenType::Semicolon, "`;`");
                 if (bound_ann != null) {
-                    node.add_assoc_binding(WrittenName::Spelling(this.intern_lexeme(an_tok)), bound_ann);
+                    node.add_assoc_binding(name.name, bound_ann);
                 }
                 continue;
             }
@@ -2790,11 +2756,15 @@ implement struct Parser {
                 continue;
             }
 
+            if (this.at_inserted_items()) {
+                node.methods.push(this.parse_inserted_items(&pending_dirs, doc));
+                continue;
+            }
+
             // Methods in impl blocks. A keyword may name a method (`as<T>()`);
             // `type` bindings are handled above, so any other keyword here is
             // a method name (mirrors keyword-as-member-name after `.`/`::`).
-            if (this.check(TokenType::Identifier) || this.check(TokenType::KwFunction) ||
-                this.check(TokenType::KwStatic) || this.current().kind.is_keyword()) {
+            if (this.member_name_length(0) > 0) {
 
                 mut vis: Visibility = Visibility::Public;
                 mut is_static: boolean = false;
@@ -3201,18 +3171,17 @@ implement struct Parser {
                !this.check(TokenType::GreaterGreater) &&
                !this.is_at_end()) {
             const start: Token = this.current();
-            const name_tok: Token = this.consume(TokenType::Identifier, "type parameter name");
-            const name: SymbolStr = this.intern_lexeme(name_tok);
-            const gp: mut GenericParamDecl* = GenericParamDecl::new(WrittenName::Spelling(name));
+            const name: ReadName = this.read_name("type parameter name");
+            const gp: mut GenericParamDecl* = GenericParamDecl::new(name.name);
             mut param: mut DeclarationNode* = DeclarationNode::of(DeclKind::GenericParam(gp), this.span_from_token(start));
 
             if (this.match_tok(TokenType::Colon)) {
                 mut refs: [TraitRef] = [];
                 const signature: TypeAnnotation* = this.parse_bound_entries(&refs);
                 list.bounds.push(TraitBound {
-                    subject:      TypeAnnotation::written(WrittenName::Spelling(name), this.span_from_token(name_tok)),
+                    subject:      TypeAnnotation::written(this.read_again(&name.name), name.span),
                     trait_refs:   refs,
-                    span:         this.span_from(name_tok),
+                    span:         this.span_from(name.token),
                     signature:      signature,
                 });
             }
@@ -3265,10 +3234,10 @@ implement struct Parser {
             // Subject: `This` or a `Base::Member` path is an associated-type
             // projection (`parse_projection_subject` says why the general type
             // grammar cannot build one); anything else is a type as written.
+            const name_length: i64 = this.name_length(0);
             const is_projection: boolean =
                 this.check(TokenType::KwThisType)
-                || (this.check(TokenType::Identifier)
-                    && this.peek_at(1).kind == TokenType::ColonColon);
+                || (name_length > 0 && this.peek_at(name_length).kind == TokenType::ColonColon);
             const subject: TypeAnnotation* = if (is_projection) {
                 this.parse_projection_subject()
             } else {
@@ -3301,7 +3270,7 @@ implement struct Parser {
     parse_bound_entries(mut &this, refs: mut &[TraitRef]) -> TypeAnnotation* {
         mut signature: TypeAnnotation* = null;
         while (true) {
-            if (this.check(TokenType::LParen)) {
+            if (this.check(TokenType::LParen) && this.insertion_length(0) == 0) {
                 const start: Token = this.current();
                 const written: TypeAnnotation* = this.parse_type_annotation();
                 const span: SourceSpan = this.span_from(start);
@@ -3340,13 +3309,13 @@ implement struct Parser {
     /// generic-arg annotations, and the source span.
     parse_trait_ref(mut &this) -> TraitRef {
         const start: Token = this.current();
-        const head_tok: Token = this.consume(TokenType::Identifier, "trait name");
-        mut path: WrittenPath = WrittenPath::single(WrittenName::Spelling(this.intern_lexeme(head_tok)), this.span_from_token(head_tok));
+        const head: ReadName = this.read_name("trait name");
+        mut path: WrittenPath = WrittenPath::single(head.name, head.span);
 
         while (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
-            const seg_tok: Token = this.consume(TokenType::Identifier, "trait path segment");
-            path.push(WrittenName::Spelling(this.intern_lexeme(seg_tok)), this.span_from_token(seg_tok), []);
+            const segment: ReadName = this.read_name("trait path segment");
+            path.push(segment.name, segment.span, []);
         }
 
         mut type_args: [TypeAnnotation*] = [];
@@ -3649,7 +3618,7 @@ implement struct Parser {
         // (`const { f }: T = expr;`, `const (a, b) = expr;`); otherwise the
         // standard var decl path.
         if (tok.kind == TokenType::KwConst || tok.kind == TokenType::KwMut) {
-            if (Parser::opens_destructure_pattern(this.peek_at(1).kind)) {
+            if (this.opens_destructure_pattern(1)) {
                 const dd: DeclarationNode* = this.parse_destructure_decl();
                 if (dd != null) {
                     return Stmt::decl_stmt(dd, dd.span);
@@ -3806,20 +3775,24 @@ implement struct Parser {
         // parentheses around a pattern (`for (a, b) in it`) is told from the
         // header's own `(` by the `in` after the group.
         const has_paren: boolean = !this.paren_group_then_in() && this.match_tok(TokenType::LParen);
+        const name_length: i64 = this.name_length(0);
 
         // For-in: `for (x in iter) body`, whose binding may instead be a
         // tuple pattern, `for ((i, x) in it)`, taken apart as a destructure
         // declaration takes it apart.
-        const binds_pattern: boolean = this.paren_group_then_in();
-        if (binds_pattern || (this.check(TokenType::Identifier) && this.peek_at(1).kind == TokenType::KwIn)) {
-            const iter_tok: Token = this.current();             // bound name (`x`), or the pattern's `(`
+        const binds_name: boolean = name_length > 0 && this.peek_at(name_length).kind == TokenType::KwIn;
+        if (binds_name || this.paren_group_then_in()) {
+            mut name: WrittenName = WrittenName::Spelling(SymbolStr::empty());
+            mut name_span: SourceSpan = SourceSpan::none();
             mut pattern: mut DestructureDecl* = null;
-            if (binds_pattern) {
+            if (binds_name) {
+                const written: ReadName = this.take_name();
+                name = written.name;
+                name_span = written.span;
+            } else {
                 pattern = DestructureDecl::new();
                 pattern.is_mutable = true;
                 this.parse_tuple_destructure_pattern(pattern, -1, -1);
-            } else {
-                this.advance();
             }
             this.consume(TokenType::KwIn, "`in`");
             mut collection: mut ExpressionNode* = null;
@@ -3834,7 +3807,7 @@ implement struct Parser {
             if (has_paren) { this.consume(TokenType::RParen, "`)`"); }
             const body: Stmt* = this.parse_statement_or_block();
             const full_span: SourceSpan = this.span_from(start);
-            return this.build_for_in(iter_tok, pattern, collection, body, full_span);
+            return this.build_for_in(name, name_span, pattern, collection, body, full_span);
         }
 
         // C-style for: for (init; cond; update) body
@@ -3889,16 +3862,16 @@ implement struct Parser {
     /// `x`, as the statement it is.  The body is always a block: a
     /// statement written alone is wrapped in one.  The iterator the loop
     /// holds, and the item a pattern takes apart, are named for their nodes.
-    build_for_in(&this, iter_tok: Token, pattern: mut DestructureDecl*,
+    build_for_in(&this, name: WrittenName, name_span: SourceSpan, pattern: mut DestructureDecl*,
                  collection: mut ExpressionNode*, body: Stmt*, full_span: SourceSpan) -> Stmt* {
         const iterator: NodeId = NodeNumbering::take();
         const binding: NodeId = NodeNumbering::take();
-        mut binding_span: SourceSpan = this.span_from_token(iter_tok);
-        mut binding_name: SymbolStr  = this.intern_lexeme(iter_tok);
+        mut binding_span: SourceSpan = name_span;
+        mut binding_name: WrittenName = name;
         mut written: mut DeclarationNode* = null;
         if (pattern != null) {
             binding_span = pattern.tuples[0].span;
-            binding_name = this.ctx.intern_table.intern(fmt::format("__cryo_for_item_%llu", binding.position()).into_raw());
+            binding_name = WrittenName::Spelling(this.ctx.intern_table.intern(fmt::format("__cryo_for_item_%llu", binding.position()).into_raw()));
             written = DeclarationNode::of(DeclKind::Destructure(pattern), binding_span);
         }
         const block_body: Stmt* = if (body == null) {
@@ -4016,7 +3989,7 @@ implement struct Parser {
         if (this.check(TokenType::LBrace)) {
             // Block body: only its final expression, the one before `}`,
             // may go without its `;` (`parse_inner_block`).
-            arm.set_body(this.parse_inner_block());
+            arm.set_body(this.parse_inner_block(false));
         } else {
             // Single statement/expression
             const stmt: Stmt* = this.parse_statement();
