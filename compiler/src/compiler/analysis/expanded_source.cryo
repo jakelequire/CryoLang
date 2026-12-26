@@ -1,44 +1,74 @@
 ///! A file of a checked program with every macro's call filled in: the text of
 ///! the file, and in place of each call the text of the macro's code, with
 ///! what the call gives it.  Where the code has an `#if`, the code it chose
-///! stands in its place.
+///! stands in its place, and where it has a `#for`, the code of each pass.  A
+///! name that `$` puts together is written as the name it is, and a name that
+///! stands for nothing in the text, an item of a `#for` say, as its value.
 ///!
 ///! What a call pastes is what the compiler recorded as it pasted it: the
 ///! macro of the name it means, the code each parameter is given, and the types
-///! of its type parameters.  A name is printed as it is written, so one of the
-///! macro's and one of the caller's may be spelled alike where the compiler
-///! tells them apart.
+///! of its type parameters.  The text is a program that means the same:
+///! `FilledText` keeps the names in it apart, and what a macro names where it
+///! is written is named so that the file's own readers find it.
 
 namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
-    annotation_span, ArrayExpr, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, CompileTimeIf, DeclarationNode,
-    ExpressionNode, ExprKind, ExprStmt, FormEntries, IfStmt, InsertionExpr, MacroDecl, Node, NodeId, PathSegment, PieceOfCode,
-    ProgramNode, ReturnStmt, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, Walk, WhileStmt,
+    annotation_span, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, DeclStmt,
+    DestructureBinding, DestructureDecl, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
+    FunctionDecl, IdentifierExpr, IfExpr, IfStmt, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement,
+    PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, VarDecl, Walk,
+    WhileStmt, WrittenPath,
 };
-import compiler::diag::{ ByteEdit, SourceSpan, SourceText };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirSiteId, HirWrittenSite, OwnerId };
-import compiler::names::{ Res, ResBase, ResSlot, SymbolID };
+import compiler::analysis::{
+    BracketPairs, ConstantText, FilledText, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, ReadsKnown, TextPiece,
+};
+import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
+import compiler::hir::{
+    HirDecidedPlace, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLowering, HirOwner, HirPlace, HirPlacedEntries, HirSite, HirSiteId,
+    HirStanding, HirWrittenSite, OwnerId,
+};
+import compiler::modules::{ ModulePath };
+import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, Resolutions };
-import compiler::typeck::{ CompilationContext, PastedPiece, TypeckResults };
-import compiler::types::{ TypeRef };
+import compiler::typeck::{ Adjustment, AdjustmentStep, CodeValue, CompilationContext, PastedPiece, TypeckResults };
+import compiler::types::{ CompileTimeValue, ResolutionContext, TypeArena, TypeKind, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::cmp::{ Ordering };
 import std::core::hash::{ FnvHasher };
 import std::fs::file::{ File };
 import std::fs::path::{ Path };
 
-/// The code a macro is given for one parameter.
+/// Where a piece of code is written.
+type struct CodePlace {
+    /// The code whose names it is written with, by its position in
+    /// `ExpandedSource.codes`.
+    code:  i64;
+    /// The loops around it.
+    loops: LoopsAround;
+    /// The pass of a `#for` it is in, the innermost; null outside every one.
+    pass:  PastedFrom*;
+
+    /// That of a file's own code, in no loop.
+    static of_file() -> CodePlace { return CodePlace { code: 0, loops: LoopsAround::none(), pass: null }; }
+
+    /// Where the macro's code `code` starts.
+    static of_macro(code: i64) -> CodePlace { return CodePlace { code: code, loops: LoopsAround::none(), pass: null }; }
+
+    /// This place, in the pass `pass` of a `#for` written here.
+    in_pass(&this, pass: PastedFrom*) -> CodePlace { return CodePlace { code: this.code, loops: this.loops, pass: pass }; }
+}
+
+/// The code a macro is given for one parameter, or that a run gave.
 type struct GivenCode {
     /// What the parameter declares.
     name:       SymbolID;
     argument:   MacroArgument;
     taken:      CodeAnnotation*;
-    /// The code the call is written in, by its position in
-    /// `ExpandedSource.codes`.
-    written_in: i64;
+    place:      CodePlace;
 }
 
 /// Code whose names are read together: a file's own, or a macro's at one of
@@ -46,16 +76,56 @@ type struct GivenCode {
 type struct FilledCode {
     given:           [GivenCode];
     type_parameters: [SymbolID];
-    /// How each of them is written; empty where no body that has the call was
-    /// checked.
-    types:           [string];
+    /// How each of them is written, none where it is a type without a name;
+    /// empty where no body that has the call was checked.
+    types:           [Option<string>];
+    /// The types those are.
+    arguments:       [TypeRef];
+    /// Each local it declares, by its position in `FilledText.locals`.
+    locals:          HashMap<SymbolKey, i64, GlobalAllocator, FnvHasher>;
+    /// The names in it that the text does not declare.
+    lost:            KnownNames;
+    /// What says of a macro's code where it is pasted, and where that is; null
+    /// and the start for a file's own.
+    pasted:          PastedFrom*;
+    called_at:       CodePlace;
+
+    static of_file() -> FilledCode { return FilledCode::pasted_by(null, CodePlace::of_file()); }
+
+    /// A macro's code, pasted by a call at `called_at`.
+    static pasted_by(pasted: PastedFrom*, called_at: CodePlace) -> FilledCode {
+        return FilledCode {
+            given: [], type_parameters: [], types: [], arguments: [], locals: HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new(),
+            lost: KnownNames::new(), pasted: pasted, called_at: called_at,
+        };
+    }
+}
+
+/// The loops code is in, each by its number and -1 for none, as `break` and
+/// `continue` see them.
+type struct LoopsAround {
+    /// The one a `break` leaves.
+    left:      i64;
+    /// The one a `continue` goes on with.
+    continued: i64;
+    /// The one around every other.
+    outermost: i64;
+
+    static none() -> LoopsAround { return LoopsAround { left: -1, continued: -1, outermost: -1 }; }
+
+    /// Those around the body of the loop `id`, which is in these.
+    and(&this, id: i64) -> LoopsAround {
+        return LoopsAround { left: id, continued: id, outermost: if (this.outermost >= 0) { this.outermost } else { id } };
+    }
 }
 
 /// What stands where a macro's call or an insertion was.
 type struct FilledPiece {
-    text:     string;
+    pieces:      [TextPiece];
     /// Whether it is a block, which no `;` follows.
-    is_block: boolean;
+    is_block:    boolean;
+    /// Whether a block is one that gives a value.
+    gives_value: boolean;
 }
 
 /// What a call that was pasted is of: the macro, by its position among those
@@ -63,29 +133,97 @@ type struct FilledPiece {
 type struct FilledSite {
     called: i64;
     types:  [TypeRef];
+    /// The values the call gives, in the order it writes them.
+    values: [FilledValue];
+}
+
+/// A value a macro is given.
+type struct FilledValue {
+    /// What is written before it for a variable to take it as the macro does.
+    steps:        string;
+    /// Whether it is a closure that captures, which a parameter whose type is
+    /// a function's takes and a variable of that type does not.
+    is_capturing: boolean;
+}
+
+/// An entry that stands in a list once each `#if` and `#for` among its entries
+/// is decided, and the pass it is of.
+type struct ListedEntry {
+    node: Node;
+    pass: PastedFrom*;
+}
+
+/// `pieces` in place of the source from `start` to `end`.
+type struct PieceEdit {
+    start:  i64;
+    end:    i64;
+    pieces: [TextPiece];
+}
+
+/// The text of a file, and where its brackets close.
+type struct FileText {
+    source:   SourceText;
+    brackets: BracketPairs;
 }
 
 type struct ExpandedSource {
     ctx:   CompilationContext*;
+    /// The file that is printed, and how it names what the program declares.
+    file:  string;
+    names: NamesInFile;
     codes: [FilledCode];
-    files: HashMap<string, SourceText*, GlobalAllocator, FnvHasher>;
+    files: HashMap<string, mut FileText*, GlobalAllocator, FnvHasher>;
     /// What each site that was pasted became, by its number.
     pasted: HashMap<u32, FilledSite, GlobalAllocator, FnvHasher>;
+    /// Where what decides code was decided, by the number of the site whose macro
+    /// is pasted there and one; by 0 for code outside every macro.
+    decided: HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher>;
+    values:  KnownValues;
+    texts:   ConstantText;
+    filled: FilledText;
+    /// How many loops the text has so far.
+    loops:  i64;
+    /// How often something was met that decides code and that nothing decided.
+    undecided: i64;
 
     /// The text of the file `written` is the tree of, in the checked program
     /// of `ctx`, with its macro calls filled in.
     static text_of(ctx: CompilationContext*, written: ProgramNode*, file: string) -> String {
+        const names: NamesInFile = NamesInFile { ctx: ctx, module: ctx.module_graph.module_of_file(file) };
         const program: mut ExpandedSource* = new ExpandedSource {
-            ctx: ctx, codes: [FilledCode { given: [], type_parameters: [], types: [] }],
-            files: HashMap::<string, SourceText*, GlobalAllocator, FnvHasher>::new(),
-            pasted: ExpandedSource::pasted_sites(ctx),
+            ctx: ctx, file: file, names: names, codes: [FilledCode::of_file()],
+            files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
+            pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
+            texts: ConstantText::of_file(names), filled: FilledText::new(), loops: 0, undecided: 0,
         };
-        mut filler: CodeFiller = CodeFiller::over(program, file, 0, Option::None);
+        mut filler: CodeFiller = CodeFiller::over(program, file, CodePlace::of_file(), Option::None);
         filler.walk_program(written);
-        const text: String = filler.text.edited(0, filler.text.length(), &filler.edits);
+        mut pieces: [TextPiece] = filler.edited(0, filler.text.source.length());
+        const text: String = program.filled.written(&pieces);
         program.release();
         delete program;
         return text;
+    }
+
+    private static decided_places(lowering: &HirLowering) -> HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher> {
+        mut decided: HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher> = HashMap::<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher>::new();
+        const places: [HirDecidedPlace] = lowering.decided_places();
+        for (mut i: i64 = 0; i < places.length(); i++) {
+            const key: u32 = ExpandedSource::number_within(places[i].within);
+            match (decided.get_mutable(&key)) {
+                Option::Some(others) => { others.push(places[i]); }
+                Option::None         => { decided.insert(key, [places[i]]); }
+            }
+        }
+        return decided;
+    }
+
+    /// The number that `decided` has the places within `site` under.
+    static number_within(site: Option<HirSiteId>) -> u32 {
+        return match (site) {
+            Option::Some(id) => { id.index + 1 }
+            Option::None     => { 0 }
+        };
     }
 
     private static pasted_sites(ctx: CompilationContext*) -> HashMap<u32, FilledSite, GlobalAllocator, FnvHasher> {
@@ -97,31 +235,101 @@ type struct ExpandedSource {
                 Option::None          => { continue; }
             };
             for (at in results.pasted.keys()) {
-                const site: HirSiteId = match (&owner.expression(HirExpressionId { index: at }).kind) {
-                    HirExpressionKind::Site(site)       => { site.id }
-                    _                                   => { continue; }
+                const site: &HirSite = match (&owner.expression(HirExpressionId { index: at }).kind) {
+                    HirExpressionKind::Site(site) => { &site }
+                    _                             => { continue; }
                 };
                 const piece: &PastedPiece = results.pasted.get_reference(&at).unwrap();
                 mut types: [TypeRef] = [];
                 types.append(&piece.type_arguments);
-                pasted.insert(site.index, FilledSite { called: piece.called, types: types });
+                mut values: [FilledValue] = [];
+                for (mut j: i64 = 0; j < site.values.length(); j++) {
+                    const given: TypeRef = results.type_of(site.values[j]);
+                    values.push(FilledValue {
+                        steps:        ExpandedSource::steps_of(ctx.type_arena, results, site.values[j]),
+                        is_capturing: ctx.type_arena.kind_of(given) != TypeKind::Function && ctx.type_resolver.call_signature_of(given).is_valid(),
+                    });
+                }
+                pasted.insert(site.id.index, FilledSite { called: piece.called, types: types, values: values });
             }
         }
         return pasted;
     }
 
+    /// What is written before `e` for a variable of the type it is given for
+    /// to take it: those of the steps the type check takes from its value that
+    /// a variable takes only where they are written.
+    private static steps_of(arena: TypeArena*, results: &TypeckResults, e: HirExpressionId) -> string {
+        const steps: &[Adjustment] = match (results.adjustments.get_reference(&e.index)) {
+            Option::Some(steps) => { steps }
+            Option::None        => { return ""; }
+        };
+        mut written: string = "";
+        mut value: TypeRef = results.expressions[e.index as i64];
+        for (mut i: i64 = 0; i < steps.length(); i++) {
+            const gives: TypeRef = steps[i].gives;
+            // A call of `deref`, and the borrow it is made on, a variable
+            // makes of its own.
+            const calls_next: boolean = i + 1 < steps.length() && match (&steps[i + 1].step) {
+                AdjustmentStep::Call(_) => { true }
+                _                       => { false }
+            };
+            match (&steps[i].step) {
+                // An array given for a pointer is written as it is.
+                AdjustmentStep::Borrow(_) if (arena.kind_of(gives) == TypeKind::Pointer) => { }
+                AdjustmentStep::Borrow(_) if (!calls_next) => { written = "&" + written; }
+                AdjustmentStep::Convert(_) if (ExpandedSource::is_borrowed_again(arena, value, gives)) => { written = "&*" + written; }
+                _                                          => { }
+            }
+            value = gives;
+        }
+        return written;
+    }
+
+    /// Whether a value of type `value`, a pointer or a `mut &`, is taken as
+    /// the borrow `gives` of what it leads to: a call takes it so as it is, and
+    /// a variable of that type does not.
+    private static is_borrowed_again(arena: TypeArena*, value: TypeRef, gives: TypeRef) -> boolean {
+        if (arena.kind_of(gives) != TypeKind::Reference) { return false; }
+        return match (arena.kind_of(value)) {
+            TypeKind::Pointer   => { true }
+            TypeKind::Reference => { arena.lookup(value).as_reference().is_mutable() && !arena.lookup(gives).as_reference().is_mutable() }
+            _                   => { false }
+        };
+    }
+
     /// The text of `file`, which the compiler has read before.
-    text_in(mut &this, file: string) -> SourceText* {
+    text_in(mut &this, file: string) -> mut FileText* {
         match (this.files.get(&file)) {
             Option::Some(read) => { return read; }
             Option::None       => { }
         }
-        const read: SourceText* = new SourceText::of(match (File::read_text(Path::from(file))) {
+        const text: String = match (File::read_text(Path::from(file))) {
             Result::Ok(text) => { text }
             Result::Err(_)   => { String::new() }
-        });
+        };
+        const read: mut FileText* = new FileText { brackets: BracketPairs::of(text.as_str()), source: SourceText::of(text) };
         this.files.insert(file, read);
         return read;
+    }
+
+    /// Declare the local `symbol` of the code `code`, spelled `name`.  Code
+    /// that is pasted twice declares its locals once.
+    declare(mut &this, code: i64, symbol: SymbolID, name: string) -> i64 {
+        match (this.local_of(code, symbol)) {
+            Option::Some(declared) => { return declared; }
+            Option::None           => { }
+        }
+        const local: i64 = this.filled.declare(name, code == 0);
+        this.codes[code].locals.insert(symbol.table_key(), local);
+        return local;
+    }
+
+    local_of(&this, code: i64, symbol: SymbolID) -> Option<i64> { return this.codes[code].locals.get(&symbol.table_key()); }
+
+    next_loop(mut &this) -> i64 {
+        this.loops += 1;
+        return this.loops - 1;
     }
 
     private release(mut &this) -> void {
@@ -131,80 +339,217 @@ type struct ExpandedSource {
 
 /// Fills in the calls and the insertions of one piece of code.
 type struct CodeFiller {
-    program: mut ExpandedSource*;
-    text:    SourceText*;
-    /// The code whose names it is written with, by its position in
-    /// `ExpandedSource.codes`.
-    code:    i64;
+    program:     mut ExpandedSource*;
+    file:        string;
+    text:        mut FileText*;
+    place:       CodePlace;
     /// The call whose macro is being pasted.
-    site:    Option<HirSiteId>;
-    edits:   [ByteEdit];
+    site:        Option<HirSiteId>;
+    edits:       [PieceEdit];
     /// The expressions around which the syntax ends, so that what is put in
     /// place of one needs no parentheses.
-    alone:   [NodeId];
+    alone:       [NodeId];
+    /// The field the next name is a value for, where the name stands for it
+    /// too; empty elsewhere.
+    shorthand:   string;
+    /// Where what the next pattern declares is in scope from; -1 for its end.
+    declares_at: i64;
+    /// Whether the code names a type that has no name.
+    is_unnamed:  boolean;
 
-    static over(program: mut ExpandedSource*, file: string, code: i64, site: Option<HirSiteId>) -> CodeFiller {
-        return CodeFiller { program: program, text: program.text_in(file), code: code, site: site, edits: [], alone: [] };
+    static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
+        return CodeFiller {
+            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], shorthand: "",
+            declares_at: -1, is_unnamed: false,
+        };
     }
 
     // ---- Text ----
 
-    private start(&this, span: &SourceSpan) -> i64 { return this.text.offset_of(span.start_line, span.start_col); }
+    private start(&this, span: &SourceSpan) -> i64 { return this.text.source.offset_of(span.start_line, span.start_col); }
 
-    private end(&this, span: &SourceSpan) -> i64 { return this.text.offset_of(span.end_line, span.end_col); }
+    private end(&this, span: &SourceSpan) -> i64 { return this.text.source.offset_of(span.end_line, span.end_col); }
 
-    private replace(mut &this, span: &SourceSpan, text: string) -> void {
-        this.edits.push(ByteEdit { start: this.start(span), end: this.end(span), replacement: text });
+    /// Where `e` is, the parentheses around its operands included.
+    private extent(&this, e: ExpressionNode*) -> (i64, i64) { return this.text.brackets.whole(this.start(&e.span), this.end(&e.span)); }
+
+    private put(mut &this, start: i64, end: i64, pieces: [TextPiece]) -> void { this.edits.push(PieceEdit { start: start, end: end, pieces: pieces }); }
+
+    private replace(mut &this, span: &SourceSpan, text: string) -> void { this.put(this.start(span), this.end(span), [TextPiece::Text(text)]); }
+
+    /// Put `piece`, which says something about the text and is none of it, at
+    /// `at`.
+    private mark(mut &this, at: i64, piece: TextPiece) -> void { this.put(at, at, [piece]); }
+
+    /// The source from `start` to `end` with the edits in it made.
+    edited(&this, start: i64, end: i64) -> [TextPiece] {
+        const source: Str = this.text.source.text.as_str();
+        mut ordered: [&PieceEdit] = [];
+        for (mut i: i64 = 0; i < this.edits.length(); i++) {
+            if (this.edits[i].start >= start && this.edits[i].end <= end) { ordered.push(&this.edits[i]); }
+        }
+        ordered.sort_by((a: &(&PieceEdit), b: &(&PieceEdit)) -> Ordering { return a.start.compare(&b.start); });
+        mut made: [TextPiece] = [];
+        mut copied_to: i64 = start;
+        for (mut i: i64 = 0; i < ordered.length(); i++) {
+            CodeFiller::add_text(&made, source.byte_substring(copied_to, ordered[i].start));
+            made.append(&ordered[i].pieces);
+            copied_to = ordered[i].end;
+        }
+        CodeFiller::add_text(&made, source.byte_substring(copied_to, end));
+        return made;
     }
 
-    /// Put the block `text` in place of the statement at `span` and the `;`
+    private static add_text(pieces: mut &[TextPiece], text: Str) -> void {
+        if (!text.is_empty()) { pieces.push(TextPiece::Text(String::from_str(text).into_raw())); }
+    }
+
+    /// The first byte from `at` on that is no space.
+    private past_space(&this, at: i64) -> i64 {
+        const source: Str = this.text.source.text.as_str();
+        const rest: Str = source.byte_substring(at, source.length());
+        return at + rest.length() - rest.trim_start().length();
+    }
+
+    private byte_at(&this, at: i64) -> u8 {
+        const source: Str = this.text.source.text.as_str();
+        return if (at >= 0) { source.byte_at(at).unwrap_or(0) } else { 0 };
+    }
+
+    /// Where the statement at `span` ends, its `;` included.
+    private statement_end(&this, span: &SourceSpan) -> i64 {
+        const end: i64 = this.end(span);
+        const next: i64 = this.past_space(end);
+        return if (this.byte_at(next) == ';' as u8) { next + 1 } else { end };
+    }
+
+    /// Whether the last byte before `at` that is no space opens a parenthesis.
+    private is_in_parentheses(&this, at: i64) -> boolean {
+        const before: Str = this.text.source.text.as_str().byte_substring(0, at).trim_end();
+        return this.byte_at(before.length() - 1) == '(' as u8;
+    }
+
+    /// Put the block `block` in place of the statement at `span` and the `;`
     /// that ends it, on lines of its own.
-    private replace_statement(mut &this, span: &SourceSpan, text: string) -> void {
-        const source: Str = this.text.text.as_str();
+    private replace_statement(mut &this, span: &SourceSpan, block: &[TextPiece]) -> void {
+        const source: Str = this.text.source.text.as_str();
         const start: i64 = this.start(span);
-        mut end: i64 = this.end(span);
-        if (source.byte_substring(end, source.length()).starts_with(Str::new(";"))) { end += 1; }
-        const before: Str = source.byte_substring(this.text.offset_of(span.start_line, 1), start).trim();
-        const after: Str = source.byte_substring(end, source.length());
-        const opens: string = if (before.is_empty()) { "" } else { "\n" };
-        const closes: string = if (after.trim_start().starts_with(Str::new("}"))) { "\n" } else { "" };
-        this.edits.push(ByteEdit { start: start, end: end, replacement: f"{opens}{text}{closes}".into_raw() });
+        const end: i64 = this.statement_end(span);
+        const before: Str = source.byte_substring(this.text.source.offset_of(span.start_line, 1), start).trim();
+        mut pieces: [TextPiece] = [];
+        if (!before.is_empty()) { pieces.push(TextPiece::LineEnd); }
+        pieces.append(block);
+        if (this.byte_at(this.past_space(end)) == '}' as u8) { pieces.push(TextPiece::LineEnd); }
+        this.put(start, end, pieces);
     }
 
-    /// The code at `span`, filled in.
-    private filled(&this, span: &SourceSpan) -> String { return this.text.edited(this.start(span), this.end(span), &this.edits); }
+    private static in_parentheses(pieces: &[TextPiece]) -> [TextPiece] {
+        mut made: [TextPiece] = [TextPiece::Text("(")];
+        made.append(pieces);
+        made.push(TextPiece::Text(")"));
+        return made;
+    }
 
-    /// `e`, written in the code `code`; in parentheses unless it stands alone
-    /// or nothing around it could take it apart.
-    private expression(&this, e: ExpressionNode*, code: i64, stands_alone: boolean) -> String {
-        mut filler: CodeFiller = CodeFiller::over(this.program, e.span.file, code, this.site);
+    /// The parentheses around a condition may be left out, and a condition
+    /// that starts with one is then read as ending where that one closes.
+    /// Gives where the edits before `condition`'s own end, which
+    /// `close_condition` asks for once it is walked.
+    private open_condition(mut &this, condition: ExpressionNode*) -> i64 {
+        const (start, _): (i64, i64) = this.extent(condition);
+        if (this.is_in_parentheses(start)) { this.alone.push(condition.id); }
+        this.put(start, start, []);
+        return this.edits.length() - 1;
+    }
+
+    /// Put parentheses around `condition` where it has none and what stands in
+    /// place of a call at its start is not all of it.
+    private close_condition(mut &this, opened: i64, condition: ExpressionNode*) -> void {
+        const (start, end): (i64, i64) = this.extent(condition);
+        if (this.is_in_parentheses(start)) { return; }
+        for (mut i: i64 = opened + 1; i < this.edits.length(); i++) {
+            if (this.edits[i].start != start || this.edits[i].end == start) { continue; }
+            if (this.edits[i].end < end) {
+                this.edits[opened].pieces = [TextPiece::Text("(")];
+                this.mark(end, TextPiece::Text(")"));
+            }
+            return;
+        }
+    }
+
+    private filler(&this, file: string, place: CodePlace) -> CodeFiller { return CodeFiller::over(this.program, file, place, this.site); }
+
+    /// `e`, written at `place`; in parentheses unless it stands alone or nothing
+    /// around it could take it apart.
+    private expression(&this, e: ExpressionNode*, place: CodePlace, stands_alone: boolean) -> [TextPiece] {
+        mut filler: CodeFiller = this.filler(e.span.file, place);
         if (stands_alone) { filler.alone.push(e.id); }
         filler.walk_expr(e);
-        const text: String = filler.filled(&e.span);
-        return if (stands_alone || CodeFiller::holds_together(e)) { text } else { f"({text})" };
+        const (start, end): (i64, i64) = filler.extent(e);
+        const text: [TextPiece] = filler.edited(start, end);
+        return if (stands_alone || CodeFiller::holds_together(e)) { text } else { CodeFiller::in_parentheses(&text) };
     }
 
-    private annotation(&this, written: TypeAnnotation*, code: i64) -> String {
+    /// The type `written` at `place`; none where it names one that has no name.
+    private annotation(&this, written: TypeAnnotation*, place: CodePlace) -> Option<[TextPiece]> {
         const span: SourceSpan = annotation_span(written);
-        mut filler: CodeFiller = CodeFiller::over(this.program, span.file, code, this.site);
+        mut filler: CodeFiller = this.filler(span.file, place);
         filler.walk_annotation(written);
-        return filler.filled(&span);
+        return if (filler.is_unnamed) { Option::None } else { Option::Some(filler.edited(filler.start(&span), filler.end(&span))) };
     }
 
-    /// A block that runs `lines` and then what `block`, of the code `code`,
-    /// holds.
-    private block(&this, lines: &[string], block: Stmt*, code: i64, site: Option<HirSiteId>) -> FilledPiece {
-        mut filler: CodeFiller = CodeFiller::over(this.program, block.span.file, code, site);
-        filler.walk_stmt(block);
-        const text: String = filler.filled(&block.span);
-        const whole: Str = text.as_str();
-        // Its own braces stand at the two ends of its span.
-        const held: Str = whole.byte_substring(1, whole.length() - 1).trim();
-        mut made: String = String::from_string("{\n");
-        for (mut i: i64 = 0; i < lines.length(); i++) { made.append(f"{lines[i]}\n"); }
-        if (!held.is_empty()) { made.append(f"{held}\n"); }
-        made.append("}");
-        return FilledPiece { text: made.into_raw(), is_block: true };
+    /// The statement that declares the local `symbol` of the code `code`,
+    /// spelled `name`, with `value`; its type `written` at `typed_at`, null where
+    /// it is left for the value to say.
+    private declaration(&this, word: string, code: i64, symbol: SymbolID, name: string, written: TypeAnnotation*, typed_at: CodePlace, value: &[TextPiece]) -> [TextPiece] {
+        const local: i64 = this.program.declare(code, symbol, name);
+        mut line: [TextPiece] = [TextPiece::Text(f"{word} ".into_raw()), TextPiece::Named(LocalUse { local: local, shorthand: "" })];
+        const declared: Option<[TextPiece]> = if (written == null) { Option::None } else { this.annotation(written, typed_at) };
+        match (declared) {
+            Option::Some(declared) => {
+                line.push(TextPiece::Text(": "));
+                line.append(&declared);
+            }
+            Option::None           => { }
+        }
+        line.push(TextPiece::Text(" = "));
+        line.append(value);
+        line.push(TextPiece::Text(";\n"));
+        line.push(TextPiece::Declares(local));
+        return line;
+    }
+
+    /// The statement that has a local hold `value`, given for the parameter
+    /// `declared` of the macro whose code is `code`, its type `written`.
+    private parameter(&this, declared: DeclarationNode*, written: TypeAnnotation*, code: i64, value: &[TextPiece]) -> [TextPiece] {
+        const parameter: VarDecl* = DeclarationNode::var_of(declared);
+        // `this` is a method's own.
+        const name: string = if (parameter.is_receiver()) { "receiver" } else { parameter.name.text(this.program.ctx.intern_table) };
+        return this.declaration(if (parameter.is_mutable) { "mut" } else { "const" }, code, this.program.ctx.resolutions.binding(declared.id), name, written, CodePlace::of_macro(code), value);
+    }
+
+    /// What lies between the braces at the two ends of `span`, and the spaces next
+    /// to them: from where to where.
+    private inside(&this, span: &SourceSpan) -> (i64, i64) {
+        const held: Str = this.text.source.text.as_str().byte_substring(0, this.end(span) - 1).trim_end();
+        return (this.past_space(this.start(span) + 1), held.length());
+    }
+
+    /// A block that runs `lines` and then what `block`, written at `place`, holds.
+    private block(&this, lines: &[TextPiece], block: Stmt*, place: CodePlace, site: Option<HirSiteId>) -> FilledPiece {
+        mut filler: CodeFiller = CodeFiller::over(this.program, block.span.file, place, site);
+        BlockStmt::walk_children(block.as_block(), &filler);
+        // One statement of a block that was taken apart has no braces.
+        const (start, end): (i64, i64) = if (block.generated) { (filler.start(&block.span), filler.statement_end(&block.span)) } else { filler.inside(&block.span) };
+        mut made: [TextPiece] = [TextPiece::ScopeStart, TextPiece::Text("{\n")];
+        made.append(lines);
+        if (start < end) {
+            const inside: [TextPiece] = filler.edited(start, end);
+            made.append(&inside);
+            made.push(TextPiece::LineEnd);
+        }
+        made.push(TextPiece::Text("}"));
+        made.push(TextPiece::ScopeEnd);
+        return FilledPiece { pieces: made, is_block: true, gives_value: block.as_block().gives_value() };
     }
 
     /// Whether `e` is one thing whatever is written beside it.  A call or an
@@ -219,6 +564,132 @@ type struct CodeFiller {
 
     private stands_alone(&this, e: ExpressionNode*) -> boolean { return this.alone.contains(&e.id); }
 
+    /// `piece` where the value of an expression is wanted.  A block is in
+    /// parentheses unless it stands alone: a `{` that starts a statement, or
+    /// has an operator after it, is read otherwise.
+    private static as_value(piece: &FilledPiece, stands_alone: boolean) -> [TextPiece] {
+        if (piece.is_block && !stands_alone) { return CodeFiller::in_parentheses(&piece.pieces); }
+        mut made: [TextPiece] = [];
+        made.append(&piece.pieces);
+        return made;
+    }
+
+    /// Put `piece` in place of the expression `e`.
+    private put_value(mut &this, e: ExpressionNode*, piece: &FilledPiece, stands_alone: boolean) -> void {
+        const (start, end): (i64, i64) = this.extent(e);
+        this.put(start, end, CodeFiller::as_value(piece, stands_alone));
+    }
+
+    // ---- Names ----
+
+    private name_text(&this, symbol: SymbolStr) -> string { return this.program.ctx.intern_table.resolve(symbol); }
+
+    /// Declare the local `symbol`, whose name `name` ends the source at `span`:
+    /// its position.
+    private name_local(mut &this, symbol: SymbolID, name: string, span: &SourceSpan, shorthand: string) -> i64 {
+        const local: i64 = this.program.declare(this.place.code, symbol, name);
+        const end: i64 = this.end(span);
+        this.put(end - Str::new(name).length(), end, [TextPiece::Named(LocalUse { local: local, shorthand: shorthand })]);
+        return local;
+    }
+
+    private open(mut &this, span: &SourceSpan) -> void { this.mark(this.start(span), TextPiece::ScopeStart); }
+
+    private close(mut &this, span: &SourceSpan) -> void { this.mark(this.end(span), TextPiece::ScopeEnd); }
+
+    /// Whether the code is another file's, whose names the printed file may
+    /// not have.
+    private is_from_elsewhere(&this) -> boolean { return this.file != this.program.file; }
+
+    /// Write the path `path`, the segments before a member or the whole of a
+    /// type's, as the printed file names the type `d`.
+    private rename_type(mut &this, path: &WrittenPath, d: DefId) -> void {
+        if (path.segments.is_empty() || !this.is_from_elsewhere() || this.program.ctx.declared.declaration_of(d) == null) { return; }
+        const last: SourceSpan = path.segments[path.segments.length() - 1].span;
+        this.put(this.start(&path.segments[0].span), this.end(&last), [TextPiece::Text(this.program.names.declared_type(d))]);
+    }
+
+    /// Write the type parameter `symbol` at `span` as the type it is.
+    private write_type(mut &this, symbol: SymbolID, span: &SourceSpan) -> void {
+        match (this.type_named(symbol)) {
+            Option::Some(Option::Some(written)) => { this.replace(span, written); }
+            Option::Some(Option::None)          => { this.is_unnamed = true; }
+            Option::None                        => { }
+        }
+    }
+
+    /// Write `T::Member` at `span`, the associated type `member` of the type
+    /// parameter `symbol`, as the type it is.
+    private write_member_type(mut &this, symbol: SymbolID, member: SymbolStr, span: &SourceSpan) -> void {
+        if (this.type_named(symbol).is_none()) { return; }
+        const code: &FilledCode = &this.program.codes[this.place.code];
+        const ctx: CompilationContext* = this.program.ctx;
+        mut bound: ResolutionContext = ResolutionContext::new();
+        for (mut i: i64 = 0; i < code.arguments.length(); i++) { bound.add_binding(code.type_parameters[i], code.arguments[i]); }
+        const found: TypeRef = ctx.type_resolver.reduce_projections(ctx.type_resolver.resolve_written_member(&ctx.program, symbol, member, &bound), false);
+        match (this.program.names.type_text(found)) {
+            Option::Some(written) => { this.replace(span, written); }
+            Option::None          => { this.is_unnamed = true; }
+        }
+    }
+
+    /// Write the type that `inserted`, a `$` or a run at `span`, gives.
+    private write_inserted_type(mut &this, inserted: ExpressionNode*, span: &SourceSpan) -> void {
+        match (this.filled_in(inserted)) {
+            Option::Some(piece) => {
+                this.put_value(inserted, &piece, true);
+                return;
+            }
+            Option::None        => { }
+        }
+        if (ExpressionNode::insertion_of(inserted) == null && !this.reads_lost(inserted)) {
+            this.walk_expr(inserted);
+            return;
+        }
+        match (this.type_given(inserted)) {
+            Option::Some(given) => {
+                match (this.program.names.type_text(given)) {
+                    Option::Some(written) => { this.put(this.start(span), this.text.brackets.whole(this.start(span), this.end(span)).1, [TextPiece::Text(written)]); }
+                    Option::None          => { this.is_unnamed = true; }
+                }
+            }
+            Option::None        => { this.program.undecided += 1; }
+        }
+    }
+
+    /// Name what the pattern element `id`, `name` at `span`, binds; nothing for
+    /// a constant it is compared with.
+    private bind_in_pattern(mut &this, id: NodeId, name: string, span: &SourceSpan) -> void {
+        const symbol: SymbolID = this.program.ctx.resolutions.binding(id);
+        if (!symbol.is_valid()) { return; }
+        this.mark(this.end(span), TextPiece::Declares(this.name_local(symbol, name, span, "")));
+    }
+
+    // ---- Loops ----
+
+    /// Stand in the loop at `span`: the loops around it.
+    private enter_loop(mut &this, span: &SourceSpan) -> LoopsAround {
+        const around: LoopsAround = this.place.loops;
+        const id: i64 = this.program.next_loop();
+        this.mark(this.start(span), TextPiece::LoopStart(id));
+        this.place.loops = around.and(id);
+        return around;
+    }
+
+    private leave_loop(mut &this, span: &SourceSpan, around: LoopsAround) -> void {
+        this.place.loops = around;
+        this.mark(this.end(span), TextPiece::LoopEnd);
+    }
+
+    /// Put in place of the `break` or the `continue` at `span` the way out of
+    /// the loop `left`.
+    private leave(mut &this, span: &SourceSpan, left: i64, is_continue: boolean) -> void {
+        const start: i64 = this.start(span);
+        const before: u8 = this.byte_at(this.text.source.text.as_str().byte_substring(0, start).trim_end().length() - 1);
+        const is_listed: boolean = before == '{' as u8 || before == ';' as u8 || before == '}' as u8;
+        this.put(start, this.statement_end(span), [TextPiece::Leaves(LoopLeft { loop_: left, is_continue: is_continue, is_listed: is_listed })]);
+    }
+
     // ---- What the compiler recorded ----
 
     /// The macro's call `e` is; none for any other expression.
@@ -228,34 +699,167 @@ type struct CodeFiller {
 
     /// The site of the call `call`, where this code is pasted.
     private site_of(&this, call: NodeId) -> Option<HirSiteId> {
-        const sites: &[HirWrittenSite] = &this.program.ctx.pasting.lowering.sites;
+        const sites: &[HirWrittenSite] = &this.lowering().sites;
         for (mut i: i64 = 0; i < sites.length(); i++) {
-            if (sites[i].call == call && sites[i].within == this.site) { return Option::Some(HirSiteId { index: i as u32 }); }
+            const written: &HirWrittenSite = &sites[i];
+            if (written.call != call || written.within != this.site || PastedFrom::is_in_version(written.place.pasted)) { continue; }
+            if (this.lowering().environments.pass_around(written.place.environment) == this.place.pass) { return Option::Some(HirSiteId { index: i as u32 }); }
         }
         return Option::None;
     }
 
-    /// Whether the condition of `form` was met where this code is pasted; none
-    /// where it never ran.
-    private is_met(&this, form: CompileTimeIf*) -> Option<boolean> {
-        return this.program.ctx.pasting.lowering.came_to(form, this.site);
+    private lowering(&this) -> &HirLowering { return &this.program.ctx.pasting.lowering; }
+
+    /// Every place where something of this code was decided.
+    private decided_here(&this) -> &[HirDecidedPlace] {
+        return match (this.program.decided.get_reference(&ExpandedSource::number_within(this.site))) {
+            Option::Some(places) => { places }
+            Option::None         => { &[] }
+        };
     }
 
-    /// The code `insertion` pastes; none where it names none.
-    private code_named(&this, insertion: InsertionExpr*) -> Option<GivenCode> {
+    /// What `form`, written in the pass `pass`, puts in its place where this code
+    /// is pasted; none where nothing decided it.
+    private placed_by(&this, form: CompileTimeForm*, pass: PastedFrom*) -> Option<[HirPlacedEntries]> {
+        for (decided in this.decided_here().iterate_references()) {
+            if (decided.pass != pass) { continue; }
+            const placed: Option<[HirPlacedEntries]> = this.lowering().placed_by(form, decided.environment);
+            if (placed.is_some()) { return placed; }
+        }
+        return Option::None;
+    }
+
+    /// The name that `insertion` inserts; none where it inserts none.
+    private name_inserted(&this, insertion: ExpressionNode*) -> Option<&HirInsertedName> {
+        for (decided in this.decided_here().iterate_references()) {
+            if (decided.pass != this.place.pass) { continue; }
+            const named: Option<&HirInsertedName> = this.lowering().environments.name_of(decided.environment, insertion);
+            if (named.is_some()) { return named; }
+        }
+        return Option::None;
+    }
+
+    /// The code `e` pastes; none where it is no insertion, or inserts none.
+    private code_inserted(&this, e: ExpressionNode*) -> Option<GivenCode> {
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
+        if (insertion == null) { return Option::None; }
+        for (decided in this.decided_here().iterate_references()) {
+            if (decided.pass != this.place.pass) { continue; }
+            match (this.lowering().environments.standing(decided.environment, e)) {
+                Option::Some(HirStanding::Code(given)) => { return Option::Some(this.given_by_run(&given)); }
+                _                                      => { }
+            }
+        }
         const name: SymbolID = match (this.program.ctx.resolutions.name(insertion.value.id)) {
             ResSlot::Answered(Res::Local(local)) => { local }
             _                                    => { return Option::None; }
         };
-        const given: &[GivenCode] = &this.program.codes[this.code].given;
+        const given: &[GivenCode] = &this.program.codes[this.place.code].given;
         for (mut i: i64 = 0; i < given.length(); i++) { if (given[i].name == name) { return Option::Some(given[i]); } }
         return Option::None;
     }
 
-    /// How the type parameter `symbol` of the macro is written; none for a
-    /// parameter of anything else.
-    private type_named(&this, symbol: SymbolID) -> Option<string> {
-        const code: &FilledCode = &this.program.codes[this.code];
+    private given_by_run(&this, given: &HirGivenCode) -> GivenCode {
+        return GivenCode {
+            name: given.name, argument: MacroArgument { given: given.code.piece, block: given.block }, taken: given.taken, place: this.place_of(&given.code.place),
+        };
+    }
+
+    /// The place `written` is, where the code there is this code or was given to a
+    /// macro around it.
+    private place_of(&this, written: &HirPlace) -> CodePlace {
+        mut pasted: PastedFrom* = written.pasted;
+        while (pasted != null && pasted.pass != null) { pasted = pasted.call.pasted; }
+        mut place: CodePlace = this.place;
+        while (place.code != 0 && this.program.codes[place.code].pasted != pasted) { place = this.program.codes[place.code].called_at; }
+        return place.in_pass(this.lowering().environments.pass_around(written.environment));
+    }
+
+    // ---- Names the text does not have ----
+
+    /// What pasted this code; null for what the file writes outside every macro
+    /// and every `#for`.
+    private pasted_by(&this) -> PastedFrom* { return if (this.place.pass != null) { this.place.pass } else { this.program.codes[this.place.code].pasted }; }
+
+    private lost(&this) -> &KnownNames { return &this.program.codes[this.place.code].lost; }
+
+    private lose(mut &this, name: SymbolID, known: KnownName) -> void { this.program.codes[this.place.code].lost.add(name, known); }
+
+    /// Whether `e` reads a name that the text does not declare.
+    private reads_lost(&this, e: ExpressionNode*) -> boolean { return ReadsKnown::in_expression(e, this.lost(), this.program.ctx.resolutions); }
+
+    /// What `e` gave while compiling where `pasted` pasted it; none where nothing
+    /// worked it out.
+    private known_at(&this, e: ExpressionNode*, pasted: PastedFrom*) -> Option<KnownValue> {
+        match (this.program.values.at(&e.span, pasted)) {
+            Option::Some(known) => { return Option::Some(KnownValue { constant: known.constant, held: known.held, path: known.path.clone() }); }
+            Option::None        => { }
+        }
+        match (e.kind) {
+            ExprKind::MemberAccess(member) if (member.member.inserted() == null) => {
+                mut known: KnownValue = this.known_at(member.object, pasted)?;
+                known.path.push(this.program.texts.field_named(&known, member.member.spelling())?);
+                return Option::Some(known);
+            }
+            ExprKind::Identifier(_) => {
+                const name: &KnownName = this.lost().of(ReadsKnown::binding_named(e, this.program.ctx.resolutions)?)?;
+                if (name.value == null) { return Option::None; }
+                mut known: KnownValue = this.known_at(name.value, name.pasted)?;
+                known.path.append(&name.path);
+                return Option::Some(known);
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    /// The value of `e`, which reads a name that the text does not declare, as
+    /// code; none for any other expression, and for a value the file has no text
+    /// for.
+    private value_text(&this, e: ExpressionNode*) -> Option<string> {
+        match (e.kind) {
+            ExprKind::Insertion(_) | ExprKind::Form(_) => { return Option::None; }
+            _                                          => { }
+        }
+        if (!this.reads_lost(e)) { return Option::None; }
+        return this.program.texts.of(&this.known_at(e, this.pasted_by())?);
+    }
+
+    /// Whether the text cannot declare what `d` does: it holds code, or another
+    /// value there is no text for.  Its names are lost then.
+    private loses(mut &this, d: DeclarationNode*) -> boolean {
+        const variable: VarDecl* = DeclarationNode::var_of(d);
+        const parts: DestructureDecl* = DeclarationNode::destructure_of(d);
+        const value: ExpressionNode* = if (variable != null) { variable.initializer } else { if (parts != null) { parts.initializer } else { null } };
+        // An insertion is written as the code or the name it gives.
+        if (value == null || (variable != null && variable.is_mutable) || ExpressionNode::insertion_of(value) != null || !this.reads_lost(value)) { return false; }
+        if (this.known_at(value, this.pasted_by()).is_none() || this.value_text(value).is_some()) { return false; }
+        if (variable != null) {
+            this.lose(this.program.ctx.resolutions.binding(d.id), KnownName { value: value, pasted: this.pasted_by(), path: [] });
+            return true;
+        }
+        for (mut i: i64 = 0; i < parts.bindings.length(); i++) {
+            if (parts.bindings[i].discards) { continue; }
+            this.lose(this.program.ctx.resolutions.binding(parts.bindings[i].id), KnownName { value: value, pasted: this.pasted_by(), path: parts.element_path(i) });
+        }
+        return true;
+    }
+
+    /// The type that `inserted` gave while compiling; none where it gave none.
+    private type_given(&this, inserted: ExpressionNode*) -> Option<TypeRef> {
+        const number: u64 = match (this.known_at(inserted, this.pasted_by())?.constant.value) {
+            CompileTimeValue::Integer(held) => { held.bits as u64 }
+            _                               => { return Option::None; }
+        };
+        return match (this.program.ctx.code_values.at(number)) {
+            Option::Some(CodeValue::Type(named)) => { Option::Some(named) }
+            _                                    => { Option::None }
+        };
+    }
+
+    /// How the type parameter `symbol` of the macro is written, none where its
+    /// type has no name; none for a parameter of anything else.
+    private type_named(&this, symbol: SymbolID) -> Option<Option<string>> {
+        const code: &FilledCode = &this.program.codes[this.place.code];
         for (mut i: i64 = 0; i < code.types.length(); i++) { if (code.type_parameters[i] == symbol) { return Option::Some(code.types[i]); } }
         return Option::None;
     }
@@ -269,25 +873,33 @@ type struct CodeFiller {
         };
     }
 
-    /// The code of the macro `called`, whose parameters at the positions
+    /// The code of the macro `called`, called at `call`, whose parameters at the positions
     /// `parameters` are given `arguments` by the code this one is, where its type
     /// parameters are what `pasted` says, by its position.
-    private enter(&this, called: MacroDecl*, parameters: &[i64], arguments: &[MacroArgument], pasted: Option<&FilledSite>) -> i64 {
+    private enter(&this, call: NodeId, called: MacroDecl*, parameters: &[i64], arguments: &[MacroArgument], pasted: Option<&FilledSite>) -> i64 {
         const ctx: CompilationContext* = this.program.ctx;
-        mut code: FilledCode = FilledCode { given: [], type_parameters: [], types: [] };
+        const by: PastedFrom* = match (this.site_of(call)) {
+            Option::Some(site) => { this.lowering().sites[site.index as i64].pasted }
+            Option::None       => { null }
+        };
+        mut code: FilledCode = FilledCode::pasted_by(by, this.place);
+        for (parameter in called.parameters.iter()) {
+            if (DeclarationNode::var_of(parameter).code_taken() != null) { code.lost.add(ctx.resolutions.binding(parameter.id), KnownName { value: null, pasted: null, path: [] }); }
+        }
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[parameters[i]];
             const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
             // What takes any number is inserted nowhere by its own name.
             if (taken == null || DeclarationNode::var_of(parameter).is_several()) { continue; }
-            code.given.push(GivenCode { name: ctx.resolutions.binding(parameter.id), argument: arguments[i], taken: taken, written_in: this.code });
+            code.given.push(GivenCode { name: ctx.resolutions.binding(parameter.id), argument: arguments[i], taken: taken, place: this.place });
         }
         for (mut i: i64 = 0; i < called.generic_params.length(); i++) {
             code.type_parameters.push(ctx.resolutions.binding(called.generic_params[i].id));
         }
         match (pasted) {
             Option::Some(filled) => {
-                for (mut i: i64 = 0; i < filled.types.length(); i++) { code.types.push(ctx.type_resolver.message_display(filled.types[i])); }
+                for (mut i: i64 = 0; i < filled.types.length(); i++) { code.types.push(this.program.names.type_text(filled.types[i])); }
+                code.arguments.append(&filled.types);
             }
             Option::None => { }
         }
@@ -295,12 +907,46 @@ type struct CodeFiller {
         return this.program.codes.length() - 1;
     }
 
+    /// What an f-string says for `e`, where that is known.
+    private said_in_text(&this, e: ExpressionNode*) -> Option<string> { return this.program.texts.in_text(&this.known_at(e, this.pasted_by())?); }
+
+    /// Write the name `named` in place of the insertion `n` that `e` is.
+    private write_name(mut &this, e: ExpressionNode*, n: InsertionExpr*, named: &HirInsertedName) -> void {
+        const name: string = this.name_text(named.name);
+        const piece: TextPiece = match (named.meant.answer) {
+            Option::Some(Res::Local(symbol)) => {
+                match (this.program.local_of(this.place.code, symbol)) {
+                    Option::Some(local) => { TextPiece::Local(LocalUse { local: local, shorthand: "" }) }
+                    Option::None        => { TextPiece::Text(name) }
+                }
+            }
+            Option::Some(Res::Def(d))        => {
+                TextPiece::Item(ItemUse { written: if (this.is_from_elsewhere()) { this.program.names.value(d) } else { name }, path: this.program.names.path(d), shorthand: "" })
+            }
+            _                                => { TextPiece::Text(name) }
+        };
+        const (start, end): (i64, i64) = this.extent(e);
+        const (_, value_end): (i64, i64) = this.extent(n.value);
+        // What is written after the name are its type arguments.
+        const name_end: i64 = if (n.parenthesized) { this.past_space(value_end) + 1 } else { value_end };
+        this.put(start, if (n.generic_args.is_empty()) { end } else { name_end }, [piece]);
+        this.walk_annotations(&n.generic_args);
+    }
+
     // ---- What stands in place of a call ----
 
     /// What the call `e`, recorded as `call`, becomes: each value it is given
     /// worked out in the order it is written, then the macro's code.  A macro
-    /// that is given no value and is one expression is that expression.
-    private expanded(&this, e: ExpressionNode*, call: &MacroCall) -> FilledPiece {
+    /// that is given no value and is one expression is that expression.  None
+    /// where something in the code is decided only for some types the function
+    /// around the call is used with: the call stays as it is written.
+    private expanded(&this, e: ExpressionNode*, call: &MacroCall) -> Option<FilledPiece> {
+        const before: i64 = this.program.undecided;
+        const piece: FilledPiece = this.pasted_code(e, call);
+        return if (this.program.undecided == before) { Option::Some(piece) } else { Option::None };
+    }
+
+    private pasted_code(&this, e: ExpressionNode*, call: &MacroCall) -> FilledPiece {
         const site: Option<HirSiteId> = this.site_of(e.id);
         const pasted: Option<&FilledSite> = this.pasted_at(site);
         const chosen: &CalledMacro = &call.macros[match (pasted) {
@@ -308,128 +954,173 @@ type struct CodeFiller {
             Option::None         => { 0 }
         }];
         const called: MacroDecl* = DeclarationNode::macro_of(this.program.ctx.declared.declaration_of(chosen.definition));
-        const code: i64 = this.enter(called, &chosen.parameters, &call.arguments, pasted);
-        mut lines: [string] = [];
-        // Those a last parameter that takes any number of values holds, and
+        if (pasted.is_none() && !called.generic_params.is_empty()) { this.program.undecided += 1; }
+        const code: i64 = this.enter(e.id, called, &chosen.parameters, &call.arguments, pasted);
+        mut lines: [TextPiece] = [];
+        mut values: i64 = 0;
+        // What a last parameter that takes any number of values holds, and
         // where among the lines it is declared.
-        mut gathered: [string] = [];
-        mut declared_at: i64 = -1;
+        const last: DeclarationNode* = if (called.takes_any_number()) { called.parameters[called.parameters.length() - 1] } else { null };
+        mut several: [TextPiece] = [];
+        mut several_at: i64 = -1;
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-            const parameter: VarDecl* = DeclarationNode::var_of(called.parameters[chosen.parameters[i]]);
+            const declared: DeclarationNode* = called.parameters[chosen.parameters[i]];
+            const parameter: VarDecl* = DeclarationNode::var_of(declared);
             if (parameter.code_taken() != null) { continue; }
             match (call.arguments[i].given) {
                 PieceOfCode::Expression(value) => {
-                    const word: string = if (parameter.is_mutable) { "mut" } else { "const" };
-                    const held: String = this.expression(value, this.code, true);
+                    const steps: string = match (pasted) {
+                        Option::Some(filled) => { filled.values[values].steps }
+                        Option::None         => { "" }
+                    };
+                    const is_capturing: boolean = match (pasted) {
+                        Option::Some(filled) => { filled.values[values].is_capturing }
+                        Option::None         => { false }
+                    };
+                    values++;
+                    mut given: [TextPiece] = [TextPiece::Text(steps)];
+                    given.append(&this.expression(value, this.place, steps == ""));
                     if (parameter.is_several()) {
-                        if (declared_at < 0) { declared_at = lines.length(); }
-                        gathered.push(held.into_raw());
+                        if (several_at < 0) { several_at = lines.length(); } else { several.push(TextPiece::Text(", ")); }
+                        several.append(&given);
                         continue;
                     }
-                    const declared: String = this.annotation(parameter.type_annotation, code);
-                    lines.push(f"{word} {parameter.name.text(this.program.ctx.intern_table)}: {declared} = {held};".into_raw());
+                    lines.append(&this.parameter(declared, if (is_capturing) { null } else { parameter.type_annotation }, code, &given));
                 }
                 _ => { }
             }
         }
-        const last: VarDecl* = if (called.takes_any_number()) { DeclarationNode::var_of(called.parameters[called.parameters.length() - 1]) } else { null };
-        if (last != null && last.code_taken() == null) {
-            const word: string = if (last.is_mutable) { "mut" } else { "const" };
-            const each: String = this.annotation(last.each_annotation(), code);
-            const line: String = f"{word} {last.name.text(this.program.ctx.intern_table)}: [{each}] = [{gathered.join(", ")}];";
-            lines.insert(if (declared_at < 0) { lines.length() } else { declared_at }, line.into_raw());
+        if (last != null && DeclarationNode::var_of(last).code_taken() == null) {
+            mut array: [TextPiece] = [TextPiece::Text("[")];
+            array.append(&several);
+            array.push(TextPiece::Text("]"));
+            const line: [TextPiece] = this.parameter(last, DeclarationNode::var_of(last).type_annotation, code, &array);
+            const at: i64 = if (several_at < 0) { lines.length() } else { several_at };
+            for (mut i: i64 = 0; i < line.length(); i++) { lines.insert(at + i, line[i]); }
         }
-        const body: BlockStmt* = called.body.as_block();
-        if (lines.is_empty() && body.ends_in_value && body.statements.length() == 1) {
-            match (body.statements[0].kind) {
-                StmtKind::Expr(only) => {
-                    mut inside: CodeFiller = CodeFiller::over(this.program, called.body.span.file, code, site);
-                    return FilledPiece { text: inside.expression(only.expression, code, this.stands_alone(e)).into_raw(), is_block: false };
-                }
-                _ => { }
-            }
+        const only: ExpressionNode* = called.body.as_block().only_value();
+        if (lines.is_empty() && only != null) {
+            const inside: CodeFiller = CodeFiller::over(this.program, called.body.span.file, CodePlace::of_macro(code), site);
+            return FilledPiece { pieces: inside.expression(only, CodePlace::of_macro(code), this.stands_alone(e)), is_block: false, gives_value: true };
         }
-        return this.block(&lines, called.body, code, site);
+        return this.block(&lines, called.body, CodePlace::of_macro(code), site);
     }
 
-    /// What `insertion`, which gives the code it pastes `values`, becomes; none
-    /// where it pastes no code.
-    private inserted(&this, insertion: InsertionExpr*, values: &[string], stands_alone: boolean) -> Option<FilledPiece> {
-        const pasted: GivenCode = this.code_named(insertion)?;
-        mut lines: [string] = [];
+    /// What the insertion `e`, which gives the code it pastes `values`, becomes;
+    /// none where it pastes no code.
+    private inserted(&this, e: ExpressionNode*, values: &[[TextPiece]], stands_alone: boolean) -> Option<FilledPiece> {
+        const pasted: GivenCode = this.code_inserted(e)?;
+        mut place: CodePlace = pasted.place;
+        if (pasted.taken.kind == CodeKind::Loop) {
+            // Its `break` stops all that the macro repeats, and its
+            // `continue` goes on with the next.
+            place.loops.left = this.place.loops.outermost;
+            place.loops.continued = this.place.loops.continued;
+            if (place.loops.outermost < 0) { place.loops.outermost = this.place.loops.outermost; }
+        }
+        mut lines: [TextPiece] = [];
         if (pasted.argument.block != null) {
             for (mut i: i64 = 0; i < values.length(); i++) {
-                const name: string = DeclarationNode::var_of(pasted.argument.block.parameters[i]).name.text(this.program.ctx.intern_table);
-                const declared: String = this.annotation(pasted.taken.parameters[i], this.code);
-                lines.push(if (name == "_") { f"{values[i]};".into_raw() } else { f"const {name}: {declared} = {values[i]};".into_raw() });
+                const parameter: DeclarationNode* = pasted.argument.block.parameters[i];
+                const name: string = DeclarationNode::var_of(parameter).name.text(this.program.ctx.intern_table);
+                const typed: TypeAnnotation* = pasted.taken.parameters[i];
+                lines.append(&this.declaration("const", place.code, this.program.ctx.resolutions.binding(parameter.id), name, typed, this.place, &values[i]));
             }
         }
         match (pasted.argument.given) {
-            PieceOfCode::Block(block) => { return Option::Some(this.block(&lines, block, pasted.written_in, this.site)); }
+            PieceOfCode::Block(block) => { return Option::Some(this.block(&lines, block, place, this.site)); }
             PieceOfCode::Type(written) => {
-                return Option::Some(FilledPiece { text: this.annotation(written, pasted.written_in).into_raw(), is_block: false });
+                return Option::Some(FilledPiece { pieces: this.annotation(written, place)?, is_block: false, gives_value: false });
             }
             PieceOfCode::Expression(code) => {
                 // Code that takes values may be the caller's own such code,
                 // handed on by its name.
-                const handed_on: InsertionExpr* = if (pasted.taken.kind.takes_values()) { ExpressionNode::insertion_of(code) } else { null };
-                if (handed_on != null) {
-                    const outside: CodeFiller = CodeFiller::over(this.program, code.span.file, pasted.written_in, this.site);
-                    return outside.inserted(handed_on, values, stands_alone);
+                if (pasted.taken.kind.takes_values() && ExpressionNode::insertion_of(code) != null) {
+                    const outside: CodeFiller = this.filler(code.span.file, place);
+                    return outside.inserted(code, values, stands_alone);
                 }
-                return Option::Some(FilledPiece { text: this.expression(code, pasted.written_in, stands_alone).into_raw(), is_block: false });
+                return Option::Some(FilledPiece { pieces: this.expression(code, place, stands_alone), is_block: false, gives_value: true });
             }
         }
     }
 
-    // ---- What `#if` chose ----
+    // ---- What `#if` chose and `#for` repeats ----
 
-    /// The entries of the list `entries`, with those chosen in place of each
-    /// `#if`; none where an `#if` among them never ran.
-    private chosen_entries(&this, entries: &[Node]) -> Option<[Node]> {
-        mut chosen: [Node] = [];
+    /// The entries of the list `entries`, written in the pass `pass`, with those
+    /// that each `#if` chose and each `#for` repeats in its place; none where
+    /// nothing decided one of them.
+    private listed(&this, entries: &[Node], pass: PastedFrom*) -> Option<[ListedEntry]> {
+        mut found: [ListedEntry] = [];
         for (mut i: i64 = 0; i < entries.length(); i++) {
-            const form: CompileTimeIf* = CompileTimeForm::choice_in_place_of(entries[i]);
+            const form: CompileTimeForm* = CompileTimeForm::listing_in_place_of(entries[i]);
             if (form == null) {
-                chosen.push(entries[i]);
+                found.push(ListedEntry { node: entries[i], pass: pass });
                 continue;
             }
-            const inner: [Node] = this.chosen_entries(&form.entries(this.is_met(form)?).entries)?;
-            chosen.append(&inner);
+            const placed: [HirPlacedEntries] = this.placed_by(form, pass)?;
+            this.lose_items(form);
+            for (mut k: i64 = 0; k < placed.length(); k++) {
+                const inner: [ListedEntry] = this.listed(&placed[k].entries.entries, this.lowering().environments.pass_around(placed[k].environment))?;
+                found.append(&inner);
+            }
         }
-        return Option::Some(chosen);
+        return Option::Some(found);
+    }
+
+    /// The names `form`, where it is a `#for`, gives its items are none of the
+    /// text's.
+    private lose_items(&this, form: CompileTimeForm*) -> void {
+        match (*form) {
+            CompileTimeForm::For(repeated) => {
+                const header: ForInStmt* = repeated.header.as_for_in();
+                const lost: mut &KnownNames = &this.program.codes[this.place.code].lost;
+                if (header.pattern == null) {
+                    lost.add(this.program.ctx.resolutions.binding(header.binding), KnownName { value: null, pasted: null, path: [] });
+                    return;
+                }
+                for (part in DeclarationNode::destructure_of(header.pattern).bindings.iterate_references()) {
+                    if (!part.discards) { lost.add(this.program.ctx.resolutions.binding(part.id), KnownName { value: null, pasted: null, path: [] }); }
+                }
+            }
+            _ => { }
+        }
     }
 
     /// The values a list written `values` holds, each filled in.
-    private chosen_values(&this, values: &[ExpressionNode*]) -> [string] {
+    private listed_values(&this, values: &[ExpressionNode*]) -> [[TextPiece]] {
         mut entries: [Node] = [];
         for (mut i: i64 = 0; i < values.length(); i++) { entries.push(Node::Expr(values[i])); }
-        const chosen: [Node] = match (this.chosen_entries(&entries)) {
-            Option::Some(chosen) => { chosen }
-            Option::None         => { entries }
-        };
-        mut texts: [string] = [];
-        for (mut i: i64 = 0; i < chosen.length(); i++) { texts.push(this.expression(chosen[i].as_expr(), this.code, true).into_raw()); }
+        mut texts: [[TextPiece]] = [];
+        match (this.listed(&entries, this.place.pass)) {
+            Option::Some(found) => {
+                for (mut i: i64 = 0; i < found.length(); i++) { texts.push(this.expression(found[i].node.as_expr(), this.place.in_pass(found[i].pass), true)); }
+            }
+            Option::None        => { this.program.undecided += 1; }
+        }
         return texts;
     }
 
-    /// Fill in the values of a call or an array.  A list that has an `#if` is
-    /// written anew, since what is chosen says where its commas are.
+    /// Fill in the values of a call or an array.  A list that has an `#if` or a
+    /// `#for` is written anew, since what they leave says where its commas are.
     private fill_values(mut &this, values: &[ExpressionNode*]) -> void {
         if (values.is_empty()) { return; }
-        mut has_choice: boolean = false;
+        mut has_form: boolean = false;
         for (mut i: i64 = 0; i < values.length(); i++) {
-            has_choice = has_choice || CompileTimeForm::choice_in_place_of(Node::Expr(values[i])) != null;
+            has_form = has_form || CompileTimeForm::listing_in_place_of(Node::Expr(values[i])) != null;
         }
-        if (has_choice) {
-            const texts: [string] = this.chosen_values(values);
-            mut list: String = String::new();
+        if (has_form) {
+            const before: i64 = this.program.undecided;
+            const texts: [[TextPiece]] = this.listed_values(values);
+            // It stays as it is written.
+            if (this.program.undecided != before) { return; }
+            mut list: [TextPiece] = [];
             for (mut i: i64 = 0; i < texts.length(); i++) {
-                if (i > 0) { list.append(", "); }
-                list.append(Str::new(texts[i]));
+                if (i > 0) { list.push(TextPiece::Text(", ")); }
+                list.append(&texts[i]);
             }
-            const first: SourceSpan = values[0].span;
-            this.replace(&SourceSpan::covering(first, values[values.length() - 1].span), list.into_raw());
+            const (start, _): (i64, i64) = this.extent(values[0]);
+            const (_, end): (i64, i64) = this.extent(values[values.length() - 1]);
+            this.put(start, end, list);
             return;
         }
         for (mut i: i64 = 0; i < values.length(); i++) {
@@ -438,58 +1129,234 @@ type struct CodeFiller {
         }
     }
 
-    /// Leave of the `#if` `form` at `span` the code it chose, in its braces
-    /// where they are a block of their own.
-    private leave_chosen(mut &this, span: &SourceSpan, form: CompileTimeIf*) -> void {
-        const is_met: boolean = match (this.is_met(form)) {
-            Option::Some(is_met) => { is_met }
-            Option::None         => { return; }
+    /// Put what `form`, an `#if` or a `#for` at `span`, leaves in the list it
+    /// stands in there in its place.  One that nothing decided stays as it is
+    /// written.
+    private leave_listed(mut &this, span: &SourceSpan, form: CompileTimeForm*) -> void {
+        const placed: [HirPlacedEntries] = match (this.placed_by(form, this.place.pass)) {
+            Option::Some(placed) => { placed }
+            Option::None         => {
+                this.program.undecided += 1;
+                return;
+            }
         };
-        const chosen: &FormEntries = form.entries(is_met);
+        match (*form) {
+            CompileTimeForm::If(_) => { this.leave_chosen(span, placed[0].entries); }
+            _                      => {
+                this.lose_items(form);
+                this.leave_passes(span, &placed);
+            }
+        }
+    }
+
+    /// Whether `entries` are statements that declare something, which is in scope
+    /// in their braces alone.
+    private static declares(entries: &FormEntries) -> boolean {
+        for (mut i: i64 = 0; i < entries.entries.length(); i++) {
+            const statement: Stmt* = entries.entries[i].as_stmt();
+            if (statement == null) { continue; }
+            match (statement.kind) {
+                StmtKind::Decl(_)    => { return true; }
+                StmtKind::Form(form) => { match (*form) { CompileTimeForm::Const(_) => { return true; } _ => { } } }
+                _                    => { }
+            }
+        }
+        return false;
+    }
+
+    /// Write `passes`, what a `#for` repeats, one after another in its place at
+    /// `span`.
+    private leave_passes(mut &this, span: &SourceSpan, passes: &[HirPlacedEntries]) -> void {
+        mut pieces: [TextPiece] = [];
+        for (mut i: i64 = 0; i < passes.length(); i++) {
+            const repeated: &FormEntries = &*passes[i].entries;
+            if (repeated.entries.is_empty()) { continue; }
+            mut filler: CodeFiller = this.filler(this.file, this.place.in_pass(this.lowering().environments.pass_around(passes[i].environment)));
+            for (mut k: i64 = 0; k < repeated.entries.length(); k++) { filler.walk_node(repeated.entries[k]); }
+            const (start, end): (i64, i64) = if (CodeFiller::declares(repeated)) { (filler.start(&repeated.span), filler.end(&repeated.span)) } else { filler.inside(&repeated.span) };
+            pieces.push(TextPiece::ScopeStart);
+            pieces.append(&filler.edited(start, end));
+            pieces.push(TextPiece::ScopeEnd);
+            pieces.push(TextPiece::LineEnd);
+        }
+        this.put(this.start(span), this.end(span), pieces);
+    }
+
+    /// Leave of the `#if` at `span` the code it chose, `chosen`, in its braces
+    /// where they are a block of their own.
+    private leave_chosen(mut &this, span: &SourceSpan, chosen: &FormEntries) -> void {
         if (chosen.entries.is_empty()) {
             this.replace(span, "");
             return;
         }
-        const inside: i64 = if (chosen.are_statements()) { 0 } else { 1 };
-        this.edits.push(ByteEdit { start: this.start(span), end: this.start(&chosen.span) + inside, replacement: "" });
+        const is_scope: boolean = chosen.are_statements();
+        const inside: i64 = if (is_scope) { 0 } else { 1 };
+        this.put(this.start(span), this.start(&chosen.span) + inside, if (is_scope) { [TextPiece::ScopeStart] } else { [] });
         for (mut i: i64 = 0; i < chosen.entries.length(); i++) { this.walk_node(chosen.entries[i]); }
-        this.edits.push(ByteEdit { start: this.end(&chosen.span) - inside, end: this.end(span), replacement: "" });
+        this.put(this.end(&chosen.span) - inside, this.end(span), if (is_scope) { [TextPiece::ScopeEnd] } else { [] });
     }
 
     /// What `e` becomes where it is a macro's call or pastes code; none for
     /// any other expression.
     private filled_in(&this, e: ExpressionNode*) -> Option<FilledPiece> {
         match (e.kind) {
-            ExprKind::Insertion(insertion) => { return this.inserted(insertion, &[], this.stands_alone(e)); }
+            ExprKind::Insertion(_)  => { return this.inserted(e, &[], this.stands_alone(e)); }
             ExprKind::Call(call) => {
                 match (this.macro_call(e)) {
-                    Option::Some(recorded) => { return Option::Some(this.expanded(e, recorded)); }
+                    Option::Some(recorded) => { return this.expanded(e, recorded); }
                     Option::None           => { }
                 }
-                const insertion: InsertionExpr* = ExpressionNode::insertion_of(call.callee);
-                if (insertion == null) { return Option::None; }
-                const values: [string] = this.chosen_values(&call.arguments);
-                return this.inserted(insertion, &values, this.stands_alone(e));
+                return this.given_values(call.callee, &call.arguments, this.stands_alone(e));
             }
             _ => { return Option::None; }
         }
     }
+
+    /// What `$code(1)` becomes, `callee` the `$code` and `arguments` what it is
+    /// given: a block is given its values.  None where `callee` pastes nothing
+    /// that takes values, and is called.
+    private given_values(&this, callee: ExpressionNode*, arguments: &[ExpressionNode*], stands_alone: boolean) -> Option<FilledPiece> {
+        if (!this.code_inserted(callee)?.taken.kind.takes_values()) { return Option::None; }
+        const values: [[TextPiece]] = this.listed_values(arguments);
+        return this.inserted(callee, &values, stands_alone);
+    }
 }
 
 implement trait Walk for CodeFiller {
+    /// The value of an expression that reads a name the text does not have stands
+    /// in its place.
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        const written: string = match (this.value_text(e)) {
+            Option::Some(written) => { written }
+            Option::None          => { return true; }
+        };
+        const field: string = if (this.shorthand == "") { "" } else { f"{this.shorthand}: ".into_raw() };
+        const is_apart: boolean = (written[0] == '-' || written[0] == '{') && !this.stands_alone(e);
+        const (start, end): (i64, i64) = this.extent(e);
+        this.put(start, end, [TextPiece::Text(if (is_apart) { f"{field}({written})" } else { f"{field}{written}" }.into_raw())]);
+        return false;
+    }
+
     /// A macro is printed as it is declared.
     walk_macro(mut &this, d: DeclarationNode*, n: MacroDecl*) -> void { }
 
+    /// A method a `with` clause stands for is written nowhere.
+    walk_method(mut &this, d: DeclarationNode*, n: MethodDecl*) -> void {
+        if (!d.generated) { MethodDecl::walk_children(n, this); }
+    }
+
+    // ---- Calls and what is pasted ----
+
     walk_call(mut &this, e: ExpressionNode*, n: CallExpr*) -> void {
         match (this.filled_in(e)) {
-            Option::Some(piece) => { this.replace(&e.span, piece.text); }
+            Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
+            Option::None if (this.macro_call(e).is_some()) => { }
             Option::None        => {
-                this.walk_expr(n.callee);
+                match (n.callee.kind) {
+                    // It names a method, whatever field has its name.
+                    ExprKind::MemberAccess(member) => { this.walk_member_access(n.callee, member); }
+                    _                              => { this.walk_expr(n.callee); }
+                }
                 this.fill_values(&n.arguments);
                 this.walk_annotations(&n.generic_args);
             }
         }
     }
+
+    /// A macro takes the piped value among those of its call, so that what it
+    /// becomes stands for the whole.
+    walk_pipe(mut &this, e: ExpressionNode*, n: PipeExpr*) -> void {
+        match (this.macro_call(n.callable)) {
+            Option::Some(recorded) => {
+                match (this.expanded(n.callable, recorded)) {
+                    Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
+                    Option::None        => { }
+                }
+                return;
+            }
+            Option::None           => { }
+        }
+        const call: CallExpr* = ExpressionNode::call_of(n.callable);
+        if (call != null) {
+            const given: [ExpressionNode*] = n.arguments_of(call);
+            match (this.given_values(call.callee, &given, this.stands_alone(e))) {
+                Option::Some(piece) => {
+                    this.put_value(e, &piece, this.stands_alone(e));
+                    return;
+                }
+                Option::None        => { }
+            }
+        }
+        PipeExpr::walk_children(n, this);
+    }
+
+    walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void {
+        match (this.filled_in(e)) {
+            Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
+            Option::None        => {
+                match (this.name_inserted(e)) {
+                    Option::Some(named) => { this.write_name(e, n, named); }
+                    // It says what it is once the function is made for some types.
+                    Option::None        => { this.program.undecided += 1; }
+                }
+            }
+        }
+    }
+
+    /// The declaration of what the text has no words for is left out.
+    walk_decl_stmt(mut &this, s: Stmt*, n: DeclStmt*) -> void {
+        if (this.loses(n.declaration)) { this.put(this.start(&s.span), this.statement_end(&s.span), []); } else { DeclStmt::walk_children(n, this); }
+    }
+
+    /// A block that gives a value nothing takes stays an expression, whose `;`
+    /// drops the value.
+    walk_expr_stmt(mut &this, s: Stmt*, n: ExprStmt*) -> void {
+        const e: ExpressionNode* = n.expression;
+        match (e.kind) {
+            // It ran, and the text does not have what it was given.
+            ExprKind::Run(_) if (this.reads_lost(e) && this.value_text(e).is_none()) => {
+                this.put(this.start(&s.span), this.statement_end(&s.span), []);
+                return;
+            }
+            _ => { }
+        }
+        const is_dropped: boolean = this.byte_at(this.statement_end(&e.span) - 1) == ';' as u8;
+        match (this.filled_in(e)) {
+            Option::Some(piece) => {
+                if (piece.is_block && !(is_dropped && piece.gives_value)) {
+                    this.replace_statement(&s.span, &piece.pieces);
+                } else {
+                    this.put_value(e, &piece, false);
+                }
+            }
+            Option::None        => { ExprStmt::walk_children(n, this); }
+        }
+    }
+
+    /// `#return` leaves the function the code is pasted in, as `return` does
+    /// there, of an `#if` the code it chose is left, and of a `#for` that of each
+    /// pass.
+    walk_form(mut &this, span: SourceSpan, n: CompileTimeForm*) -> void {
+        match (n) {
+            CompileTimeForm::Return(value) => {
+                const at: i64 = this.start(&span);
+                this.put(at, at + 1, []);
+                if (value != null) { this.alone.push(value.id); }
+            }
+            CompileTimeForm::If(_) | CompileTimeForm::For(_) => {
+                this.leave_listed(&span, n);
+                return;
+            }
+            CompileTimeForm::Const(declared) if (this.loses(declared)) => {
+                this.put(this.start(&span), this.statement_end(&span), []);
+                return;
+            }
+            _ => { }
+        }
+        CompileTimeForm::walk_children(n, this);
+    }
+
+    // ---- Values that stand alone ----
 
     walk_array_literal(mut &this, e: ExpressionNode*, n: ArrayExpr*) -> void {
         this.fill_values(&n.elements);
@@ -501,70 +1368,286 @@ implement trait Walk for CodeFiller {
         BinaryExpr::walk_children(n, this);
     }
 
-    walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void {
-        match (this.filled_in(e)) {
-            Option::Some(piece) => { this.replace(&e.span, piece.text); }
-            Option::None        => { InsertionExpr::walk_children(n, this); }
-        }
-    }
-
-    walk_expr_stmt(mut &this, s: Stmt*, n: ExprStmt*) -> void {
-        this.alone.push(n.expression.id);
-        match (this.filled_in(n.expression)) {
-            Option::Some(piece) => {
-                if (piece.is_block) { this.replace_statement(&s.span, piece.text); } else { this.replace(&n.expression.span, piece.text); }
-            }
-            Option::None        => { ExprStmt::walk_children(n, this); }
-        }
-    }
-
-    walk_var(mut &this, d: DeclarationNode*, n: VarDecl*) -> void {
-        if (n.initializer != null) { this.alone.push(n.initializer.id); }
-        VarDecl::walk_children(n, this);
-    }
-
     walk_return(mut &this, s: Stmt*, n: ReturnStmt*) -> void {
         if (n.expression != null) { this.alone.push(n.expression.id); }
         ReturnStmt::walk_children(n, this);
     }
 
+    // ---- Conditions ----
+
     walk_if(mut &this, s: Stmt*, n: IfStmt*) -> void {
-        this.alone.push(n.condition.id);
+        const opened: i64 = this.open_condition(n.condition);
         IfStmt::walk_children(n, this);
+        this.close_condition(opened, n.condition);
+    }
+
+    walk_if_expr(mut &this, e: ExpressionNode*, n: IfExpr*) -> void {
+        const opened: i64 = this.open_condition(n.condition);
+        IfExpr::walk_children(n, this);
+        this.close_condition(opened, n.condition);
+    }
+
+    walk_match_stmt(mut &this, s: Stmt*, n: MatchStmt*) -> void {
+        const opened: i64 = this.open_condition(n.subject);
+        MatchStmt::walk_children(n, this);
+        this.close_condition(opened, n.subject);
+    }
+
+    walk_match_expr(mut &this, e: ExpressionNode*, n: MatchExpr*) -> void {
+        const opened: i64 = this.open_condition(n.subject);
+        MatchExpr::walk_children(n, this);
+        this.close_condition(opened, n.subject);
+    }
+
+    /// A hole holds one line: what stands in place of a call in it is put on
+    /// one.
+    walk_format_string(mut &this, e: ExpressionNode*, n: FormatStringExpr*) -> void {
+        const (_, closes): (i64, i64) = this.extent(e);
+        for (mut i: i64 = 0; i < n.pieces.length(); i++) {
+            const value: ExpressionNode* = n.pieces[i].value;
+            if (value == null) { continue; }
+            const before: i64 = this.edits.length();
+            // A string is one piece of the file, which its brackets are not among.
+            const opens: i64 = this.text.source.text.as_str().byte_substring(0, this.start(&value.span)).find_last_byte('{' as u8).unwrap_or(-1);
+            this.text.brackets.add(this.text.source.text.as_str(), opens + 1, closes);
+            const (start, end): (i64, i64) = this.extent(value);
+            if (n.pieces[i].builder == LangItem::FormatAppendDisplay && this.reads_lost(value)) {
+                match (this.said_in_text(value)) {
+                    Option::Some(said) => {
+                        this.put(opens, this.past_space(end) + 1, [TextPiece::Text(said)]);
+                        continue;
+                    }
+                    Option::None       => { }
+                }
+            }
+            this.mark(start, TextPiece::HoleStart);
+            this.walk_expr(value);
+            this.mark(end, TextPiece::HoleEnd);
+            mut is_filled: boolean = false;
+            for (mut j: i64 = before; j < this.edits.length(); j++) { is_filled = is_filled || this.edits[j].pieces.length() > 1; }
+            // A hole nothing is filled in stays as it is written.
+            if (!is_filled) {
+                this.edits[before].pieces = [];
+                this.edits[this.edits.length() - 1].pieces = [];
+            }
+        }
+    }
+
+    // ---- Loops ----
+
+    walk_loop(mut &this, s: Stmt*, n: LoopStmt*) -> void {
+        const around: LoopsAround = this.enter_loop(&s.span);
+        LoopStmt::walk_children(n, this);
+        this.leave_loop(&s.span, around);
     }
 
     walk_while(mut &this, s: Stmt*, n: WhileStmt*) -> void {
-        this.alone.push(n.condition.id);
+        const around: LoopsAround = this.enter_loop(&s.span);
+        const opened: i64 = this.open_condition(n.condition);
         WhileStmt::walk_children(n, this);
+        this.close_condition(opened, n.condition);
+        this.leave_loop(&s.span, around);
     }
 
-    /// `#return` leaves the function the code is pasted in, as `return` does
-    /// there, and of an `#if` the code it chose is left.
-    walk_form(mut &this, span: SourceSpan, n: CompileTimeForm*) -> void {
-        match (n) {
-            CompileTimeForm::Return(value) => {
-                const at: i64 = this.start(&span);
-                this.edits.push(ByteEdit { start: at, end: at + 1, replacement: "" });
-                if (value != null) { this.alone.push(value.id); }
+    walk_do_while(mut &this, s: Stmt*, n: DoWhileStmt*) -> void {
+        const around: LoopsAround = this.enter_loop(&s.span);
+        const opened: i64 = this.open_condition(n.condition);
+        DoWhileStmt::walk_children(n, this);
+        this.close_condition(opened, n.condition);
+        this.leave_loop(&s.span, around);
+    }
+
+    walk_for(mut &this, s: Stmt*, n: ForStmt*) -> void {
+        const around: LoopsAround = this.enter_loop(&s.span);
+        ForStmt::walk_children(n, this);
+        this.leave_loop(&s.span, around);
+    }
+
+    /// What the loop goes over is read before its item is in scope.
+    walk_for_in(mut &this, s: Stmt*, n: ForInStmt*) -> void {
+        const around: LoopsAround = this.enter_loop(&s.span);
+        this.open(&s.span);
+        if (this.is_in_parentheses(this.start(&n.binding_span))) { this.alone.push(n.collection.id); }
+        this.walk_expr(n.collection);
+        const body: i64 = this.start(&n.body.span);
+        const item: SymbolID = this.program.ctx.resolutions.binding(n.binding);
+        if (n.pattern != null) {
+            this.declares_at = body;
+            this.walk_decl(n.pattern);
+        } else if (item.is_valid()) {
+            const local: i64 = this.name_local(item, n.binding_name.text(this.program.ctx.intern_table), &n.binding_span, "");
+            this.mark(body, TextPiece::Declares(local));
+        }
+        this.walk_stmt(n.body);
+        this.close(&s.span);
+        this.leave_loop(&s.span, around);
+    }
+
+    walk_break(mut &this, s: Stmt*) -> void {
+        if (this.place.loops.left < 0) { return; }
+        this.leave(&s.span, this.place.loops.left, false);
+    }
+
+    walk_continue(mut &this, s: Stmt*) -> void {
+        if (this.place.loops.continued < 0) { return; }
+        this.leave(&s.span, this.place.loops.continued, true);
+    }
+
+    // ---- Scopes and what they declare ----
+
+    walk_function(mut &this, d: DeclarationNode*, n: FunctionDecl*) -> void {
+        this.open(&d.span);
+        FunctionDecl::walk_children(n, this);
+        this.close(&d.span);
+    }
+
+    walk_lambda(mut &this, e: ExpressionNode*, n: LambdaExpr*) -> void {
+        // A lambda's body is in none of the loops around the lambda.
+        const around: LoopsAround = this.place.loops;
+        this.place.loops = LoopsAround::none();
+        this.open(&e.span);
+        LambdaExpr::walk_children(n, this);
+        this.close(&e.span);
+        this.place.loops = around;
+    }
+
+    walk_block(mut &this, s: Stmt*, n: BlockStmt*) -> void {
+        this.open(&s.span);
+        BlockStmt::walk_children(n, this);
+        this.close(&s.span);
+    }
+
+    walk_match_arm(mut &this, n: MatchArmNode*) -> void {
+        this.open(&n.span);
+        const opened: Option<i64> = if (n.guard != null) { Option::Some(this.open_condition(n.guard)) } else { Option::None };
+        MatchArmNode::walk_children(n, this);
+        match (opened) {
+            Option::Some(guard) => { this.close_condition(guard, n.guard); }
+            Option::None        => { }
+        }
+        this.close(&n.span);
+    }
+
+    walk_static_match_arm(mut &this, n: StaticMatchArmNode*) -> void {
+        this.open(&n.span);
+        StaticMatchArmNode::walk_children(n, this);
+        this.close(&n.span);
+    }
+
+    walk_var(mut &this, d: DeclarationNode*, n: VarDecl*) -> void {
+        const symbol: SymbolID = this.program.ctx.resolutions.binding(d.id);
+        const is_local: boolean = !n.is_global && !n.is_receiver() && symbol.is_valid();
+        const local: i64 = if (is_local) { this.name_local(symbol, n.name.text(this.program.ctx.intern_table), &d.name_span, "") } else { -1 };
+        if (n.type_annotation != null && this.pasted_by() != null) {
+            const span: SourceSpan = annotation_span(n.type_annotation);
+            match (this.annotation(n.type_annotation, this.place)) {
+                Option::Some(written) => { this.put(this.start(&span), this.end(&span), written); }
+                Option::None          => { this.put(this.end(&d.name_span), this.end(&span), []); }
             }
-            CompileTimeForm::If(choice)    => {
-                this.leave_chosen(&span, choice);
-                return;
+        } else {
+            this.walk_annotation(n.type_annotation);
+        }
+        if (n.initializer != null) { this.alone.push(n.initializer.id); }
+        this.walk_expr(n.initializer);
+        // The value is written before the name is in scope.
+        if (is_local) { this.mark(this.end(&d.span), TextPiece::Declares(local)); }
+    }
+
+    walk_destructure(mut &this, d: DeclarationNode*, n: DestructureDecl*) -> void {
+        const at: i64 = if (this.declares_at >= 0) { this.declares_at } else { this.end(&d.span) };
+        this.declares_at = -1;
+        mut declared: [i64] = [];
+        for (mut i: i64 = 0; i < n.bindings.length(); i++) {
+            const binding: &DestructureBinding = &n.bindings[i];
+            const symbol: SymbolID = this.program.ctx.resolutions.binding(binding.id);
+            if (binding.discards || !symbol.is_valid()) { continue; }
+            const name: string = binding.local_name.text(this.program.ctx.intern_table);
+            declared.push(this.name_local(symbol, name, &binding.name_span, if (n.is_tuple() || binding.renamed) { "" } else { name }));
+        }
+        this.walk_annotation(n.type_annotation);
+        if (n.initializer != null) { this.alone.push(n.initializer.id); }
+        this.walk_expr(n.initializer);
+        for (mut i: i64 = 0; i < declared.length(); i++) { this.mark(at, TextPiece::Declares(declared[i])); }
+    }
+
+    walk_binding_pattern(mut &this, p: Pattern*, n: BindingPattern*) -> void { this.bind_in_pattern(p.id, this.name_text(n.name), &p.span); }
+
+    walk_elements(mut &this, elements: &[PatternElement]) -> void {
+        for (mut i: i64 = 0; i < elements.length(); i++) {
+            match (elements[i]) {
+                PatternElement::Binding(b) => { this.bind_in_pattern(b.id, b.name.text(this.program.ctx.intern_table), &b.span); }
+                PatternElement::Sub(s)     => { this.walk_node(Node::Pattern(s.pattern)); }
+                _                          => { }
+            }
+        }
+    }
+
+    walk_enum_pattern(mut &this, p: Pattern*, n: EnumPattern*) -> void {
+        match (this.program.ctx.resolutions.name(p.id)) {
+            ResSlot::Answered(Res::Def(d)) => { this.rename_type(&n.enum_path, d); }
+            _                              => { }
+        }
+        this.walk_name(&n.variant_name);
+        this.walk_elements(&n.elements);
+    }
+
+    // ---- Names ----
+
+    walk_struct_literal(mut &this, e: ExpressionNode*, n: StructExpr*) -> void {
+        match (this.program.ctx.resolutions.name(e.id)) {
+            ResSlot::Answered(Res::Def(d)) => { this.rename_type(&n.type_path, d); }
+            _                              => { }
+        }
+        this.walk_annotations(&n.generic_args);
+        for (mut i: i64 = 0; i < n.field_inits.length(); i++) {
+            const field: &FieldInit = &n.field_inits[i];
+            if (this.start(&field.value.span) == this.start(&field.span)) { this.shorthand = field.field_name.text(this.program.ctx.intern_table); }
+            this.alone.push(field.value.id);
+            this.walk_expr(field.value);
+            this.shorthand = "";
+        }
+    }
+
+    walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
+        const start: i64 = this.start(&e.span);
+        const name: string = this.name_text(n.name);
+        const end: i64 = start + Str::new(name).length();
+        match (this.program.ctx.resolutions.name(e.id)) {
+            ResSlot::Answered(Res::Local(symbol)) => {
+                match (this.program.local_of(this.place.code, symbol)) {
+                    Option::Some(local)                         => { this.put(start, end, [TextPiece::Local(LocalUse { local: local, shorthand: this.shorthand })]); }
+                    // What it gives differs between the types of a function.
+                    Option::None if (this.lost().of(symbol).is_some()) => { this.program.undecided += 1; }
+                    Option::None                                => { }
+                }
+            }
+            ResSlot::Answered(Res::Def(d)) => {
+                const written: string = if (this.is_from_elsewhere()) { this.program.names.value(d) } else { name };
+                this.put(start, end, [TextPiece::Item(ItemUse { written: written, path: this.program.names.path(d), shorthand: this.shorthand })]);
             }
             _ => { }
         }
-        CompileTimeForm::walk_children(n, this);
+        this.walk_annotations(&n.generic_args);
     }
 
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
-        const head: Option<string> = match (this.program.ctx.resolutions.name(e.id)) {
-            ResSlot::Answered(Res::GenericParam(symbol))                             => { this.type_named(symbol) }
-            ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), _)) => { this.type_named(symbol) }
-            _                                                                        => { Option::None }
+        const inserted: ExpressionNode* = n.member_name.inserted();
+        const named: Option<&HirInsertedName> = if (inserted == null) { Option::None } else { this.name_inserted(inserted) };
+        const member: DefId = match (named) {
+            Option::Some(name) => { name.meant.member }
+            Option::None       => { this.program.ctx.resolutions.member(e.id) }
         };
-        match (head) {
-            Option::Some(written) => { this.replace(&n.scope.segments[0].span, written); }
-            Option::None          => { }
+        if (member.is_valid() && this.is_from_elsewhere()) {
+            this.put(this.start(&n.scope.segments[0].span), this.end(&n.member_span), [TextPiece::Text(this.program.names.value(member))]);
+            this.walk_annotations(&n.generic_args);
+            return;
+        }
+        match (this.program.ctx.resolutions.name(e.id)) {
+            ResSlot::Answered(Res::GenericParam(symbol)) | ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), _)) => {
+                this.write_type(symbol, &n.scope.segments[0].span);
+            }
+            ResSlot::Answered(Res::Def(d)) | ResSlot::Answered(Res::TypeRelative(ResBase::Def(d), _)) => { this.rename_type(&n.scope, d); }
+            _ => { }
         }
         ScopeResolutionExpr::walk_children(n, this);
     }
@@ -574,15 +1657,23 @@ implement trait Walk for CodeFiller {
         match (*ann) {
             TypeAnnotation::Named(named) => {
                 match (this.program.ctx.resolutions.name(named.id)) {
-                    ResSlot::Answered(Res::GenericParam(symbol)) => {
-                        match (this.type_named(symbol)) {
-                            Option::Some(written) => { this.replace(&named.span, written); }
-                            Option::None          => { }
-                        }
+                    ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_type(symbol, &named.span); }
+                    ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), 1)) => {
+                        this.write_member_type(symbol, named.path.segments[1].name.spelling(), &named.span);
                     }
-                    _ => { }
+                    ResSlot::Answered(Res::Def(d)) => { this.rename_type(&named.path, d); }
+                    _                              => { }
                 }
             }
+            // What a parameter that takes any number of values holds.
+            TypeAnnotation::Several(several) => {
+                const each: SourceSpan = annotation_span(several.each);
+                const whole: SourceSpan = annotation_span(ann);
+                this.mark(this.start(&whole), TextPiece::Text("["));
+                this.walk_annotation(several.each);
+                this.put(this.end(&each), this.end(&whole), [TextPiece::Text("]")]);
+            }
+            TypeAnnotation::Pasted(pasted) => { this.write_inserted_type(pasted.inserted, &pasted.span); }
             _ => { TypeAnnotation::walk_children(ann, this); }
         }
     }

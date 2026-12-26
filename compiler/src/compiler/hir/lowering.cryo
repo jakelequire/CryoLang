@@ -39,6 +39,7 @@ import compiler::hir::{
     HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirUnsettled, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
+import std::collections::hashset::{ HashSet };
 import std::core::pointer;
 
 /// Syntax lowering has no form for, and where it is.
@@ -56,6 +57,17 @@ type struct HirWrittenSite {
     /// The site whose macro is being pasted where the call is; none for one
     /// the program writes outside every macro's code.
     within: Option<HirSiteId>;
+    /// What says of the macro's code where it is pasted; null until it is.
+    pasted: PastedFrom*;
+}
+
+/// A place where what decides code was decided.
+type struct HirDecidedPlace {
+    environment: HirEnvironmentId;
+    /// The site whose macro is being pasted there, as for a site.
+    within:      Option<HirSiteId>;
+    /// The pass of a `#for` it is in; null outside every one.
+    pass:        PastedFrom*;
 }
 
 /// Code that is lowered once what decides what it is is known.
@@ -224,6 +236,7 @@ type struct HirLowering {
                 declared: this.declared.declaration_of(call.macros[chosen].definition).span },
             is_part: false,
         };
+        this.sites[written.id.index as i64].pasted = inside.pasted;
         mut pieces: [HirGivenCode] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[call.macros[chosen].parameters[i]];
@@ -424,15 +437,25 @@ type struct HirLowering {
     /// its place.
     entries_of(&this, form: CompileTimeForm*) -> [HirPlacedEntries] { return this.placed_by(form, this.place.environment).unwrap(); }
 
-    /// Whether the condition of `form` is met where the macro called at `site`
-    /// is pasted, or where the code is a body's own; none where it never ran.
-    came_to(&this, form: CompileTimeIf*, site: Option<HirSiteId>) -> Option<boolean> {
+    /// Every place where something that decides code may have been decided, but
+    /// for those in a function made for some types.
+    decided_places(&this) -> [HirDecidedPlace] {
+        mut places: [HirDecidedPlace] = [];
+        mut met: HashSet<u32> = HashSet::<u32>::new();
         for (choice in this.choices.iterate_references()) {
-            if (choice.within != site) { continue; }
-            const is_met: Option<boolean> = this.environments.decided(choice.place.environment, form);
-            if (is_met.is_some()) { return is_met; }
+            if (!PastedFrom::is_in_version(choice.place.pasted)) { this.add_decided(choice.place.environment, choice.within, &met, &places); }
         }
-        return Option::None;
+        return places;
+    }
+
+    /// Add the environment `id` and those of the passes in it to `places`, each
+    /// once.
+    private add_decided(&this, id: HirEnvironmentId, within: Option<HirSiteId>, met: mut &HashSet<u32>, places: mut &[HirDecidedPlace]) -> void {
+        if (!met.insert(id.index)) { return; }
+        places.push(HirDecidedPlace { environment: id, within: within, pass: this.environments.pass_around(id) });
+        for (repeated in this.environments.repeated_in(id).iterate_references()) {
+            for (pass in repeated.passes.iter()) { this.add_decided(pass, within, met, places); }
+        }
     }
 
     /// What decides next what the choice `id` in the body of `owner` is, as
@@ -673,7 +696,7 @@ type struct HirLowering {
     /// The site of the call `e`, written where lowering stands.
     private written_site(mut &this, e: ExpressionNode*) -> HirSiteId {
         const id: HirSiteId = HirSiteId { index: this.sites.length() as u32 };
-        this.sites.push(HirWrittenSite { call: e.id, span: this.here(e.span), place: this.place, within: this.pasted_at });
+        this.sites.push(HirWrittenSite { call: e.id, span: this.here(e.span), place: this.place, within: this.pasted_at, pasted: null });
         return id;
     }
 

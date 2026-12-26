@@ -10,6 +10,7 @@ import compiler::mir::{ MirProgram };
 import compiler::deps::{ Cache };
 import std::io::stdio;
 import compiler::driver::{ CompilationResult, CompilerConfig, CompilerInstance, instance, InterpretedProgram, ProjectBuild };
+import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::options::{ OutputKind };
 import compiler::typeck::{ CompilationContext };
 import compiler::project::{ ExecutablePath, project_config, ProjectConfig };
@@ -134,7 +135,7 @@ type struct SuiteFlags {
 /// `compile_fail` is a recognized alias for `build` + `fails`, and
 /// `expect.diagnostic` is sugar for `fails` + an `error[<code>]` marker in
 /// `output_contains`.
-type struct ProjSpec {
+type struct ProjSpec with [Clone] {
     /// FIXTURE: 0 = collect (run the project's own `cryo test`), 1 = build
     /// (`cryo build`), 2 = run (`cryo run`), 3 = interpret (`cryo
     /// interpret`, given the file `arguments` names), 4 = command
@@ -221,6 +222,10 @@ type struct ProjSpec {
     /// source and exit with `applied.exit_code` (default 0).
     applied: boolean;
     applied_exit_code: i64;
+    /// test.json `expanded`: the project is checked a second time, by the same
+    /// assertions, in a copy where each of its sources is what `cryo expand`
+    /// prints of it.
+    expanded: boolean;
     /// test.json `rebuild`: the project is built twice into one build
     /// directory.  A copy of it is built once, which must succeed; then each
     /// `rebuild_files[k]` in the copy is overwritten with the project's own
@@ -247,7 +252,7 @@ type struct ProjSpec {
             stdout_line_prefixes: [], stderr_line_prefixes: [],
             file: String::new(), file_contains: [], file_excludes: [],
             directory: String::new(), directory_matches: String::new(),
-            applied: false, applied_exit_code: 0,
+            applied: false, applied_exit_code: 0, expanded: false,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
             rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS
         };
@@ -287,6 +292,18 @@ type struct ProjSpec {
     }
 }
 
+/// A second run of a project, in a copy of it that differs in one way.
+type struct CopiedRun {
+    /// How the copy differs, as a failure says it: `with its fixes applied`.
+    difference: string;
+    /// What the run is held to.
+    spec:       ProjSpec;
+    /// The copy's directory.
+    directory:  String;
+    /// The job that runs it, or -1 where the copy could not be made.
+    job:        i64;
+}
+
 /// One of a project's `steps`: a command of the compiler, its arguments
 /// verb first (test.json `["fetch"]`), or a file the runner writes itself,
 /// its missing parent directories made first (test.json `{"write": <path>,
@@ -294,7 +311,7 @@ type struct ProjSpec {
 /// In a project with git fixtures, `{cache:<fixture>@<tag>}` in either
 /// stands for the directory the project's package cache extracts that
 /// commit of that fixture to.
-type struct ProjStep {
+type struct ProjStep with [Clone] {
     /// The compiler's arguments; empty for a step that writes a file.
     arguments: [String];
     /// The file a write step writes, relative to the project's directory
@@ -503,7 +520,7 @@ implement enum SuiteAction {
 /// One of a project's `git_fixtures`: a repository named `name`, whose
 /// commits are made in order, each holding exactly the files of one
 /// directory below `from` and tagged.
-type struct ProjFixture {
+type struct ProjFixture with [Clone] {
     name:    String;
     from:    String;
     commits: [ProjFixtureCommit];
@@ -511,7 +528,7 @@ type struct ProjFixture {
 
 /// One commit of a git fixture: the directory below the fixture's `from`
 /// whose files it holds, and the tag it carries.
-type struct ProjFixtureCommit {
+type struct ProjFixtureCommit with [Clone] {
     tree: String;
     tag:  String;
     /// The commit's id, once the fixture is built.
@@ -2074,6 +2091,15 @@ type struct Executor {
             }
             Option::None => { }
         }
+        match (root.get(str::Str::new("expanded"))) {
+            Option::Some(value) => {
+                match (value.as::<boolean>()) {
+                    Option::Some(is_expanded) => { spec.expanded = is_expanded; }
+                    Option::None              => { problems.push(String::from_string("\"expanded\" is true or false, as in \"expanded\": true")); }
+                }
+            }
+            Option::None => { }
+        }
         const time_limit_shape: string = "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60";
         match (root.get(str::Str::new("time_limit"))) {
             Option::Some(tp) => {
@@ -2270,9 +2296,8 @@ type struct Executor {
         mut verdict_of: [i32]      = [];
         mut reason_of:  [String]   = [];
         mut job_of:     [i64]      = [];
-        //   applied_job_of[i]: the job running the copy of project i with its
-        //                      fixes applied, or -1 when it has no `applied`
-        mut applied_job_of: [i64]  = [];
+        //   copies_of[i]: the further runs of project i, each in a copy
+        mut copies_of:  [[CopiedRun]] = [];
         //   copy_of[i]: the copy project i runs in - the one holding its git
         //               fixtures, or the one a `rebuild` project was built
         //               twice in - or empty when it runs in place
@@ -2371,33 +2396,39 @@ type struct Executor {
                 }
                 cmds.push(Executor::project_command(self_exe, stdlib_abs, run_dir.as_path(), &spec,
                     out_path.as_str(), flags));
-                // The fixes are made in a copy, never in the tree's own
-                // sources; the copy's build output is left behind so its
-                // first build analyses the source as written.  A copy that
-                // cannot be made, or that still holds an earlier run's copy or
-                // build output it could not remove, fails the project (-2).
-                mut applied_job: i64 = -1;
+                // The fixes are made, and the macro calls filled in, in a
+                // copy, never in the tree's own sources.
+                mut copies: [CopiedRun] = [];
                 if (spec.applied) {
-                    const copy_text: String = f"{tmp.as_path().as_str()}.applied.{cmds.length()}";
-                    const copy_dir: path::Path = path::Path::from(copy_text.as_str());
-                    applied_job = -2;
-                    const fresh: boolean = !copy_dir.exists() || Directory::remove_all(copy_dir).is_ok();
-                    const copied: boolean = fresh
-                        && Directory::copy_all(proj_dir.as_path(), copy_dir).is_ok();
-                    const copied_build: path::PathBuf = copy_dir.join(str::Str::new("build"));
-                    if (copied && (!copied_build.as_path().exists()
-                            || Directory::remove_all(copied_build.as_path()).is_ok())) {
-                        const applied_spec: ProjSpec = spec.applied_run();
-                        applied_job = cmds.length() as i64;
-                        const applied_out: String = Executor::job_tmp_path(tmp.as_path(), applied_job as u64);
-                        cmds.push(Executor::project_command(self_exe, stdlib_abs, copy_dir,
-                            &applied_spec, applied_out.as_str(), flags));
+                    mut run: CopiedRun = CopiedRun {
+                        difference: "with its fixes applied", spec: spec.applied_run(), directory: f"{tmp.as_path().as_str()}.applied.{cmds.length()}", job: -1,
+                    };
+                    if (Executor::copy_unbuilt(proj_dir.as_path(), path::Path::from(run.directory.as_str()))) {
+                        run.job = cmds.length();
+                        const run_out: String = Executor::job_tmp_path(tmp.as_path(), run.job as u64);
+                        cmds.push(Executor::project_command(self_exe, stdlib_abs, path::Path::from(run.directory.as_str()), &run.spec, run_out.as_str(), flags));
                     }
+                    copies.push(run);
                 }
-                applied_job_of.push(applied_job);
+                if (spec.expanded) {
+                    mut run: CopiedRun = CopiedRun {
+                        difference: "with its macro calls filled in", spec: spec.clone(), directory: f"{tmp.as_path().as_str()}.expanded.{cmds.length()}", job: -1,
+                    };
+                    const copy: path::Path = path::Path::from(run.directory.as_str());
+                    if (Executor::copy_unbuilt(proj_dir.as_path(), copy)) {
+                        run.job = cmds.length();
+                        const run_out: String = Executor::job_tmp_path(tmp.as_path(), run.job as u64);
+                        mut actions: [SuiteAction] = Executor::expansions(self_exe, stdlib_abs, proj_dir.as_path(), copy, &spec, run_out.as_str());
+                        const checked: [SuiteAction] = Executor::project_command(self_exe, stdlib_abs, copy, &run.spec, run_out.as_str(), flags);
+                        for (action in checked) { actions.push(action); }
+                        cmds.push(actions);
+                    }
+                    copies.push(run);
+                }
+                copies_of.push(copies);
             } else {
                 job_of.push(-1);
-                applied_job_of.push(-1);
+                copies_of.push([]);
             }
             specs.push(spec);
         }
@@ -2510,34 +2541,26 @@ type struct Executor {
                         if (res.passed) { res = ProjOutcome { passed: false, detail: f"cannot remove the {left} it wrote" }; }
                     }
                 }
-                // The run of the copy with its fixes applied is judged on its
-                // own, and fails the project when the project itself passed.
-                mut show_applied: boolean = false;
-                mut applied_out: String = String::new();
-                const applied_job: i64 = applied_job_of[i];
-                if (applied_job == -2 && res.passed) {
-                    res = ProjOutcome { passed: false,
-                        detail: String::from_str(str::Str::new("the project could not be copied to apply its fixes")) };
-                }
-                if (applied_job >= 0) {
-                    Executor::wait_job(done.as_pointer(), applied_job as u64);
-                    applied_out = Executor::job_tmp_path(tmp.as_path(), applied_job as u64);
-                    const copy_text: String = f"{tmp.as_path().as_str()}.applied.{applied_job}";
-                    const copy_dir: path::Path = path::Path::from(copy_text.as_str());
-                    const applied_spec: ProjSpec = specs[i].applied_run();
-                    const applied: ProjOutcome = Executor::project_outcome(&applied_spec, &ends[applied_job],
-                        applied_out.as_str(), copy_dir);
-                    if (res.passed && !applied.passed) {
-                        res = ProjOutcome { passed: false,
-                            detail: f"with its fixes applied: {applied.detail}" };
-                        show_applied = true;
+                // The run of a copy is judged on its own, and fails the
+                // project when the project itself passed.
+                mut shown_job: i64 = k as i64;
+                for (mut c: i64 = 0; c < copies_of[i].length(); c++) {
+                    const run: &CopiedRun = &copies_of[i][c];
+                    const copy: path::Path = path::Path::from(run.directory.as_str());
+                    if (run.job < 0) {
+                        if (res.passed) { res = ProjOutcome { passed: false, detail: f"the project could not be copied to run it {run.difference}" }; }
+                        continue;
                     }
-                    match (Directory::remove_all(copy_dir)) {
-                        Result::Ok(_)  => { }
-                        // A copy left behind is removed before the next run
-                        // copies the project there, or fails that project.
-                        Result::Err(_) => { }
+                    Executor::wait_job(done.as_pointer(), run.job as u64);
+                    const run_out: String = Executor::job_tmp_path(tmp.as_path(), run.job as u64);
+                    const outcome: ProjOutcome = Executor::project_outcome(&run.spec, &ends[run.job], run_out.as_str(), copy);
+                    if (res.passed && !outcome.passed) {
+                        res = ProjOutcome { passed: false, detail: f"{run.difference}: {outcome.detail}" };
+                        shown_job = run.job;
                     }
+                    // A copy left behind is removed before the next run
+                    // copies the project there, or fails that project.
+                    mem::drop(Directory::remove_all(copy));
                 }
                 Executor::proj_report(is_pretty, is_compact, color_on, res.passed, res.detail.as_str());
                 if (!res.passed) {
@@ -2547,10 +2570,10 @@ type struct Executor {
                     if (!is_compact) {
                         const steps_text: String = Executor::read_file_or_empty(path::Path::from(steps_output.as_str()));
                         if (steps_text.length() > 0) { fmt::printf("%.*s\n", steps_text.length() as i32, steps_text.as_str().as_pointer()); }
-                        const shown_path: str::Str = if (show_applied) { applied_out.as_str() } else { out_path.as_str() };
-                        const out: String = Executor::read_file_or_empty(path::Path::from(shown_path));
+                        const shown_path: String = Executor::job_tmp_path(tmp.as_path(), shown_job as u64);
+                        const out: String = Executor::read_file_or_empty(path::Path::from(shown_path.as_str()));
                         if (out.length() > 0) { fmt::printf("%.*s\n", out.length() as i32, out.as_str().as_pointer()); }
-                        const shown_error: String = Executor::stderr_path(shown_path);
+                        const shown_error: String = Executor::stderr_path(shown_path.as_str());
                         const err: String = Executor::read_file_or_empty(path::Path::from(shown_error.as_str()));
                         if (err.length() > 0) { fmt::printf("%.*s\n", err.length() as i32, err.as_str().as_pointer()); }
                     }
@@ -2563,10 +2586,12 @@ type struct Executor {
                 if (copy_text.length() > 0) {
                     match (Directory::remove_all(path::Path::from(copy_text))) { Result::Ok(_) => { } Result::Err(_) => { } }
                 }
-                if (applied_out.length() > 0) {
-                    const applied_error: String = Executor::stderr_path(applied_out.as_str());
-                    Executor::remove_capture(path::Path::from(applied_out.as_str()));
-                    Executor::remove_capture(path::Path::from(applied_error.as_str()));
+                for (mut c: i64 = 0; c < copies_of[i].length(); c++) {
+                    if (copies_of[i][c].job < 0) { continue; }
+                    const run_out: String = Executor::job_tmp_path(tmp.as_path(), copies_of[i][c].job as u64);
+                    const run_error: String = Executor::stderr_path(run_out.as_str());
+                    Executor::remove_capture(path::Path::from(run_out.as_str()));
+                    Executor::remove_capture(path::Path::from(run_error.as_str()));
                 }
                 ran += 1;
             }
@@ -2713,6 +2738,51 @@ type struct Executor {
         actions.push(SuiteAction::Run(Executor::project_run(self_exe, proj_dir, spec, arguments,
             String::from_str(tmp), false, Executor::stderr_path(tmp))));
         return actions;
+    }
+
+    /// Copy the project at `project` to `copy`, in place of an earlier run's
+    /// copy and without its build output, so that its first build analyses
+    /// the source as written; whether all of that was done.
+    private static copy_unbuilt(project: path::Path, copy: path::Path) -> boolean {
+        if (copy.exists() && Directory::remove_all(copy).is_err()) { return false; }
+        if (Directory::copy_all(project, copy).is_err()) { return false; }
+        const build: path::PathBuf = copy.join(str::Str::new("build"));
+        return !build.as_path().exists() || Directory::remove_all(build.as_path()).is_ok();
+    }
+
+    /// The runs that write each source of the project at `project` into its
+    /// copy at `copy` as `cryo expand` prints it, what they say on their error
+    /// stream going to that of the capture `output`.
+    private static expansions(self_exe: Str, stdlib_abs: Str, project: path::Path, copy: path::Path, spec: &ProjSpec, output: Str) -> [SuiteAction] {
+        mut sources: [String] = [];
+        Executor::sources_below(project, str::Str::new("src"), &sources);
+        Executor::sources_below(project, str::Str::new("tests"), &sources);
+        mut actions: [SuiteAction] = [];
+        for (source in sources.iterate_references()) {
+            mut arguments: [String] = [String::from_str(str::Str::new("expand")), source.clone()];
+            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+            const written: path::PathBuf = copy.join(source.as_str());
+            actions.push(SuiteAction::Run(Executor::project_run(self_exe, project, spec, arguments,
+                String::from_str(written.as_path().as_str()), false, Executor::stderr_path(output))));
+        }
+        return actions;
+    }
+
+    /// Add to `sources` each source file below `directory` of the project at
+    /// `project`, by its path from there.
+    private static sources_below(project: path::Path, directory: Str, sources: mut &[String]) -> void {
+        const entries: DirectoryEntries = match (Directory::entries(project.join(directory).as_path())) {
+            Result::Ok(listing) => { listing }
+            Result::Err(_)      => { return; }
+        };
+        for (entry in entries) {
+            const below: String = f"{directory}/{entry.name()}";
+            if (entry.is_directory()) {
+                Executor::sources_below(project, below.as_str(), sources);
+            } else if (below.as_str().ends_with(".cryo")) {
+                sources.push(below);
+            }
+        }
     }
 
     /// One run for a project, in its directory, with its environment and
@@ -3239,13 +3309,34 @@ type struct Executor {
         }
         const expanded: String = ExpandedSource::text_of(build.ctx, build.ctx.module_graph.get_module_ast(position as u32), file);
         match (SourceFormatter::format(expanded.as_str())) {
-            Result::Ok(laid_out)  => { fmt::print(laid_out.as_str()); }
+            Result::Ok(laid_out)  => {
+                fmt::print(laid_out.as_str());
+                const named: string = build.ctx.module_graph.modules[position].file_path;
+                Executor::note_refusals(&compiler.refusals_of_text(file, named, laid_out.into_raw()));
+            }
             Result::Err(refusal) => {
                 fmt::eprintln(f"error: the filled in text of {file} could not be laid out: {refusal.reason}");
                 return 1;
             }
         }
         return 0;
+    }
+
+    /// Say why the text `cryo expand` printed is no program, for each of
+    /// `refusals`, what the compiler refuses in it: a macro may name what is
+    /// private to its module, which the file it is called in may not.
+    private static note_refusals(refusals: &[Diagnostic]) -> void {
+        if (refusals.is_empty()) { return; }
+        fmt::eprintln("note: the printed text does not build in place of the file:");
+        mut are_private: boolean = true;
+        for (mut i: i64 = 0; i < refusals.length(); i++) {
+            fmt::eprintln(f"  line {refusals[i].span.start_line}: {refusals[i].message}");
+            match (refusals[i].code) {
+                ErrorCode::E0353_PRIVATE_ACCESS | ErrorCode::E0503_PRIVATE_SYMBOL_ACCESS => { }
+                _                                                                 => { are_private = false; }
+            }
+        }
+        if (are_private) { fmt::eprintln("help: a macro's code may name what is private to the module of the macro, and the file that calls it may not: declare it `public` for the text to build"); }
     }
 
     /// `cryo interpret [file|directory] [-- arguments...]`: the `check` front end over the

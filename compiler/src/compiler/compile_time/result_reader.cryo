@@ -13,7 +13,7 @@ namespace compiler::compile_time::result_reader;
 
 import compiler::diag::{ SourceSpan };
 import compiler::ast::{ ObjectForm };
-import compiler::interpret::{ AccessFault, Address, Allocation, ByteRun, FloatValue, Layout, Located, Machine, Meaning, Memory, Scalar, ScalarForm };
+import compiler::interpret::{ AccessFault, Address, Allocation, ByteRun, FloatValue, KeptTypes, Layout, Located, Machine, Meaning, Memory, Scalar, ScalarForm };
 import compiler::names::{ DefId };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{
@@ -33,6 +33,9 @@ type struct UnfitResult {
     part:   String;
     /// What is wrong with it, to be read after what names it.
     reason: String;
+    /// Its type, where that owns something and does not say that a constant
+    /// can do without a release.
+    owning: Option<TypeRef>;
 }
 
 /// Storage being copied into the program image.
@@ -87,6 +90,9 @@ type struct FoundValue {
     /// Whether each part has to hold something: what a reference leads to
     /// does, and what a pointer leads to need not.
     is_whole: boolean;
+    /// Whether a type answers for what the addresses in it lead to: for a row
+    /// of raw pointers, the one whose raw pointer leads there.
+    is_answered_for: boolean;
     /// The value holding the address that leads here, and where in it; a
     /// negative one for the result itself.
     led_from: i64;
@@ -104,6 +110,11 @@ type struct FoundKey with [Eq, Hash] {
 type struct ResultReader {
     private ctx:     mut CompilationContext*;
     private machine: Machine*;
+    /// The types that own something whose values may be constants.
+    private kept:    KeptTypes*;
+    /// Whether what is read lies in a value of one of those, whose type
+    /// answers for what its addresses lead to.
+    private is_answered_for: boolean;
     /// Where the value was asked for.
     private span:    SourceSpan;
     /// What is copied: the result's own storage, then the blocks.
@@ -118,10 +129,11 @@ type struct ResultReader {
 
     /// The constant that `value`, of type `held`, is, given by a run on
     /// `machine` asked for at `span`: a scalar, or the address of an
-    /// aggregate in the run's memory, or none for a value with no bytes.
-    static read(ctx: mut CompilationContext*, machine: Machine*, value: &Option<Scalar>, held: TypeRef, span: SourceSpan) -> Result<StaticData, UnfitResult> {
+    /// aggregate in the run's memory, or none for a value with no bytes.  A
+    /// value that owns something may be one where its type is among `kept`.
+    static read(ctx: mut CompilationContext*, machine: Machine*, value: &Option<Scalar>, held: TypeRef, kept: KeptTypes*, span: SourceSpan) -> Result<StaticData, UnfitResult> {
         mut reader: ResultReader = ResultReader {
-            ctx: ctx, machine: machine, span: span, copied: [], blocks: HashMap::<i64, i64>::new(), found: [], met: HashSet::<FoundKey>::new(),
+            ctx: ctx, machine: machine, kept: kept, is_answered_for: false, span: span, copied: [], blocks: HashMap::<i64, i64>::new(), found: [], met: HashSet::<FoundKey>::new(),
             before: ctx.const_table.blocks.length(),
         };
         const read: StaticData = reader.result(value, held)?;
@@ -130,16 +142,13 @@ type struct ResultReader {
     }
 
     private result(mut &this, value: &Option<Scalar>, held: TypeRef) -> Result<StaticData, UnfitResult> {
-        if (this.ctx.needs_release(held)) {
-            return Result::Err(UnfitResult { part: String::new(), reason: f"is of type `{this.ctx.type_arena.resolve_display_name(held)}`, which has something to release" });
-        }
         const form: Option<ScalarForm> = this.machine.layout.form(held);
         const place: Address = match (value) {
             Option::Some(Scalar::Pointer(address)) if (form.is_none()) => { address }
             _                                                         => { Address::null() }
         };
         this.copied.push(CopiedStorage::of(place, this.machine.layout.bytes(held), -1, 0));
-        this.found.push(FoundValue { storage: 0, place: place, held: held, elements: Option::None, is_whole: true, led_from: -1, led_by: 0 });
+        this.found.push(FoundValue { storage: 0, place: place, held: held, elements: Option::None, is_whole: true, is_answered_for: false, led_from: -1, led_by: 0 });
         if (form.is_none()) {
             this.read_found(0)?;
             return Result::Ok(StaticData::Bytes(this.taken_contents(0)));
@@ -202,6 +211,7 @@ type struct ResultReader {
     private elements(mut &this, index: i64) -> Result<(), UnfitResult> {
         const found: FoundValue = this.found[index];
         const start: i64 = found.place.at.wrapping_subtract(this.copied[found.storage].start.at) as i64;
+        this.is_answered_for = found.is_answered_for;
         match (found.elements) {
             Option::Some(count) => { this.row(index, start, found.held, count)?; }
             Option::None        => { this.value(index, start, found.held)?; }
@@ -233,9 +243,23 @@ type struct ResultReader {
     private value(mut &this, index: i64, offset: i64, held: TypeRef) -> Result<(), UnfitResult> {
         const layout: &Layout = &this.machine.layout;
         const bytes: i64 = layout.bytes(held);
+        this.refuse_owning(index, offset, held)?;
         if (bytes == 0) { return Result::Ok(()); }
         const storage: i64 = this.found[index].storage;
         this.copied[storage].mark(offset, bytes, true);
+        const is_kept: boolean = this.kept.method(layout.arena.concrete(held)).is_some();
+        const around: boolean = this.is_answered_for;
+        if (is_kept) { this.is_answered_for = true; }
+        const read: Result<(), UnfitResult> = this.contents_of(index, offset, held);
+        this.is_answered_for = around;
+        return read;
+    }
+
+    /// Read what the value of type `held` at `offset`, as by `value`, holds.
+    private contents_of(mut &this, index: i64, offset: i64, held: TypeRef) -> Result<(), UnfitResult> {
+        const layout: &Layout = &this.machine.layout;
+        const bytes: i64 = layout.bytes(held);
+        const storage: i64 = this.found[index].storage;
         match (layout.form(held)) {
             Option::Some(form) => {
                 match (this.scalar_at(index, offset, form)?) {
@@ -299,7 +323,7 @@ type struct ResultReader {
                     TypeKind::Function => { this.led_to(index, offset, address)? }
                     TypeKind::String   => { this.text(index, offset, address)? }
                     TypeKind::VaList   => { return Result::Err(this.unfit(index, offset, String::from("is of a type no constant can be of"))); }
-                    _                  => { this.address(index, offset, address, this.machine.layout.pointee(held), Option::None, this.machine.layout.kind_of(held) == TypeKind::Reference)? }
+                    _                  => { this.address(index, offset, address, this.machine.layout.pointee(held), this.elements_behind(address, held), this.machine.layout.kind_of(held) == TypeKind::Reference)? }
                 };
                 this.refuse_writable(index, offset, held, address)?;
                 this.put(storage, offset, data);
@@ -367,6 +391,15 @@ type struct ResultReader {
 
     // ---- What an address leads to ----
 
+    /// How many values the address `to`, of type `held`, leads to where it lies
+    /// in a value whose type answers for it: as many as there is room for,
+    /// each of which may be there or not.  None for any other, which leads to
+    /// one value.
+    private elements_behind(&this, to: Address, held: TypeRef) -> Option<i64> {
+        const is_of_storage: boolean = this.is_answered_for && this.machine.layout.kind_of(held) == TypeKind::Pointer;
+        return if (is_of_storage) { Option::Some(this.machine.room_behind(to, this.machine.layout.pointee(held))) } else { Option::None };
+    }
+
     /// The address `to` of a value of type `held`, or of `elements` of them,
     /// which is found with it.  A reference `has_value`; a pointer may lead to
     /// nothing, or to storage that holds nothing yet.
@@ -375,8 +408,10 @@ type struct ResultReader {
         const bytes: i64 = layout.bytes(held) * elements.unwrap_or(1);
         // Where nothing is behind an address it may be of storage that has
         // ended: only that it is one says anything.
-        if (has_value && bytes == 0) { return Result::Ok(StaticData::Address(layout.alignment(held) as u64)); }
-        this.refuse_owning(index, offset, held)?;
+        if (has_value && bytes == 0) {
+            if (elements.unwrap_or(1) > 0) { this.refuse_owning(index, offset, held)?; }
+            return Result::Ok(StaticData::Address(layout.alignment(held) as u64));
+        }
         const data: StaticData = this.led_to(index, offset, to)?;
         const block: i64 = match (data) {
             StaticData::Block(id, _)                            => { id.index - this.before + 1 }
@@ -389,7 +424,8 @@ type struct ResultReader {
             return Result::Ok(data);
         }
         if (layout.alignment(held) > this.copied[block].alignment) { this.copied[block].alignment = layout.alignment(held); }
-        this.find(FoundValue { storage: block, place: to, held: held, elements: elements, is_whole: has_value, led_from: index, led_by: offset });
+        const is_answered_for: boolean = this.is_answered_for && layout.kind_of(held) == TypeKind::Pointer;
+        this.find(FoundValue { storage: block, place: to, held: held, elements: elements, is_whole: has_value, is_answered_for: is_answered_for, led_from: index, led_by: offset });
         return Result::Ok(data);
     }
 
@@ -410,7 +446,7 @@ type struct ResultReader {
             }
         }
         this.find(FoundValue {
-            storage: block, place: to, held: this.ctx.type_arena.get_u8(), elements: Option::Some(length), is_whole: true, led_from: index, led_by: offset,
+            storage: block, place: to, held: this.ctx.type_arena.get_u8(), elements: Option::Some(length), is_whole: true, is_answered_for: false, led_from: index, led_by: offset,
         });
         return Result::Ok(data);
     }
@@ -527,12 +563,15 @@ type struct ResultReader {
 
     // ---- What cannot be ----
 
-    /// Refuse the address there of a value of type `held`, where that owns
-    /// something: nothing would release it, or give it memory of its own.
+    /// Refuse the value of type `held` there, where that has a destructor and
+    /// does not say that a constant can do without it.
     private refuse_owning(mut &this, index: i64, offset: i64, held: TypeRef) -> Result<(), UnfitResult> {
-        if (!this.ctx.needs_release(held)) { return Result::Ok(()); }
-        const shown: string = this.ctx.type_arena.resolve_display_name(held);
-        return Result::Err(this.unfit(index, offset, f"leads to a value of type `{shown}`, which has something to release"));
+        const known: TypeRef = this.machine.layout.arena.concrete(held);
+        if (!this.ctx.needs_release(known) || this.ctx.destructor_of(known).is_none() || this.kept.method(known).is_some()) { return Result::Ok(()); }
+        const shown: string = this.ctx.type_resolver.message_display(known);
+        return Result::Err(UnfitResult {
+            part: this.part(index, offset, known), reason: f"is a `{shown}`, which has something to release and does not implement `Constant`", owning: Option::Some(known),
+        });
     }
 
     /// Refuse the address `to`, of type `held`, where the program could write
@@ -546,14 +585,17 @@ type struct ResultReader {
             TypeKind::Object    => { shape.as_object().form == ObjectForm::MutableBorrowed }
             _                   => { false }
         };
-        if (!is_writable || to.is_null()) { return Result::Ok(()); }
+        // A type may answer for what its raw pointers lead to; what may be
+        // written through a reference is promised to everyone.
+        const is_answered: boolean = this.is_answered_for && shape.kind == TypeKind::Pointer;
+        if (!is_writable || to.is_null() || is_answered) { return Result::Ok(()); }
         return Result::Err(this.unfit(index, offset, String::from("is an address the program could write through, and a constant is never written")));
     }
 
     /// That the byte at `offset` of the storage the value found at `index`
     /// lies in `reason`.
     private unfit(&this, index: i64, offset: i64, reason: String) -> UnfitResult {
-        return UnfitResult { part: this.part(index, offset), reason: reason };
+        return UnfitResult { part: this.part(index, offset, TypeRef::invalid()), reason: reason, owning: Option::None };
     }
 
     /// The same of the byte at `offset` of the storage at `index`, which no
@@ -561,28 +603,36 @@ type struct ResultReader {
     private unfit_storage(&this, index: i64, offset: i64, reason: String) -> UnfitResult {
         const storage: &CopiedStorage = &this.copied[index];
         if (storage.led_from < 0) { return this.unfit(0, offset, reason); }
-        return UnfitResult { part: this.part(storage.led_from, storage.led_by), reason: f"leads to storage that, at byte {offset}, {reason}" };
+        return UnfitResult {
+            part: this.part(storage.led_from, storage.led_by, TypeRef::invalid()), reason: f"leads to storage that, at byte {offset}, {reason}", owning: Option::None,
+        };
     }
 
     /// How the program names the part at `offset` of the storage the value
     /// found at `index` lies in, from the result: the fields, elements and
     /// payloads on the way, an address followed as a field's use follows it.
-    private part(&this, index: i64, offset: i64) -> String {
+    /// It is the outermost part there of type `held`, or the innermost where
+    /// that is invalid.
+    private part(&this, index: i64, offset: i64, held: TypeRef) -> String {
         mut named: String = String::new();
         mut at: i64 = index;
         mut within: i64 = offset;
+        mut sought: TypeRef = held;
         while (at >= 0) {
             const found: &FoundValue = &this.found[at];
             const start: i64 = found.place.at.wrapping_subtract(this.copied[found.storage].start.at) as i64;
-            named = f"{this.steps_to(found, within - start)}{named}";
+            named = f"{this.steps_to(found, within - start, sought)}{named}";
+            sought = TypeRef::invalid();
             within = found.led_by;
             at = found.led_from;
         }
         return named;
     }
 
-    /// How the part `offset` bytes into `found` is named from it.
-    private steps_to(&this, found: &FoundValue, offset: i64) -> String {
+    /// How the part `offset` bytes into `found`, the outermost there of type
+    /// `sought` where that is one, is named from it.  What a growable array is
+    /// made of has no name: its elements are named by their positions.
+    private steps_to(&this, found: &FoundValue, offset: i64, sought: TypeRef) -> String {
         const layout: &Layout = &this.machine.layout;
         mut named: String = String::new();
         mut left: i64 = offset;
@@ -598,7 +648,8 @@ type struct ResultReader {
             Option::None    => { }
         }
         loop {
-            if (layout.form(held).is_some() || layout.is_slice_reference(held)) { return named; }
+            if (layout.form(held).is_some() || layout.is_slice_reference(held) || this.is_growable_array(held)) { return named; }
+            if (left == 0 && layout.arena.concrete(held) == sought) { return named; }
             const parts: [Located] = match (this.machine.parts(place, held, this.span)) {
                 Result::Ok(known) => { known }
                 Result::Err(_)    => { return named; }
@@ -615,6 +666,11 @@ type struct ResultReader {
             held = parts[inside].held;
         }
         return named;
+    }
+
+    private is_growable_array(&this, held: TypeRef) -> boolean {
+        const array: TypeRef = this.ctx.type_arena.dynamic_array_base;
+        return array.is_valid() && this.ctx.type_arena.inst_generic_base(held) == array;
     }
 
     /// How the part at `index` of the value of type `held` at `place` is

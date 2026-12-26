@@ -12,7 +12,7 @@ import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind };
 import compiler::interpret::{ AllocationKind,
-    Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, Scalar, Stop, Threads,
+    Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, KeptTypes, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, Scalar, Stop, Threads,
     Translation, hold_signals, sends_signals,
 };
 import compiler::types::{ GlobalEntry, OverloadId, StaticAddress, StaticBlock, StaticBlockId, StaticData, Type, TypeRef };
@@ -28,8 +28,9 @@ import std::thread;
 private type enum Task {
     Program;
     Function(OverloadId, [MachineArgument]);
-    /// A body that takes nothing.
-    Body(MirInstance*);
+    /// A body that takes nothing, and what makes the value it gives ready to be
+    /// a constant.
+    Body(MirInstance*, KeptTypes*);
 }
 
 type struct MirInterpreter {
@@ -55,8 +56,9 @@ type struct MirInterpreter {
     /// why it stopped.
     run_program(mut &this) -> Result<Option<Scalar>, Stop> { return this.run(Task::Program); }
 
-    /// Run `body`, which takes nothing, as `run_function` does.
-    run_body(mut &this, body: MirInstance*) -> Result<Option<Scalar>, Stop> { return this.run(Task::Body(body)); }
+    /// Run `body`, which takes nothing, as `run_function` does, and make what it
+    /// gives ready to be a constant, as `kept` says.
+    run_body(mut &this, body: MirInstance*, kept: KeptTypes*) -> Result<Option<Scalar>, Stop> { return this.run(Task::Body(body, kept)); }
 
     /// Run the function `entry` with `values`, which are the interpreter's:
     /// what it gives, an aggregate where it lies in the interpreter's
@@ -112,7 +114,7 @@ type struct MirInterpreter {
         const ending: Result<Option<Scalar>, Stop> = match (task) {
             Task::Program                 => { this.call_main() }
             Task::Function(entry, values) => { this.call_function(entry, values) }
-            Task::Body(body)              => { this.call_alone(body) }
+            Task::Body(body, kept)        => { this.call_alone(body, kept) }
         };
         const code: i32 = match (&ending) {
             Result::Ok(Option::Some(Scalar::Integer(given, _))) => { given as i32 }
@@ -128,10 +130,12 @@ type struct MirInterpreter {
         return ending;
     }
 
-    /// Call `body`, which takes nothing.
-    private call_alone(mut &this, body: MirInstance*) -> Result<Option<Scalar>, Stop> {
+    /// Call `body`, which takes nothing, and make what it gives ready.
+    private call_alone(mut &this, body: MirInstance*, kept: KeptTypes*) -> Result<Option<Scalar>, Stop> {
         this.begin(SourceSpan::none())?;
-        return this.call_body(body, &[], SourceSpan::none());
+        const given: Option<Scalar> = this.call_body(body, &[], SourceSpan::none())?;
+        this.make_ready(&given, body.local_type(MirLocalId { index: 0 }), kept, SourceSpan::none())?;
+        return Result::Ok(given);
     }
 
     /// Call the function `entry` with `values`.
@@ -311,6 +315,13 @@ type struct MirInterpreter {
                 Result::Ok(Option::None)
             }
             MachineRule::Keep            => {
+                match (&this.machine.keeper) {
+                    Option::Some(keeper) => {
+                        const kept: KeptTypes* = keeper.made_ready();
+                        for (value in values.iterate_references()) { this.make_ready(&Option::Some(value.value), value.argument_type, kept, span)?; }
+                    }
+                    Option::None         => { }
+                }
                 this.machine.keep(values, span)?;
                 Result::Ok(Option::None)
             }

@@ -28,7 +28,7 @@ import compiler::expansion::{ Pasting };
 import compiler::hir::{ HirItemList, HirModule, HirPrinter, HirProgram };
 import compiler::deps::{ DepResolver, LockedVendor, Lockfile, NativeCopy, NativeLibraries, NativeRequest, ResolveMode, ResolveOutcome };
 import compiler::vendor::{ VendorRegistry };
-import compiler::diag::{ Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, Severity, SourceSpan };
 import compiler::declarations::{
     CoherenceChecks, ContentDeclarations, DeclarationChecks, DeclarationPrinter, DerivationChecks, DirectiveDeclarations, FutureDeclarations, HeadDeclarations,
     LayoutDeclarations, LinkNames, RecordedHead, SignatureDeclarations, TemplateDeclarations, TraitDeclarations, TypeDeclarations,
@@ -49,7 +49,7 @@ import std::core::mem;
 import std::ffi::libc;
 import compiler::ast::{ ASTDumper, DeclarationNode, ImportDecl, NodeNumbering, ProgramNode };
 import compiler::options::{
-    BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook,
+    BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, RunSources, Runtime, SourceOverride, YieldHook,
 };
 import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, PackageLibrary, PackageRoots, PathLine };
 import compiler::driver::{ CompileTimeRuns, HostProgram, HostReader, PassID, PassRegistry, Provision, ProvisionSet };
@@ -435,6 +435,13 @@ type struct CompilationResult {
     }
 }
 
+/// The project a file is analysed in, and whether the file is one of its
+/// `tests/`.
+type struct FileView {
+    config:   ProjectConfig;
+    in_tests: boolean;
+}
+
 /// A compile's result and the context it ran in, which the caller owns with
 /// the program built in it; `ctx` is null when the build failed before a
 /// context was made, and `program` when it failed before one was built.
@@ -723,11 +730,44 @@ type struct CompilerInstance {
     }
 
     /// Analyse `file` as `cryo check` does, in the project it is a file of,
-    /// or on its own where no directory above it has a cryoconfig.
+    /// or on its own where no directory above it has a cryoconfig.  A file of
+    /// the project's `tests/` is analysed with the sources of its test build,
+    /// the one build that has it.
     compile_for_expand(&this, file: string) -> ProjectBuild {
-        const directory: Path = Path::from(file).parent().unwrap_or(Path::from("."));
+        const view: FileView = this.view_of(file);
+        return this.compile_project_to_context(view.config, if (view.in_tests) { CompileMode::CheckTests } else { CompileMode::Check }, []);
+    }
+
+    /// What is wrong with the program `compile_for_expand` analyses for
+    /// `file`, once `file`, which the program names `named`, has `text`.
+    refusals_of_text(&this, file: string, named: string, text: string) -> [Diagnostic] {
+        const view: FileView = this.view_of(file);
+        const sources: RunSources = if (view.in_tests) { RunSources::Tests } else { RunSources::Program };
+        const build: ProjectBuild = this.compile_project_to_context(view.config, CompileMode::Reread(sources), [SourceOverride { path: named, content: text }]);
+        mut refusals: [Diagnostic] = [];
+        if (build.ctx == null) { return refusals; }
+        const reports: [Diagnostic] = build.ctx.diagnostics.reports();
+        for (mut i: i64 = 0; i < reports.length(); i++) {
+            match (reports[i].severity) {
+                Severity::Error => { refusals.push(reports[i].clone()); }
+                _               => { }
+            }
+        }
+        return refusals;
+    }
+
+    /// The project `file` is a file of, or the file on its own where no
+    /// directory above it has a cryoconfig.
+    private view_of(&this, file: string) -> FileView {
+        // A project whose directory is this one writes its files from `.`.
+        const given: Path = Path::from(file);
+        const from_here: boolean = !given.is_absolute() && !given.starts_with(Path::from(".")) && !given.starts_with(Path::from(".."));
+        const written: string = if (from_here) { Path::from(".").join(file).into_raw() } else { file };
+        const directory: Path = Path::from(written).parent().unwrap_or(Path::from("."));
         const config_path: string = ProjectConfig::find_cryoconfig(String::from_str(directory.as_str()).into_raw());
-        return this.compile_project_to_context(this.view_reaching(config_path, file), CompileMode::Check, []);
+        const config: ProjectConfig = this.view_reaching(config_path, written);
+        const in_tests: boolean = config_path.length() > 0 && Path::from(written).starts_with(Path::from(config.project_root).join("tests").as_path());
+        return FileView { config: config, in_tests: in_tests };
     }
 
     /// The project of the cryoconfig at `config_path_text`, as its target that
@@ -1321,9 +1361,9 @@ type struct CompilerInstance {
         // cache may stand in for; it keeps none.  Nor does a program read
         // again, which writes nothing.
         match (ctx.options.mode) {
-            CompileMode::Lsp | CompileMode::ForRuns(_) => { }
-            CompileMode::Check                         => { loader.set_namespace_index_directory(config.namespace_index_dir(false)); }
-            _                                          => { loader.set_namespace_index_directory(config.namespace_index_dir(true)); }
+            CompileMode::Lsp | CompileMode::ForRuns(_) | CompileMode::Reread(_) => { }
+            CompileMode::Check | CompileMode::CheckTests => { loader.set_namespace_index_directory(config.namespace_index_dir(false)); }
+            _                                            => { loader.set_namespace_index_directory(config.namespace_index_dir(true)); }
         }
 
         stage_start = TimeTrace::now();
