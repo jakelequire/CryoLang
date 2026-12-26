@@ -65,14 +65,14 @@ implement struct HirLowering {
                 const object: HirExpressionId = this.lower_expression(n.object);
                 this.answers.name(e.id);
                 const member: HirSegment = HirSegment {
-                    name: n.member.spelling(), arguments: this.lower_types(&n.generic_args), span: n.member_span,
+                    name: n.member.spelling(), arguments: this.lower_types(&n.generic_args), span: this.here(n.member_span),
                 };
                 this.add_expression(HirExpressionKind::Member(object, member), span, origin)
             }
             ExprKind::Call(n) => {
                 const call: HirExpressionId = this.lower_call(e, n, [], [], origin);
                 if (n.turbofish_left_out.has_location()) {
-                    this.nodes.unmarked.push(UnmarkedArguments { call: call, angle: n.turbofish_left_out });
+                    this.nodes.unmarked.push(UnmarkedArguments { call: call, angle: this.here(n.turbofish_left_out) });
                 }
                 call
             }
@@ -278,8 +278,8 @@ implement struct HirLowering {
                 const taken: HirExpressionId = this.add_expression(HirExpressionKind::Local(held), n.operator,
                     HirOrigin::NullCoalescing);
                 const arms: [HirArm] = [
-                    HirArm { patterns: [some], guard: Option::None, body: taken, span: n.operator },
-                    HirArm { patterns: [none], guard: Option::None, body: fallback, span: n.fallback.span },
+                    HirArm { patterns: [some], guard: Option::None, body: taken, span: this.here(n.operator) },
+                    HirArm { patterns: [none], guard: Option::None, body: fallback, span: this.here(n.fallback.span) },
                 ];
                 this.add_expression(HirExpressionKind::Match(value, arms), span, HirOrigin::NullCoalescing)
             }
@@ -296,7 +296,7 @@ implement struct HirLowering {
                             return this.error_of(arguments, span, HirOrigin::Range);
                         }
                         const callee: HirExpressionId = this.add_expression(
-                            HirExpressionKind::Path(HirPath::unwritten(ResBase::Def(constructor), [], [], n.operator)), n.operator, HirOrigin::Range);
+                            HirExpressionKind::Path(HirPath::unwritten(ResBase::Def(constructor), [], [], this.here(n.operator))), n.operator, HirOrigin::Range);
                         this.add_expression(HirExpressionKind::Call(callee, arguments), span, HirOrigin::Range)
                     }
                     _ => { this.error_of(arguments, span, HirOrigin::Range) }
@@ -313,7 +313,7 @@ implement struct HirLowering {
                         this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
                             receiver: left,
                             method: HirSegment {
-                                name: this.declared.lang_item_leaf(LangItem::OrdCompare), arguments: [], span: n.operator,
+                                name: this.declared.lang_item_leaf(LangItem::OrdCompare), arguments: [], span: this.here(n.operator),
                             },
                             arguments: [compared], required_trait: ord,
                         }), span, HirOrigin::ThreeWayComparison)
@@ -366,6 +366,7 @@ implement struct HirLowering {
             loops: if (code.place.lambda_depth == outside.lambda_depth) { code.place.loops } else { HirLoopsAround::none() },
             lambda_depth: outside.lambda_depth,
             return_depth: code.place.return_depth,
+            pasted: code.place.pasted,
         };
         return outside;
     }
@@ -374,7 +375,11 @@ implement struct HirLowering {
     lower_given(mut &this, code: &HirCode, span: SourceSpan) -> HirExpressionId {
         const outside: HirPlace = this.enter(code);
         const lowered: HirExpressionId = match (code.piece) {
-            PieceOfCode::Block(block)      => { this.lower_pasted_block([], block.as_block(), block.span) }
+            PieceOfCode::Block(block)      => {
+                mut statements: [HirStatementId] = [];
+                this.lower_statements(block.as_block(), &statements);
+                this.pasted_block(statements, block.as_block(), block.span)
+            }
             PieceOfCode::Expression(value) => { this.lower_expression(value) }
             PieceOfCode::Type(_)           => {
                 this.fail("a type pasted where a value stands", span);
@@ -403,7 +408,7 @@ implement struct HirLowering {
         mut held: [HirExpressionId] = [];
         for (mut i: i64 = 0; i < values.length(); i++) {
             const name: DeclarationNode* = if (pasted.block == null) { null } else { pasted.block.parameters[i] };
-            const span: SourceSpan = if (name == null) { pasted.taken.span } else { name.span };
+            const span: SourceSpan = if (name == null) { pasted.code.piece.span() } else { name.span };
             const local: HirLocalId = if (name == null) {
                 this.declare(this.ctx.resolver.alloc_synthetic_binding(), this.intern.intern("value"), HirLocalKind::Generated, false, span, SourceSpan::none())
             } else {
@@ -415,7 +420,10 @@ implement struct HirLowering {
             if (name == null) { held.push(this.add_expression(HirExpressionKind::Local(local), span, HirOrigin::Generated)); }
         }
         const lowered: HirExpressionId = match (pasted.code.piece) {
-            PieceOfCode::Block(block)     => { this.lower_pasted_block(statements, block.as_block(), block.span) }
+            PieceOfCode::Block(block)     => {
+                this.lower_statements(block.as_block(), &statements);
+                this.pasted_block(statements, block.as_block(), block.span)
+            }
             PieceOfCode::Expression(code) => {
                 const again: HirExpressionId = this.lower_given_block(&this.code_inserted(ExpressionNode::insertion_of(code).value).unwrap(), held, statements);
                 this.nodes.wrote_expression(code.id, again);
@@ -423,7 +431,7 @@ implement struct HirLowering {
             }
             PieceOfCode::Type(annotation) => {
                 this.fail("a type given as a block", annotation_span(annotation));
-                this.error_of([], pasted.taken.span, HirOrigin::Written)
+                this.error_of([], annotation_span(annotation), HirOrigin::Written)
             }
         };
         this.place = outside;
@@ -436,7 +444,7 @@ implement struct HirLowering {
         return match (this.answers.name(id)) {
             ResSlot::Answered(Res::Def(builder)) => {
                 const callee: HirExpressionId = this.add_expression(
-                    HirExpressionKind::Path(HirPath::unwritten(ResBase::Def(builder), [], [], span)), span, HirOrigin::FormattedString);
+                    HirExpressionKind::Path(HirPath::unwritten(ResBase::Def(builder), [], [], this.here(span))), span, HirOrigin::FormattedString);
                 this.add_expression(HirExpressionKind::Call(callee, arguments), span, HirOrigin::FormattedString)
             }
             _ => { this.error_of(arguments, span, HirOrigin::FormattedString) }
@@ -460,7 +468,7 @@ implement struct HirLowering {
                 }
             }
             Option::Some(answer) => {
-                const segment: HirSegment = HirSegment { name: n.name, arguments: arguments, span: e.span };
+                const segment: HirSegment = HirSegment { name: n.name, arguments: arguments, span: this.here(e.span) };
                 match (this.path_of(answer, [segment], e.span)) {
                     Option::Some(path) => { return this.add_expression(HirExpressionKind::Path(path), e.span, origin); }
                     Option::None => { }
@@ -477,12 +485,12 @@ implement struct HirLowering {
         mut segments: [HirSegment] = this.segments_of(&n.scope);
         mut member_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
         member_arguments.append(&extra);
-        const member: HirSegment = HirSegment { name: n.member_name.spelling(), arguments: member_arguments, span: n.member_span };
+        const member: HirSegment = HirSegment { name: n.member_name.spelling(), arguments: member_arguments, span: this.here(n.member_span) };
         segments.push(member);
         const reading: Option<Reading> = this.answers.reading(e.id);
         const module_member: DefId = this.answers.member(e.id);
         const answer: Option<Res> = this.answer_of(this.answers.name(e.id), e.span);
-        mut made: HirPath = HirPath::unwritten(ResBase::PrimTy(n.member_name.spelling()), [], [], e.span);
+        mut made: HirPath = HirPath::unwritten(ResBase::PrimTy(n.member_name.spelling()), [], [], this.here(e.span));
         match (answer) {
             Option::Some(Res::Def(d)) => {
                 if (this.defs.kind_of(d) == DefKind::Module) {
@@ -492,12 +500,12 @@ implement struct HirLowering {
                         const last: i64 = segments.length() - 1;
                         return Option::Some(HirPath {
                             base: ResBase::Def(d), arguments: segments[last - 1].arguments.clone(), relative: [segments[last].clone()],
-                            span: e.span, name: segments[last - 1].name, name_span: segments[last - 1].span,
+                            span: this.here(e.span), name: segments[last - 1].name, name_span: segments[last - 1].span,
                         });
                     }
                     return Option::Some(HirPath {
                         base: ResBase::Def(module_member), arguments: segments[segments.length() - 1].arguments.clone(), relative: [],
-                        span: e.span, name: n.member_name.spelling(), name_span: n.member_span,
+                        span: this.here(e.span), name: n.member_name.spelling(), name_span: this.here(n.member_span),
                     });
                 }
             }
@@ -518,7 +526,7 @@ implement struct HirLowering {
                 mut arguments: [HirTypeId] = [];
                 for (mut i: i64 = 0; i < parameters.length(); i++) {
                     mut parameter: HirPath =
-                        HirPath::unwritten(ResBase::GenericParam(this.answers.table().binding(parameters[i].id)), [], [], e.span);
+                        HirPath::unwritten(ResBase::GenericParam(this.answers.table().binding(parameters[i].id)), [], [], this.here(e.span));
                     parameter.name = DeclarationNode::generic_param_of(parameters[i]).name.spelling();
                     arguments.push(this.add_type(HirTypeKind::Path(parameter), e.span, HirOrigin::Written));
                 }
@@ -605,7 +613,7 @@ implement struct HirLowering {
             arguments.append(&after);
             const call: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
                 receiver: receiver,
-                method: HirSegment { name: member.member.spelling(), arguments: method_arguments, span: member.member_span },
+                method: HirSegment { name: member.member.spelling(), arguments: method_arguments, span: this.here(member.member_span) },
                 arguments: arguments, required_trait: required,
             }), e.span, origin);
             this.nodes.wrote_expression(n.callee.id, call);
@@ -654,7 +662,7 @@ implement struct HirLowering {
         mut lowered: [HirFieldValue] = [];
         for (mut i: i64 = 0; i < fields.length(); i++) {
             lowered.push(HirFieldValue {
-                name: fields[i].field_name.spelling(), value: this.lower_expression(fields[i].value), span: fields[i].span,
+                name: fields[i].field_name.spelling(), value: this.lower_expression(fields[i].value), span: this.here(fields[i].span),
             });
         }
         return lowered;
@@ -750,7 +758,7 @@ implement struct HirLowering {
             if (arm.guard != null) { guard = Option::Some(this.lower_expression(arm.guard)); }
             const origin: HirOrigin = if (arm.generated) { HirOrigin::Generated } else { HirOrigin::Written };
             arms.push(HirArm {
-                patterns: patterns, guard: guard, body: this.lower_block_statement(arm.body, origin), span: arm.span,
+                patterns: patterns, guard: guard, body: this.lower_block_statement(arm.body, origin), span: this.here(arm.span),
             });
         }
         return arms;
@@ -767,7 +775,7 @@ implement struct HirLowering {
             }
             arms.push(HirStaticArm {
                 types: this.lower_types(&arm.type_patterns),
-                body: this.lower_block_statement(arm.body, HirOrigin::Written), span: arm.span,
+                body: this.lower_block_statement(arm.body, HirOrigin::Written), span: this.here(arm.span),
             });
         }
         return HirExpressionKind::StaticMatch(HirStaticMatch { subject: subject, arms: arms });

@@ -5,36 +5,75 @@
 /// one nothing calls is never warned of: it is there for others.  Nor is one
 /// with type parameters of its own, a static method, a method of a trait's
 /// implementation, or one a directive makes the linker or the test runner
-/// find.
+/// find.  Nor is a method whose name a macro's code writes: whose method
+/// that is depends on the types where the macro is called, which may be in
+/// another package.
 
 namespace compiler::lints::uncalled;
 
-import compiler::ast::{ Visibility };
+import compiler::ast::{ DeclarationNode, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr, Visibility, Walk, WrittenName };
 import compiler::typeck::{ CompilationContext, TypeckResults };
 import compiler::hir::{ HirItemKind, HirModule, HirOrigin, HirOwner, HirProgram, OwnerId };
 import compiler::lints::{ LintWarnings, WrittenBodies };
 import compiler::modules::{ ModuleOrigin };
-import compiler::names::{ DefId, DefKey };
+import compiler::names::{ DefId, DefKey, SymbolStr };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
+
+/// The members the code of a package's macros names, of whatever types.
+type struct MembersInMacros {
+    names: [SymbolStr];
+
+    private add(mut &this, member: &WrittenName) -> void {
+        match (member) {
+            WrittenName::Spelling(name) => { this.names.push(name); }
+            WrittenName::Insertion(_)   => { }
+        }
+    }
+}
+
+implement trait Walk for struct MembersInMacros {
+    walk_member_access(mut &this, e: ExpressionNode*, n: MemberAccessExpr*) -> void {
+        this.add(&n.member);
+        MemberAccessExpr::walk_children(n, this);
+    }
+
+    walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
+        this.add(&n.member_name);
+        ScopeResolutionExpr::walk_children(n, this);
+    }
+}
 
 type struct UncalledFunctions {
     ctx:     mut CompilationContext*;
     program: &HirProgram;
     /// Every function a checked body calls, by its definition.
     called:  HashSet<DefKey, GlobalAllocator, FnvHasher>;
+    pasted:  MembersInMacros;
 
     /// Warn of what the modules of the package hold, once every body is
     /// checked.  The bodies of another package are warned of by its own
     /// build.
     static run(ctx: mut CompilationContext*, program: &HirProgram) -> void {
-        mut lint: UncalledFunctions = UncalledFunctions { ctx: ctx, program: program, called: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new() };
+        mut lint: UncalledFunctions = UncalledFunctions {
+            ctx: ctx, program: program, called: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(), pasted: MembersInMacros { names: [] },
+        };
         for (mut i: i64 = 0; i < ctx.checked_bodies.count(); i++) { lint.collect(ctx.checked_bodies.at(i)); }
-        const modules: &[HirModule] = program.modules();
-        for (mut i: i64 = 0; i < modules.length(); i++) {
-            if (ctx.module_graph.get_module(modules[i].index as i64).origin != ModuleOrigin::Local) { continue; }
-            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { lint.item(modules[i].items[k]); }
+        mut items: [OwnerId] = [];
+        for (module_ in program.modules().iterate_references()) {
+            if (ctx.module_graph.get_module(module_.index as i64).origin == ModuleOrigin::Local) { items.append(&module_.items); }
+        }
+        for (id in items.iterate_references()) { lint.collect_pasted(program.owner(*id)); }
+        for (id in items.iterate_references()) { lint.item(*id); }
+    }
+
+    private collect_pasted(mut &this, owner: &HirOwner) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Macro(_) => {
+                this.pasted.walk_stmt(DeclarationNode::macro_of(this.ctx.declared.declaration_of(owner.item.definition)).body);
+            }
+            _ => { }
         }
     }
 
@@ -70,7 +109,7 @@ type struct UncalledFunctions {
         const definition: DefId = owner.item.definition;
         if (owner.body.is_none() || owner.origin == HirOrigin::Generated || owner.origin == HirOrigin::AsyncMain || !owner.item.span.has_location() || definition == this.ctx.names.written_main) { return; }
         // A name says which function it is, and which method only by a type.
-        const is_named: boolean = if (is_method) { this.called.contains(&this.ctx.defs.table_key(definition)) }
+        const is_named: boolean = if (is_method) { this.called.contains(&this.ctx.defs.table_key(definition)) || this.pasted.names.contains(&owner.item.name) }
             else { this.ctx.resolver.definition_used(definition) };
         if (is_named) { return; }
         const found: [string] = ["symbol", "no_mangle", "entry", "test", "ignore", "should_panic", "test_child"];

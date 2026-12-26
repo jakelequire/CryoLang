@@ -29,7 +29,7 @@ import compiler::ast::{
     PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node, ProgramNode, ReceiverForm, StaticAssertItem, Stmt,
     StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility,
 };
-import compiler::diag::{ ErrorCode, SourceSpan };
+import compiler::diag::{ ErrorCode, PastedFrom, SourceSpan };
 import compiler::hir::{
     HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCode, HirDerivation, HirDirectivePlace, HirEnum, HirEnvironmentId,
     HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenValue, HirGlobal, HirImplementation, HirImport,
@@ -106,6 +106,7 @@ type struct HirLowering {
         mut environments: HirEnvironments = HirEnvironments::new();
         const place: HirPlace = HirPlace {
             environment: environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: 0, return_depth: 0,
+            pasted: null,
         };
         mut lambdas: [u32] = [];
         lambdas.resize(ctx.module_graph.module_count() as i64, 0);
@@ -150,7 +151,7 @@ type struct HirLowering {
         const called: MacroDecl* = this.macro_at(written.id);
         const inside: HirPlace = HirPlace {
             environment: this.environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: site.place.lambda_depth,
-            return_depth: site.place.return_depth,
+            return_depth: site.place.return_depth, pasted: new PastedFrom { name: called.name.text(this.intern), call: site.span },
         };
         for (mut i: i64 = 0; i < given.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[given[i].parameter];
@@ -177,10 +178,12 @@ type struct HirLowering {
                 declared.is_mutable, parameter.span, declared.kw_span);
             const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
             parameters.push(local);
-            statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(written.values[i].value)),
-                owner.expression(written.values[i].value).span, HirOrigin::Written));
+            statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(written.values[i].value)), parameter.span,
+                HirOrigin::Written));
         }
-        const code: LoweredPiece = this.piece(this.lower_pasted_block(statements, called.body.as_block(), site.span));
+        this.lower_statements(called.body.as_block(), &statements);
+        this.place = site.place;
+        const code: LoweredPiece = this.piece(this.pasted_block(statements, called.body.as_block(), site.span));
         return PastedMacro { nodes: code.nodes, root: code.root, type_parameters: type_parameters, parameters: parameters };
     }
 
@@ -228,8 +231,8 @@ type struct HirLowering {
             }
         }
         const id: HirSiteId = HirSiteId { index: this.sites.length() as u32 };
-        this.sites.push(HirWrittenSite { call: e.id, span: e.span, place: this.place, within: this.pasted_at });
-        return HirSite { id: id, called: call.called, callee: n.callee.span, type_arguments: type_arguments, values: values };
+        this.sites.push(HirWrittenSite { call: e.id, span: this.here(e.span), place: this.place, within: this.pasted_at });
+        return HirSite { id: id, called: call.called, callee: this.here(n.callee.span), type_arguments: type_arguments, values: values };
     }
 
     /// Report each thing lowering had no form for as the compiler's own
@@ -282,12 +285,17 @@ type struct HirLowering {
         };
     }
 
+    /// `span`, where the code being lowered writes something, as a place of
+    /// the program.
+    here(&this, span: SourceSpan) -> SourceSpan { return span.pasted_by(this.place.pasted); }
+
     /// A new local of the owner being lowered for the binding `symbol`,
     /// declared at `span` with its `const` or `mut` at `keyword`.
     declare(mut &this, symbol: SymbolID, name: SymbolStr, kind: HirLocalKind, mutable: boolean, span: SourceSpan,
             keyword: SourceSpan) -> HirLocalId {
         const local: HirLocalId = this.nodes.add_local(HirLocal {
-            name: name, symbol: symbol, kind: kind, mutable: mutable, span: span, keyword: keyword, lambda_depth: this.place.lambda_depth,
+            name: name, symbol: symbol, kind: kind, mutable: mutable, span: this.here(span), keyword: this.here(keyword),
+            lambda_depth: this.place.lambda_depth,
         });
         if (symbol.is_valid()) { this.environments.bind(this.place.environment, symbol, local); }
         return local;
