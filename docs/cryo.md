@@ -1332,7 +1332,31 @@ function size_for(items: i64) -> i64 { return items * 16; }
 
 **What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, what `#const` names, and each `const` local and parameter of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
 
-**What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. A result that owns something - an `Array`, a `Box` - or that leads to something that does not outlive the call is no constant (`E0651`).
+**What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
+
+**What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). `String` and `Array` do; a type that is released only through its fields is one where each of them is; anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program. Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do.
+
+```cryo
+import std::collections::string::{ String };
+import std::fmt;
+
+function planets() -> [String] {
+    mut found: [String] = [];
+    for (mut i: i32 = 1; i <= 3; i++) { found.push(f"planet {i}"); }
+    return found;
+}
+
+const PLANETS: [String] = #planets();   // lies in the program, its texts too: nothing is allocated
+
+function main() -> i32 {
+    mut mine: [String] = #planets();    // a copy, made here
+    mine.push(f"planet {9}");
+    fmt::println(f"{PLANETS.length()} {mine.length()} {PLANETS[2]}");
+    return 0;
+}
+```
+
+The trait's one method, `prepare_constant(mut &this)`, runs while compiling on each value about to be kept, the outer one first: it gives back what a constant has no use for, as `String` and `Array` do with spare capacity. A type implements the trait where its fields, and what they lead to, are all there is to a value. Memory it allocated is; an open file, a lock or a thread is not. Where such a type holds a raw pointer to memory, everything from there to the end of the block goes with it: room nothing was written to stays empty, and `prepare_constant` clears out a value that was released and still lies there.
 
 **Each call starts afresh.** Globals have their first values at the start of each `#` call, and what the call leaves in them is seen by nothing, the running program included.
 
