@@ -26,7 +26,7 @@ namespace compiler::hir::lowering;
 import compiler::resolver::{ AnswersRead, CalledMacro, Declared, MacroCall, NameContext };
 import compiler::ast::{
     CallExpr, CodeAnnotation, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode,
-    ExternBlock, FormEntries, MacroDecl, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
+    ExternBlock, FormEntries, MacroDecl, MemberAccessExpr, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
     ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility,
 };
@@ -35,7 +35,7 @@ import compiler::hir::{
     HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirDerivation, HirDirectivePlace, HirEnum,
     HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGlobal,
     HirImplementation, HirImport, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
-    HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite,
+    HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirCalledOnValue, HirSegment, HirSignature, HirSite,
     HirSiteId, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
@@ -167,7 +167,7 @@ type struct HirLowering {
         const site: HirWrittenSite = this.sites[written.id.index as i64];
         this.pasted_at = Option::Some(written.id);
         this.follow(owner, &site.place);
-        const call: &MacroCall = this.answers.table().macro_called_at(site.call).unwrap();
+        const call: &MacroCall = this.answers.table().macro_call(site.call).unwrap();
         const called: MacroDecl* = this.macro_declared(&call.macros[chosen]);
         const inside: HirPlace = HirPlace {
             environment: this.environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: site.place.lambda_depth,
@@ -215,7 +215,7 @@ type struct HirLowering {
 
     /// The name of the macro the site `id` calls.
     macro_name_at(&this, id: HirSiteId) -> string {
-        const call: &MacroCall = this.answers.table().macro_called_at(this.sites[id.index as i64].call).unwrap();
+        const call: &MacroCall = this.answers.table().macro_call(this.sites[id.index as i64].call).unwrap();
         return this.macro_declared(&call.macros[0]).name.text(this.intern);
     }
 
@@ -335,43 +335,32 @@ type struct HirLowering {
     /// The macro's call `e`, with the values it gives lowered where it is.
     site(mut &this, e: ExpressionNode*, n: CallExpr*) -> HirSite {
         const call: &MacroCall = this.answers.table().macro_call(e.id).unwrap();
-        // Each of them takes code in the same places.
-        const called: MacroDecl* = this.macro_declared(&call.macros[0]);
         const type_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
         mut macros: [HirCalledMacro] = [];
         for (mut i: i64 = 0; i < call.macros.length(); i++) { macros.push(HirCalledMacro { definition: call.macros[i].definition, parameters: [] }); }
         mut values: [HirExpressionId] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-            if (DeclarationNode::var_of(called.parameters[call.macros[0].parameters[i]]).code_kind().is_some()) { continue; }
+            if (this.takes_code(call, i)) { continue; }
             match (call.arguments[i].given) {
                 PieceOfCode::Expression(value) => { values.push(this.lower_expression(value)); }
                 _                              => { this.fail("code given to a parameter that takes a value", e.span); }
             }
             for (mut k: i64 = 0; k < macros.length(); k++) { macros[k].parameters.push(call.macros[k].parameters[i]); }
         }
-        return HirSite { id: this.written_site(e), macros: macros, callee: this.here(n.callee.span), type_arguments: type_arguments, values: values };
+        const member: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);
+        const on_value: Option<HirCalledOnValue> =
+            if (member == null) { Option::None } else { Option::Some(HirCalledOnValue { name: member.member.spelling(), mark: this.here(n.macro_mark) }) };
+        return HirSite {
+            id: this.written_site(e), macros: macros, on_value: on_value, callee: this.here(if (member == null) { n.callee.span } else { member.member_span }),
+            type_arguments: type_arguments, values: values,
+        };
     }
 
-    /// The call `e` of a member, written at `callee` with `type_arguments`, as
-    /// that of the macro it may be, given `receiver` and those of `arguments`
-    /// that are values.
-    site_on_value(mut &this, e: ExpressionNode*, receiver: HirExpressionId, callee: SourceSpan, type_arguments: [HirTypeId],
-                  arguments: &[HirExpressionId]) -> HirSite {
-        mut macros: [HirCalledMacro] = [];
-        mut values: [HirExpressionId] = [];
-        match (this.answers.table().macro_called_at(e.id)) {
-            Option::Some(call) => {
-                const called: MacroDecl* = this.macro_declared(&call.macros[0]);
-                for (mut i: i64 = 0; i < call.macros.length(); i++) { macros.push(HirCalledMacro { definition: call.macros[i].definition, parameters: [] }); }
-                for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-                    if (DeclarationNode::var_of(called.parameters[call.macros[0].parameters[i]]).code_kind().is_some()) { continue; }
-                    values.push(if (i == 0) { receiver } else { arguments[i - 1] });
-                    for (mut k: i64 = 0; k < macros.length(); k++) { macros[k].parameters.push(call.macros[k].parameters[i]); }
-                }
-            }
-            Option::None => { }
-        }
-        return HirSite { id: this.written_site(e), macros: macros, callee: this.here(callee), type_arguments: type_arguments, values: values };
+    /// Whether argument `i` of `call` is for a parameter that takes code.  The
+    /// macros a call may mean take code in the same places.
+    private takes_code(&this, call: &MacroCall, i: i64) -> boolean {
+        if (call.macros.is_empty()) { return false; }
+        return DeclarationNode::var_of(this.macro_declared(&call.macros[0]).parameters[call.macros[0].parameters[i]]).code_kind().is_some();
     }
 
     /// The site of the call `e`, written where lowering stands.
@@ -600,7 +589,6 @@ type struct HirLowering {
         const driven: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
             receiver: this.add_expression(HirExpressionKind::Local(held), span, origin),
             method: HirSegment { name: this.intern.intern("block_on"), arguments: [], span: span }, arguments: [root], required_trait: DefId::invalid(),
-            as_macro: Option::None,
         }), span, origin);
         const last: HirExpressionId = if (gives_nothing) { driven } else { this.add_expression(HirExpressionKind::Return(Option::Some(driven)), span, origin) };
         const body: HirExpressionId = this.block_of([

@@ -11,9 +11,11 @@ import compiler::declarations::{ DeclarationChecks, ItemScope };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::expansion::{ ChoiceStep, PastedSite };
 import compiler::hir::{
-    HirBlock, HirCalledMacro, HirChoiceId, HirExpressionId, HirExtent, HirGenericParameter, HirItemKind, HirLocal, HirOwner, HirSignature, HirSite, HirStatementKind,
+    HirBlock, HirCalledMacro, HirCalledOnValue, HirChoiceId, HirExpressionId, HirExtent, HirGenericParameter, HirItemKind, HirLocal, HirOwner, HirSignature, HirSite, HirStatementKind,
 };
-import compiler::typeck::{ ArgumentPlace, BodyChecker, GenericFunction, PastedPiece, Selection, TypeArguments };
+import compiler::names::{ DefId, SymbolStr };
+import compiler::resolver::{ NameContext };
+import compiler::typeck::{ ArgumentPlace, BodyChecker, GenericFunction, MethodRefusals, MissingMethod, PastedPiece, Selection, TypeArguments };
 import compiler::types::{ CompileTimeValue, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
 
 /// What a macro's call gives it: which it is, by its position among those the
@@ -29,10 +31,26 @@ implement struct BodyChecker {
     /// Paste what the macro's call `id` stands for into the body, and hold what
     /// is written in it to what a body is held to before it is checked.  None
     /// where the call is refused, or waits.
-    ///
-    /// `receiver` is the type of the value the macro is called on, checked
-    /// before; none where the call names the macro alone.
-    paste(mut &this, id: HirExpressionId, site: &HirSite, receiver: Option<TypeRef>) -> Option<HirExpressionId> {
+    paste(mut &this, id: HirExpressionId, site: &HirSite) -> Option<HirExpressionId> {
+        // The type of the value the macro is called on; none where the call
+        // names the macro alone.
+        mut receiver: Option<TypeRef> = Option::None;
+        match (&site.on_value) {
+            Option::Some(called) => {
+                const waiting: i64 = this.results.waiting.length();
+                const given: TypeRef = this.expression(site.values[0], TypeRef::invalid());
+                if (!given.is_valid()) {
+                    if (this.results.waiting.length() > waiting) { this.wait(id, "call"); }
+                    return Option::None;
+                }
+                if (site.macros.is_empty()) {
+                    this.refuse_no_macro(site, &called, this.checker.behind_indirections(given));
+                    return Option::None;
+                }
+                receiver = Option::Some(given);
+            }
+            Option::None         => { }
+        }
         const given: GivenToMacro = (if (site.macros.length() == 1) { this.given_to_macro(id, site, receiver) } else { this.given_to_one(id, site, receiver) })?;
         const head: &HirOwner = this.heads().owner_defining(site.macros[given.called].definition)?;
         const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
@@ -49,6 +67,28 @@ implement struct BodyChecker {
         this.results.pasted.insert(id.index,
             PastedPiece { called: given.called, first: before.expressions as u32, root: pasted.root, type_arguments: given.type_arguments });
         return if (this.holds_up(&before, said)) { Option::Some(pasted.root) } else { Option::None };
+    }
+
+    /// Refuse the call at `site` on a value of type `value`, where no macro in
+    /// scope that is `called` on one has the name.
+    private refuse_no_macro(&this, site: &HirSite, called: &HirCalledOnValue, value: TypeRef) -> void {
+        const name: string = this.ctx.resolve_str(called.name);
+        const refusals: MethodRefusals = this.method_refusals();
+        if (this.has_member(value, called.name)) {
+            this.ctx.emit_diagnostic(NameContext::call_with_needless_mark(f"`{name}` is a member of `{refusals.shown(value)}`, not a macro", site.callee, called.mark));
+            return;
+        }
+        const known: MissingMethod = this.missing_macro(called.name).unwrap_or(MissingMethod::Unknown([], this.macros_taking(value)));
+        this.ctx.emit_diagnostic(refusals.missing_macro(called.name, value, &known, site.callee));
+    }
+
+    /// Whether `name` may be called on a value of type `value` as a method, or
+    /// as a field that holds a function.
+    private has_member(&this, value: TypeRef, name: SymbolStr) -> boolean {
+        const owner: TypeRef = this.method_owner(value);
+        return (owner.is_valid() && this.member_names(value, owner).contains(&this.ctx.resolve_str(name)))
+            || !this.bounded_methods(value, name, DefId::invalid(), &[], false).given.is_empty()
+            || !this.methods_for_every_type(value, name, DefId::invalid(), &[], false).is_empty();
     }
 
     /// Hold what was pasted after `before` to what a body is held to before it

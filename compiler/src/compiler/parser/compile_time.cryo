@@ -269,7 +269,7 @@ implement struct Parser {
         if (!declared.parameters.is_empty()) {
             const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`this` is not the first parameter of the macro");
             return Option::Some(diag.at_with_label(written, "a parameter comes before it")
-                .help("the value a macro is called on, `value.name(..)`, is given to its first parameter: write `this` first, or give this parameter another name"));
+                .help("the value a macro is called on, `value.name!(..)`, is given to its first parameter: write `this` first, or give this parameter another name"));
         }
         const is_short: boolean = receiver.name.text(this.ctx.intern_table) != "this";
         if (is_short || receiver.type_annotation == null) {
@@ -617,6 +617,130 @@ implement struct Parser {
         while (this.derived_implementations.length() > 0) { this.derived_implementations.pop(); }
         this.scope_depth = depth;
         this.note_unavailable("a declaration in a piece of code", this.span_from(start), this.span_from_token(start));
+    }
+
+
+    // A macro's call
+
+    /// Whether the `!` of a macro's call is at the cursor: `name!(..)`, or
+    /// `name!::<T>(..)`.  No operator stands between a value and a `(`.
+    at_macro_mark(&this) -> boolean {
+        if (!this.check(TokenType::Exclaim)) { return false; }
+        const next: TokenType = this.peek_at(1).kind;
+        return next == TokenType::LParen || (next == TokenType::ColonColon && this.peek_at(2).kind == TokenType::LAngle);
+    }
+
+    /// Whether `callee` can be the name of a macro.
+    private static may_name_macro(callee: ExpressionNode*) -> boolean {
+        return match (callee.kind) {
+            ExprKind::Identifier(_) | ExprKind::ScopeResolution(_) => { true }
+            ExprKind::MemberAccess(member)                         => { !member.parenthesized }
+            _                                                      => { false }
+        };
+    }
+
+    /// Parse `callee!(arguments)`, the call of a macro, its type arguments
+    /// after the `!`: `callee!::<T>(arguments)`.  The cursor is on the `!`.
+    parse_macro_call(mut &this, callee: mut ExpressionNode*) -> mut ExpressionNode* {
+        if (this.is_call_too_deep()) { return null; }
+        const mark: SourceSpan = this.span_from_token(this.advance());
+        const is_named: boolean = Parser::may_name_macro(callee);
+        if (!is_named) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro is called with `!`, and by its name");
+            diag = diag.at_with_label(callee.span, "a value, not the name of a macro");
+            this.ctx.diagnostics.emit(diag.suggest(Suggestion::machine_applicable(mark, "", "remove the `!`")));
+        }
+        mut type_arguments: [TypeAnnotation*] = this.take_type_arguments(callee, mark);
+        if (this.at_turbofish()) {
+            this.advance(); // consume '::'
+            type_arguments = this.parse_generic_args();
+        }
+        const call: mut ExpressionNode* = ExpressionNode::call_expr(callee, callee.span);
+        const written: mut CallExpr* = Expansion::writable(ExpressionNode::call_of(call));
+        if (is_named) { written.macro_mark = mark; }
+        written.set_generic_args(type_arguments);
+        const open: Token = this.consume(TokenType::LParen, "`(`");
+        const end: Token = if (this.panic_mode) { open } else { this.parse_arguments(written) };
+        call.span = Parser::merge_spans(callee.span, this.span_from_token(end));
+        return call;
+    }
+
+    /// The type arguments written on `callee`, before the `!` at `mark`, which
+    /// they belong after: refused, and taken from it.
+    private take_type_arguments(mut &this, callee: mut ExpressionNode*, mark: SourceSpan) -> [TypeAnnotation*] {
+        const written: Option<&[TypeAnnotation*]> = match (callee.kind) {
+            ExprKind::Identifier(name)       => { Option::Some(&name.generic_args) }
+            ExprKind::ScopeResolution(path)  => { Option::Some(&path.generic_args) }
+            ExprKind::MemberAccess(accessed) => { Option::Some(&accessed.generic_args) }
+            _                                => { Option::None }
+        };
+        const taken: [TypeAnnotation*] = match (written) {
+            Option::Some(arguments) if (!arguments.is_empty()) => { TypeAnnotation::clone_list(arguments) }
+            _                                                  => { return []; }
+        };
+        match (callee.kind) {
+            ExprKind::Identifier(name)       => { Expansion::writable(name).set_generic_args([]); }
+            ExprKind::ScopeResolution(path)  => { Expansion::writable(path).set_generic_args([]); }
+            ExprKind::MemberAccess(accessed) => { Expansion::writable(accessed).set_generic_args([]); }
+            _                                => { }
+        }
+        const name: SourceSpan = ExpressionNode::name_called(callee);
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the type arguments of a macro's call come after its `!`");
+        diag = diag.at_with_label(mark, "belongs right after the macro's name");
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart(
+            [SuggestionPart::new(name.end_point(), "!"), SuggestionPart::new(mark, "")], "move the `!` before them", Applicability::MachineApplicable)));
+        return taken;
+    }
+
+    /// Whether `callee`, a name, is followed right away by a `!` that begins no
+    /// call and no comparison: a macro's, without the parentheses.
+    at_macro_mark_alone(&this, callee: ExpressionNode*) -> boolean {
+        if (!Parser::may_name_macro(callee)) { return false; }
+        const at: SourceSpan = this.current_span();
+        if (at.start_line != callee.span.end_line || at.start_col != callee.span.end_col) { return false; }
+        if (this.check(TokenType::BangBracket)) { return true; }
+        return this.check(TokenType::Exclaim) && match (this.peek_at(1).kind) {
+            TokenType::LBrace | TokenType::Semicolon | TokenType::Comma | TokenType::Period | TokenType::Question => { true }
+            TokenType::RParen | TokenType::RSquare | TokenType::RBrace                                            => { true }
+            _                                                                                                     => { false }
+        };
+    }
+
+    /// Refuse the call of the macro `callee`, whose arguments are in no
+    /// parentheses, and parse what is written as them: `callee![a, b]`,
+    /// `callee! { .. }` or nothing.
+    parse_macro_call_without_parentheses(mut &this, callee: mut ExpressionNode*) -> mut ExpressionNode* {
+        const mark: Token = this.advance();
+        const after: SourceSpan = this.span_from_token(mark).end_point();
+        const call: mut ExpressionNode* = ExpressionNode::call_expr(callee, callee.span);
+        const written: mut CallExpr* = Expansion::writable(ExpressionNode::call_of(call));
+        written.macro_mark = this.span_from_token(mark);
+        mut found: SourceSpan = after;
+        mut edits: [SuggestionPart] = [SuggestionPart::new(after, "()")];
+        if (mark.kind == TokenType::BangBracket) {
+            const arguments: [Node] = this.parse_argument_entries(TokenType::RSquare);
+            for (mut i: i64 = 0; i < arguments.length(); i++) { written.add_argument(arguments[i].as_expr()); }
+            found = after.part(after.start_line, after.start_col - 1, after.end_line, after.end_col);
+            edits = [SuggestionPart::new(found, "("), SuggestionPart::new(this.current_span(), ")")];
+            this.consume(TokenType::RSquare, "`]`");
+        } else if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed()) {
+            found = this.current_span();
+            const block: ExpressionNode* = this.parse_argument_value();
+            if (block == null) { return null; }
+            written.add_argument(block);
+            const before: SourceSpan = after.part(after.start_line, after.start_col, block.span.start_line, block.span.start_col);
+            edits = [SuggestionPart::new(before, "("), SuggestionPart::new(block.span.end_point(), ")")];
+        }
+        call.span = Parser::merge_spans(callee.span, this.span_from_token(this.tokens[this.last_consumed_index()]));
+        if (this.panic_mode) { return call; }
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "the arguments of a macro's call are in parentheses");
+        diag = diag.at_with_label(found, "expected `(`");
+        const fix: string = if (edits.length() == 1) { "a macro given nothing is called with `()`" } else { "write them in parentheses" };
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart(edits, fix, Applicability::MachineApplicable)));
+        return call;
     }
 
 
@@ -1015,7 +1139,8 @@ implement struct Parser {
             if (called == null || this.panic_mode) { return null; }
         }
         const head: SourceSpan = SourceSpan::covering(this.span_from_token(start), called.span);
-        if (this.check(TokenType::LParen) && ExpressionNode::call_of(called) == null) { called = this.parse_call_args(called); }
+        if (this.at_macro_mark()) { called = this.parse_macro_call(called); }
+        else if (this.check(TokenType::LParen) && ExpressionNode::call_of(called) == null) { called = this.parse_call_args(called); }
         const call: CallExpr* = ExpressionNode::call_of(called);
         if (call == null) {
             this.refuse_no_call("`(` and the arguments of the function `#` runs");

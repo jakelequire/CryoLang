@@ -82,6 +82,8 @@ type struct NameResolver {
     /// unbound name there is refused as a function that does not exist rather
     /// than as a value, and only there does a macro's name stand.
     callee: ExpressionNode*;
+    /// `callee`, where a `!` after it says that it is a macro.
+    macro_callee: ExpressionNode*;
     /// What the call written after the last `#` calls.
     run_callee: ExpressionNode*;
     /// What `$` inserts, while it is visited: only there does a name stand
@@ -134,6 +136,7 @@ type struct NameResolver {
             resolver:          resolver,
             ctx:               ctx,
             callee:            null,
+            macro_callee:      null,
             run_callee:        null,
             inserted:          null,
             code_parameters:   [],
@@ -754,7 +757,6 @@ type struct NameResolver {
                 this.ctx.resolutions.define(decl.id, def);
                 this.ctx.defs.record_visibility(def, NameContext::recorded_visibility(macro_node.visibility));
                 this.export_unless_private(sym_id, macro_node.visibility);
-                if (macro_node.is_called_on_value()) { this.resolver.has_macros_on_values = true; }
             }
             DeclKind::Form(_) => { panic("a form the parser refused is declared", intrinsics::location()); }
         }
@@ -1202,13 +1204,13 @@ type struct NameResolver {
     }
 
     /// The modules that offer the writing module a free function or a macro
-    /// under the leaf `name`, as the canonical names of those declarations.  The note
+    /// under the leaf `name`, as those declarations.  The note
     /// names the owner the writer has to spell, so a module offers only what
     /// its export list holds for the writer: a function private to it, or
     /// internal to another package or to an internal module, is left out,
     /// since spelling its owner would only trade this error for `E0353`.
-    module_declarers_of_leaf(&this, name: SymbolStr) -> [string] {
-        mut out: [string] = [];
+    module_declarers_of_leaf(&this, name: SymbolStr) -> [Symbol] {
+        mut out: [Symbol] = [];
         if (this.ctx.module_graph == null) { return out; }
         const count: i64 = this.ctx.module_graph.module_count() as i64;
         for (mut m: i64 = 0; m < count; m++) {
@@ -1217,12 +1219,20 @@ type struct NameResolver {
             for (mut k: i64 = 0; k < offered.length(); k++) {
                 const s: Symbol = this.resolver.get_symbol(offered[k]);
                 if (!NameResolver::is_callable(s.kind)) { continue; }
-                out.push(this.resolver.intern_table.resolve(this.resolver.qualified_name_of(&s)));
+                out.push(s);
                 break;
             }
         }
         return out;
     }
+
+    /// The module that declares `declared`, by its canonical name.
+    private module_declaring(&this, declared: &Symbol) -> string {
+        return QualifiedName::parent_of(this.resolver.intern_table.resolve(this.resolver.qualified_name_of(declared)));
+    }
+
+    /// How `name`, that of a symbol of `kind`, is written to call it.
+    private static written_to_call(name: string, kind: SymbolKind) -> string { return if (kind == SymbolKind::Macro) { f"{name}!".into_raw() } else { name }; }
 
     /// Refuse a bare identifier no rib binds: E0202 when a call names it as
     /// its callee, E0201 otherwise, with the help a writer needs - the
@@ -1232,9 +1242,10 @@ type struct NameResolver {
     refuse_unbound_name(&this, e: ExpressionNode*, node: IdentifierExpr*) -> void {
         const name: string = this.resolver.intern_table.resolve(node.name);
         const as_callee: boolean = this.callee == e;
+        const as_macro: boolean = this.macro_callee == e;
         mut d: Diagnostic = if (as_callee) {
             Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION,
-                fmt::format("cannot find function `%s` in this scope", name))
+                f"cannot find {if (as_macro) { "macro" } else { "function" }} `{name}` in this scope")
         } else {
             Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE,
                 fmt::format("cannot find value `%s` in this scope", name))
@@ -1249,32 +1260,41 @@ type struct NameResolver {
             // it - `free` in `std::ffi::libc` and `std::core::intrinsics` - is
             // not a typo of a name in scope; it is a name the writer has to
             // say the owner of.
-            const declarers: [string] = this.module_declarers_of_leaf(node.name);
+            const declarers: [Symbol] = this.module_declarers_of_leaf(node.name);
             if (declarers.length() > 0) {
                 mut spellings: String = String::new();
+                mut any_macro: boolean = false;
                 for (mut i: i64 = 0; i < declarers.length(); i++) {
-                    const parent: string = QualifiedName::parent_of(declarers[i]);
+                    any_macro = any_macro || declarers[i].kind == SymbolKind::Macro;
+                    const parent: string = this.module_declaring(&declarers[i]);
                     if (i > 0) {
                         if (i + 1 == declarers.length()) { spellings.append(" or "); }
                         else                            { spellings.append(", "); }
                     }
-                    spellings.append(f"`{QualifiedName::leaf_of(parent)}::{name}`");
+                    spellings.append(f"`{QualifiedName::leaf_of(parent)}::{NameResolver::written_to_call(name, declarers[i].kind)}`");
                 }
                 mut declared_in: String = String::new();
                 for (mut i: i64 = 0; i < declarers.length(); i++) {
                     if (i > 0) { declared_in.append(", "); }
-                    declared_in.append(f"`{QualifiedName::parent_of(declarers[i])}`");
+                    declared_in.append(f"`{this.module_declaring(&declarers[i])}`");
                 }
                 d = d.with_note(
                     f"a bare name means a declaration in this module; `{name}` is declared in {declared_in} - write {spellings}, or import it");
+                if (as_macro && !any_macro) { d = d.help(f"`{name}` is a function there, and is called without `!`"); }
             } else {
-                const seen: [Symbol] = this.visible_callables();
+                // A `!` says that a macro is meant.
+                mut seen: [Symbol] = [];
+                const callables: [Symbol] = this.visible_callables();
+                for (mut i: i64 = 0; i < callables.length(); i++) {
+                    if (!as_macro || callables[i].kind == SymbolKind::Macro) { seen.push(callables[i]); }
+                }
                 mut spellings: [Str] = [];
                 for (mut i: i64 = 0; i < seen.length(); i++) { spellings.push(this.resolver.intern_table.resolve(seen[i].name)); }
                 match (find_best_candidate(name, &spellings)) {
                     Option::Some(best) => {
                         const kind: string = if (seen[best].kind == SymbolKind::Macro) { "macro" } else { "function" };
-                        d = d.similar_name(this.resolver.intern_table.resolve(seen[best].name), kind, e.span, true);
+                        const spelled: string = this.resolver.intern_table.resolve(seen[best].name);
+                        d = d.similar_name(if (as_macro) { spelled } else { NameResolver::written_to_call(spelled, seen[best].kind) }, kind, e.span, true);
                     }
                     Option::None => { }
                 }
@@ -4501,7 +4521,7 @@ implement trait Walk for struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`#` runs a function, and `{name}` is a macro");
         d = d.at_with_label(callee.span, "a macro, whose code is pasted here");
         d = d.with_note_at(f"`{name}` is declared here", this.ctx.declared.declaration_of(called).name_span);
-        this.ctx.diagnostics.emit(d.help(f"write `{name}(...)` to paste its code; to run that while compiling, name its value: `#const value = {name}(...);`"));
+        this.ctx.diagnostics.emit(d.help(f"write `{name}!(...)` to paste its code; to run that while compiling, name its value: `#const value = {name}!(...);`"));
     }
 
     walk_call(mut &this, e: ExpressionNode*, node: CallExpr*) -> void {

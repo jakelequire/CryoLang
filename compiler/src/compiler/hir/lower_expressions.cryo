@@ -22,7 +22,7 @@ import compiler::hir::{
 };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot };
-import compiler::resolver::{ MemberCall, NameResolver, Reading };
+import compiler::resolver::{ NameResolver, Reading };
 
 implement struct HirLowering {
     static origin_of_expression(e: ExpressionNode*) -> HirOrigin {
@@ -384,7 +384,7 @@ implement struct HirLowering {
                             method: HirSegment {
                                 name: this.declared.lang_item_leaf(LangItem::OrdCompare), arguments: [], span: this.here(n.operator),
                             },
-                            arguments: [compared], required_trait: ord, as_macro: Option::None,
+                            arguments: [compared], required_trait: ord,
                         }), span, HirOrigin::ThreeWayComparison)
                     }
                     _ => { this.error_of([left, right], span, HirOrigin::ThreeWayComparison) }
@@ -651,42 +651,25 @@ implement struct HirLowering {
         };
     }
 
-    /// Add to `into` what `written`, the argument at `position` of the macro's
-    /// call that the call `meant` of a member may be, gives.  What only a macro
-    /// is given gives no value, and the call of a member is refused for it.  A
-    /// block is lowered as a value where the call is found to be a member's,
-    /// and as code where it is found to be the macro's.
-    private lower_member_argument(mut &this, written: ExpressionNode*, meant: &MemberCall, position: i64, into: mut &[HirExpressionId]) -> void {
-        const value: ExpressionNode* = ExpressionNode::argument_value(written);
-        const is_block: boolean = match (value.kind) {
-            ExprKind::Code(code) => { code.block_as_value() != null }
-            _                    => { false }
-        };
-        if (is_block && meant.macro_call.is_some()) {
-            into.push(this.choice(HirChosenCode::Expression(value), true, value.span, HirOrigin::Written));
-        } else if (!meant.gives_value[position]) {
-            into.push(this.error_of([], written.span, HirOrigin::Written));
-        } else if (meant.macro_call.is_none()) {
-            // Where the macro's call is refused each is resolved as a function's.
-            this.lower_entry(written, into);
-        } else {
-            into.push(this.lower_expression(value));
-        }
-    }
-
     /// A call, with `before` and `after` passed around the arguments it
     /// writes (a pipe's value).  A call of a member is the call of a method.
     lower_call(mut &this, e: ExpressionNode*, n: CallExpr*, before: [HirExpressionId], after: [HirExpressionId], origin: HirOrigin) -> HirExpressionId {
         if (this.answers.refused(e.id)) {
             mut parts: [HirExpressionId] = before;
-            parts.push(this.lower_expression(n.callee));
+            // Whether the member there is, is not asked: the refusal is of
+            // what is called.
+            const refused: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);
+            if (refused != null) { this.answers.name(n.callee.id); }
+            parts.push(this.lower_expression(if (refused == null) { n.callee } else { refused.object }));
             parts.append(&after);
             return this.error_of(parts, e.span, origin);
         }
         if (this.answers.macro_call(e.id).is_some()) {
             this.answers.name(n.callee.id);
             this.answers.member(n.callee.id);
-            return this.add_expression(HirExpressionKind::Site(this.site(e, n)), e.span, origin);
+            const site: HirExpressionId = this.add_expression(HirExpressionKind::Site(this.site(e, n)), e.span, origin);
+            if (ExpressionNode::member_access_of(n.callee) != null) { this.nodes.wrote_expression(n.callee.id, site); }
+            return site;
         }
         match (this.code_inserted(n.callee)) {
             Option::Some(pasted) if (pasted.taken.kind.takes_values()) => {
@@ -709,25 +692,13 @@ implement struct HirLowering {
             // The syntax tree repeats a method's type arguments on the call:
             // the name layer's answers for both are read, and one list kept.
             const method_arguments: [HirTypeId] = this.lower_types(&member.generic_args);
-            const as_macro: Option<&MemberCall> = this.answers.table().member_call(e.id);
             mut arguments: [HirExpressionId] = before;
-            match (as_macro) {
-                Option::Some(meant) => {
-                    // The receiver and what is piped in come before them.
-                    const first: i64 = 1 + arguments.length();
-                    for (mut i: i64 = 0; i < n.arguments.length(); i++) { this.lower_member_argument(n.arguments[i], meant, first + i, &arguments); }
-                }
-                Option::None        => { arguments.append(&this.lower_expressions(&n.arguments)); }
-            }
+            arguments.append(&this.lower_expressions(&n.arguments));
             arguments.append(&after);
-            const site: Option<HirSite> = match (as_macro) {
-                Option::Some(_) => { Option::Some(this.site_on_value(e, receiver, member.member_span, method_arguments.clone(), &arguments)) }
-                Option::None    => { Option::None }
-            };
             const call: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
                 receiver: receiver,
                 method: HirSegment { name: member.member.spelling(), arguments: method_arguments, span: this.here(member.member_span) },
-                arguments: arguments, required_trait: required, as_macro: site,
+                arguments: arguments, required_trait: required,
             }), e.span, origin);
             this.nodes.wrote_expression(n.callee.id, call);
             return call;

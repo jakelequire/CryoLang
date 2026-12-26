@@ -399,6 +399,11 @@ UnaryOp            ::= "-" | "!" | "&" | "*" | "~" | "++" | "--"
 
 PostfixExpr        ::= Primary PostfixOp*
 PostfixOp          ::= "(" ArgList? ")"
+                     | "!" TurbofishArgs? "(" MacroArgs? ")"
+                       (* the call of a macro, after its name: `check!(x)`,
+                          `a::check!(x)`, `value.check!(x)`.  Type arguments
+                          before the `!`, and arguments in other brackets,
+                          are refused (E0111, E0100) *)
                      | "[" Expr "]"
                      | "." MemberName TurbofishArgs?  (* `.` auto-derefs pointers; there is no `->` operator *)
                      | "::" MemberName TurbofishArgs?
@@ -406,8 +411,8 @@ PostfixOp          ::= "(" ArgList? ")"
                      | "++" | "--"
 
 ArgList            ::= Expr ("," Expr)*
-                       (* the arguments of a macro's call take more forms:
-                          MacroArgs, under Macros *)
+                       (* what only a macro's call is given, MacroArgs under
+                          Macros, is read here too, and refused (E0111) *)
 
 Primary            ::= Literal
                      | "null" | "this"
@@ -551,8 +556,8 @@ PatElem            ::= "_" | "mut"? Ident | Literal
 (*  Macros ===================================================== *)
 
 (* The parser reads everything in this section.  A macro is declared, exported
-   and imported like a function, and the names in it are resolved where it is
-   declared.  What nothing expands yet is refused where it is written (E0120):
+   and imported like a function, and called with a `!` after its name; the
+   names in it are resolved where it is declared.  What nothing expands yet is refused where it is written (E0120):
    a macro or another item declared in a macro or in a function, a parameter
    with `...`, an insertion longer than a name, one that stands for a name,
    and what `#` begins except `#return`, `#const` among statements, `#if`

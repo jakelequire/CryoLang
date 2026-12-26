@@ -1,13 +1,13 @@
 /// Names of macros, and of the code they are given.
 ///
-/// A macro's name stands only where it is called, and the name of code it is
-/// given only after `$`.  What only a macro is given - an argument by name, a
+/// A macro's name stands only where it is called, before `!`, and the name of
+/// code it is given only after `$`.  What only a macro is given - an argument by name, a
 /// block, a type - is refused at every other call.
 
 namespace compiler::resolver::macro_names;
 
-import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, MemberCall, NameResolver, ScopeKind };
-import compiler::names::{ DefId, DefKind, Res, ResSlot, SymbolID, SymbolStr };
+import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, NameContext, NameResolver, ScopeID, ScopeKind };
+import compiler::names::{ DefId, DefKind, Res, ResSlot, SymbolID, SymbolStr, QualifiedName };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
@@ -51,22 +51,24 @@ implement struct NameResolver {
     /// Resolve the names in the call `e`, which is given `arguments`.
     walk_called(mut &this, e: ExpressionNode*, node: CallExpr*, arguments: &[ExpressionNode*]) -> void {
         // The callee is visited as the callee it is, so one that binds to
-        // nothing is refused as a function rather than as a value.  Set for
-        // the callee's own visit only: an argument is not a callee.
+        // nothing is refused as a function, or a macro, rather than as a value.
+        // Set for the callee's own visit only: an argument is not a callee.
         const outer_callee: ExpressionNode* = this.callee;
         this.callee = node.callee;
-        this.walk_expr(node.callee);
+        if (node.calls_macro()) { this.walk_macro_name(node.callee); } else { this.walk_expr(node.callee); }
         this.callee = outer_callee;
 
         const called: DefId = this.macro_called(node.callee);
         if (called.is_valid()) {
-            this.walk_macro_call(e, node, arguments, called);
+            // A `#` before the call is what is said to be wrong with it.
+            if (!node.calls_macro() && this.run_callee != node.callee) { this.refuse_call_without_mark(node.callee); }
+            const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: node.callee.span, arguments: arguments, is_on_value: false };
+            this.walk_macro_call(e, node, &call, called, &this.resolver.macros_beside(called));
             return;
         }
         const member: MemberAccessExpr* = ExpressionNode::member_access_of(node.callee);
-        const on_value: SymbolID = this.macro_on_value(member);
-        if (on_value.is_valid()) {
-            this.walk_member_call(e, node, member, arguments, on_value);
+        if (node.calls_macro() && member != null) {
+            this.walk_call_on_value(e, node, member, arguments);
             return;
         }
 
@@ -77,15 +79,101 @@ implement struct NameResolver {
             ResSlot::Answered(Res::Err) => { true }
             _                           => { false }
         };
-        if (!reported) { this.refuse_given_to_function(node, arguments); }
-        for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_function_argument(arguments[i], reported); }
+        const is_refused: boolean = !reported && !node.calls_macro() && this.refuse_given_to_function(node, arguments);
+        if (!reported && node.calls_macro()) { this.refuse_mark(node); }
+        if (is_refused) { this.ctx.resolutions.refuse(e.id); }
+        const outside: boolean = this.ctx.resolutions.defer(is_refused || this.ctx.resolutions.is_deferred());
+        for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_function_argument(arguments[i], reported || is_refused); }
+        this.ctx.resolutions.defer(outside);
         const taken: CodeAnnotation* = this.code_pasted(node.callee);
         if (taken != null && taken.kind.takes_values()) { this.refuse_values_given(node.callee, taken, arguments.length(), e.span); }
     }
 
+    /// Resolve `callee`, written before the `!` of a macro's call.  A local of
+    /// the name hides no macro.
+    private walk_macro_name(mut &this, callee: ExpressionNode*) -> void {
+        this.macro_callee = callee;
+        const around: ScopeID = this.resolver.current_scope;
+        const name: IdentifierExpr* = ExpressionNode::identifier_of(callee);
+        if (name != null) {
+            const declared: SymbolID = this.ctx.bound_in(name.name, this.resolver.current_module_path());
+            if (declared.is_valid() && this.names_macro(this.resolver.get_symbol(this.resolver.value_target(declared)).def)) {
+                this.resolver.current_scope = this.ctx.scope_of(this.resolver.current_module_path());
+            }
+        }
+        this.walk_expr(callee);
+        this.resolver.current_scope = around;
+    }
+
+    /// Refuse the call of the macro `callee` names, written with no `!`.
+    private refuse_call_without_mark(&this, callee: ExpressionNode*) -> void {
+        this.ctx.diagnostics.emit(NameContext::call_without_mark(ExpressionNode::name_called(callee), this.name_called(callee)));
+    }
+
+    /// The name that `callee` calls, without what is before it.
+    private name_called(&this, callee: ExpressionNode*) -> string {
+        return match (callee.kind) {
+            ExprKind::ScopeResolution(path)  => { path.member_name.text(this.resolver.intern_table) }
+            ExprKind::MemberAccess(accessed) => { accessed.member.text(this.resolver.intern_table) }
+            _                                => { ExpressionNode::spell(callee, this.resolver.intern_table) }
+        };
+    }
+
+    /// Refuse the `!` of the call `node`, whose callee, resolved already, is no
+    /// macro.
+    private refuse_mark(&this, node: CallExpr*) -> void {
+        const written: string = ExpressionNode::spell(node.callee, this.resolver.intern_table);
+        const member: DefId = match (node.callee.kind) {
+            ExprKind::ScopeResolution(_) => { this.ctx.resolutions.member(node.callee.id) }
+            _                            => { DefId::invalid() }
+        };
+        const named: Res = match (this.ctx.resolutions.name(node.callee.id)) {
+            ResSlot::Answered(answer) => { answer }
+            _                         => { Res::Err }
+        };
+        mut is_function: boolean = false;
+        mut is_member: boolean = false;
+        mut what: String = f"`{written}` is no macro";
+        match (if (member.is_valid()) { Res::Def(member) } else { named }) {
+            Res::Def(definition) => {
+                if (this.resolver.defs.kind_of(definition) == DefKind::Module) {
+                    this.refuse_unknown_in_module(node.callee, definition);
+                    return;
+                }
+                is_function = this.resolver.defs.kind_of(definition) == DefKind::Function;
+                is_member = !is_function && ExpressionNode::scope_resolution_of(node.callee) != null;
+            }
+            Res::TypeRelative(_, _) => { is_member = true; }
+            Res::Local(_)           => { what = f"`{written}` is a value, not a macro"; }
+            _                       => { }
+        }
+        if (is_function) { what = f"`{written}` is a function, not a macro"; }
+        if (is_member) { what = f"`{this.name_called(node.callee)}` is a member of `{QualifiedName::parent_of(written)}`, not a macro"; }
+        mut d: Diagnostic = NameContext::call_with_needless_mark(what, node.callee.span, node.macro_mark);
+        const declared: DeclarationNode* = if (is_function) { this.ctx.declared.declaration_of(if (member.is_valid()) { member } else { named.def_id() }) } else { null };
+        if (declared != null) { d = d.also_at(declared.name_span, f"`{written}` is declared here"); }
+        this.ctx.diagnostics.emit(d);
+    }
+
+    /// Refuse `callee`, the path of a macro that `module_` declares none of the
+    /// name of.
+    private refuse_unknown_in_module(&this, callee: ExpressionNode*, module_: DefId) -> void {
+        const name: string = this.name_called(callee);
+        const shown: string = this.resolver.intern_table.shown(this.resolver.defs.path_of(module_));
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION, f"cannot find macro `{name}` in `{shown}`");
+        d = d.at_with_label(ExpressionNode::name_called(callee), "not found in this module");
+        this.ctx.diagnostics.emit(d);
+        this.ctx.resolutions.restate(callee.id, Res::Err);
+    }
+
     /// Refuse what the call `node` of what is no macro, given `arguments`, is
-    /// written with that only a macro's call is.
-    private refuse_given_to_function(&this, node: CallExpr*, arguments: &[ExpressionNode*]) -> void {
+    /// written with that only a macro's call is; whether the `!` of a macro's
+    /// call is all that is wrong.
+    private refuse_given_to_function(&this, node: CallExpr*, arguments: &[ExpressionNode*]) -> boolean {
+        if (this.is_given_as_a_macro(arguments) && this.macro_on_value(ExpressionNode::member_access_of(node.callee)).is_valid()) {
+            this.refuse_call_without_mark(node.callee);
+            return true;
+        }
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             match (arguments[i].kind) {
                 ExprKind::NamedArgument(named) => {
@@ -106,6 +194,20 @@ implement struct NameResolver {
             d = d.at_with_label(node.trailing_comma, "no argument after it");
             this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(node.trailing_comma, "", "remove it")));
         }
+        return false;
+    }
+
+    /// Whether one of `arguments` is what only a macro is given.
+    private is_given_as_a_macro(&this, arguments: &[ExpressionNode*]) -> boolean {
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            const is_only_a_macros: boolean = match (arguments[i].kind) {
+                ExprKind::NamedArgument(_) => { true }
+                ExprKind::Code(code)       => { code.block_as_value() == null }
+                _                          => { false }
+            };
+            if (is_only_a_macros) { return true; }
+        }
+        return false;
     }
 
     /// The code the insertion `e`, visited already, pastes; null for anything
@@ -192,27 +294,27 @@ implement struct NameResolver {
 
     private macro_declared(&this, d: DefId) -> MacroDecl* { return DeclarationNode::macro_of(this.ctx.declared.declaration_of(d)); }
 
-    /// Resolve the names in the call `e` of a macro of the name of `called`,
-    /// those of its `written` arguments where the call is, and record which
-    /// macros it may mean and which parameter each argument is for.
-    walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, written: &[ExpressionNode*], called: DefId) -> void {
-        const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: node.callee.span, arguments: written, is_on_value: false };
-        const read: ReadMacroCall = this.read_macro_call(&call, called, &this.resolver.macros_beside(called));
+    /// Resolve the names in `e`, the `call` of a macro of the name of `called`,
+    /// one of `offered`, those of its arguments where the call is, and record
+    /// which macros it may mean and which parameter each argument is for.
+    private walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, call: &WrittenMacroCall, called: DefId, offered: &[DefId]) -> void {
+        const read: ReadMacroCall = this.read_macro_call(call, called, offered);
         // What a refused call is given is never read, and code is where it is
         // pasted; the rest is read here, once.
         const outside: boolean = this.ctx.resolutions.defer(read.is_refused || this.ctx.resolutions.is_deferred());
         this.stamp_type_argument_list(&node.generic_args);
-        for (mut i: i64 = 0; i < written.length(); i++) {
+        // The value a macro is called on is resolved already.
+        for (mut i: i64 = call.count_before(); i < call.arguments.length(); i++) {
             match (read.arguments[i]) {
-                Option::Some(_) => { this.walk_macro_argument(&call, &read, i, NameResolver::code_for(&read, i) == null); }
-                Option::None    => { this.walk_unplaced_argument(ExpressionNode::argument_value(written[i])); }
+                Option::Some(_) => { this.walk_macro_argument(call, &read, i); }
+                Option::None    => { this.walk_unplaced_argument(ExpressionNode::argument_value(call.arguments[i])); }
             }
         }
         this.ctx.resolutions.defer(outside);
         match (this.macro_call_read(&read)) {
             Option::Some(recorded) => { this.ctx.resolutions.call_macro(e.id, recorded); }
             Option::None           => {
-                this.ctx.resolutions.restate(node.callee.id, Res::Err);
+                if (!call.is_on_value) { this.ctx.resolutions.restate(node.callee.id, Res::Err); }
                 this.ctx.resolutions.refuse(e.id);
             }
         }
@@ -246,7 +348,7 @@ implement struct NameResolver {
                     giving[parameter] = i;
                     placed[i] = parameter;
                     if (meant.length() == 1) { this.ctx.resolutions.give(written[i].id, taken.parameters[parameter].id); }
-                    read[i] = this.given_as(call, ExpressionNode::argument_value(written[i]), taken, parameter);
+                    read[i] = this.given_as(ExpressionNode::argument_value(written[i]), taken, parameter);
                 }
                 Option::None => { }
             }
@@ -276,11 +378,12 @@ implement struct NameResolver {
         return DeclarationNode::var_of(read.taken.parameters[read.parameters[i]]).code_taken();
     }
 
-    /// Resolve the names in argument `i` of `call`, read as `read` says; they
-    /// are read where the call is only where it `gives_value` there.
-    private walk_macro_argument(mut &this, call: &WrittenMacroCall, read: &ReadMacroCall, i: i64, gives_value: boolean) -> void {
-        const outside: boolean = this.ctx.resolutions.defer(!gives_value || this.ctx.resolutions.is_deferred());
-        this.walk_given(ExpressionNode::argument_value(call.arguments[i]), read.arguments[i].unwrap().given, NameResolver::code_for(read, i));
+    /// Resolve the names in argument `i` of `call`, read as `read` says: where
+    /// the call is for a value, and where it is pasted for code.
+    private walk_macro_argument(mut &this, call: &WrittenMacroCall, read: &ReadMacroCall, i: i64) -> void {
+        const code: CodeAnnotation* = NameResolver::code_for(read, i);
+        const outside: boolean = this.ctx.resolutions.defer(code != null || this.ctx.resolutions.is_deferred());
+        this.walk_given(ExpressionNode::argument_value(call.arguments[i]), read.arguments[i].unwrap().given, code);
         this.ctx.resolutions.defer(outside);
     }
 
@@ -299,78 +402,41 @@ implement struct NameResolver {
 
     // ---- Macros called on a value ----
 
-    /// What the name of `member` is bound to where that is a macro called on a
-    /// value; an invalid symbol otherwise.
+    /// What the name of `member`, null for no member, is bound to where that is
+    /// a macro called on a value; an invalid symbol otherwise.
     private macro_on_value(&this, member: MemberAccessExpr*) -> SymbolID {
-        if (!this.resolver.has_macros_on_values || member == null || member.parenthesized || member.language_item.is_some()) { return SymbolID::invalid(); }
+        if (member == null || member.parenthesized || member.language_item.is_some()) { return SymbolID::invalid(); }
         return match (member.member) {
             WrittenName::Spelling(spelled) => { this.ctx.macro_on_value(spelled, this.resolver.current_module_path()) }
             WrittenName::Insertion(_)      => { SymbolID::invalid() }
         };
     }
 
-    /// Resolve the names in the call `e` of `member`, given `arguments`, and
-    /// record it both ways it may be read: as the call of a member of the
-    /// value's type, and as that of the macro `bound` names, which the type
-    /// check takes where the type has no such member.
-    private walk_member_call(mut &this, e: ExpressionNode*, node: CallExpr*, member: MemberAccessExpr*, arguments: &[ExpressionNode*],
-                             bound: SymbolID) -> void {
-        mut written: [ExpressionNode*] = [member.object];
-        written.append(arguments);
-        const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: member.member_span, arguments: &written, is_on_value: true };
-        const offered: [DefId] = this.ctx.called_on_value(bound);
-        this.resolver.note_use(bound);
-
-        this.ctx.diagnostics.begin_aside();
-        mut read: ReadMacroCall = this.read_macro_call(&call, offered[0], &offered);
-        if (this.refuse_ambiguous_import(bound, member.member.spelling(), member.member_span)) { read.is_refused = true; }
-        const refused_as_macro: [Diagnostic] = this.ctx.diagnostics.end_aside();
-        this.ctx.diagnostics.begin_aside();
-        this.refuse_given_to_function(node, arguments);
-        mut gives_value: [boolean] = [true];
-        for (mut i: i64 = 1; i < written.length(); i++) { gives_value.push(this.gives_value(&read, written[i], i)); }
-        const refused_as_member: [Diagnostic] = this.ctx.diagnostics.end_aside();
-
+    /// Resolve the names in the call `e` of the macro `member` names on a
+    /// value, given `arguments`.  Where no macro called on a value has the
+    /// name, the call is of none, and is refused once the type of the value
+    /// says what has it.
+    private walk_call_on_value(mut &this, e: ExpressionNode*, node: CallExpr*, member: MemberAccessExpr*, arguments: &[ExpressionNode*]) -> void {
+        const bound: SymbolID = this.macro_on_value(member);
+        if (bound.is_valid()) { this.resolver.note_use(bound); }
+        const is_ambiguous: boolean = bound.is_valid() && this.refuse_ambiguous_import(bound, member.member.spelling(), member.member_span);
+        if (bound.is_valid() && !is_ambiguous) {
+            mut written: [ExpressionNode*] = [member.object];
+            written.append(arguments);
+            const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: member.member_span, arguments: &written, is_on_value: true };
+            const offered: [DefId] = this.ctx.called_on_value(bound);
+            this.walk_macro_call(e, node, &call, offered[0], &offered);
+            return;
+        }
+        const outside: boolean = this.ctx.resolutions.defer(true);
         this.stamp_type_argument_list(&node.generic_args);
-        for (mut i: i64 = 1; i < written.length(); i++) {
-            if (!read.is_refused) {
-                this.walk_macro_argument(&call, &read, i, gives_value[i]);
-            } else if (gives_value[i]) {
-                this.walk_function_argument(written[i], true);
-            } else {
-                const outside: boolean = this.ctx.resolutions.defer(true);
-                this.walk_unplaced_argument(ExpressionNode::argument_value(written[i]));
-                this.ctx.resolutions.defer(outside);
-            }
-        }
-        this.ctx.resolutions.call_member(e.id, MemberCall {
-            macro_call: this.macro_call_read(&read), gives_value: gives_value, refused_as_macro: refused_as_macro, refused_as_member: refused_as_member,
-        });
-    }
-
-    /// Whether `written`, argument `i` of the call `read`, gives a value where
-    /// the call is a member's.  A type, or a block that is given values, which
-    /// is not written as only code is, is refused as what a member is given.
-    private gives_value(&this, read: &ReadMacroCall, written: ExpressionNode*, i: i64) -> boolean {
-        const value: ExpressionNode* = ExpressionNode::argument_value(written);
-        match (value.kind) {
-            // Where the macro's call is refused, it is resolved as what a
-            // function is given is.  A block is otherwise lowered as a value
-            // only once the call is known to be a member's.
-            ExprKind::Code(_) => { return read.is_refused; }
-            _                 => { }
-        }
-        mut what: string = "a type";
-        if (read.is_refused) {
-            if (this.type_and_no_value(value).is_none()) { return true; }
+        for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_unplaced_argument(ExpressionNode::argument_value(arguments[i])); }
+        this.ctx.resolutions.defer(outside);
+        if (is_ambiguous) {
+            this.ctx.resolutions.refuse(e.id);
         } else {
-            const code: CodeAnnotation* = NameResolver::code_for(read, i);
-            if (code == null || (code.kind != CodeKind::Type && !code.kind.takes_values())) { return true; }
-            what = code.what();
+            this.ctx.resolutions.call_macro(e.id, MacroCall { macros: [], arguments: [MacroArgument { given: PieceOfCode::Expression(member.object), block: null }] });
         }
-        const d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"only a macro is given {what}");
-        this.ctx.diagnostics.emit(d.at_with_label(written.span, f"{what}, and the callee is no macro"));
-        return false;
     }
 
     // ---- Macros of one name ----
@@ -687,17 +753,14 @@ implement struct NameResolver {
         }
     }
 
-    /// `value`, given by `call` for the parameter of `taken` at position
+    /// `value`, given for the parameter of `taken` at position
     /// `parameter`, as the kind of code the parameter takes; refused, and none,
     /// where it is not of that kind.
-    private given_as(&this, call: &WrittenMacroCall, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<MacroArgument> {
+    private given_as(&this, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<MacroArgument> {
         const declared: VarDecl* = DeclarationNode::var_of(taken.parameters[parameter]);
         const read: Option<PieceOfCode> = match (declared.code_kind()) {
             Option::None                       => { this.read_as_value(value) }
             Option::Some(CodeKind::Expression) => { NameResolver::read_as_expression(value) }
-            // A member of the name would be given it as a value, so it is a
-            // type only where it can be nothing else.
-            Option::Some(CodeKind::Type) if (call.is_on_value && !this.is_only_a_type(value)) => { Option::None }
             Option::Some(CodeKind::Type)       => { NameResolver::read_as_type(value) }
             Option::Some(_)                    => { this.read_as_block(value, declared.code_taken()) }
         };
@@ -713,19 +776,6 @@ implement struct NameResolver {
                 this.refuse_given(value, taken, taken.parameters[parameter]);
                 Option::None
             }
-        };
-    }
-
-    /// Whether `value` can be read as no value: it is written as only code
-    /// is, or names a type and no value.
-    private is_only_a_type(&this, value: ExpressionNode*) -> boolean {
-        return match (value.kind) {
-            ExprKind::Code(code) => {
-                const block: Stmt* = code.block_as_value();
-                const held: ExpressionNode* = if (block == null) { null } else { block.as_block().only_value() };
-                held == null || this.type_and_no_value(held).is_some()
-            }
-            _                    => { this.type_and_no_value(value).is_some() }
         };
     }
 
@@ -978,7 +1028,7 @@ implement struct NameResolver {
     refuse_macro_as_value(&this, e: ExpressionNode*, written: string) -> void {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found macro `{written}`");
         d = d.at_with_label(e.span, "a macro, not a value");
-        this.ctx.diagnostics.emit(d.help(f"a macro is only called, `{written}(..)`"));
+        this.ctx.diagnostics.emit(d.help(f"a macro is only called, `{written}!(..)`"));
         this.ctx.resolutions.restate(e.id, Res::Err);
     }
 
