@@ -23,7 +23,7 @@
 
 namespace compiler::hir::lowering;
 
-import compiler::resolver::{ AnswersRead, Declared, MacroArgument, MacroCall, NameContext };
+import compiler::resolver::{ AnswersRead, CalledMacro, Declared, MacroCall, NameContext };
 import compiler::ast::{
     CallExpr, CodeAnnotation, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode, ExternBlock, MacroDecl, NodeId,
     PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node, ProgramNode, ReceiverForm, StaticAssertItem, Stmt,
@@ -32,7 +32,7 @@ import compiler::ast::{
 import compiler::diag::{ ErrorCode, PastedFrom, SourceSpan };
 import compiler::hir::{
     HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCode, HirDerivation, HirDirectivePlace, HirEnum, HirEnvironmentId,
-    HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenValue, HirGlobal, HirImplementation, HirImport,
+    HirEnvironments, HirCalledMacro, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGlobal, HirImplementation, HirImport,
     HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes, HirOrigin, HirOwner,
     HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite, HirSiteId,
     HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
@@ -136,30 +136,31 @@ type struct HirLowering {
     }
 
     /// Lower the body of the macro that `written` in the body of `owner`
-    /// calls, into nodes that follow those `owner` has.
+    /// calls, the one at position `chosen` of those it may mean, into nodes
+    /// that follow those `owner` has.
     ///
     /// The macro's code is in an environment of its own, inside no other: no
     /// name in it is the caller's.  What the call gives as code stands under
     /// its parameter's name there and is lowered where that is pasted.  What
     /// it gives as a value is worked out first, in the order the call is
     /// written, and held by a local.
-    lower_site(mut &this, owner: &HirOwner, written: &HirSite) -> PastedMacro {
+    lower_site(mut &this, owner: &HirOwner, written: &HirSite, chosen: i64) -> PastedMacro {
         const site: HirWrittenSite = this.sites[written.id.index as i64];
         this.pasted_at = Option::Some(written.id);
         this.follow(owner, &site.place);
-        const given: &[MacroArgument] = &this.answers.table().macro_call(site.call).unwrap().arguments;
-        const called: MacroDecl* = this.macro_at(written.id);
+        const call: &MacroCall = this.answers.table().macro_call(site.call).unwrap();
+        const called: MacroDecl* = this.macro_declared(&call.macros[chosen]);
         const inside: HirPlace = HirPlace {
             environment: this.environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: site.place.lambda_depth,
             return_depth: site.place.return_depth, pasted: new PastedFrom { name: called.name.text(this.intern), call: site.span },
         };
-        for (mut i: i64 = 0; i < given.length(); i++) {
-            const parameter: DeclarationNode* = called.parameters[given[i].parameter];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            const parameter: DeclarationNode* = called.parameters[call.macros[chosen].parameters[i]];
             const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
             if (taken == null) { continue; }
             this.environments.give(inside.environment, HirGivenCode {
-                name: this.answers.binding(parameter.id), taken: taken, code: HirCode { piece: given[i].given, place: site.place },
-                block: given[i].block,
+                name: this.answers.binding(parameter.id), taken: taken, code: HirCode { piece: call.arguments[i].given, place: site.place },
+                block: call.arguments[i].block,
             });
         }
         mut type_parameters: [SymbolID] = [];
@@ -172,13 +173,13 @@ type struct HirLowering {
         mut parameters: [HirLocalId] = [];
         mut statements: [HirStatementId] = [];
         for (mut i: i64 = 0; i < written.values.length(); i++) {
-            const parameter: DeclarationNode* = called.parameters[written.values[i].parameter];
+            const parameter: DeclarationNode* = called.parameters[written.macros[chosen].parameters[i]];
             const declared: VarDecl* = DeclarationNode::var_of(parameter);
             const local: HirLocalId = this.declare(this.answers.binding(parameter.id), declared.name.spelling(), HirLocalKind::Parameter,
                 declared.is_mutable, parameter.span, declared.kw_span);
             const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
             parameters.push(local);
-            statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(written.values[i].value)), parameter.span,
+            statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(written.values[i])), parameter.span,
                 HirOrigin::Written));
         }
         this.lower_statements(called.body.as_block(), &statements);
@@ -187,9 +188,14 @@ type struct HirLowering {
         return PastedMacro { nodes: code.nodes, root: code.root, type_parameters: type_parameters, parameters: parameters };
     }
 
-    /// The macro the site `id` calls.
-    macro_at(&this, id: HirSiteId) -> MacroDecl* {
-        return DeclarationNode::macro_of(this.declared.declaration_of(this.answers.table().macro_call(this.sites[id.index as i64].call).unwrap().called));
+    private macro_declared(&this, called: &CalledMacro) -> MacroDecl* {
+        return DeclarationNode::macro_of(this.declared.declaration_of(called.definition));
+    }
+
+    /// The name of the macro the site `id` calls.
+    macro_name_at(&this, id: HirSiteId) -> string {
+        const call: &MacroCall = this.answers.table().macro_call(this.sites[id.index as i64].call).unwrap();
+        return this.macro_declared(&call.macros[0]).name.text(this.intern);
     }
 
     /// What stands at the site `id` in the body of `owner` where its macro is
@@ -219,20 +225,23 @@ type struct HirLowering {
     /// The macro's call `e`, with the values it gives lowered where it is.
     site(mut &this, e: ExpressionNode*, n: CallExpr*) -> HirSite {
         const call: &MacroCall = this.answers.table().macro_call(e.id).unwrap();
-        const called: MacroDecl* = DeclarationNode::macro_of(this.declared.declaration_of(call.called));
+        // Each of them takes code in the same places.
+        const called: MacroDecl* = this.macro_declared(&call.macros[0]);
         const type_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
-        mut values: [HirGivenValue] = [];
+        mut macros: [HirCalledMacro] = [];
+        for (mut i: i64 = 0; i < call.macros.length(); i++) { macros.push(HirCalledMacro { definition: call.macros[i].definition, parameters: [] }); }
+        mut values: [HirExpressionId] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-            const parameter: i64 = call.arguments[i].parameter;
-            if (DeclarationNode::var_of(called.parameters[parameter]).code_kind().is_some()) { continue; }
+            if (DeclarationNode::var_of(called.parameters[call.macros[0].parameters[i]]).code_kind().is_some()) { continue; }
             match (call.arguments[i].given) {
-                PieceOfCode::Expression(value) => { values.push(HirGivenValue { parameter: parameter, value: this.lower_expression(value) }); }
+                PieceOfCode::Expression(value) => { values.push(this.lower_expression(value)); }
                 _                              => { this.fail("code given to a parameter that takes a value", e.span); }
             }
+            for (mut k: i64 = 0; k < macros.length(); k++) { macros[k].parameters.push(call.macros[k].parameters[i]); }
         }
         const id: HirSiteId = HirSiteId { index: this.sites.length() as u32 };
         this.sites.push(HirWrittenSite { call: e.id, span: this.here(e.span), place: this.place, within: this.pasted_at });
-        return HirSite { id: id, called: call.called, callee: this.here(n.callee.span), type_arguments: type_arguments, values: values };
+        return HirSite { id: id, macros: macros, callee: this.here(n.callee.span), type_arguments: type_arguments, values: values };
     }
 
     /// Report each thing lowering had no form for as the compiler's own

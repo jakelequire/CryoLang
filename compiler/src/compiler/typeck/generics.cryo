@@ -86,6 +86,19 @@ type enum TypeArguments {
     Refused;
 }
 
+/// Which of several of one name a call selects.
+type enum Selection {
+    /// The one at this position of those with no type parameters.
+    Plain(i64);
+    /// The one at this position of those with some.
+    Generic(i64);
+    /// Each of these takes the arguments: the first is of those with no type
+    /// parameters, and the others are not.
+    Tied(Option<i64>, [i64]);
+    Nothing;
+    Waits;
+}
+
 /// Whether a use meets a where-clause.
 type enum BoundsAnswer {
     Met;
@@ -930,40 +943,63 @@ implement struct BodyChecker {
         }
         const given: [TypeRef] = this.arguments_for(arguments, &this.signature_rules().agreed_parameters(&signatures, arguments.length()));
         if (given.contains(&TypeRef::invalid())) { return Option::Some(this.wait(id, "call")); }
-        const selected: i64 = if (path.arguments.is_empty()) { this.signature_rules().selected_among(plain, &given) } else { -1 };
+        const span: SourceSpan = this.owner.expression(id).span;
+        match (this.selected_of(plain, generic, &path.arguments, arguments, &given, expected, span)) {
+            Selection::Plain(_)              => { return Option::None; }
+            Selection::Waits                 => { return Option::Some(this.wait(id, "call")); }
+            Selection::Tied(beside, fitting) => {
+                const plain_span: Option<SourceSpan> = match (beside) {
+                    Option::Some(selected) => { Option::Some(plain_spans[selected]) }
+                    Option::None           => { Option::None }
+                };
+                this.calls().tied("function", this.path_text(path), TypeRef::invalid(), plain_span, &BodyChecker::declared_of(generic, &fitting),
+                    !path.arguments.is_empty(), span);
+                // The tie is the one thing the call is refused for.
+                return if (beside.is_some()) { Option::None } else { Option::Some(TypeRef::invalid()) };
+            }
+            Selection::Nothing         => {
+                // What binds a type parameter that only the result names, or no
+                // type at all, is not decided here.
+                if (this.any_only_in_result(generic)) { return Option::Some(this.wait(id, "call")); }
+                this.calls().no_overload(&this.written_call(id, arguments), this.path_text(path), family, &given, this.any_literal(arguments));
+                return Option::Some(TypeRef::invalid());
+            }
+            Selection::Generic(chosen) => {
+                match (this.written_arguments(&generic[chosen], generic[chosen].name, &path.arguments, span)) {
+                    TypeArguments::Bound(written) => {
+                        return Option::Some(this.call_at_arguments(id, callee, &path.arguments, &generic[chosen], &written, arguments, given, expected));
+                    }
+                    _ => { return Option::Some(this.wait(id, "call")); }
+                }
+            }
+        }
+    }
+
+    /// Which of `plain`, signatures with no type parameters, and `generic`,
+    /// all of one name, the call at `span` with `arguments` of the types `given`
+    /// selects.  `named` are the type arguments it writes, which only one of
+    /// `generic` has.
+    selected_of(&this, plain: &[TypeRef], generic: &[GenericFunction], named: &[HirTypeId], arguments: &[HirExpressionId], given: &[TypeRef],
+                expected: TypeRef, span: SourceSpan) -> Selection {
+        const selected: i64 = if (named.is_empty()) { this.signature_rules().selected_among(plain, given) } else { -1 };
         mut fitting: [i64] = [];
         for (mut i: i64 = 0; i < generic.length(); i++) {
-            if (!path.arguments.is_empty() && path.arguments.length() != generic[i].variables.length()) { continue; }
-            match (this.written_arguments(&generic[i], generic[i].name, &path.arguments, this.owner.expression(id).span)) {
-                TypeArguments::Bound(written) => {
-                    if (this.fits(&generic[i], &written, arguments, &given, expected)) { fitting.push(i); }
-                }
-                _ => { return Option::Some(this.wait(id, "call")); }
+            if (!named.is_empty() && named.length() != generic[i].variables.length()) { continue; }
+            match (this.written_arguments(&generic[i], generic[i].name, named, span)) {
+                TypeArguments::Bound(written) => { if (this.fits(&generic[i], &written, arguments, given, expected)) { fitting.push(i); } }
+                _                             => { return Selection::Waits; }
             }
         }
-        if (selected >= 0 && fitting.is_empty()) { return Option::None; }
-        if (selected >= 0 || fitting.length() > 1) {
-            mut declared: [SourceSpan] = [];
-            for (mut i: i64 = 0; i < fitting.length(); i++) { declared.push(generic[fitting[i]].declared); }
-            const beside: Option<SourceSpan> = if (selected >= 0) { Option::Some(plain_spans[selected]) } else { Option::None };
-            this.calls().tied(this.path_text(path), TypeRef::invalid(), beside, &declared, !path.arguments.is_empty(), this.owner.expression(id).span);
-            // The tie is the one thing the call is refused for.
-            return if (selected >= 0) { Option::None } else { Option::Some(TypeRef::invalid()) };
-        }
-        if (fitting.is_empty()) {
-            // What binds a type parameter that only the result names, or no
-            // type at all, is not decided here.
-            if (this.any_only_in_result(generic)) { return Option::Some(this.wait(id, "call")); }
-            this.calls().no_overload(&this.written_call(id, arguments), this.path_text(path), family, &given, this.any_literal(arguments));
-            return Option::Some(TypeRef::invalid());
-        }
-        const chosen: i64 = fitting[0];
-        match (this.written_arguments(&generic[chosen], generic[chosen].name, &path.arguments, this.owner.expression(id).span)) {
-            TypeArguments::Bound(written) => {
-                return Option::Some(this.call_at_arguments(id, callee, &path.arguments, &generic[chosen], &written, arguments, given, expected));
-            }
-            _ => { return Option::Some(this.wait(id, "call")); }
-        }
+        if (selected >= 0) { return if (fitting.is_empty()) { Selection::Plain(selected) } else { Selection::Tied(Option::Some(selected), fitting) }; }
+        if (fitting.length() > 1) { return Selection::Tied(Option::None, fitting); }
+        return if (fitting.is_empty()) { Selection::Nothing } else { Selection::Generic(fitting[0]) };
+    }
+
+    /// Where each of `functions` at the positions `among` is declared.
+    static declared_of(functions: &[GenericFunction], among: &[i64]) -> [SourceSpan] {
+        mut declared: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < among.length(); i++) { declared.push(functions[among[i]].declared); }
+        return declared;
     }
 
     /// Whether one of `functions` has a type parameter that no parameter of
