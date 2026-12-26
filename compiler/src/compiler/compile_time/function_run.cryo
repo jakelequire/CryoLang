@@ -7,7 +7,7 @@
 
 namespace compiler::compile_time::function_run;
 
-import compiler::compile_time::{ OutsideRecorder, ResultReader };
+import compiler::compile_time::{ LongRun, OutsideRecorder, ResultReader };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::interpret::{ Address, Located, Machine, MirInterpreter, ProcessEnding, Scalar, ScalarForm, Stop, StopKind, StoppedCall };
 import compiler::mir::{ MirInstance, MirLocalId };
@@ -64,10 +64,16 @@ type struct FailedRun {
         };
     }
 
-    /// `report`, with where the run stopped and how it came there.
-    explaining(&this, ctx: CompilationContext*, report: Diagnostic) -> Diagnostic {
-        mut explained: Diagnostic = report;
-        const count: i64 = this.calls.length();
+    /// What is reported of the code at `span`: why it gave no constant, where
+    /// it stopped and how it came there.
+    report(&this, ctx: CompilationContext*, span: SourceSpan) -> Diagnostic {
+        mut explained: Diagnostic = Diagnostic::error(this.code, this.message.clone()).at_with_label(span, "run while the program is compiled");
+        if (this.code == ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT) {
+            explained = explained.help("a constant is made of numbers, `string`s, and structs, enums and arrays of a fixed length that hold only those; give one of them, or make this value when the program runs, without `#`");
+        }
+        const written: i64 = this.calls.length();
+        // The code itself is what the report is headed at.
+        const count: i64 = if (written > 0 && FailedRun::is_all_of(span, &this.calls[written - 1].span)) { written - 1 } else { written };
         const left_out: i64 = count - FailedRun::SHOWN_FIRST - FailedRun::SHOWN_LAST;
         for (mut i: i64 = 0; i < count; i++) {
             if (left_out > 1 && i == FailedRun::SHOWN_FIRST) {
@@ -78,6 +84,13 @@ type struct FailedRun {
             explained = explained.with_note_at(if (i == 0) { f"it stopped here, in {name}" } else { f"called here, in {name}" }, this.calls[i].span);
         }
         return explained;
+    }
+
+    /// Whether `part` is the whole of the code at `span`, but for the `#`
+    /// before it.
+    private static is_all_of(span: SourceSpan, part: &SourceSpan) -> boolean {
+        return span.file == part.file && span.start_line == part.start_line && part.start_col <= span.start_col + 1
+            && span.end_line == part.end_line && span.end_col == part.end_col;
     }
 
     private static name_of(ctx: CompilationContext*, call: &StoppedCall) -> String {
@@ -99,7 +112,7 @@ type struct FunctionRun {
     /// The constant that `body`, which takes nothing, gives when `interpreter`
     /// runs it for the code at `span`.
     static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<StaticData, FailedRun> {
-        const given: Option<Scalar> = FunctionRun::value(ctx, interpreter, body)?;
+        const given: Option<Scalar> = FunctionRun::value(ctx, interpreter, body, span)?;
         return match (ResultReader::read(ctx, &interpreter.machine, &given, FunctionRun::given_by(body), span)) {
             Result::Ok(constant) => { Result::Ok(constant) }
             Result::Err(unfit)   => {
@@ -112,7 +125,7 @@ type struct FunctionRun {
     /// The text that `body` gives, as by `of`: a `string`, or a value with
     /// its text in a `Str`.
     static text(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<String, FailedRun> {
-        const place: Address = match (FunctionRun::value(ctx, interpreter, body)?) {
+        const place: Address = match (FunctionRun::value(ctx, interpreter, body, span)?) {
             Option::Some(Scalar::Pointer(address)) => { address }
             _                                      => { Address::null() }
         };
@@ -142,11 +155,14 @@ type struct FunctionRun {
 
     private static given_by(body: MirInstance*) -> TypeRef { return body.local_type(MirLocalId { index: 0 }); }
 
-    private static value(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*) -> Result<Option<Scalar>, FailedRun> {
+    private static value(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<Option<Scalar>, FailedRun> {
+        mut long_run: LongRun = LongRun::new(ctx, span);
         mut recorder: OutsideRecorder = OutsideRecorder::into(&ctx.source.outside_reads);
         interpreter.machine.fixed_random = true;
         interpreter.machine.c.witness = Option::Some(&recorder);
+        interpreter.machine.watcher = Option::Some(&long_run);
         const ended: Result<Option<Scalar>, Stop> = interpreter.run_body(body);
+        interpreter.machine.watcher = Option::None;
         interpreter.machine.c.witness = Option::None;
         ctx.source.outside_reads.settle();
 

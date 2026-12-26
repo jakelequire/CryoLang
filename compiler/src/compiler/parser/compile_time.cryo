@@ -935,11 +935,20 @@ implement struct Parser {
     /// is, and stands for a type otherwise.
     private parse_run(mut &this, gives_value: boolean) -> mut ExpressionNode* {
         const start: Token = this.advance(); // consume '#'
+        if (this.is_statement_keyword()) {
+            this.refuse_marked_statement(start);
+            // A `match` may stand for a value, which the code goes on from.
+            if (this.check(TokenType::KwMatch)) { return this.parse_primary(); }
+            this.panic_mode = true;
+            return null;
+        }
         mut called: mut ExpressionNode* = this.parse_compile_time_function();
         const is_word: boolean = called != null;
         if (!is_word) {
             if (this.member_name_length(0) == 0) {
-                this.error_expected("a function's name after `#`");
+                this.refuse_no_call("a function's name after `#`");
+                if (this.check(TokenType::LParen) || this.at_literal_pattern()) { return this.parse_unary(); }
+                this.panic_mode = true;
                 return null;
             }
             called = this.parse_primary();
@@ -950,7 +959,9 @@ implement struct Parser {
         if (this.check(TokenType::LParen) && ExpressionNode::call_of(called) == null) { called = this.parse_call_args(called); }
         const call: CallExpr* = ExpressionNode::call_of(called);
         if (call == null) {
-            this.error_expected("`(` and the arguments of the function `#` runs");
+            this.refuse_no_call("`(` and the arguments of the function `#` runs");
+            if (this.check(TokenType::Period) || this.check(TokenType::LSquare)) { return this.parse_postfix(called); }
+            this.panic_mode = true;
             return null;
         }
         const span: SourceSpan = this.span_from(start);
@@ -962,6 +973,32 @@ implement struct Parser {
             _ => { }
         }
         return ExpressionNode::of(ExprKind::Run(run), span);
+    }
+
+    /// Refuse what is at the cursor, where a `#` that runs code needs
+    /// `expected`.
+    private refuse_no_call(mut &this, expected: string) -> void {
+        this.error_count += 1;
+        const message: String = f"expected {expected}, found `{this.current().lexeme}`";
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message);
+        refusal = refusal.help_with_example("`#` runs the call of a function, `#name(...)`; to work out anything else while compiling, name its value", "#const value = 2 * 1024;");
+        this.ctx.diagnostics.emit(refusal);
+    }
+
+    /// Refuse the statement at the cursor, which the `#` at `start` marks and
+    /// which has no form that runs while compiling.
+    private refuse_marked_statement(mut &this, start: Token) -> void {
+        const word: Token = this.current();
+        const refused: SourceSpan = SourceSpan::covering(this.span_from_token(start), this.span_from_token(word));
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{word.lexeme}` is not written with `#`");
+        refusal = refusal.at_with_label(refused, "has no form that runs while compiling");
+        refusal = if (word.kind == TokenType::KwMut) {
+            refusal.help_with_example("what is known while compiling does not change; declare it with `#const`", "#const value = 4;")
+        } else {
+            refusal.help("write it in a function without the `#`, and run that while compiling: `#name(...)`")
+        };
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(refusal);
     }
 
     /// Refuse the call `call` of `#error` or `#warning`, at `span`, where it is
@@ -1030,11 +1067,33 @@ implement struct Parser {
     }
 
     /// Parse the form at the cursor, as the entry of `list` it stands in
-    /// place of.
+    /// place of.  An `else` after an `#if` there has nothing else to belong to.
     parse_form_entry(mut &this, list: ListKind) -> Node {
         const start: Token = this.current();
         const form: CompileTimeForm* = this.parse_form(list);
-        return Parser::form_entry(list, form, this.span_from(start));
+        const span: SourceSpan = this.span_from(start);
+        match (form) {
+            CompileTimeForm::If(_) if (!this.panic_mode && this.check(TokenType::KwElse)) => { this.refuse_unmarked_else(list); }
+            _ => { }
+        }
+        return Parser::form_entry(list, form, span);
+    }
+
+    /// Parse the form at the cursor as the whole body of a statement written
+    /// without braces, whose own `else` may follow it.
+    parse_form_body(mut &this) -> Stmt* {
+        const start: Token = this.current();
+        const form: CompileTimeForm* = this.parse_form(ListKind::Statements(false));
+        return Stmt::of(StmtKind::Form(form), this.span_from(start));
+    }
+
+    /// Refuse the `else` at the cursor, which continues an `#if` of `list`
+    /// without a `#`, and read what it holds.
+    private refuse_unmarked_else(mut &this, list: ListKind) -> void {
+        this.refuse_unmarked("`#else`", "write `#else`");
+        const start: Token = this.advance(); // consume 'else'
+        this.match_tok(TokenType::Hash);
+        if (this.check(TokenType::KwIf)) { this.parse_compile_time_if(list, start); } else { this.parse_form_entries(list, start); }
     }
 
     /// `form` as an entry of `list`.
@@ -1066,7 +1125,7 @@ implement struct Parser {
             TokenType::KwIf     => { this.parse_compile_time_if(list, start) }
             TokenType::KwElse   => { this.parse_stray_else(list, start) }
             TokenType::KwFor    => { this.parse_compile_time_for(list, start) }
-            TokenType::KwConst  => { new CompileTimeForm::Const(this.parse_compile_time_constant()) }
+            TokenType::KwConst  => { new CompileTimeForm::Const(this.parse_compile_time_constant(start)) }
             TokenType::KwReturn => { this.parse_caller_return(list, start) }
             _                   => { this.parse_replacement(list, start) }
         };
@@ -1082,10 +1141,14 @@ implement struct Parser {
         return form;
     }
 
-    /// Parse the declaration of a `#const`; the cursor is at its `const`.
-    private parse_compile_time_constant(mut &this) -> DeclarationNode* {
+    /// Parse the declaration of the `#const` begun at `start`; the cursor is at
+    /// its `const`.
+    private parse_compile_time_constant(mut &this, start: Token) -> DeclarationNode* {
+        const marked: SourceSpan = SourceSpan::covering(this.span_from_token(start), this.current_span());
         const declared: DeclarationNode* = this.parse_local_declaration();
         const constant: VarDecl* = DeclarationNode::var_of(declared);
+        // A `mut` that replaces the keyword replaces its `#` too.
+        if (constant != null) { Expansion::writable(constant).set_kw_span(marked); }
         if (!this.panic_mode && constant != null && !constant.has_initializer()) {
             const name: string = constant.name.text(this.ctx.intern_table);
             this.report_invalid_at(ErrorCode::E0248_CONSTANT_WITHOUT_VALUE, f"the constant `{name}` has no value; write one, `#const {name} = value;`", declared.span);
@@ -1104,7 +1167,7 @@ implement struct Parser {
         if (has_otherwise) {
             const hash: Token = this.advance(); // consume '#'
             this.advance();                     // consume 'else'
-            if (this.check(TokenType::KwIf)) { this.refuse_unmarked_if(); }
+            if (this.check(TokenType::KwIf)) { this.refuse_unmarked("`{` or `#if`", "write `#else #if`"); }
             if (this.check(TokenType::KwIf) || (this.check(TokenType::Hash) && this.peek_at(1).kind == TokenType::KwIf)) {
                 const second: Token = this.current();
                 this.match_tok(TokenType::Hash);
@@ -1120,12 +1183,13 @@ implement struct Parser {
         });
     }
 
-    /// Refuse the `if` of `#else if`, which has no `#` of its own.
-    private refuse_unmarked_if(mut &this) -> void {
+    /// Refuse the word at the cursor, which continues an `#if` and has no `#`
+    /// of its own: `expected` belongs there, and `fix` says to write it.
+    private refuse_unmarked(mut &this, expected: string, fix: string) -> void {
         this.error_count += 1;
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "expected `{` or `#if`, found `if`");
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected {expected}, found `{this.current().lexeme}`");
         diag = diag.at_with_label(this.current_span(), "runs in the program, not while compiling");
-        this.ctx.diagnostics.emit(diag.suggest(Suggestion::machine_applicable(this.current_span().start_point(), "#", "write `#else #if`")));
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::machine_applicable(this.current_span().start_point(), "#", fix)));
     }
 
     /// Refuse `#else` that follows no `#if`, and read what it holds.
