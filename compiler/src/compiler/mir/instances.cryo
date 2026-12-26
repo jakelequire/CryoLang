@@ -6,13 +6,13 @@
 namespace compiler::mir::instances;
 
 import compiler::mir::{
-    ArrayMethod, Coroutine, InstanceEntries, InstanceOwner, InstanceRefusals, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth, MetInstance, MirBodies, MirInstance, MirPart,
+    ArrayMethod, Coroutine, InstanceEntries, InstanceOwner, InstanceRefusals, MetInstance, MirBodies, MirInstance, MirPart,
     SharedMir, UsedCallee,
 };
 import compiler::ast::{ Directive, ReceiverForm };
 import compiler::declarations::{ InstanceTypes, LinkNames, NamedDefinition, TypeBounds, UnmetClause };
 import compiler::diag::{ SourceSpan };
-import compiler::typeck::{ CalledFunction, CompilationContext };
+import compiler::typeck::{ CalledFunction, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
 import compiler::hir::{ HirItem, HirItemKind, HirProgram, HirSignature, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::types::{
@@ -21,6 +21,7 @@ import compiler::types::{
 };
 import compiler::names::{ DefId, DefKey, DefKind, InternTable, LangItem, SymbolStr };
 import compiler::thir::{
+    WhileCompiling,
     BodyInstance, BodyOwner, FunctionInstance, FunctionInstances, GivenImplementation, ThirBody, ThirBuilder, ThirFunctionUse, ThirProgram, UsedFunction,
 };
 import std::collections::hashset::{ HashSet };
@@ -179,7 +180,7 @@ public:
             _                                                                                       => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
-            Option::Some(UsedFunction::Function(found))  => { this.entry_of(&found) }
+            Option::Some(UsedFunction::Function(found))  => { this.entry_of(&found, SourceSpan::none()) }
             Option::Some(UsedFunction::OfFuture(future)) => { this.entry_of_poll(future) }
             _                                            => { panic("a function nothing gives at the types it is used at", intrinsics::location()) }
         };
@@ -200,9 +201,9 @@ public:
             Option::Some(UsedFunction::OfTable(declaring, slot)) => { return UsedCallee::OfTable(declaring, slot); }
             Option::Some(UsedFunction::Function(found))          => {
                 this.judge_bounds(&found, span);
-                this.entry_of(&found)
+                this.entry_of(&found, span)
             }
-            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array) }
+            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array, span) }
             Option::Some(UsedFunction::OfFuture(future))         => { this.entry_of_poll(future) }
             Option::None                                         => {
                 this.ctx.ice_at("a function nothing gives at the types it is used at", span);
@@ -231,9 +232,9 @@ public:
         };
     }
 
-    /// The entry of `found`: made, with its body left to build, the first
-    /// time.
-    entry_of(mut &this, found: &FunctionInstance) -> OverloadId {
+    /// The entry of `found`, which something at `asked` uses: made, with its body
+    /// left to build, the first time.
+    entry_of(mut &this, found: &FunctionInstance, asked: SourceSpan) -> OverloadId {
         const definition: DefId = this.program.program.owner(found.function).item.definition;
         const is_written: boolean = found.arguments.is_empty();
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(definition);
@@ -249,7 +250,7 @@ public:
         mut given: OverloadId = if (is_whole) { declared } else { OverloadId::invalid() };
         if (is_written && !declared.is_valid()) { given = this.copy_on(found, definition); }
         const is_shared: boolean = !given.is_valid() || this.is_made_where_used(given) || this.ctx.type_arena.is_whole_instance(found.owner);
-        const body: ThirBody* = this.program.instance_body(found);
+        const body: ThirBody* = this.program.instance_body(found, asked);
         const entry: OverloadId = match (this.entries.functions.get(&key)) {
             Option::Some(known)                   => { known }
             Option::None if (given.is_valid())    => { given }
@@ -269,6 +270,7 @@ public:
         }
         // A method of a type that is refused has nothing to run on, and the
         // body of one refused itself relies on what its types do not have.
+        if (!this.takes_written) { WhileCompiling::judge_version(this.ctx, this.program, body, asked); }
         if (this.unmet.contains(&key) || (found.owner.is_valid() && !this.judge_type(found.owner))) { return entry; }
         this.place(found, entry, is_shared);
         const waiting: InstanceOfWritten = InstanceOfWritten {
@@ -350,7 +352,7 @@ public:
             Option::None            => { panic("a poll of what is no future of an `async` function", intrinsics::location()) }
         };
         const entry: OverloadId = this.place_poll(made, owner);
-        const source: ThirBody* = this.program.body_of(made.function);
+        const source: ThirBody* = this.program.future_body(made, owner, SourceSpan::none());
         // One whose body was refused before this has none.
         if (source == null) { return entry; }
         const waiting: InstanceOfWritten = InstanceOfWritten {
@@ -416,8 +418,8 @@ public:
     /// reads leads to: made, where it is an instance only code that ran named.
     reach_declared(mut &this, entry: OverloadId) -> void {
         match (this.entries.made_for_run(entry)) {
-            Option::Some(UsedFunction::Function(found))          => { this.entry_of(&found); }
-            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array); }
+            Option::Some(UsedFunction::Function(found))          => { this.entry_of(&found, SourceSpan::none()); }
+            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array, SourceSpan::none()); }
             _                                                    => { if (this.takes_written) { this.is_copy_reached(entry); } }
         }
     }
@@ -467,7 +469,7 @@ public:
     /// instance `owner` of the future `made`.
     private register_poll(mut &this, made: &AsyncFuture, owner: TypeRef, method: DefId) -> OverloadId {
         const ctx: mut CompilationContext* = this.ctx;
-        const source: ThirBody* = this.program.body_of(made.function);
+        const source: ThirBody* = this.program.future_body(made, owner, SourceSpan::none());
         if (source == null) { return OverloadId::invalid(); }
         const types: BodyInstance = BodyInstance::at(ctx, source, &made.bindings_at(ctx, owner));
         const result: TypeRef = Coroutine::poll_result(ctx, types.result());
@@ -514,13 +516,14 @@ public:
     }
 
     /// The entry of the method `found` of the slice over the elements of
-    /// `array` as the array has it, beside the slice's own.
-    entry_of_array(mut &this, found: &FunctionInstance, array: TypeRef) -> OverloadId {
+    /// `array` as the array has it, beside the slice's own, where something at
+    /// `asked` uses it.
+    entry_of_array(mut &this, found: &FunctionInstance, array: TypeRef, asked: SourceSpan) -> OverloadId {
         const key: u64 = this.key_at(found, [array]);
         if (!this.begun.insert(key)) { return this.entries.functions.get(&key).unwrap(); }
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const of_slice: OverloadId = this.entry_of(found);
-        mut types: BodyInstance = BodyInstance::at(this.ctx, this.program.body_of(found.function), &found.bindings);
+        const of_slice: OverloadId = this.entry_of(found, asked);
+        mut types: BodyInstance = BodyInstance::at(this.ctx, this.program.instance_body(found, asked), &found.bindings);
         const slices: InstanceSignature = MirInstances::signature_of(&types, false);
         mut taken: [TypeRef] = [];
         for (mut i: i64 = 0; i < slices.parameters.length(); i++) {
@@ -546,7 +549,7 @@ public:
             Option::Some(UsedFunction::Function(constructor)) => { constructor }
             _                                                 => { panic("the slice item has no constructor for its elements", intrinsics::location()) }
         };
-        const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending), array: array };
+        const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending, asked), array: array };
         this.place(found, entry, true);
         this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition);
         return entry;
@@ -570,6 +573,9 @@ public:
         }
         return OverloadId::invalid();
     }
+
+    /// Whether a chain of instances was refused for having no end.
+    is_endless(&this) -> boolean { return this.refused; }
 
     /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, one
     /// past the limit.  The first is reported; those after it follow from it.

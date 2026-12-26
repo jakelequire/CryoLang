@@ -1328,7 +1328,7 @@ function main() -> i32 {
 function size_for(items: i64) -> i64 { return items * 16; }
 ```
 
-**Where it stands.** Wherever a value does: in a body, as the initializer of a global, of a type's constant or of a field's default, in a `static_assert`, and, giving an integer, as the length or the repeat count of an array in a body. A constant made of one is a constant like any other: a pattern may name it and an array in a body may be sized by it, wherever the constant is declared. The length of an array in a declaration - a field's, a parameter's, a global's type - and an enum variant's value are needed before anything can run, and one that is made of a call with `#` is refused (`E0120`); so is a call in generic code.
+**Where it stands.** Wherever a value does: in a body, as the initializer of a global, of a type's constant or of a field's default, in a `static_assert`, and, giving an integer, as the length or the repeat count of an array in a body. A constant made of one is a constant like any other: a pattern may name it and an array in a body may be sized by it, wherever the constant is declared. The length of an array in a declaration - a field's, a parameter's, a global's type - and an enum variant's value are needed before anything can run, and one that is made of a call with `#` is refused (`E0120`), and so is one in the declarations of a generic type or function. In the body of a generic function code runs for each set of types the function is used with, as said below.
 
 **What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, what `#const` names, and each `const` local and parameter of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
 
@@ -1402,7 +1402,30 @@ function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i3
 
 An `#if` stands among the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; it needs its parentheses, and `#else` its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
 
-`#const` stands among statements. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a generic function, among declarations and members, in a `static match` and among a macro's arguments these forms are refused (`E0120`).
+`#const` stands among statements. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. Among declarations and members, in a `static match` and among a macro's arguments these forms are refused (`E0120`).
+
+**In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
+
+```cryo
+type struct Player { score: i64; lives: i64; }
+type struct Point { x: i64; y: i64; }
+
+function total<T>(value: &T) -> i64 {
+    mut sum: i64 = 0;
+    #for (field in fields_of(T)) { sum += value.$field; }
+    return sum;
+}
+
+function main() -> i32 {
+    const player: Player = Player { score: 40, lives: 2 };
+    const point: Point = Point { x: -40, y: -2 };
+    return (total(&player) + total(&point)) as i32;
+}
+```
+
+Such a function is made and checked once for each set of types it is used with, as if they were written in it where the type parameters are: `total(&player)` reads `score` and `lives`, and `total(&point)` reads `x` and `y`. So its body may do what the types it is given can do, whether or not a `where` clause says so; a call is still judged by the function's signature and its `where` clause, as any call is. What is wrong in the body for some types is reported where it stands, with a note that names those types and the first use with them, and what is wrong for types nothing uses it with is not reported. The names in it are checked once, whatever it is used with. A generic function that holds none of these forms is checked once, by what its `where` clause says of its type parameters ([section 10.3](#103-trait-bounds-with-where)).
+
+A chain of such functions in which each needs, while compiling, the next at a larger type has no end and is refused (`E0323`). Where the function is written to return `implement Trait`, the type it returns is one for every type it is used with, so code that looks at those may not decide it (`E0120`). And one whose body keeps a piece of the program for some types, such as a field in a plain `const`, runs only while compiling with those (`E0653`).
 
 **Reporting.** `#error("message")` stops the build with the message (`E0652`), and `#warning("message")` says it and lets the build go on (`W0024`):
 

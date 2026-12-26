@@ -20,6 +20,13 @@ import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
 
+/// Whether the check around another reports what it finds, and how many errors
+/// it dropped.
+type struct CheckAround {
+    is_quiet:       boolean;
+    quiet_refusals: u32;
+}
+
 /// Collects all diagnostics emitted during compilation.
 type struct DiagnosticSink {
     diagnostics:       [Diagnostic];
@@ -57,11 +64,18 @@ type struct DiagnosticSink {
     /// The macro calls whose own code reported an error with `#error`.
     refused_calls:     [PastedFrom*];
 
+    /// Whether what is emitted is of a check that refuses nothing, and is
+    /// dropped; and how many errors were since it is.
+    is_quiet:          boolean;
+    quiet_refusals:    u32;
+
     static new() -> DiagnosticSink {
         return DiagnosticSink {
             diagnostics:       [],
             error_count:       0,
             refusal_count:     0,
+            is_quiet:          false,
+            quiet_refusals:    0,
             warning_count:     0,
             renderer:          null,
             config:            DiagConfig::default(),
@@ -151,9 +165,34 @@ type struct DiagnosticSink {
         this.config = config;
     }
 
+    /// Begin a check whose diagnostics are dropped where `is_quiet` says so,
+    /// and reported otherwise, whatever check asked for it: how things stood,
+    /// for `end_check`.
+    begin_check(mut &this, is_quiet: boolean) -> CheckAround {
+        const around: CheckAround = CheckAround { is_quiet: this.is_quiet, quiet_refusals: this.quiet_refusals };
+        this.is_quiet = is_quiet;
+        this.quiet_refusals = 0;
+        return around;
+    }
+
+    /// End the check begun last, whose dropped errors count for nothing after
+    /// it.
+    end_check(mut &this, around: CheckAround) -> void {
+        this.refusal_count -= this.quiet_refusals;
+        this.is_quiet = around.is_quiet;
+        this.quiet_refusals = around.quiet_refusals;
+    }
+
     /// Emit a diagnostic, applying filtering, dedup, and rendering.
     emit(mut &this, diag: Diagnostic) -> void {
         OrderedJobs::take_turn();
+        if (this.is_quiet && diag.code != ErrorCode::E0900_INTERNAL_COMPILER_ERROR) {
+            if (diag.severity.is_error()) {
+                this.refusal_count += 1;
+                this.quiet_refusals += 1;
+            }
+            return;
+        }
         // 1. Max-errors cutoff: stop emitting after the limit
         if (this.reached_max_errors) {
             return;

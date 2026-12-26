@@ -11,8 +11,9 @@ namespace compiler::typeck::bodies;
 
 import compiler::ast::{ ReceiverForm };
 import compiler::declarations::{ OpaqueResult, TypeBounds };
-import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
+import compiler::diag::{ CheckAround, DiagnosticSnapshot, SourceSpan };
 import compiler::typeck::{
+    FunctionVersion,
     HeldPiece, BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, TypeckResults, WaitingExpression,
 };
 import compiler::hir::{
@@ -85,6 +86,8 @@ type struct BodyChecker {
     /// The form of its function it is, one that takes closures; none for the
     /// function as it is written.
     form:     Option<u32>;
+    /// The version of a function it is; none for what the program writes.
+    version:  Option<&FunctionVersion>;
     /// How many pieces of code that run while compiling what is checked is in.
     runs: u32;
     /// The expressions outside those that hold a piece of the program, but for
@@ -107,7 +110,7 @@ type struct BodyChecker {
             refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
             receiver: ReceiverForm::NotReceiver, reached: true, has_undecided_end: false, has_refused_run: false, left: [], continued: [],
             written_through: [], undecided: [], decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [], called_members: [], chosen: [],
-            form: Option::None, runs: 0, code_held: [], lambda_depth: 0,
+            form: Option::None, version: ctx.versions.of(id), runs: 0, code_held: [], lambda_depth: 0,
             measures: false,
         };
         made.make_room(&HirExtent::nothing());
@@ -146,18 +149,26 @@ type struct BodyChecker {
 
     /// The check of `id`, which has one: of its body, its value or the
     /// default values of its fields, what it writes read in `scope`; or of the
-    /// `form` of the function it is that takes closures.
+    /// `form` of the function it is that takes closures.  Of a function made
+    /// once for each set of types it says what is so of every type and refuses
+    /// nothing; no body is built of it.
     static check(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId, form: Option<u32>, scope: &ResolutionContext) -> TypeckResults {
         const owner: &HirOwner = program.owner(id);
+        const is_of_versions: boolean = BodyChecker::has_versions(program, owner, form);
+        const around: CheckAround = ctx.diagnostics.begin_check(is_of_versions);
+        ctx.versions.begin(id);
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         const lacking: i64 = ctx.const_table.times_lacking;
         // A form writes what the function does.
-        if (form.is_none()) { TypeBounds::of(ctx, program).body(id); }
+        if (form.is_none()) { TypeBounds::of(ctx, program).body(id, scope); }
         const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
         mut check: BodyChecker = BodyChecker::of(ctx, program, &checker, id, scope);
         match (&owner.item.kind) {
             HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
-                check.form = form;
+                check.form = match (check.version) {
+                    Option::Some(version) => { version.form }
+                    Option::None          => { form }
+                };
                 check.function(&signature, owner.body.unwrap());
                 check.opaque_result(&signature);
                 check.results.returned = check.returned;
@@ -170,6 +181,13 @@ type struct BodyChecker {
         if (!check.code_held.is_empty()) { check.results.only_compiles = Option::Some(HeldPiece { span: owner.expression(check.code_held[0]).span, held: check.results.type_of(check.code_held[0]) }); }
         check.results.is_refused = check.has_refused_run || ctx.diagnostics.errors_since(before) > 0;
         check.results.lacks_constant = ctx.const_table.times_lacking > lacking;
+        if (is_of_versions) {
+            check.results.is_refused = false;
+            check.results.lacks_constant = true;
+            ctx.const_table.times_lacking = lacking;
+        }
+        ctx.versions.end(id);
+        ctx.diagnostics.end_check(around);
         return check.results;
     }
 
@@ -185,10 +203,10 @@ type struct BodyChecker {
     private function(mut &this, signature: &HirSignature, body: HirExpressionId) -> void {
         this.returned_as = signature.result;
         this.receiver = signature.receiver;
-        this.ctx.type_resolver.bind_written_generics(&signature.generics, &this.scope);
+        if (this.version.is_none()) { this.ctx.type_resolver.bind_written_generics(&signature.generics, &this.scope); }
         this.returned = match (signature.result) {
             Option::Some(_) if (OpaqueResult::is_written(this.owner, signature)) => {
-                OpaqueResult::type_in(this.ctx, this.program, this.owner, &this.scope)
+                this.in_version(OpaqueResult::type_in(this.ctx, this.program, this.owner, &this.scope))
             }
             Option::Some(written) => { this.written_type(written) }
             Option::None          => { this.ctx.type_arena.get_void() }
@@ -201,7 +219,7 @@ type struct BodyChecker {
         }
         if (this.form.is_some()) { this.take_closures(signature, this.form.unwrap()); }
         this.read_scope();
-        if (this.form.is_some()) { this.bound_copied_closures(this.form.unwrap()); }
+        if (this.form.is_some() && this.version.is_none()) { this.bound_copied_closures(this.form.unwrap()); }
         const completes: boolean = this.comes_out(body);
         this.refuse_undecided();
         if (!completes || this.has_undecided_end) { return; }

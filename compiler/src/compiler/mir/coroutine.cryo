@@ -61,7 +61,7 @@ type struct Coroutine {
             for (mut t: i64 = 0; t < this.held.storages[i].types.length(); t++) { types.push(declared.in_own(this.ctx, this.held.storages[i].types[t])); }
             held.push(if (types.length() == 1) { types[0] } else { this.shared_type(declared, i, &types) });
         }
-        Coroutine::set_fields(this.ctx, declared, &held);
+        Coroutine::set_fields(this.ctx, declared, this.source.future, &held);
     }
 
     /// Refuse the body where the future would hold one of its own function's:
@@ -70,9 +70,10 @@ type struct Coroutine {
     refuse_holding_itself(&this, declared: &AsyncFuture, refused: mut &[Diagnostic]) -> void {
         const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
         mut own: [i64] = [];
+        const sought: SoughtFuture = if (this.is_apart()) { SoughtFuture::At(this.arena.concrete(this.source.future)) } else { SoughtFuture::Of(declared.definition) };
         for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
             if (this.held.place_of(MirLocalId { index: i as u32 }).is_some()
-                    && types.future_in(this.body.locals[i].local_type, SoughtFuture::Of(declared.definition)).is_some()) { own.push(i); }
+                    && types.future_in(this.body.locals[i].local_type, sought).is_some()) { own.push(i); }
         }
         for (mut s: i64 = 0; s < this.held.suspensions.length(); s++) {
             const left: &Suspension = &this.held.suspensions[s];
@@ -86,13 +87,20 @@ type struct Coroutine {
         }
     }
 
-    /// Have the future `declared` hold nothing but its state: its body is
-    /// refused or is not there.
-    static give_no_fields(ctx: mut CompilationContext*, declared: &AsyncFuture) -> void { Coroutine::set_fields(ctx, declared, &[]); }
+    /// Whether its future has fields no other instance of it has.
+    private is_apart(&this) -> boolean { return this.ctx.generic_registry.futures.is_apart(this.arena, this.source.future); }
 
-    private static set_fields(ctx: mut CompilationContext*, declared: &AsyncFuture, held: &[TypeRef]) -> void {
+    /// Have the future `declared`, or its instance `at`, hold nothing but its state: its body is
+    /// refused or is not there.
+    static give_no_fields(ctx: mut CompilationContext*, declared: &AsyncFuture, at: TypeRef) -> void { Coroutine::set_fields(ctx, declared, at, &[]); }
+
+    private static set_fields(ctx: mut CompilationContext*, declared: &AsyncFuture, at: TypeRef, held: &[TypeRef]) -> void {
         mut fields: [FieldInfo] = [FieldInfo::new(ctx.intern("state"), ctx.type_arena.get_u32(), Visibility::Private, true)];
         for (mut i: i64 = 0; i < held.length(); i++) { fields.push(FieldInfo::new(ctx.intern(f"held_{i}".as_str()), held[i], Visibility::Private, true)); }
+        if (ctx.generic_registry.futures.is_apart(ctx.type_arena, at)) {
+            InstanceTypes { ctx: ctx }.give_fields(at, fields);
+            return;
+        }
         ctx.give_made_fields(declared.definition, declared.declared, fields);
         ctx.generic_registry.futures.settle(declared.declared);
     }
@@ -100,14 +108,18 @@ type struct Coroutine {
     /// The type of the storage at `position`, which is of one of `types` at a
     /// time.
     private shared_type(&this, declared: &AsyncFuture, position: i64, types: &[TypeRef]) -> TypeRef {
-        const leaf: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(declared.definition).spelling());
+        // That of an instance with fields of its own names no type parameter.
+        const holder: DefId = if (this.is_apart()) { InstanceTypes { ctx: this.ctx }.definition_of(this.source.future, DefId::invalid()) } else { declared.definition };
+        mut parameters: [TypeRef] = [];
+        if (!this.is_apart()) { parameters.append(&declared.parameters); }
+        const leaf: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(holder).spelling());
         const definition: DefId = this.ctx.names.register_in_module(this.ctx.names.declaring_module(declared.definition), this.ctx.intern(f"{leaf}$Held_{position}".as_str()),
             DefKind::Type, this.source.scopes[0].span);
-        const made: TypeRef = this.ctx.declare_made_type(definition, TemplateKind::Union, SourceSpan::none(), &declared.parameters);
+        const made: TypeRef = this.ctx.declare_made_type(definition, TemplateKind::Union, SourceSpan::none(), &parameters);
         mut fields: [FieldInfo] = [];
         for (mut i: i64 = 0; i < types.length(); i++) { fields.push(FieldInfo::new(this.ctx.intern(f"as_{i}".as_str()), types[i], Visibility::Private, true)); }
         this.ctx.give_made_fields(definition, made, fields);
-        return this.ctx.made_type_at(made, &declared.parameters);
+        return this.ctx.made_type_at(made, &parameters);
     }
 
     // ---- Its bodies ----

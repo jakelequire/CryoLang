@@ -5,14 +5,14 @@
 /// one nothing calls is never warned of: it is there for others.  Nor is one
 /// with type parameters of its own, a static method, a method of a trait's
 /// implementation, or one a directive makes the linker or the test runner
-/// find.  Nor is a method whose name a macro's code writes: whose method
-/// that is depends on the types where the macro is called, which may be in
-/// another package.
+/// find.  Nor is a method whose name a macro's code writes, or that of a
+/// function made once for each set of types: whose method that is depends on
+/// the types where it is used, which may be in another package.
 
 namespace compiler::lints::uncalled;
 
 import compiler::ast::{ DeclarationNode, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr, Visibility, Walk, WrittenName };
-import compiler::typeck::{ CompilationContext, TypeckResults };
+import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
 import compiler::hir::{ HirItemKind, HirModule, HirOrigin, HirOwner, HirProgram, OwnerId };
 import compiler::lints::{ LintWarnings, WrittenBodies };
 import compiler::modules::{ ModuleOrigin };
@@ -21,7 +21,9 @@ import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
 
-/// The members the code of a package's macros names, of whatever types.
+/// The members that code of a package names whose types where it is used say
+/// what they are: its macros', and that of its functions made once for each set
+/// of types.
 type struct MembersInMacros {
     names: [SymbolStr];
 
@@ -64,7 +66,11 @@ type struct UncalledFunctions {
         for (module_ in program.modules().iterate_references()) {
             if (ctx.module_graph.get_module(module_.index as i64).origin == ModuleOrigin::Local) { items.append(&module_.items); }
         }
-        for (id in items.iterate_references()) { lint.collect_pasted(program.owner(*id)); }
+        for (id in items.iterate_references()) {
+            lint.collect_pasted(program.owner(*id));
+            const members: &Slice<OwnerId> = program.owner(*id).item.members();
+            for (mut i: i64 = 0; i < members.length(); i++) { lint.collect_pasted(program.owner(members[i])); }
+        }
         for (id in items.iterate_references()) { lint.item(*id); }
     }
 
@@ -72,6 +78,9 @@ type struct UncalledFunctions {
         match (&owner.item.kind) {
             HirItemKind::Macro(_) => {
                 this.pasted.walk_stmt(DeclarationNode::macro_of(this.ctx.declared.declaration_of(owner.item.definition)).body);
+            }
+            HirItemKind::Function(_) if (owner.body.is_some() && BodyChecker::has_versions(this.program, owner, Option::None)) => {
+                this.pasted.walk_decl(this.ctx.declared.declaration_of(owner.item.definition));
             }
             _ => { }
         }
@@ -84,15 +93,29 @@ type struct UncalledFunctions {
 
     private item(&this, id: OwnerId) -> void {
         const owner: &HirOwner = this.program.owner(id);
-        WrittenBodies::check(this.ctx, owner);
+        this.written(owner);
         const members: &Slice<OwnerId> = owner.item.members();
-        for (mut i: i64 = 0; i < members.length(); i++) { WrittenBodies::check(this.ctx, this.program.owner(members[i])); }
+        for (mut i: i64 = 0; i < members.length(); i++) { this.written(this.program.owner(members[i])); }
         match (&owner.item.kind) {
             HirItemKind::Function(_) => { this.function(owner, false); }
             HirItemKind::Struct(_) | HirItemKind::Union(_) => { this.methods(members); }
             HirItemKind::Implementation(made) if (made.implemented.is_none()) => { this.methods(members); }
             _ => { }
         }
+    }
+
+    /// Warn of what is written in the body of `owner`.  Which code a function
+    /// made once for each set of types holds, only those made say; of one
+    /// nothing uses nothing is said.
+    private written(&this, owner: &HirOwner) -> void {
+        if (!BodyChecker::has_versions(this.program, owner, Option::None)) {
+            WrittenBodies::check(this.ctx, owner);
+            return;
+        }
+        const versions: [OwnerId] = this.ctx.versions.versions_of(owner.id);
+        if (versions.is_empty()) { return; }
+        WrittenBodies::check(this.ctx, owner);
+        for (mut i: i64 = 0; i < versions.length(); i++) { WrittenBodies::check(this.ctx, this.program.owner(versions[i])); }
     }
 
     private methods(&this, members: &Slice<OwnerId>) -> void {

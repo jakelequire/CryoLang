@@ -30,7 +30,7 @@ import compiler::ast::{
     ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, WrittenName,
 };
-import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan, UsedVersion };
 import compiler::hir::{
     HirAlias, HirArray, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
     HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenPieces, HirGlobal,
@@ -91,6 +91,13 @@ type struct LoweredPiece {
     nodes: HirNodes;
     /// What the code is.
     root:  HirExpressionId;
+}
+
+/// A function whose nodes were lowered last.
+type struct LoweredFunction {
+    item:   HirItem;
+    origin: HirOrigin;
+    body:   Option<HirExpressionId>;
 }
 
 /// What decides about a choice, as code that runs while compiling.
@@ -702,6 +709,22 @@ type struct HirLowering {
         return this.program.add(HirOwner::new(item, origin, body, nodes), this.module_index, key);
     }
 
+    /// The number of the lambda met now, among those of its module; in a version
+    /// of a function among those of the version, which is the same whichever
+    /// others there are.
+    next_lambda(mut &this) -> u32 {
+        match (this.nodes.version_lambdas) {
+            Option::Some(number) => {
+                this.nodes.version_lambdas = Option::Some(number + 1);
+                return number;
+            }
+            Option::None         => { }
+        }
+        const number: u32 = this.lambdas[this.module_index as i64];
+        this.lambdas[this.module_index as i64] += 1;
+        return number;
+    }
+
     /// Record that lowering has no form for `reason` at `span`.
     fail(mut &this, reason: string, span: SourceSpan) -> void {
         this.failures.push(HirLoweringFailure { reason: reason, span: span });
@@ -909,10 +932,9 @@ type struct HirLowering {
     /// holds (a module declaration).
     lower_item(mut &this, d: DeclarationNode*) -> Option<OwnerId> {
         return match (d.kind) {
-            DeclKind::Function(f)   => { Option::Some(this.lower_function(d, f, d.span, f.visibility, f.is_static, false, &d.attached_directives, d.documentation)) }
-            DeclKind::Method(m)     => {
-                Option::Some(this.lower_function(m.func, DeclarationNode::fn_of(m.func), m.func.span, m.visibility, m.is_static, false,
-                    &d.attached_directives, d.documentation))
+            DeclKind::Function(_) | DeclKind::Method(_) => {
+                const lowered: LoweredFunction = this.lower_declared_function(d);
+                Option::Some(this.finish(lowered.item, lowered.origin, lowered.body))
             }
             DeclKind::Intrinsic(f)  => { Option::Some(this.lower_intrinsic(d, f)) }
             DeclKind::Struct(s)     => { Option::Some(this.lower_struct(d, s)) }
@@ -943,7 +965,8 @@ type struct HirLowering {
             const declared: FunctionDecl* = DeclarationNode::fn_of(f);
             const visibility: Visibility = if (block.is_c_import()) { Visibility::Public } else { declared.visibility };
             const span: SourceSpan = if (block.is_c_import()) { d.span } else { f.span };
-            items.push(this.lower_function(f, declared, span, visibility, declared.is_static, true, &f.attached_directives, f.documentation));
+            const lowered: LoweredFunction = this.lower_function(f, declared, span, visibility, declared.is_static, true, &f.attached_directives, f.documentation);
+            items.push(this.finish(lowered.item, lowered.origin, lowered.body));
         }
     }
 
@@ -963,24 +986,76 @@ type struct HirLowering {
         return members;
     }
 
+    /// The function or the method `d` declares.
+    private lower_declared_function(mut &this, d: DeclarationNode*) -> LoweredFunction {
+        return match (d.kind) {
+            DeclKind::Method(m) => {
+                this.lower_function(m.func, DeclarationNode::fn_of(m.func), m.func.span, m.visibility, m.is_static, false, &d.attached_directives, d.documentation)
+            }
+            _                   => {
+                const f: FunctionDecl* = DeclarationNode::fn_of(d);
+                this.lower_function(d, f, d.span, f.visibility, f.is_static, false, &d.attached_directives, d.documentation)
+            }
+        };
+    }
+
+    /// Lower the function `written` once more, for the version of it that `used`
+    /// is.
+    lower_version(mut &this, written: OwnerId, used: UsedVersion*) -> HirOwner {
+        const owner: &HirOwner = this.program.owner(written);
+        this.module_index = owner.module_index;
+        this.nodes = HirNodes::new();
+        this.nodes.version_lambdas = Option::Some(0);
+        this.place = HirPlace::outside(this.environments.open(Option::None));
+        this.place.pasted = new PastedFrom::of_version(used);
+        this.pasted_at = Option::None;
+        const lowered: LoweredFunction = this.lower_declared_function(this.declared.declaration_of(owner.item.definition));
+        this.report_failures();
+        const nodes: HirNodes = pointer::read(&this.nodes);
+        pointer::write(&this.nodes, HirNodes::new());
+        return HirOwner::new(lowered.item, lowered.origin, lowered.body, nodes);
+    }
+
     /// A function written at `span`, or a method's function with the
     /// visibility, the `static`, the `directives` and the comment the method is written
     /// with, which the method holds and not its function.  A function written
     /// `intrinsic function` with type parameters is an intrinsic: the
     /// operation its name lowers as.
     lower_function(mut &this, d: DeclarationNode*, f: FunctionDecl*, span: SourceSpan, visibility: Visibility,
-                   is_static: boolean, is_extern: boolean, directives: &[DirectiveNode*], documentation: string) -> OwnerId {
+                   is_static: boolean, is_extern: boolean, directives: &[DirectiveNode*], documentation: string) -> LoweredFunction {
         const definition: DefId = this.answers.definition(d.id);
         const signature: HirSignature = this.lower_signature(&f.generic_params, &f.parameters, f.return_type_annotation,
             &f.trait_bounds, f.bounds_anchor, visibility, is_static, f.is_async, f.is_variadic, is_extern, false);
         mut body: Option<HirExpressionId> = Option::None;
-        if (f.body != null) { body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written)); }
+        if (f.body != null) {
+            body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written));
+            this.nodes.runs_code = this.runs_code(d.id);
+        }
         const kind: HirItemKind = if (f.is_intrinsic) { HirItemKind::Intrinsic(signature) } else { HirItemKind::Function(signature) };
-        return this.finish(HirItem {
+        const item: HirItem = HirItem {
             definition: definition, name: f.name.spelling(), kind: kind, directives: Directive::all_of(directives), documentation: documentation, span: span,
             name_span: d.name_span,
-        },
-            HirLowering::origin_of(d), body);
+        };
+        return LoweredFunction { item: item, origin: HirLowering::origin_of(d), body: body };
+    }
+
+    /// Whether the body of the function `declaration` holds code that runs while
+    /// compiling, or calls a macro whose code does.
+    private runs_code(&this, declaration: NodeId) -> boolean {
+        mut bodies: [NodeId] = [declaration];
+        for (mut i: i64 = 0; i < bodies.length(); i++) {
+            match (this.answers.table().runs_of(bodies[i])) {
+                Option::Some(written) => {
+                    if (written.holds_one) { return true; }
+                    for (called in written.macros.iterate_references()) {
+                        const pasted: NodeId = this.declared.declaration_of(*called).id;
+                        if (!bodies.contains(&pasted)) { bodies.push(pasted); }
+                    }
+                }
+                Option::None          => { }
+            }
+        }
+        return false;
     }
 
     lower_intrinsic(mut &this, d: DeclarationNode*, f: IntrinsicDecl*) -> OwnerId {

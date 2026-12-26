@@ -23,6 +23,7 @@ import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
+import std::core::mem;
 import std::fmt;
 
 /// How a node is to be read where the tree as written leaves it to what a
@@ -111,6 +112,17 @@ type struct SoughtName {
     is_called: boolean;
 }
 
+/// What the body of a function or of a macro is written with that runs while
+/// compiling.
+type struct WrittenRuns {
+    /// Whether it holds such code itself.
+    holds_one: boolean;
+    /// The macros it calls, whose code stands in it.
+    macros:    [DefId];
+
+    static none() -> WrittenRuns { return WrittenRuns { holds_one: false, macros: [] }; }
+}
+
 /// The definitions the brace entries of one import name: `definitions[k]`
 /// is named by the entry at position `entries[k]`.
 type struct ImportedDefinitions {
@@ -155,6 +167,11 @@ private:
     /// Each name that `$` inserts and that is refused nowhere, by the node of
     /// what inserts it.
     sought:      HashMap<u64, SoughtName, GlobalAllocator, FnvHasher>;
+    /// What each function and each macro is written with that runs while
+    /// compiling, by its declaration's node; nothing for one with none.
+    runs:        HashMap<u64, WrittenRuns, GlobalAllocator, FnvHasher>;
+    /// That of the body whose names are being resolved.
+    runs_here:   WrittenRuns;
     /// How many answers were recorded, for the stamping's own check: one
     /// for each node given a definition, a binding, a name, a member or a
     /// refusal, and one for each import with entries, each reading and each
@@ -204,6 +221,7 @@ public:
             macro_calls: HashMap::<u64, MacroCall, GlobalAllocator, FnvHasher>::new(),
             given_to: HashMap::<u64, NodeId, GlobalAllocator, FnvHasher>::new(),
             sought: HashMap::<u64, SoughtName, GlobalAllocator, FnvHasher>::new(),
+            runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(), runs_here: WrittenRuns::none(),
             recorded: 0, deferred: false,
         };
     }
@@ -464,6 +482,10 @@ public:
         if (this.readings.contains_key(&at)) {
             panic(fmt::format("node %llu was given a second reading", at).into_raw(), intrinsics::location());
         }
+        match (reading) {
+            Reading::TypeValue(_) | Reading::CodeFunction(_) => { this.note_run(); }
+            _                                                => { }
+        }
         this.readings.insert(at, reading);
         this.count();
     }
@@ -481,6 +503,7 @@ public:
         if (this.macro_calls.contains_key(&at)) {
             panic(fmt::format("node %llu was recorded as a macro's call twice", at).into_raw(), intrinsics::location());
         }
+        for (called in call.macros.iterate_references()) { this.runs_here.macros.push(called.definition); }
         this.macro_calls.insert(at, call);
         this.count();
     }
@@ -492,6 +515,25 @@ public:
         const at: u64 = node.position();
         return this.macro_calls.get_reference(&at);
     }
+
+    /// Say that the names of a body are resolved from here on.
+    open_body(mut &this) -> void { this.runs_here = WrittenRuns::none(); }
+
+    /// Say that the code whose names are being resolved holds some that runs
+    /// while compiling.
+    note_run(mut &this) -> void { this.runs_here.holds_one = true; }
+
+    /// Say that the names resolved since `open_body` are those of the body of
+    /// the function or the macro `declaration`.
+    close_body(mut &this, declaration: NodeId) -> void {
+        mut found: WrittenRuns = WrittenRuns::none();
+        mem::swap(&found, &this.runs_here);
+        if (found.holds_one || !found.macros.is_empty()) { this.runs.insert(declaration.position(), found); }
+    }
+
+    /// What the function or the macro `declaration` is written with that runs
+    /// while compiling; none where it has none.
+    runs_of(&this, declaration: NodeId) -> Option<&WrittenRuns> { return this.runs.get_reference(&declaration.position()); }
 
     /// Record that `argument` of a macro's call is for the parameter
     /// `parameter` declares.

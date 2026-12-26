@@ -5,8 +5,9 @@
 
 namespace compiler::thir::program;
 
-import compiler::types::{ FamilyOwner, OverloadId, TypeKey, TypeRef };
+import compiler::types::{ AsyncFuture, FamilyOwner, OverloadId, TypeKey, TypeRef };
 import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
+import compiler::diag::{ SourceSpan };
 import compiler::hir::{ HirOwner, HirProgram, OwnerId };
 import compiler::names::{ DefId, DefKey };
 import compiler::thir::{ BodyOwner, FunctionInstance, ThirBody, ThirBuilder };
@@ -50,8 +51,8 @@ private:
     /// The bodies giving the globals of another program carried into this one
     /// their values.
     carried:  HashMap<DefKey, ThirBody*, GlobalAllocator, FnvHasher>;
-    /// The bodies, those of the whole program first and in its order once
-    /// they are all built.
+    /// The bodies the program writes, those of the whole program first and in
+    /// its order once they are all built.
     order:    [ItemBody*];
     /// The item each body is written in, by where the body lies.
     written_in: HashMap<u64, ItemBody*, GlobalAllocator, FnvHasher>;
@@ -78,7 +79,8 @@ public:
     add(mut &this, body: ItemBody) -> ItemBody* {
         this.bodies.push(Box::new(body));
         const kept: ItemBody* = this.bodies[this.bodies.length() - 1].as_pointer();
-        this.order.push(kept);
+        // A version is built where it is used, as every instance is.
+        if (this.program.owner(kept.owner).version_of.is_none()) { this.order.push(kept); }
         match (kept.form) {
             Option::Some(form) => { this.by_form.insert(form, kept); }
             Option::None       => { this.by_owner.insert(kept.owner.index, kept); }
@@ -182,9 +184,26 @@ public:
     /// is refused.
     body_of(mut &this, owner: OwnerId) -> ThirBody* { return this.body_in(owner, Option::None); }
 
-    /// The body `found` runs; null for a function that has none, and one that
-    /// is refused.
-    instance_body(mut &this, found: &FunctionInstance) -> ThirBody* { return this.body_in(found.function, found.form); }
+    /// The body `found`, which something at `asked` uses, runs: of a function made
+    /// once for each set of types, its own.  Null for a function that has none,
+    /// and one that is refused.
+    instance_body(mut &this, found: &FunctionInstance, asked: SourceSpan) -> ThirBody* {
+        if (!BodyChecker::has_versions(this.program, this.program.owner(found.function), found.form)) { return this.body_in(found.function, found.form); }
+        return match (BodyChecker::version(this.ctx, this.program, found.function, found.form, &found.bindings, asked)) {
+            Option::Some(version) => { this.body_in(version, Option::None) }
+            Option::None          => { null }
+        };
+    }
+
+    /// The body of the function whose future `made` is, where that is `at`, which
+    /// something at `asked` has a value of.
+    future_body(mut &this, made: &AsyncFuture, at: TypeRef, asked: SourceSpan) -> ThirBody* {
+        if (!this.ctx.generic_registry.futures.is_apart(this.ctx.type_arena, at)) { return this.body_of(made.function); }
+        return match (BodyChecker::version(this.ctx, this.program, made.function, Option::None, &made.bindings_at(this.ctx, at), asked)) {
+            Option::Some(version) => { this.body_of(version) }
+            Option::None          => { null }
+        };
+    }
 
     private body_in(mut &this, owner: OwnerId, form: Option<u32>) -> ThirBody* {
         const known: ItemBody* = this.built(owner, form);
@@ -216,7 +235,7 @@ public:
             Option::Some(decided) if (!decided.is_refused) => { decided }
             _                                              => {
                 // The archive's own build found nothing wrong with it.
-                if (ctx.is_archived_function(owner)) {
+                if (ctx.is_archived_function(owner) && owner.version_of.is_none()) {
                     const name: string = ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition));
                     ctx.ice(f"the check refused the body of `{name}`, which the library's own build accepted");
                 }
