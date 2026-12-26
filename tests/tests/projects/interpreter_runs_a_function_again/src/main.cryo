@@ -1,0 +1,115 @@
+///! One function of a program run by the interpreter with given values, over
+///! and over in one process.  Every run gives what the first of its kind did,
+///! and the process stays as it was: it does not end, handles its signals as
+///! before, and has its directory and its environment back.
+
+namespace Main;
+
+import compiler::diag::{ SourceSpan };
+import compiler::driver::{ CompilerConfig, CompilerInstance, InterpretedProgram, ProjectBuild };
+import compiler::interpret::{ Address, Machine, MachineArgument, MirInterpreter, ProcessEnding, Scalar, Stop, StopKind };
+import compiler::mir::{ MirInstance };
+import compiler::thir::{ BodyOwner, IntegerKind };
+import compiler::types::{ OverloadId };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::env;
+import std::ffi::libc;
+import std::fmt;
+
+type struct Runs {
+    build: ProjectBuild;
+
+    /// The program's function `name`.
+    private entry(&this, name: string) -> OverloadId {
+        for (mut i: i64 = 0; i < this.build.program.bodies.count_kept(); i++) {
+            const instance: MirInstance* = this.build.program.bodies.at(i);
+            match (instance.body.owner) {
+                BodyOwner::Function(entry) => {
+                    const path: string = this.build.ctx.names.shown_path(this.build.ctx.decl_index.entry_definition(entry));
+                    if (Str::new(path) == f"Main::{name}".as_str()) { return entry; }
+                }
+                _ => { }
+            }
+        }
+        return OverloadId::invalid();
+    }
+
+    /// Run `name` with `numbers` in an interpreter of its own, and write what
+    /// it gave or why it stopped.
+    run(&this, name: string, numbers: &[i32]) -> void {
+        mut program: InterpretedProgram = InterpretedProgram::new(this.build.ctx, this.build.program, Machine::NO_STEP_LIMIT);
+        const interpreter: mut MirInterpreter* = program.interpreter();
+        mut values: [MachineArgument] = [];
+        for (mut i: i64 = 0; i < numbers.length(); i++) {
+            values.push(MachineArgument { value: Scalar::Integer(Runs::NUMBER.reduce(numbers[i] as u32), Runs::NUMBER), argument_type: this.build.ctx.type_arena.get_i32() });
+        }
+        const ending: Result<Option<Scalar>, Stop> = interpreter.run_function(this.entry(name), &values);
+        fmt::println(f"{name}: {Runs::text_of(interpreter, &ending)}");
+    }
+
+    private const NUMBER: IntegerKind = IntegerKind::new(32, true);
+
+    private static text_of(interpreter: MirInterpreter*, ending: &Result<Option<Scalar>, Stop>) -> String {
+        return match (ending) {
+            Result::Ok(Option::None)                          => { String::from("nothing") }
+            Result::Ok(Option::Some(Scalar::Integer(bits, _))) => { f"{bits as i32}" }
+            // Its fields, read where the function left them.
+            Result::Ok(Option::Some(Scalar::Pointer(place)))  => { f"({Runs::number_at(interpreter, place)}, {Runs::number_at(interpreter, place.advanced(4))})" }
+            Result::Ok(_)                                     => { String::from("another value") }
+            Result::Err(stop)                                 => {
+                match (&stop.kind) {
+                    StopKind::Panic                                  => { f"panic: {stop.message}" }
+                    StopKind::Process(ProcessEnding::Exit(code))     => { f"exit {code}" }
+                    StopKind::Process(ProcessEnding::AtOnce(code))   => { f"exit at once {code}" }
+                    StopKind::Process(ProcessEnding::Abort)          => { String::from("abort") }
+                    StopKind::Process(ProcessEnding::Signal(number)) => { f"signal {number}" }
+                    _                                                => { stop.line() }
+                }
+            }
+        };
+    }
+
+    private static number_at(interpreter: MirInterpreter*, place: Address) -> i32 {
+        return interpreter.machine.load_integer(place, Runs::NUMBER, SourceSpan::none()).unwrap() as i32;
+    }
+}
+
+/// How the process stands, which no run is to change.
+function standing() -> String {
+    const handler: void* = libc::signal(libc::SIGTERM, libc::SIG_DFL as void*);
+    libc::signal(libc::SIGTERM, handler);
+    const first: String = env::var("INTERPRETED_FIRST").unwrap_or(String::from("none"));
+    const third: String = env::var("INTERPRETED_THIRD").unwrap_or(String::from("none"));
+    const has_second: boolean = env::var("INTERPRETED_SECOND").is_some();
+    return f"{handler as u64} {env::current_directory().unwrap()} {first} {has_second} {third}";
+}
+
+function main() -> i32 {
+    env::set_var("INTERPRETED_FIRST", "kept");
+    env::set_var("INTERPRETED_THIRD", "kept too");
+    mut options: CompilerConfig = CompilerConfig::default();
+    options.stdlib_path_override = "../../../../stdlib";
+    const compiler: CompilerInstance = CompilerInstance::new(options);
+    const runs: Runs = Runs { build: compiler.compile_for_interpret("program/main.cryo") };
+    if (!runs.build.result.success || runs.build.ctx == null) { return 2; }
+
+    const before: String = standing();
+    for (mut round: i32 = 1; round <= 2; round++) {
+        fmt::println(f"round {round}");
+        runs.run("added", &[5]);
+        runs.run("fails", &[7]);
+        runs.run("added", &[5]);
+        runs.run("corner", &[3, -4]);
+        runs.run("leaves", &[3]);
+        runs.run("leaves_on_a_thread", &[4]);
+        runs.run("leaves_at_once", &[6]);
+        runs.run("aborts", &[]);
+        runs.run("moves_away", &[]);
+        runs.run("is_signalled", &[]);
+        runs.run("signals_itself", &[]);
+        runs.run("leaves_a_thread", &[]);
+    }
+    fmt::println(f"the process is as it was: {standing() == before}");
+    return 0;
+}

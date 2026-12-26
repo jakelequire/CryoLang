@@ -23,10 +23,9 @@ import std::ffi::libc;
 import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::thread;
 
-/// The pipe the signals are noted in, below zero before there is one: the
-/// host's handler finds it here.
-private mut g_noted_from: i32 = -1;
-private mut g_noted_in:   i32 = -1;
+/// Where the signals are noted, below zero while they are not: the host's
+/// handler finds it here.
+private mut g_noted_in: i32 = -1;
 
 /// How many signals were noted.
 private const NOTED: Atomic<u64> = Atomic::<u64>::new(0);
@@ -37,10 +36,16 @@ type struct Signals {
     /// Whether the courier runs, and its thread of the program.
     is_heard:  boolean;
     courier:   mut ProgramThread*;
+    /// The host's thread it is on, and whether it runs a function of the
+    /// program's.
+    host:        Option<thread::JoinHandle<()>>;
+    is_handling: boolean;
+    /// Where it reads the signals noted.
+    noted_from:  i32;
     /// How many of those noted the program has handled.
     handled:   u64;
 
-    static new() -> Signals { return Signals { handlers: HashMap::<i32, Address>::new(), is_heard: false, courier: null, handled: 0 }; }
+    static new() -> Signals { return Signals { handlers: HashMap::<i32, Address>::new(), is_heard: false, courier: null, host: Option::None, is_handling: false, noted_from: -1, handled: 0 }; }
 }
 
 implement struct Machine {
@@ -51,6 +56,22 @@ implement struct Machine {
         const noted: u64 = NOTED.load(MemoryOrder::Acquire);
         while (this.signals.handled < noted) { this.wait(Awaited::Signal, Threads::NEVER, span)?; }
         return Result::Ok(());
+    }
+
+    /// The program has ended and the host notes no more signals: the courier
+    /// goes too, but for one in a call of C, which may never end.
+    stop_hearing(mut &this) -> void {
+        const host: thread::JoinHandle<()> = match (this.signals.host.take()) {
+            Option::Some(running) => { running }
+            Option::None          => { return; }
+        };
+        if (this.signals.is_handling && this.signals.courier.is_in_c()) {
+            host.detach();
+            return;
+        }
+        end_notes();
+        host.join().unwrap();
+        close_notes(this.signals.noted_from);
     }
 }
 
@@ -120,15 +141,17 @@ implement struct MirInterpreter {
     /// Have the signals noted from now on, and the courier bring them.
     private hear_signals(mut &this, span: SourceSpan) -> Result<(), Stop> {
         if (this.machine.signals.is_heard) { return Result::Ok(()); }
-        if (!open_notes()) { return Result::Err(Machine::not_covered("a signal the host has no pipe for", span)); }
+        const from: i32 = open_notes();
+        if (from < 0) { return Result::Err(Machine::not_covered("a signal the host has no pipe for", span)); }
         const interpreter: mut MirInterpreter* = &this;
         const started: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
             .stack_size(Machine::STACK_BYTES)
-            .try_spawn(move () -> () { MirInterpreter::on_thread(() -> () { interpreter.bring_signals(); }); });
+            .try_spawn(move () -> () { interpreter.bring_signals(from); });
         match (started) {
-            Result::Ok(host) => { host.detach(); }
+            Result::Ok(host) => { this.machine.signals.host = Option::Some(host); }
             Result::Err(_)   => { return Result::Err(Machine::not_covered("a signal the host has no thread for", span)); }
         }
+        this.machine.signals.noted_from = from;
         this.machine.signals.is_heard = true;
         this.machine.signals.handled = NOTED.load(MemoryOrder::Acquire);
         // Only the host knows when one comes: every thread may wait for it.
@@ -140,40 +163,45 @@ implement struct MirInterpreter {
     hear_again(mut &this, span: SourceSpan) -> Result<(), Stop> {
         if (!this.machine.signals.is_heard) { return Result::Ok(()); }
         this.machine.signals.is_heard = false;
-        close_notes();
+        match (this.machine.signals.host.take()) {
+            Option::Some(gone) => { gone.detach(); }
+            Option::None       => { }
+        }
+        close_notes(this.machine.signals.noted_from);
         return this.hear_signals(span);
     }
 
     /// The courier: call the program's function for each signal noted, until
-    /// the process ends.
-    private bring_signals(mut &this) -> void {
+    /// the program ends.
+    private bring_signals(mut &this, from: i32) -> void {
         hold_signals();
+        const interpreter: mut MirInterpreter* = &this;
         const courier: mut ProgramThread* = this.machine.threads.here();
         loop {
-            const number: i32 = next_noted();
-            if (number < 0 || !this.machine.come_from_c(courier)) {
-                courier.let_go();
-                return;
-            }
+            const number: i32 = next_noted(from);
+            if (number <= 0 || !this.machine.come_from_c(courier)) { break; }
             this.machine.signals.courier = courier;
-            match (this.handled(number)) {
+            this.machine.signals.is_handling = true;
+            match (MirInterpreter::guarded(() -> Result<(), Stop> { return interpreter.handled(number); })) {
                 Result::Ok(_)     => { }
                 Result::Err(stop) => {
                     this.machine.threads.end_program(Result::Err(stop));
-                    courier.let_go();
-                    return;
+                    break;
                 }
             }
+            this.machine.signals.is_handling = false;
             // One the function raised is sent when it is over.
             let_signals_in();
             this.machine.signals.handled += 1;
             this.machine.threads.wake_all(Awaited::Signal);
             this.machine.leave_for_c(courier);
         }
+        courier.end();
+        courier.let_go();
     }
 
-    /// Call the program's function for the signal `number`.
-    private handled(mut &this, number: i32) -> Result<(), Stop> {
+    /// Call the program's function for the signal `number`, where it has one.
+    handled(mut &this, number: i32) -> Result<(), Stop> {
         const handler: Address = match (this.machine.signals.handlers.get(&number)) {
             Option::Some(found) => { found }
             Option::None        => { return Result::Ok(()); }
@@ -202,41 +230,63 @@ private function noting_handler() -> u64 {
     return handler as void* as u64;
 }
 
+/// Have the signals noted: where they are read, or below zero.
 ![target(unix)]
-private function open_notes() -> boolean {
+private function open_notes() -> i32 {
     mut ends: [i32; 2] = [-1, -1];
-    if (libc::pipe2(&ends as mut i32*, libc::O_CLOEXEC) != 0) { return false; }
+    if (libc::pipe2(&ends as mut i32*, libc::O_CLOEXEC) != 0) { return -1; }
     // Noting never waits, whatever the thread it happens on holds.
     libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK);
-    g_noted_from = ends[0];
     g_noted_in = ends[1];
-    return true;
+    return ends[0];
+}
+
+/// Note that no signal comes any more, as the number no signal has.
+![target(unix)]
+private function end_notes() -> void {
+    const none: u8 = 0;
+    libc::write(g_noted_in, &none, 1);
 }
 
 ![target(unix)]
-private function close_notes() -> void {
-    libc::close(g_noted_from);
+private function close_notes(from: i32) -> void {
+    libc::close(from);
     libc::close(g_noted_in);
+    g_noted_in = -1;
 }
 
-/// The next signal noted, waited for; below zero for no more.
+/// The next signal noted, waited for; zero or below for no more.
 ![target(unix)]
-private function next_noted() -> i32 {
+private function next_noted(from: i32) -> i32 {
     mut byte: u8 = 0;
     loop {
-        const count: i64 = libc::read(g_noted_from, &byte, 1);
+        const count: i64 = libc::read(from, &byte, 1);
         if (count == 1) { return byte as i32; }
         if (count == 0 || libc::errno() != libc::EINTR) { return -1; }
     }
 }
 
+/// The signals a thread held back.
+type struct HeldSignals {
+    private held: [u64; 16];
+
+    /// Have the thread calling this hold back these again and no others.
+    ![target(unix)]
+    hold_again(&this) -> void { libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, &this.held as u8*, null); }
+    ![target(windows)]
+    hold_again(&this) -> void { }
+}
+
 /// Send none of the process's signals to the thread calling this, which is
-/// the interpreter's own: they are for the program's threads.
+/// the interpreter's own: they are for the program's threads.  What it held
+/// back before.
 ![target(unix)]
-function hold_signals() -> void {
+function hold_signals() -> HeldSignals {
+    mut before: HeldSignals = HeldSignals { held: [0; 16] };
     mut all: [u64; 16] = [0; 16];
     libc::sigfillset(&all as mut u8*);
-    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, &all as u8*, null);
+    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, &all as u8*, &before.held as mut u8*);
+    return before;
 }
 
 /// Take the signals sent to this thread, and hold the ones after them.
@@ -256,13 +306,15 @@ function sends_signals() -> boolean { return false; }
 ![target(windows)]
 private function noting_handler() -> u64 { return 0; }
 ![target(windows)]
-private function open_notes() -> boolean { return false; }
+private function open_notes() -> i32 { return -1; }
 ![target(windows)]
-private function close_notes() -> void { }
+private function end_notes() -> void { }
 ![target(windows)]
-private function next_noted() -> i32 { return -1; }
+private function close_notes(from: i32) -> void { }
 ![target(windows)]
-function hold_signals() -> void { }
+private function next_noted(from: i32) -> i32 { return -1; }
+![target(windows)]
+function hold_signals() -> HeldSignals { return HeldSignals { held: [0; 16] }; }
 ![target(windows)]
 private function let_signals_in() -> void { }
 

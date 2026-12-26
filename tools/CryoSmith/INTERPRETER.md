@@ -347,6 +347,19 @@ interpreter's calls the program's function for each one noted
 two instructions of the others, and has run by the time a call of C that the
 signal cut short, or that sent it, gives its result.
 
+**The process.** It is not the program's: one run, of a whole program or of
+one function (`MirInterpreter::run_program`, `run_function`), leaves it as it
+was, and another may follow (`process.cryo`). A program that ends its process
+ends its run instead: by `exit`, by `_exit` and its like, by `abort`, by a
+signal it sends itself that nothing handles. `cryo interpret` then ends in
+that way itself. What the program gave `atexit` is called by the interpreter
+when `main` has returned, when `exit` is called and after a panic nothing
+catches. How the signals it handled were handled before, the current
+directory and the environment are put back at the end. A process the program
+makes with `fork` is the program's own, and ends when the program does there.
+C code that itself ends the process, or a fault in it, is not kept from doing
+so.
+
 **What is not covered:** a function that handles a fault (`SIGSEGV`,
 `SIGBUS`, `SIGFPE`, `SIGILL`) or that asks where the signal came from
 (`SA_SIGINFO`), `longjmp`, and

@@ -1,0 +1,63 @@
+/// One run of a compiled program by the interpreter, with what it calls C by:
+/// the program's C libraries, and the code its calls go through.
+
+namespace compiler::driver::interpreted_program;
+
+import compiler::codegen::{ HostCode };
+import compiler::interpret::{ MirInterpreter };
+import compiler::link::{ LinkerConfig, ProgramLibraries };
+import compiler::mir::{ MirProgram };
+import compiler::typeck::{ CompilationContext };
+import std::alloc::box::{ Box };
+import std::collections::string::{ String };
+import std::core::drop::{ Drop };
+
+type struct InterpretedProgram {
+    // None only once they are left to C.
+    private running:   Option<Box<MirInterpreter>>;
+    private libraries: Option<Box<ProgramLibraries>>;
+    private code:      Option<Box<HostCode>>;
+    /// Why the program cannot call C, though it is for this machine.
+    refused: Option<String>;
+
+    /// A run of `program`, built in `ctx`, stopping after `step_limit` steps.
+    static new(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64) -> InterpretedProgram {
+        mut running: Box<MirInterpreter> = Box::new(MirInterpreter::new(ctx, program, step_limit));
+        mut libraries: Box<ProgramLibraries> = Box::new(ProgramLibraries::of(ctx, program));
+        mut code: Option<Box<HostCode>> = Option::None;
+        mut refused: Option<String> = Option::None;
+        // Only the host's own programs can call what is in this process.
+        if (LinkerConfig::linker_config_for_triple(ctx.options.target_triple).host) {
+            match (HostCode::make(ctx)) {
+                Result::Ok(made)    => {
+                    mut calls: Box<HostCode> = made;
+                    running.get_mutable().machine.c.connect(calls.get_mutable(), libraries.get_mutable());
+                    code = Option::Some(calls);
+                }
+                Result::Err(reason) => { refused = Option::Some(reason); }
+            }
+        }
+        return InterpretedProgram { running: Option::Some(running), libraries: Option::Some(libraries), code: code, refused: refused };
+    }
+
+    interpreter(mut &this) -> mut MirInterpreter* {
+        return match (&this.running) {
+            Option::Some(running) => { running.get_mutable() }
+            Option::None          => { null }
+        };
+    }
+}
+
+implement trait Drop for struct InterpretedProgram {
+    /// What a call of C that has not ended goes on with stays until the
+    /// process ends.
+    drop(mut &this) -> void {
+        if (!this.interpreter().machine.threads.outlive_the_run()) { return; }
+        this.running.take().unwrap().into_raw();
+        this.libraries.take().unwrap().into_raw();
+        match (this.code.take()) {
+            Option::Some(made) => { made.into_raw(); }
+            Option::None       => { }
+        }
+    }
+}

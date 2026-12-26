@@ -1,4 +1,6 @@
-/// The interpreter of MIR: runs a program's `main`.  It is here that a call
+/// The interpreter of MIR: runs a program's `main`, or one function of it.
+/// Each run is an interpreter's own, with the program's memory and globals
+/// as they are at a program's start.  It is here that a call
 /// finds the body it runs, a global its first value and a release its
 /// destructor.  A body is translated the first time it is called
 /// (`translation.cryo`), and its code is run by `execution.cryo`.
@@ -10,10 +12,10 @@ import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind };
 import compiler::interpret::{
-    Address, Awaited, Called, CallSite, Code, Execution, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, Scalar, Stop, Threads,
+    Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, Scalar, Stop, Threads,
     Translation, hold_signals, sends_signals,
 };
-import compiler::types::{ GlobalEntry, OverloadId, TypeRef };
+import compiler::types::{ GlobalEntry, OverloadId, Type, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
@@ -21,6 +23,12 @@ import std::core::panic_unwind::{ catch_unwind };
 import std::ffi::libc;
 import std::sys::syscall;
 import std::thread;
+
+/// What a run does.
+private type enum Task {
+    Program;
+    Function(OverloadId, [MachineArgument]);
+}
 
 type struct MirInterpreter {
     machine: Machine;
@@ -39,88 +47,115 @@ type struct MirInterpreter {
         return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, codes: HashMap::<u64, Box<Code>>::new() };
     }
 
-    /// Run the program to its end: its exit code, or why it stopped.  The
-    /// interpreter stays where it is meanwhile, for the program's threads,
-    /// and afterwards too where those of C `outlive_the_run`.
-    run(mut &this) -> Result<i32, Stop> {
+    /// Run the program to its end: the exit code `main` gives, if any, or
+    /// why it stopped.
+    run_program(mut &this) -> Result<Option<Scalar>, Stop> { return this.run(Task::Program); }
+
+    /// Run the function `entry` with `values`, which are the interpreter's:
+    /// what it gives, an aggregate where it lies in the interpreter's
+    /// memory; or why it stopped.  The program's threads end with it.
+    run_function(mut &this, entry: OverloadId, values: &[MachineArgument]) -> Result<Option<Scalar>, Stop> {
+        mut given: [MachineArgument] = [];
+        given.append(values);
+        return this.run(Task::Function(entry, given));
+    }
+
+    /// Do `task`, the one this interpreter is for, on a thread with the
+    /// stack it takes, and put the process back as it was.  The interpreter
+    /// stays where it is meanwhile, for the program's threads, and
+    /// afterwards too where those of C `outlive_the_run`.
+    private run(mut &this, task: Task) -> Result<Option<Scalar>, Stop> {
         const interpreter: mut MirInterpreter* = &this;
+        const asked: Task* = &task;
         const threads: mut Threads* = &this.machine.threads;
         const first: mut ProgramThread* = threads.current;
         this.machine.c.called_back_in(interpreter);
         const begun: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
             .stack_size(Machine::STACK_BYTES)
             .try_spawn(move () -> () {
-                MirInterpreter::on_thread(() -> () {
-                    threads.enter(first);
-                    threads.end_program(interpreter.run_main());
-                    first.let_go();
-                });
+                threads.enter(first);
+                threads.end_program(MirInterpreter::guarded(() -> Result<Option<Scalar>, Stop> { return interpreter.done(asked); }));
+                first.let_go();
             });
         match (begun) {
             Result::Ok(host) => { first.host = Option::Some(host); }
             Result::Err(_)   => { return Result::Err(Machine::not_covered("a program the host has no thread for", SourceSpan::none())); }
         }
-        hold_signals();
-        return threads.close();
+        const held: HeldSignals = hold_signals();
+        const ending: Result<Option<Scalar>, Stop> = threads.close();
+        this.machine.process.restore();
+        this.machine.stop_hearing();
+        held.hold_again();
+        return ending;
     }
 
-    /// Do `work`, all that a thread of the host's does for the program.  A
-    /// panic out of it is the interpreter's own defect.  The thread has the
-    /// turn, which every other one would wait for, so the process ends there.
-    static on_thread<F>(work: F) -> void where F: () -> () {
-        match (catch_unwind::<F, ()>(work)) {
-            Result::Ok(_)     => { }
+    /// Do `work`, a part of the program's run.  A panic out of it is the
+    /// interpreter's own defect, and stops the program.
+    static guarded<T, F>(work: F) -> Result<T, Stop> where F: () -> Result<T, Stop> {
+        return match (catch_unwind::<F, Result<T, Stop>>(work)) {
+            Result::Ok(done)  => { done }
             Result::Err(info) => {
-                libc::fflush(null);
-                const failed: Stop = Stop::violation(f"the interpreter itself failed: {info.msg}", SourceSpan::new(info.file, info.line, 1, info.line, 1));
-                failed.report();
-                libc::_exit(failed.exit_code());
+                Result::Err(Stop::violation(f"the interpreter itself failed: {info.msg}", SourceSpan::new(info.file, info.line, 1, info.line, 1)))
             }
-        }
-    }
-
-    /// Run `main`, with what is done before and after it.
-    private run_main(mut &this) -> Result<i32, Stop> {
-        const ending: Result<i32, Stop> = this.call_main();
-        if (!this.machine.c.ends_by_exit) { return ending; }
-        // C calls the program once more, as it ends the process.
-        return match (ending) {
-            Result::Ok(code)                    => { this.exit_through_c(code) }
-            Result::Err(stop) if stop.unwinds() => {
-                stop.report();
-                this.exit_through_c(stop.exit_code())
-            }
-            Result::Err(stop)                   => { Result::Err(stop) }
         };
     }
 
-    /// End the process as C's `exit` does.
-    private exit_through_c(mut &this, code: i32) -> Result<i32, Stop> {
-        const status: MachineArgument = MachineArgument { value: Scalar::Integer(code as u32, IntegerKind::new(32, true)), argument_type: this.machine.ctx.type_arena.get_i32() };
-        this.machine.call_c("exit", &[status], this.machine.ctx.type_arena.get_void(), SourceSpan::none())?;
-        return Result::Ok(code);
+    /// Do `task`, and what the program asked to have done at its end.
+    private done(mut &this, task: Task*) -> Result<Option<Scalar>, Stop> {
+        const ending: Result<Option<Scalar>, Stop> = match (task) {
+            Task::Program                 => { this.call_main() }
+            Task::Function(entry, values) => { this.call_function(entry, values) }
+        };
+        const code: i32 = match (&ending) {
+            Result::Ok(Option::Some(Scalar::Integer(given, _))) => { given as i32 }
+            Result::Ok(_)                                       => { 0 }
+            Result::Err(stop) if (stop.unwinds())               => { stop.exit_code() }
+            Result::Err(_)                                      => { return ending; }
+        };
+        this.call_at_exit(code)?;
+        match (task) {
+            Task::Program if (ending.is_ok()) => { this.machine.has_freed(this.start_of_main())?; }
+            _                                 => { }
+        }
+        return ending;
+    }
+
+    /// Call the function `entry` with `values`.
+    private call_function(mut &this, entry: OverloadId, values: &[MachineArgument]) -> Result<Option<Scalar>, Stop> {
+        const span: SourceSpan = SourceSpan::none();
+        this.begin(span)?;
+        const signature: Type* = this.machine.layout.type_of(this.machine.ctx.decl_index.entry_signature(entry));
+        return this.call(this.called_entry(entry), values, signature.as_function().return_type, span);
     }
 
     /// The exit code `main` gives, called with what the program is given.
-    private call_main(mut &this) -> Result<i32, Stop> {
-        const main: MirInstance* = this.program.bodies.function_body(this.machine.ctx.decl_index.entry_of_def(this.machine.ctx.names.entry_fn));
+    private call_main(mut &this) -> Result<Option<Scalar>, Stop> {
+        const main: MirInstance* = this.main_body();
         if (main == null) { return Result::Err(Machine::not_covered("a program with no `main`", SourceSpan::none())); }
-        const span: SourceSpan = main.body.source_scopes[0].span;
+        const span: SourceSpan = this.start_of_main();
+        const given: [MachineArgument] = this.begin(span)?;
+        const started: &[DefId] = &this.program.thir.started;
+        for (mut i: i64 = 0; i < started.length(); i++) { this.global(started[i], span)?; }
+        mut passed: [MachineArgument] = [];
+        for (mut i: i64 = 0; i < main.body.argument_count as i64 && i < given.length(); i++) { passed.push(given[i]); }
+        return this.call_body(main, &passed, span);
+    }
+
+    private main_body(&this) -> MirInstance* {
+        return this.program.bodies.function_body(this.machine.ctx.decl_index.entry_of_def(this.machine.ctx.names.entry_fn));
+    }
+
+    private start_of_main(&this) -> SourceSpan { return this.main_body().body.source_scopes[0].span; }
+
+    /// Give the library the program's arguments and environment, where it
+    /// takes them: what the program's entry is given.
+    private begin(mut &this, span: SourceSpan) -> Result<[MachineArgument], Stop> {
         const given: [MachineArgument] = this.machine.entry_arguments(span)?;
         if (!this.machine.ctx.options.freestanding()) {
             this.publish(LangItem::SetArgs, [given[0], given[1]], span)?;
             this.publish(LangItem::SetEnv, [given[2]], span)?;
         }
-        const started: &[DefId] = &this.program.thir.started;
-        for (mut i: i64 = 0; i < started.length(); i++) { this.global(started[i], span)?; }
-        mut passed: [MachineArgument] = [];
-        for (mut i: i64 = 0; i < main.body.argument_count as i64 && i < given.length(); i++) { passed.push(given[i]); }
-        const code: i32 = match (this.call_body(main, &passed, span)?) {
-            Option::Some(Scalar::Integer(bits, _)) => { bits as i32 }
-            Option::Some(_)                        => { return Result::Err(Machine::violation("an exit code that is no integer", span)); }
-            Option::None                           => { 0 }
-        };
-        return this.machine.finish(code, span);
+        return Result::Ok(given);
     }
 
     /// Tell the language item `published` of `given`, where the program
@@ -288,7 +323,9 @@ type struct MirInterpreter {
                 this.expect_calls(this.machine.address_argument(values, if (symbol == "signal") { 1 } else { 0 }, span)?);
                 this.machine.foreign(symbol, values, result, span)
             }
-            "fork" => {
+            "exit"  => { this.exit(this.machine.count_argument(values, 0, span)? as i32, span) }
+            "abort" => { this.abort(span) }
+            "fork"  => {
                 const process: Option<Scalar> = this.machine.foreign(symbol, values, result, span)?;
                 match (process) {
                     Option::Some(Scalar::Integer(number, _)) if (number == 0) => { this.hear_again(span)?; }
@@ -307,7 +344,7 @@ type struct MirInterpreter {
         const made: mut ProgramThread* = this.machine.threads.add();
         const started: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
             .stack_size(Machine::STACK_BYTES)
-            .try_spawn(move () -> () { MirInterpreter::on_thread(() -> () { interpreter.run_thread(made, entry, argument, span); }); });
+            .try_spawn(move () -> () { interpreter.run_thread(made, entry, argument, span); });
         match (started) {
             Result::Ok(host) => { made.host = Option::Some(host); }
             Result::Err(_)   => {
@@ -322,9 +359,10 @@ type struct MirInterpreter {
     /// Run `made`, a thread of the program, to its end, on the host's thread
     /// that calls this.
     private run_thread(mut &this, made: mut ProgramThread*, entry: Scalar, argument: MachineArgument, span: SourceSpan) -> void {
+        const interpreter: mut MirInterpreter* = &this;
         if (this.machine.threads.enter(made)) {
             this.machine.begin_share();
-            match (this.call_value(entry, &[argument], this.machine.ctx.type_arena.get_void(), span)) {
+            match (MirInterpreter::guarded(() -> Result<Option<Scalar>, Stop> { return interpreter.call_value(entry, &[argument], interpreter.machine.ctx.type_arena.get_void(), span); })) {
                 Result::Ok(answer) => {
                     made.answer = answer;
                     this.machine.leave_thread(span);

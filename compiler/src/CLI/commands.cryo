@@ -8,17 +8,14 @@ import std::io::error::{ IoError };
 import compiler::mir::{ MirProgram };
 import compiler::deps::{ Cache };
 import std::io::stdio;
-import compiler::driver::{ CompilationResult, CompilerConfig, CompilerInstance, instance, ProjectBuild };
+import compiler::driver::{ CompilationResult, CompilerConfig, CompilerInstance, instance, InterpretedProgram, ProjectBuild };
 import compiler::options::{ OutputKind };
 import compiler::typeck::{ CompilationContext };
 import compiler::project::{ ExecutablePath, project_config, ProjectConfig };
 import compiler::host_llvm::{ HostLlvm };
 import compiler::command_line::{ CommandKind, ParsedArgs, Program };
 import compiler::names::demangler;
-import compiler::codegen::{ HostCode };
-import compiler::interpret::{ Machine, MirInterpreter, Stop };
-import compiler::link::{ LinkerConfig, ProgramLibraries };
-import std::alloc::box::{ Box };
+import compiler::interpret::{ HostProcess, Machine, MirInterpreter };
 import cli::api_index;
 import cli::text_tree::{ TextTree };
 import compiler::vendor::registry;
@@ -3260,50 +3257,18 @@ type struct Executor {
         return Executor::interpret(build.ctx, build.program, step_limit, &args);
     }
 
-    /// Run `program`, built in `ctx`, by the interpreter, and write what it
-    /// wrote and how it ended when it did not end by itself: its exit code.
+    /// Run `program`, built in `ctx`, by the interpreter, and end as it
+    /// did: its exit code.
     private static interpret(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64, args: &ParsedArgs) -> int {
-        mut running: Box<MirInterpreter> = Box::new(MirInterpreter::new(ctx, program, step_limit));
-        const interpreter: mut MirInterpreter* = running.get_mutable();
+        mut run: InterpretedProgram = InterpretedProgram::new(ctx, program, step_limit);
+        match (&run.refused) {
+            Option::Some(reason) => { fmt::eprintln(f"warning: the program cannot call C: {reason}"); }
+            Option::None         => { }
+        }
+        const interpreter: mut MirInterpreter* = run.interpreter();
         interpreter.machine.fixed_random = args.has_flag("fixed-random");
         interpreter.machine.arguments = args.program_arguments();
-        mut libraries: Box<ProgramLibraries> = Box::new(ProgramLibraries::of(ctx, program));
-        mut code: Option<Box<HostCode>> = Option::None;
-        // Only the host's own programs can call what is in this process.
-        if (LinkerConfig::linker_config_for_triple(ctx.options.target_triple).host) {
-            match (HostCode::make(ctx)) {
-                Result::Ok(made)    => { code = Option::Some(made); }
-                Result::Err(reason) => { fmt::eprintln(f"warning: the program cannot call C: {reason}"); }
-            }
-        }
-        match (&code) {
-            Option::Some(made) => { interpreter.machine.c.connect(made.get_mutable(), libraries.get_mutable()); }
-            Option::None       => { }
-        }
-        const ending: Result<i32, Stop> = interpreter.run();
-        const ends_by_exit: boolean = interpreter.machine.c.ends_by_exit;
-        // What a call of C that has not ended goes on with stays until the
-        // process ends.
-        if (interpreter.machine.threads.outlive_the_run()) {
-            running.into_raw();
-            libraries.into_raw();
-            match (code.take()) {
-                Option::Some(made) => { made.into_raw(); }
-                Option::None       => { }
-            }
-        }
-        libc::fflush(null);
-        const status: i32 = match (&ending) {
-            Result::Ok(code)  => { code }
-            Result::Err(stop) => {
-                stop.report();
-                stop.exit_code()
-            }
-        };
-        // C has functions of the program to call at an ordinary exit, and
-        // the program is over.
-        if (ends_by_exit) { libc::_exit(status); }
-        return status as int;
+        return HostProcess::ends_as(&interpreter.run_program());
     }
 
     /// `cryo demangle <symbol>`: decode a mangled symbol to its

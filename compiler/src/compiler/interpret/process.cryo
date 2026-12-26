@@ -1,0 +1,292 @@
+/// The host's process that the program runs in.  It is the interpreter's
+/// caller's, and goes on when the program is over: a program that ends its
+/// process ends its run, and what it changed of the process is put back.
+///
+/// The process a `fork` of the program's makes is the program's alone.
+/// Nothing is put back there, and the end of the program is its end.
+///
+/// C code that ends the process, or stops it by a fault, is not seen to.
+
+namespace compiler::interpret::process;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ Machine, MachineArgument, MirInterpreter, ProcessEnding, Scalar, Stop, StopKind };
+import compiler::thir::{ IntegerKind };
+import compiler::types::{ TypeRef };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::{ Pair };
+import std::env;
+import std::ffi::libc;
+import std::sys::syscall;
+
+/// A function to call when the program ends.
+type struct AtExit {
+    function: Scalar;
+    /// What `on_exit` passes it after the exit code; none for a function
+    /// that takes nothing.
+    argument: Option<MachineArgument>;
+}
+
+/// How the process handled a signal before the program said otherwise.
+type struct SignalHandling {
+    number: i32;
+    /// The host's `struct sigaction`; its first word is the handler, all
+    /// that Windows has.
+    action: [u64; 19];
+}
+
+type struct HostProcess {
+    /// What the program has called at its end, in the order it asked.
+    private at_exit:     [AtExit];
+    /// How the process was before the program's first change of it.
+    private directory:   Option<String>;
+    private environment: Option<[Pair<String, String>]>;
+    private signals:     [SignalHandling];
+    /// The functions Windows calls for the console's events.
+    private console:     [u64];
+
+    static new() -> HostProcess {
+        return HostProcess { at_exit: [], directory: Option::None, environment: Option::None, signals: [], console: [] };
+    }
+
+    /// Have the process handle signal `number` at the run's end as it does
+    /// now.
+    private keep_signal(mut &this, number: i32) -> void {
+        for (mut i: i64 = 0; i < this.signals.length(); i++) {
+            if (this.signals[i].number == number) { return; }
+        }
+        mut handled: SignalHandling = SignalHandling { number: number, action: [0; 19] };
+        if (signal_handling(number, &handled.action)) { this.signals.push(handled); }
+    }
+
+    /// The program has ended: the process is as it was before it.
+    restore(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.signals.length(); i++) { handle_signal_as(this.signals[i].number, &this.signals[i].action); }
+        this.signals.clear();
+        for (mut i: i64 = 0; i < this.console.length(); i++) { leave_console(this.console[i]); }
+        this.console.clear();
+        match (this.directory.take()) {
+            Option::Some(before) => { env::set_current_directory(before.as_str()); }
+            Option::None         => { }
+        }
+        match (this.environment.take()) {
+            Option::Some(before) => {
+                clear_environment();
+                for (mut i: i64 = 0; i < before.length(); i++) { env::set_var(before[i].first.as_str(), before[i].second.as_str()); }
+            }
+            Option::None         => { }
+        }
+    }
+
+    /// The code to leave this process with, which has nothing more to do
+    /// than to end as the program did: `ending` is what the program gave, or
+    /// why it stopped, which is reported.  One that ended its process
+    /// otherwise than C's `exit` does ends this one here.
+    static ends_as(ending: &Result<Option<Scalar>, Stop>) -> i32 {
+        return match (ending) {
+            Result::Ok(Option::Some(Scalar::Integer(code, _))) => { code as i32 }
+            Result::Ok(_)                                      => { 0 }
+            Result::Err(stop)                                  => {
+                match (&stop.kind) {
+                    StopKind::Process(ProcessEnding::Exit(_))        => { }
+                    StopKind::Process(ProcessEnding::AtOnce(code))   => { libc::_exit(code); }
+                    StopKind::Process(ProcessEnding::Abort)          => { libc::abort(); }
+                    StopKind::Process(ProcessEnding::Signal(number)) => { die_of(number); }
+                    _                                                => {
+                        libc::fflush(null);
+                        stop.report();
+                    }
+                }
+                stop.exit_code()
+            }
+        };
+    }
+}
+
+implement struct Machine {
+    /// See to it that what `symbol`, a function of C's about to be called
+    /// with `values`, changes of the process is put back; or the program's
+    /// end, where that is what it does.
+    before_c(mut &this, symbol: string, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+        match (symbol) {
+            "_exit" | "_Exit" | "quick_exit" | "ExitProcess" => { return Result::Err(Stop::process(ProcessEnding::AtOnce(this.count_argument(values, 0, span)? as i32), span)); }
+            "TerminateProcess" if (this.is_own_process(values, span)?) => {
+                return Result::Err(Stop::process(ProcessEnding::AtOnce(this.count_argument(values, 1, span)? as i32), span));
+            }
+            "raise" => { this.before_signal(this.count_argument(values, 0, span)? as i32, span)?; }
+            "kill" if (this.is_own_process(values, span)?) => { this.before_signal(this.count_argument(values, 1, span)? as i32, span)?; }
+            _ => { }
+        }
+        if (this.threads.is_forked) { return Result::Ok(()); }
+        match (symbol) {
+            "signal" | "sigaction" => { this.process.keep_signal(this.count_argument(values, 0, span)? as i32); }
+            "SetConsoleCtrlHandler" if (this.count_argument(values, 1, span)? != 0) => { this.process.console.push(this.address_argument(values, 0, span)?.at); }
+            "chdir" | "fchdir" | "_chdir" | "_wchdir" | "SetCurrentDirectoryA" | "SetCurrentDirectoryW" if (this.process.directory.is_none()) => {
+                this.process.directory = env::current_directory();
+            }
+            "setenv" | "unsetenv" | "putenv" | "clearenv" | "_putenv" | "_putenv_s" | "_wputenv" | "_wputenv_s" | "SetEnvironmentVariableA" | "SetEnvironmentVariableW"
+                if (this.process.environment.is_none()) => { this.process.environment = Option::Some(live_environment()); }
+            _ => { }
+        }
+        return Result::Ok(());
+    }
+
+    /// Whether the first of `values` names the process the program is.
+    private is_own_process(&this, values: &[MachineArgument], span: SourceSpan) -> Result<boolean, Stop> {
+        return Result::Ok(match (values[0].value) {
+            Scalar::Pointer(handle) => { handle.at == OWN_PROCESS }
+            _                       => { this.count_argument(values, 0, span)? as i32 == own_process() }
+        });
+    }
+
+    /// The program's end, where the host ends a process for signal `number`
+    /// that the program is about to send itself.
+    private before_signal(&this, number: i32, span: SourceSpan) -> Result<(), Stop> {
+        mut action: [u64; 19] = [0; 19];
+        if (!ends_process(number) || is_held(number) || !signal_handling(number, &action) || action[0] != libc::SIG_DFL) { return Result::Ok(()); }
+        return Result::Err(Stop::process(ProcessEnding::Signal(number), span));
+    }
+
+    /// `atexit`, `on_exit` and Windows' `_onexit`.
+    keep_at_exit(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        this.process.at_exit.push(AtExit { function: values[0].value, argument: if (symbol == "on_exit") { Option::Some(values[1]) } else { Option::None } });
+        return if (symbol == "_onexit") { Result::Ok(Option::Some(values[0].value)) } else { this.integer_result(0, result, span) };
+    }
+}
+
+implement struct MirInterpreter {
+    /// C's `exit`: the program's end, once it has done what it does there.
+    exit(mut &this, code: i32, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        this.call_at_exit(code)?;
+        return Result::Err(Stop::process(ProcessEnding::Exit(code), span));
+    }
+
+    /// C's `abort`: the program's end, once its handler of that signal has
+    /// run.
+    abort(mut &this, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        this.handled(libc::SIGABRT)?;
+        return Result::Err(Stop::process(ProcessEnding::Abort, span));
+    }
+
+    /// Call what the program gave `atexit`, the last first, each once: the
+    /// program ends with `code`.  One that panics has nothing to unwind to.
+    call_at_exit(mut &this, code: i32) -> Result<(), Stop> {
+        loop {
+            const last: AtExit = match (this.machine.process.at_exit.pop()) {
+                Option::Some(given) => { given }
+                Option::None        => { return Result::Ok(()); }
+            };
+            mut passed: [MachineArgument] = [];
+            match (last.argument) {
+                Option::Some(argument) => {
+                    const kind: IntegerKind = IntegerKind::new(32, true);
+                    passed.push(MachineArgument { value: Scalar::Integer(kind.reduce(code as u32), kind), argument_type: this.machine.ctx.type_arena.get_i32() });
+                    passed.push(argument);
+                }
+                Option::None           => { }
+            }
+            match (this.call_value(last.function, &passed, this.machine.ctx.type_arena.get_void(), SourceSpan::none())) {
+                Result::Ok(_)     => { }
+                Result::Err(stop) => { return Result::Err(if (stop.unwinds()) { stop.aborting() } else { stop }); }
+            }
+        }
+    }
+}
+
+/// What a process of Windows names itself by.
+private const OWN_PROCESS: u64 = u64::MAX;
+
+// ---- Signals ----
+
+/// Read how the process handles signal `number`: whether it can.
+![target(unix)]
+private function signal_handling(number: i32, action: mut &[u64; 19]) -> boolean { return libc::sigaction(number, null, action as mut u8*) == 0; }
+
+/// The C library tells of a handler only where it is given another.
+![target(windows)]
+private function signal_handling(number: i32, action: mut &[u64; 19]) -> boolean {
+    const handler: void* = libc::signal(number, libc::SIG_DFL as void*);
+    if (handler as i64 == libc::SIG_ERR) { return false; }
+    libc::signal(number, handler);
+    action[0] = handler as u64;
+    return true;
+}
+
+![target(unix)]
+private function handle_signal_as(number: i32, action: &[u64; 19]) -> void { libc::sigaction(number, action as u8*, null); }
+![target(windows)]
+private function handle_signal_as(number: i32, action: &[u64; 19]) -> void { libc::signal(number, action[0] as void*); }
+
+![target(unix)]
+private function leave_console(handler: u64) -> void { }
+![target(windows)]
+private function leave_console(handler: u64) -> void { syscall::SetConsoleCtrlHandler(handler as void*, 0); }
+
+/// Whether signal `number`, which nothing handles, ends the process.
+![target(unix)]
+private function ends_process(number: i32) -> boolean {
+    return match (number) {
+        0 | libc::SIGCHLD | libc::SIGCONT | libc::SIGURG | libc::SIGWINCH | libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => { false }
+        _ => { true }
+    };
+}
+![target(windows)]
+private function ends_process(number: i32) -> boolean { return true; }
+
+/// Whether the host's thread calling this holds signal `number` back.
+![target(unix)]
+private function is_held(number: i32) -> boolean {
+    mut held: [u64; 16] = [0; 16];
+    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_BLOCK, null, &held as mut u8*);
+    return libc::sigismember(&held as u8*, number) == 1;
+}
+![target(windows)]
+private function is_held(number: i32) -> boolean { return false; }
+
+/// End this process by signal `number`.
+![target(unix)]
+private function die_of(number: i32) -> void {
+    const none: [u64; 16] = [0; 16];
+    libc::signal(number, libc::SIG_DFL as void*);
+    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, &none as u8*, null);
+    libc::raise(number);
+}
+![target(windows)]
+private function die_of(number: i32) -> void {
+    libc::signal(number, libc::SIG_DFL as void*);
+    libc::raise(number);
+}
+
+![target(unix)]
+private function own_process() -> i32 { return libc::getpid(); }
+![target(windows)]
+private function own_process() -> i32 { return -1; }
+
+// ---- The environment ----
+
+/// The variables as they are now, which is where C keeps them, and not what
+/// the process was started with.
+![target(unix)]
+private function live_environment() -> [Pair<String, String>] {
+    mut found: [Pair<String, String>] = [];
+    const texts: u8** = *(libc::dlsym(null, "environ" as u8*) as u8***);
+    if (texts == null) { return found; }
+    for (mut i: i64 = 0; texts[i] != null; i++) {
+        match (Str::from(texts[i] as string).split_once("=")) {
+            Option::Some(halves) => { found.push(Pair::<String, String>::new(String::from_str(halves.first), String::from_str(halves.second))); }
+            Option::None         => { }
+        }
+    }
+    return found;
+}
+![target(windows)]
+private function live_environment() -> [Pair<String, String>] { return env::vars(); }
+
+![target(unix)]
+private function clear_environment() -> void { libc::clearenv(); }
+![target(windows)]
+private function clear_environment() -> void {
+    const now: [Pair<String, String>] = env::vars();
+    for (mut i: i64 = 0; i < now.length(); i++) { env::remove_var(now[i].first.as_str()); }
+}
