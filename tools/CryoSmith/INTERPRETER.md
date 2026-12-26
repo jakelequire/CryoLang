@@ -514,7 +514,7 @@ Every program CryoSmith writes at its default options and at `--swarm` runs.
 ## 9. The corpus check's comparisons
 
 `cryogate corpus-check --interpret` adds the interpreter to the comparison
-as three configurations on the runner it shares with `smith-diff` (CryoGate's
+as four configurations on the runner it shares with `smith-diff` (CryoGate's
 `smith/run/programs.cryo`): each seed is built at `-O0` and `-O2` as before
 and also run with `cryo interpret --mir-phase=built` and with `cryo interpret
 --mir-phase=optimized`, the two ends of what the compiler does to MIR. A
@@ -522,12 +522,15 @@ third is the interpreter at work inside a build: CryoSmith writes the program
 once more with `--compile-time`, so that its whole work is one call with `#`,
 the compiler builds that at `-O0`, and the run prints the hash the compiler
 came to. This is the check of the rule that a function gives the same value
-while compiling as in the program. The
+while compiling as in the program. The fourth interprets nothing and is
+asked for with the rest: the program written once more with `--macros`, built
+at `-O0` and run. What its calls expand to is the usual program, so it checks
+the expansion as the third checks the interpreter. The
 builds are judged first, exactly as without `--interpret`; a seed whose
-builds pass then passes when each interpretation prints the same line and
+builds pass then passes when each of the four prints the same line and
 exits 0, and the releases agree (below). `smith-diff --interpret` puts the
-same three among its others, `cryo interpret` with a step limit and the build
-with its time limit, since a program that does not end is a finding there, and its verdict leaves a not-covered configuration
+same four among its others, `cryo interpret` with a step limit and the builds
+with their time limit, since a program that does not end is a finding there, and its verdict leaves a not-covered configuration
 out of the comparison.
 
 **The releases.** A hash says nothing of where a value is released, so the
@@ -541,7 +544,9 @@ differs. The interpretations run with `--fixed-random`, so they never vary;
 a build that walks a hash map releases in an order of its own each time, so
 where it writes the same lines as the interpretations in another order it is
 run up to twenty times more, and its order is judged only if every run keeps
-it. The option is an instrument for work on the compiler, left out of the
+it. The build with macros is compared the same way, its trace and theirs
+with every function entered left unnamed: a line of source and a closure's
+number are of the program's text, which macros change. The option is an instrument for work on the compiler, left out of the
 command line's help.
 
 **The pinned releases.** Three runs that agree may all follow one release

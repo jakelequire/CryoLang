@@ -1,0 +1,447 @@
+///! A program written with macros: pieces of its bodies moved into macros and
+///! called where they stood.
+///!
+///! The model says nothing of macros.  Written without them the program is
+///! what every call of a macro stands for, so the two print one hash line
+///! and either is the other's check.
+///!
+///! A piece - a block, a statement or an expression - is printed as a
+///! macro's code instead of where it stands, and its call after it.  A
+///! variable declared outside the piece is given to the macro: by value where
+///! nothing writes it, and as the caller's name otherwise.  A part of the
+///! piece may be given too, by the same rule.  The piece's own variables are
+///! numbered from 0 in every macro, as a function's are in every function, so
+///! the names of a macro and of its caller clash wherever they can.  A piece
+///! inside a piece is a macro called in a macro.
+///!
+///! Beside those, a few macros are the same in every program: one runs the
+///! block it is given among locals named as the caller's are, and prints a
+///! line where the block changed one; one runs it in a loop of its own, which
+///! a `break` of the block must not mean; one hands it on; one is a loop; and
+///! some give the value they are given.
+///!
+///! What a piece becomes is drawn from a stream of its own, seeded by the
+///! node's place, so taking a node out of the program leaves the others as
+///! they were.
+
+namespace cryosmith::emit::macros;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::mem;
+
+import cryosmith::configuration::{ GenerationOptions };
+import cryosmith::emit::printer::{ Printer };
+import cryosmith::model::{ ExpressionKind, LoopShape, Program, StatementKind, ValueType, Variable, VariableRole };
+import cryosmith::random::{ RandomStream };
+
+/// What a call gives a macro.
+type enum Given {
+    /// A variable of the caller's, as its name.
+    Name(i64);
+    /// A variable of the caller's, by value.
+    Value(i64);
+    /// An expression, as it is written.
+    Code(i64);
+    /// An expression, by value.
+    Result(i64);
+    /// `{ break; }` when true, `{ continue; }` when false.
+    Exit(boolean);
+}
+
+implement enum Given {
+    /// The letter its parameter's name starts with.
+    letter(&this) -> Str {
+        return match (this) {
+            Given::Name(_)   => { Str::new("e") }
+            Given::Code(_)   => { Str::new("e") }
+            Given::Value(_)  => { Str::new("p") }
+            Given::Result(_) => { Str::new("p") }
+            Given::Exit(_)   => { Str::new("s") }
+        };
+    }
+
+    /// Whether the macro pastes it, `$e0`, rather than reads a value, `p0`.
+    is_pasted(&this) -> boolean { return this.letter() != "p"; }
+
+    /// Whether it is `variable`.
+    is_variable(&this, variable: i64) -> boolean {
+        return match (this) {
+            Given::Name(given)  => { given == variable }
+            Given::Value(given) => { given == variable }
+            _                   => { false }
+        };
+    }
+
+    /// Whether it leaves a loop as `is_break` says.
+    is_exit(&this, is_break: boolean) -> boolean {
+        return match (this) {
+            Given::Exit(breaks) => { breaks == is_break }
+            _                   => { false }
+        };
+    }
+}
+
+/// The macro a piece is being printed into.
+type struct Piece {
+    /// What its call gives it, a parameter for each.
+    given: Array<Given>;
+    /// The variables it declares.
+    own: Array<i64>;
+    /// How many of its loops enclose what is being printed.
+    loops: i64;
+    /// Whether nothing in it runs code or writes, so its parts may be worked
+    /// out before it.
+    is_pure: boolean;
+}
+
+/// The macros of one program.
+internal type struct Macros {
+    /// Whether the program is written with macros.
+    internal written: boolean;
+    /// The type parameters of the function being printed, `T`, or nothing.
+    internal type_parameters: Str;
+    /// Whether a function's body is being printed.
+    internal in_body: boolean;
+    private seed: u64;
+    /// Each macro after its name.
+    private definitions: Array<String>;
+    /// The pieces being printed, innermost last.
+    private pieces: Array<Piece>;
+    /// How many pieces enclosed each variable's declaration; -1 before it.
+    private depths: Array<i64>;
+
+    /// The macros of `program`, none yet.
+    internal static new(program: &Program, options: &GenerationOptions) -> Macros {
+        const count: i64 = if (options.macros) { program.variables.length() } else { 0 };
+        return Macros {
+            written: options.macros, type_parameters: "", in_body: false, seed: options.seed,
+            definitions: [], pieces: [], depths: [-1; count],
+        };
+    }
+
+    /// Where the innermost piece is among those being printed.
+    private innermost(&this) -> i64 { return this.pieces.length() - 1; }
+
+    /// Whether a loop of the innermost piece encloses what is being printed,
+    /// or no piece does.
+    private leaves_its_own_loop(&this) -> boolean { return this.pieces.is_empty() || this.pieces[this.innermost()].loops > 0; }
+
+    /// The parameter by which the innermost piece is given `given`.
+    private give(mut &this, given: Given) -> String {
+        const piece: mut &Piece = &this.pieces[this.innermost()];
+        const number: i64 = piece.given.length();
+        piece.given.push(given);
+        return Macros::parameter(&given, number);
+    }
+
+    /// How a macro's code writes its parameter `number`.
+    private static parameter(given: &Given, number: i64) -> String {
+        return f"{if (given.is_pasted()) { "$" } else { "" }}{given.letter()}{number}";
+    }
+
+    /// The number of the macro that is `definition` after its name.
+    private number_of(mut &this, definition: String) -> i64 {
+        for (number in 0..this.definitions.length()) {
+            if (this.definitions[number] == definition) { return number; }
+        }
+        this.definitions.push(definition);
+        return this.definitions.length() - 1;
+    }
+}
+
+implement struct Printer {
+    /// The macros the program calls, after everything else.
+    internal macro_definitions(mut &this) -> void {
+        for (number in 0..this.macros.definitions.length()) {
+            this.text.append(f"\nmacro x{number}{this.macros.definitions[number]}");
+        }
+    }
+
+    /// How the code being printed names `variable`.
+    internal spelled(mut &this, program: &Program, variable: i64) -> String {
+        const named: Variable = program.variable_at(variable);
+        const depth: i64 = this.macros.pieces.length();
+        const is_observed: boolean = variable == Program::observed();
+        if (!this.macros.written || is_observed) { return Printer::variable_name(named.role, named.number); }
+        // What is printed of a variable first is its declaration.
+        if (this.macros.depths[variable] < 0) {
+            this.macros.depths[variable] = if (named.role.is_receiver()) { 0 } else { depth };
+            if (this.macros.depths[variable] == depth && depth > 0) { this.macros.pieces[depth - 1].own.push(variable); }
+        }
+        if (this.macros.depths[variable] == depth) { return Printer::variable_name(named.role, if (depth == 0) { named.number } else { this.own_number(program, variable) }); }
+        for (number in 0..this.macros.pieces[depth - 1].given.length()) {
+            const given: &Given = &this.macros.pieces[depth - 1].given[number];
+            if (given.is_variable(variable)) { return Macros::parameter(given, number); }
+        }
+        const is_steady: boolean = !named.mutable && (named.value_type.is_integer() || named.value_type == ValueType::Boolean);
+        return this.macros.give(if (is_steady && variable % 2 == 0) { Given::Value(variable) } else { Given::Name(variable) });
+    }
+
+    /// The number of a variable the innermost piece declares, among those of
+    /// its role.
+    private own_number(&this, program: &Program, variable: i64) -> i64 {
+        const letter: Str = program.variable_at(variable).role.letter();
+        mut number: i64 = 0;
+        for (own in this.macros.pieces[this.macros.innermost()].own.iter()) {
+            if (own == variable) { break; }
+            if (program.variable_at(own).role.letter() == letter) { number = number + 1; }
+        }
+        return number;
+    }
+
+    /// Print `break` or `continue` of the loop around what is being printed,
+    /// which the caller gives a piece that is not in one.
+    internal leave_loop(mut &this, is_break: boolean) -> void {
+        if (this.macros.leaves_its_own_loop()) {
+            this.text.append(if (is_break) { "break" } else { "continue" });
+            return;
+        }
+        const piece: i64 = this.macros.innermost();
+        for (number in 0..this.macros.pieces[piece].given.length()) {
+            const given: &Given = &this.macros.pieces[piece].given[number];
+            if (given.is_exit(is_break)) {
+                this.text.append(Macros::parameter(given, number));
+                return;
+            }
+        }
+        this.text.append(this.macros.give(Given::Exit(is_break)));
+    }
+
+    /// `return`, as the code being printed leaves the function it is of.
+    internal leave_function(&this) -> Str { return if (this.macros.pieces.is_empty()) { "return" } else { "#return" }; }
+
+    /// A loop of the innermost piece opens, or closes.
+    internal loop_opens(mut &this) -> void { if (!this.macros.pieces.is_empty()) { this.macros.pieces[this.macros.innermost()].loops += 1; } }
+    internal loop_closes(mut &this) -> void { if (!this.macros.pieces.is_empty()) { this.macros.pieces[this.macros.innermost()].loops -= 1; } }
+
+    /// Begin a macro: what is printed next is its code.  Gives the text
+    /// before it.
+    private open_piece(mut &this, is_pure: boolean) -> String {
+        this.macros.pieces.push(Piece { given: [], own: [], loops: 0, is_pure: is_pure });
+        mut before: String = String::new();
+        mem::swap(&before, &this.text);
+        return before;
+    }
+
+    /// End the macro begun after `before` and print its call.
+    private close_piece(mut &this, program: &Program, before: String) -> void {
+        mut code: String = before;
+        mem::swap(&code, &this.text);
+        const piece: Piece = this.macros.pieces.pop().unwrap();
+        mut parameters: String = String::new();
+        for (number in 0..piece.given.length()) {
+            const given: Given = piece.given[number];
+            const kind: String = match (given) {
+                Given::Name(_)         => { String::from("#expression") }
+                Given::Code(_)         => { String::from("#expression") }
+                Given::Exit(_)         => { String::from("#block") }
+                Given::Value(variable) => { program.type_name(program.variable_at(variable).value_type) }
+                Given::Result(value)   => { program.type_name(program.expression_at(value).value_type) }
+            };
+            parameters.append(f"{if (number > 0) { ", " } else { "" }}{given.letter()}{number}: {kind}");
+        }
+        const generic: boolean = !this.macros.type_parameters.is_empty();
+        const types: String = if (generic) { f"<{this.macros.type_parameters}>" } else { String::new() };
+        this.text.append(f"x{this.macros.number_of(f"{types}({parameters}) {{\n{code}}}\n")}{if (generic) { "::" } else { "" }}{types}(");
+        for (number in 0..piece.given.length()) {
+            if (number > 0) { this.text.append(", "); }
+            match (piece.given[number]) {
+                Given::Name(variable)  => { this.name(program, variable); }
+                Given::Value(variable) => { this.name(program, variable); }
+                Given::Code(value)     => { this.expression(program, value); }
+                Given::Result(value)   => { this.expression(program, value); }
+                Given::Exit(is_break)  => {
+                    this.text.append("{ ");
+                    this.leave_loop(is_break);
+                    this.text.append("; }");
+                }
+            }
+        }
+        this.text.append(")");
+    }
+
+    /// The statements of the nested block starting at `first`, at `indent`:
+    /// as they are, as a macro, or given to a macro that runs a block.
+    internal nested_block(mut &this, program: &Program, first: i64, indent: i64) -> void {
+        if (!this.macros.written || first < 0) {
+            this.block(program, first, indent);
+            return;
+        }
+        mut stream: RandomStream = RandomStream::for_macro(this.macros.seed, first, 0);
+        const around: boolean = stream.chance(20);
+        if (around) {
+            this.indent(indent);
+            this.text.append(f"x{this.block_macro(&stream)}({{\n");
+        }
+        const inner: i64 = if (around) { indent + 1 } else { indent };
+        if (stream.chance(25)) {
+            this.indent(inner);
+            const before: String = this.open_piece(false);
+            this.block(program, first, 1);
+            this.close_piece(program, before);
+            this.text.append(";\n");
+        } else {
+            this.block(program, first, inner);
+        }
+        if (around) {
+            this.indent(indent);
+            this.text.append("});\n");
+        }
+    }
+
+    /// The number of a macro that runs the block it is given once.
+    private block_macro(mut &this, stream: mut &RandomStream) -> i64 {
+        const among_locals: i64 = this.macros.number_of(String::from(
+            "(body: #block) {\n    mut v0: u64 = 11;\n    mut n0: u64 = 12;\n    mut p0: u64 = 13;\n    const observed: u64 = 14;\n    $body;\n"
+            "    if (v0 != 11 || n0 != 12 || p0 != 13 || observed != 14) {\n        fmt::println(f\"cryosmith-macro {v0} {n0} {p0} {observed}\");\n    }\n}\n"
+        ));
+        const form: i64 = stream.below(3);
+        if (form == 0) { return among_locals; }
+        if (form == 1) { return this.macros.number_of(f"(body: #block) {{\n    x{among_locals}($body);\n}}\n"); }
+        return this.macros.number_of(String::from("(body: #block) {\n    loop {\n        $body;\n        break;\n    }\n}\n"));
+    }
+
+    /// Print the statement at `index` as a call of a macro that is the
+    /// statement, where it is drawn to be one; whether it was.  Not one that
+    /// declares what the block reads after it, nor a function's end.
+    internal statement_as_macro(mut &this, program: &Program, index: i64, indent: i64) -> boolean {
+        if (!this.macros.written || !RandomStream::for_macro(this.macros.seed, index, 1).chance(8)) { return false; }
+        const kind: StatementKind = program.statement_at(index).kind;
+        const stands_alone: boolean = match (kind) {
+            StatementKind::Declare(_, _)     => { false }
+            StatementKind::Identity(_, _, _) => { false }
+            StatementKind::Return(_)         => { false }
+            StatementKind::Finish            => { false }
+            _                                => { true }
+        };
+        if (!stands_alone) { return false; }
+        this.indent(indent);
+        const before: String = this.open_piece(false);
+        this.statement(program, kind, 1);
+        this.close_piece(program, before);
+        this.text.append(";\n");
+        return true;
+    }
+
+    /// Print a loop of `shape` as a call of a macro that is the loop, given
+    /// the body, where the loop starting its body at `body` is drawn to be
+    /// one; whether it was.
+    internal loop_as_macro(mut &this, program: &Program, shape: LoopShape, counter: i64, trips: u64, body: i64, indent: i64) -> boolean {
+        if (!this.macros.written || body < 0 || !RandomStream::for_macro(this.macros.seed, body, 2).chance(25)) { return false; }
+        const counted: String = program.type_name(program.variable_at(counter).value_type);
+        const code: String = match (shape) {
+            LoopShape::Counted     => { f"for (mut n0: {counted} = 0; n0 < p0; n0 = n0 + 1) {{ $body(n0); }}" }
+            LoopShape::Conditioned => { f"mut n0: {counted} = 0;\n    while (n0 < p0) {{ n0 = n0 + 1; $body(n0); }}" }
+            LoopShape::Ranged      => { String::from("for (n0 in 0..p0) { $body(n0); }") }
+        };
+        this.text.append(f"x{this.macros.number_of(f"(p0: {counted}, body: #loop({counted})) {{\n    {code}\n}}\n")}({trips}, (");
+        this.name(program, counter);
+        this.text.append(") ");
+        this.loop_opens();
+        this.braced(program, body, indent);
+        this.loop_closes();
+        this.text.append(");\n");
+        return true;
+    }
+
+    /// Print the expression at `index` as a part the innermost piece is
+    /// given, or as a call of a macro, where it is drawn to be one; whether
+    /// it was.
+    internal expression_as_macro(mut &this, program: &Program, index: i64) -> boolean {
+        if (!this.macros.written || !this.macros.in_body) { return false; }
+        const value_type: ValueType = program.expression_at(index).value_type;
+        const is_scalar: boolean = value_type.is_integer() || value_type == ValueType::Boolean;
+        mut stream: RandomStream = RandomStream::for_macro(this.macros.seed, index, 3);
+        const drawn: i64 = stream.below(100);
+        if (drawn < 12) {
+            if (this.macros.pieces.is_empty() || Printer::is_name(program, index) || this.names_its_own(program, index)) { return false; }
+            const by_value: boolean = is_scalar && this.macros.pieces[this.macros.innermost()].is_pure && stream.chance(50);
+            const parameter: String = this.macros.give(if (by_value) { Given::Result(index) } else { Given::Code(index) });
+            this.text.append(parameter);
+            return true;
+        }
+        if (drawn >= 28 || !is_scalar || !Printer::is_worked_out(program, index) || Printer::is_only_literals(program, index)
+                || Printer::holds_a_temporary(program, index)) { return false; }
+        if (drawn < 22) {
+            const before: String = this.open_piece(!program.runs_code(index));
+            this.indent(1);
+            this.written_expression(program, index);
+            this.text.append("\n");
+            this.close_piece(program, before);
+            return true;
+        }
+        const types: String = program.type_name(value_type);
+        const form: i64 = stream.below(3);
+        const definition: String = if (form == 0) { f"(p0: {types}) {{\n    const v0: {types} = p0;\n    v0\n}}\n" }
+            else { if (form == 1) { String::from("<T>(p0: T) {\n    const v0: T = p0;\n    v0\n}\n") } else { String::from("(e0: #expression) {\n    $e0\n}\n") } };
+        this.text.append(f"x{this.macros.number_of(definition)}{if (form == 1) { f"::<{types}>" } else { String::new() }}(");
+        this.written_expression(program, index);
+        this.text.append(")");
+        return true;
+    }
+
+    /// Whether the expression at `index` is worked out from others, not a
+    /// place, a literal or a name.
+    private static is_worked_out(program: &Program, index: i64) -> boolean {
+        return match (program.expression_at(index).kind) {
+            ExpressionKind::Unary(_, _)                => { true }
+            ExpressionKind::Binary(_, _, _)            => { true }
+            ExpressionKind::Wrapping(_, _, _)          => { true }
+            ExpressionKind::Cast(_)                    => { true }
+            ExpressionKind::Conditional(_, _, _)       => { true }
+            ExpressionKind::Mix(_, _)                  => { true }
+            ExpressionKind::Match(_, _, _)             => { true }
+            ExpressionKind::Call(_, _, _)              => { true }
+            ExpressionKind::GenericCall(_, _, _, _, _) => { true }
+            ExpressionKind::MethodCall(_, _, _, _)     => { true }
+            ExpressionKind::TraitCall(_, _, _, _)      => { true }
+            ExpressionKind::Invoke(_, _, _)            => { true }
+            _                                          => { false }
+        };
+    }
+
+    /// Whether the expression at `index` is a literal or only literals
+    /// combined, which take their type from where they stand and have none as
+    /// an operand once a macro gives them.
+    private static is_only_literals(program: &Program, index: i64) -> boolean {
+        return match (program.expression_at(index).kind) {
+            ExpressionKind::IntegerLiteral(_, _)    => { true }
+            ExpressionKind::Unary(_, operand)       => { Printer::is_only_literals(program, operand) }
+            ExpressionKind::Binary(_, left, right)  => { Printer::is_only_literals(program, left) && Printer::is_only_literals(program, right) }
+            _                                       => { false }
+        };
+    }
+
+    /// Whether the expression at `index` is a variable's name alone.
+    private static is_name(program: &Program, index: i64) -> boolean {
+        return match (program.expression_at(index).kind) {
+            ExpressionKind::Variable(_) => { true }
+            ExpressionKind::Move(_)     => { true }
+            _                           => { false }
+        };
+    }
+
+    /// Whether a value that is released may be made and left where the
+    /// expression at `index` is worked out: a macro that gives a value ends
+    /// before the statement that uses it, and releases it there.
+    private static holds_a_temporary(program: &Program, index: i64) -> boolean {
+        if (program.expression_at(index).value_type.moves() && !Printer::is_name(program, index)) { return true; }
+        for (operand in program.operands(index).iter()) {
+            if (Printer::holds_a_temporary(program, operand)) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether the expression at `index` names a variable the innermost piece
+    /// declares, which its caller cannot.
+    private names_its_own(&this, program: &Program, index: i64) -> boolean {
+        const variable: i64 = program.variable_of(index);
+        if (variable > 0 && this.macros.depths[variable] == this.macros.pieces.length()) { return true; }
+        for (operand in program.operands(index).iter()) {
+            if (this.names_its_own(program, operand)) { return true; }
+        }
+        return false;
+    }
+}

@@ -1152,8 +1152,8 @@ cryosmith selftest
 Generation options: `--features LIST` (default `default`), `--functions N`
 (helper functions; default chosen from the seed, 2 to 6), `--size N` (the
 statement budget of one function, default 24), `--no-header`,
-`--plant NAME` (section 7), `--swarm`, `--probe-blocks` and
-`--compile-time` (below).
+`--plant NAME` (section 7), `--swarm`, `--probe-blocks`,
+`--compile-time` and `--macros` (below).
 
 - `generate` writes one program to `--out`, or to standard output without
   one.
@@ -1215,6 +1215,26 @@ statement budget of one function, default 24), `--no-header`,
   the usual program's. It is not given with `--probe-blocks`, whose flags
   are globals read after the run. CryoGate's `--interpret` builds it
   (INTERPRETER.md, section 9).
+- **`--macros`** writes the program with macros (`emit/macros.cryo`).
+  Pieces of its bodies, a block, a statement or an expression, are printed
+  as macros and called where they stood, so the usual program is what every
+  call expands to and the two must print one line. The model is the same
+  one, and nothing in it says which pieces become macros: that is drawn at
+  each node from a stream seeded by the node's place. A variable declared
+  outside a piece is given to its macro, by value where nothing writes it
+  and as the caller's name otherwise, and so may a part of the piece be. A
+  macro's own variables are numbered from 0, as a function's are, so its
+  names are its caller's too wherever they can be, and a name that reached
+  the wrong variable changes the hash or is refused. A piece inside a piece
+  is a macro called in a macro. A `break` or `continue` that leaves a piece
+  is a block the call gives it; a `return` in one is `#return`; and some
+  loops are macros given their body. A few blocks are given to a macro that
+  runs them among locals named as the caller's are, and prints a line of its
+  own, which no program may print, where the block changed one. What a
+  macro that gives a value cannot be is left alone: an expression that makes
+  a value to be released, which would be released at the macro's end, and
+  literals alone, which take their type from where they stand. CryoGate's
+  `--interpret` builds it (INTERPRETER.md, section 9).
 - **`measure`** generates `K` seeds' programs and reports how varied they
   are, read from each program's model: the constructs it uses (every
   expression kind, every statement kind with a loop counted by its shape,
@@ -1388,6 +1408,11 @@ statement budget of one function, default 24), `--no-header`,
 - **The compile-time audit** prints 40 programs with `--compile-time`: each
   is the usual program's text with `main` renamed, its last two statements
   the hash's return, and a `main` that calls it by `#`.
+- **The macro audit** prints 40 programs with `--macros`: each is the same
+  text twice and its header is the usual one with the switch named; every
+  macro is numbered in order, defined once and called; and between them the
+  40 hold every way a macro is given something, a `#return`, a macro called
+  in a macro, and macros that declare a name their program does.
 - **The swarm audit** generates seeds 1 to 40 as swarm programs: each is
   the same text twice, names the switch in its header, and is generated
   again from the options its header writes out; without the switch the

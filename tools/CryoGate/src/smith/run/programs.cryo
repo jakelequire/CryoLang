@@ -109,15 +109,19 @@ public type struct SmithRun {
 
     /// Have the CryoSmith at `smith` write the programs of `count` seeds
     /// from `first_seed` into the work directory, from the generation
-    /// options `generation`, and again as they do their work while they are
-    /// compiled where a configuration builds them so; why it could not.
+    /// options `generation`, and again with each switch a configuration's
+    /// program is written with; why it could not.
     public write_programs(&this, smith: Str, first_seed: u64, count: u64, generation: &Array<String>, logs: &RunLogs) -> Result<(), String> {
         this.write_batch(smith, first_seed, count, generation, this.work.as_path(), Str::new("generate"), logs)?;
         for (configuration in this.configurations.iterate_references()) {
-            if (!configuration.form.is_compile_time()) { continue; }
-            mut options: Array<String> = generation.clone();
-            options.push(String::from("--compile-time"));
-            return this.write_batch(smith, first_seed, count, &options, this.layout.compile_time_programs().as_path(), Str::new("generate-compile-time"), logs);
+            match (configuration.form.switch_name()) {
+                Option::Some(switch_name) => {
+                    mut options: Array<String> = generation.clone();
+                    options.push(f"--{switch_name}");
+                    this.write_batch(smith, first_seed, count, &options, this.layout.switched_programs(switch_name).as_path(), f"generate-{switch_name}".as_str(), logs)?;
+                }
+                Option::None => { }
+            }
         }
         return Result::Ok(());
     }
@@ -250,9 +254,17 @@ public type struct SmithRun {
         return SmithRun::read(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
     }
 
-    /// The releases the run of `seed` in `configuration` wrote.
+    /// The releases the run of `seed` in `configuration` wrote, without
+    /// places where macros moved the program's code.
     public releases(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> ReleaseTrace {
-        return ReleaseTrace::of(configuration.name.as_str(), this.run_errors(seed, configuration, logs).as_str());
+        return SmithRun::trace(configuration, this.run_errors(seed, configuration, logs).as_str());
+    }
+
+    /// The releases in `errors`, the error stream of a run in
+    /// `configuration`.
+    private static trace(configuration: &Configuration, errors: Str) -> ReleaseTrace {
+        const written: ReleaseTrace = ReleaseTrace::of(configuration.name.as_str(), errors);
+        return if (configuration.form.has_macros()) { written.unplaced() } else { written };
     }
 
     /// The releases another run of what `configuration` built of `seed`
@@ -263,7 +275,7 @@ public type struct SmithRun {
         job.log_to(this.log(seed, configuration, Str::new("-run-again"), logs).as_str());
         job.errors_to(errors.as_str());
         job.run();
-        return ReleaseTrace::of(configuration.name.as_str(), SmithRun::read(errors.as_str()).as_str());
+        return SmithRun::trace(configuration, SmithRun::read(errors.as_str()).as_str());
     }
 
     /// Remove the executables every compiled configuration built of
@@ -292,7 +304,10 @@ public type struct SmithRun {
         const program: PathBuf = this.layout.build_source(seed, configuration.key.as_str());
         if (!configuration.form.is_formatted() && Directory::create_all(directory.as_path()).is_ok()) {
             // A copy that fails is reported by the build finding no program.
-            const written: PathBuf = if (configuration.form.is_compile_time()) { this.layout.compile_time_source(seed) } else { this.layout.source(seed) };
+            const written: PathBuf = match (configuration.form.switch_name()) {
+                Option::Some(switch_name) => { this.layout.switched_source(seed, switch_name) }
+                Option::None              => { this.layout.source(seed) }
+            };
             const _: Result<i64, IoError> = File::copy(written.as_path(), program.as_path());
         }
         mut job: Job = this.started(configuration, configuration.compiler.as_str(), this.build_limit);
