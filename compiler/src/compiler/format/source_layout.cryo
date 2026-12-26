@@ -13,6 +13,10 @@
 ///!     from the most recent line indented by the rule above, so a wrapped
 ///!     argument list or a continuation aligned under an opening `(` moves
 ///!     with its statement and keeps its shape;
+///!   - the code a macro is made of is laid out by the same rules: what
+///!     `#if`, `#for` and `#block` hold in `{ }` is a block, an `#else`
+///!     starting a line lines up with its `#if`, and `on target: #struct`
+///!     on a line of its own continues the `macro ![name]` above it;
 ///!   - a block whose `{` has code after it on the same line is laid out by
 ///!     hand, so its lines are continuations too;
 ///!   - the interior lines of a block comment move with the line the
@@ -95,6 +99,9 @@ type struct OpenBracket {
     is_block: boolean;
     /// Opened by `![`: the `]` closing it ends an entry.
     is_attribute: boolean;
+    /// Opened by the `![` of `macro ![name]`, which names what is
+    /// declared: the declaration goes on after its `]`.
+    names_macro: boolean;
 }
 
 /// Why a file was left as it is.
@@ -298,11 +305,15 @@ type struct SourceFormatter {
         mut statement_indent: i64 = 0;
         mut last_delta: i64 = 0;
         mut entry_starts: boolean = true;
+        // The line above ends in the `]` of `macro ![name]`.
+        mut macro_named: boolean = false;
         // When the line above ends in a comment after code: that line's
         // indentation, and how far it moved; else -1.
         mut hanging_comment_floor: i64 = -1;
         mut hanging_comment_shift: i64 = 0;
         mut next: i64 = 0;
+        // The code token before the one being walked.
+        mut previous: TokenType = TokenType::Unknown;
 
         for (mut l: i64 = 0; l < lines.length(); l++) {
             // The code tokens starting on this line: [first_token, past_tokens).
@@ -318,8 +329,9 @@ type struct SourceFormatter {
             next = past_tokens;
 
             const depth: i64 = open.length();
-            // A return type, a `where`, an `else` or a lone `{` starting a line
-            // continues the statement above it, which a `{` it opens belongs to.
+            // A return type, a `where`, an `else`, a lone `{` or what an
+            // attribute macro is written on, starting a line, continues the
+            // statement above it, which a `{` it opens belongs to.
             mut continues_statement: boolean = false;
             const role: LineRole = lines[l].role;
             if (role == LineRole::Verbatim || role == LineRole::Blank) {
@@ -359,7 +371,7 @@ type struct SourceFormatter {
 
                 continues_statement = !structural && in_block
                     && (first_kind == TokenType::Arrow || first_kind == TokenType::KwWhere
-                        || first_kind == TokenType::LBrace || first_kind == TokenType::KwElse);
+                        || first_kind == TokenType::LBrace || first_kind == TokenType::KwElse || macro_named);
 
                 if (structural) {
                     lines[l].role = LineRole::Structural;
@@ -398,8 +410,9 @@ type struct SourceFormatter {
             for (mut o: i64 = 0; o < open.length(); o++) { open_at_start.push(open[o].kind); }
             for (mut t: i64 = first_token; t < past_tokens; t++) {
                 const kind: TokenType = tokens[t].kind;
-                mut closes_attribute: boolean = false;
                 if (SourceFormatter::is_comment(kind)) { continue; }
+                mut closes_attribute: boolean = false;
+                macro_named = false;
                 if (SourceFormatter::opens(kind)) {
                     const d: i64 = open.length();
                     mut close_indent: i64 = 0;
@@ -415,9 +428,11 @@ type struct SourceFormatter {
                             && SourceFormatter::ends_its_line(tokens, t);
                     }
                     // `![` opens an attribute and is closed by `]`.
-                    const opened: TokenType = if (kind == TokenType::BangBracket) { TokenType::LSquare } else { kind };
-                    open.push(OpenBracket { kind: opened, close_indent: close_indent, is_block: is_block,
-                                            is_attribute: kind == TokenType::BangBracket });
+                    const bang: boolean = kind == TokenType::BangBracket;
+                    const names_macro: boolean = bang && previous == TokenType::KwMacro;
+                    open.push(OpenBracket { kind: if (bang) { TokenType::LSquare } else { kind },
+                                            close_indent: close_indent, is_block: is_block,
+                                            is_attribute: bang && !names_macro, names_macro: names_macro });
                 } else if (kind == TokenType::RBrace || kind == TokenType::RParen || kind == TokenType::RSquare) {
                     if (open.length() == 0) {
                         return Result::Err(String::from(f"an unmatched closing bracket on line {l + 1}"));
@@ -430,9 +445,11 @@ type struct SourceFormatter {
                         return Result::Err(String::from(f"a closing bracket on line {l + 1} does not match the one it closes"));
                     }
                     closes_attribute = open[open.length() - 1].is_attribute;
+                    macro_named = open[open.length() - 1].names_macro;
                     open.pop();
                 }
                 entry_starts = SourceFormatter::ends_entry(kind) || closes_attribute;
+                previous = kind;
             }
             if (SourceFormatter::is_access_label(tokens, SourceFormatter::first_code(tokens, first_token, past_tokens), past_tokens)) {
                 entry_starts = true;

@@ -15,9 +15,9 @@ Namespace          ::= "namespace" QualName ";"
 TopLevelItem       ::= Import | Export | ModuleDecl | VarDecl | FunctionDecl
                      | ExternDecl | CHeaderImport | IntrinsicDecl
                      | AggregateDecl | UnionDecl | EnumDecl | TraitDecl
-                     | TypeAlias | ImplBlock | StaticAssert
+                     | TypeAlias | ImplBlock | StaticAssert | MacroDecl
 
-Statement          ::= VarDecl | FunctionDecl
+Statement          ::= VarDecl | FunctionDecl | MacroDecl
                      | AggregateDecl | EnumDecl | TraitDecl
                      | TypeAlias | ImplBlock
                      | If | While | For | "loop" Block | DoWhile
@@ -401,6 +401,8 @@ PostfixOp          ::= "(" ArgList? ")"
                      | "++" | "--"
 
 ArgList            ::= Expr ("," Expr)*
+                       (* the arguments of a macro's call take more forms:
+                          MacroArgs, under Macros *)
 
 Primary            ::= Literal
                      | "null" | "this"
@@ -426,6 +428,7 @@ Primary            ::= Literal
                      | "(" Expr ("," Expr)+ ","? ")"      (* a tuple *)
                      | "()"                               (* the unit value *)
                      | ImplQualPath
+                     | Insertion | Run | CodeValue        (* see Macros *)
 
 ImplQualPath       ::= "(" Type "for" Type ")" "::" MemberName TurbofishArgs?
                        (* the member of the first Type's (a trait's)
@@ -535,6 +538,90 @@ PatElem            ::= "_" | "mut"? Ident | Literal
                      | MatchTuplePattern
 
 
+(*  Macros ===================================================== *)
+
+(* The parser reads everything in this section, and a program that uses any
+   of it is refused where it is written (E0120): nothing runs a macro yet.  *)
+
+MacroDecl          ::= Visibility? "macro" MemberName Generics?
+                       "(" MacroParams? ")" ("where" WhereClause)? CodeBlock
+                       (* a macro writes no return type (E0111): its value is
+                          its last expression, written without `;` *)
+                     | Visibility? "macro" "![" MemberName ("(" MacroParams? ")")? "]"
+                       (";" | "on" MemberName ":" CodeKind CodeBlock)
+                       (* an attribute, used as `![name]` or `![name(...)]`.
+                          One that ends in `;` only marks what it is written
+                          on; the other names what it is written on, which is
+                          a `#struct`, an `#enum`, a `#function` or a
+                          `#field` (E0111) *)
+MacroParams        ::= MacroParam ("," MacroParam)* ","?
+MacroParam         ::= BindingName ":" Type "..."?
+                       (* a CodeKind is a Type; with `...` the parameter takes
+                          any number of arguments, each of the type before it *)
+CodeKind           ::= "#" ("expression" | "type" | "struct" | "enum" | "function" | "field")
+                     | "#" ("block" | "loop") ("(" (Type ("," Type)*)? ")")?
+                       (* the types are those of the values the block is given *)
+CodeBlock          ::= "{" (Statement | TopLevelItem)* Expr? "}"
+                       (* code that is pasted: it may hold any item a file does *)
+
+(* What a macro's code inserts.  An Insertion stands wherever a name does - of
+   a declaration, a member, a type, a pattern, a segment of a path - and
+   wherever an expression, a type or a pattern does; followed by `;` it
+   stands for declarations or statements.  `$` takes the name alone, so a
+   member of what it names is inserted as `($field.type)`: in an expression
+   `$field.type` is the member `type` of what is inserted, and as a type it
+   is refused (E0111).  Parentheses that begin with `$` are one insertion.  *)
+Insertion          ::= "$" MemberName
+                     | "(" "$" Expr ")"
+
+(* What decides, while compiling, which entries a list has.  `Entries` is
+   what the list around the form holds, and a form may stand among the
+   entries of any of these: a file's items, a block's statements, the members
+   of a struct, a union, a trait, an implement block or an extern block, the
+   variants of an enum, the arms of a `match` or a `static match`, the
+   elements of an array and the arguments of a call.  After a form in an array
+   or among arguments the `,` may be left out.                             *)
+Form               ::= FormIf | FormFor
+                     | "#" VarDecl                       (* `#const` alone *)
+                     | "#" "return" Expr? ";"            (* leaves the function the
+                                                            macro is called in *)
+                     | "#" "replace" Expr "{" Entries "}"
+                       (* `#return` and `#replace` stand among statements only
+                          (E0111).  The braces of `#replace` hold what those of
+                          the thing replaced do. *)
+FormIf             ::= "#" "if" Cond "{" Entries "}"
+                       ("#" "else" (FormIf | "{" Entries "}"))?
+                       (* the second `#` of `#else #if` is required (E0100) *)
+FormFor            ::= "#" "for" "("? (BindingName | TuplePattern) "in" Expr ")"? "{" Entries "}"
+
+(* A function run while compiling.  A Run is an expression or a type; followed
+   by `;` it stands for declarations or statements.  `error`, `warning` and
+   `original` right after the `#` are the language's own, and so is a kind of
+   code before `::`; a function that has one of those names is called by a path
+   (`#checks::error()`).                                                   *)
+Run                ::= "#" ("error" | "warning" | "original") "(" MacroArgs? ")"
+                     | "#" ("block" | "expression" | "type" | "loop" | "struct" | "enum"
+                            | "function" | "field") "::" MemberName "(" MacroArgs? ")"
+                     | "#" QualName TurbofishArgs? "(" MacroArgs? ")"
+
+(* A piece of code as a value: an expression.                               *)
+CodeValue          ::= "#" "block" CodeBlock
+                     | "#" "expression" (Expr | "{" Expr "}")
+                     | "#" "type" (Type | "{" Type "}")
+                     | Directive                         (* an attribute, to ask for
+                                                            what is written *)
+
+MacroArgs          ::= MacroArg ("," MacroArg)* ","?
+MacroArg           ::= (MemberName ":")? MacroArgValue | Form
+MacroArgValue      ::= Expr
+                     | ("(" (MemberName ("," MemberName)*)? ")")? CodeBlock
+                       (* a block, after the names of the values it is given *)
+                     | Type
+                       (* a type no expression is spelled like: one marked
+                          `const`, `mut` or `virtual`, or one that ends in `*`
+                          or `>` *)
+
+
 (*  Types & Literals =========================================== *)
 
 (* `&` takes everything to its right, and `*` and `?` bind to the type
@@ -582,6 +669,7 @@ Type               ::= Type "*"                            (* pointer, read-only
                      | "virtual" BaseType "*"              (* trait object pointer; the `*`
                                                               belongs to the object, so
                                                               `virtual T**` points at one *)
+                     | CodeKind | Insertion | Run          (* see Macros *)
                      | BaseType
 PointerMark        ::= "const"                             (* the pointee is only read, as
                                                               with no mark *)
