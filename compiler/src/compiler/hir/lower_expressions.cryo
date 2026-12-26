@@ -12,7 +12,7 @@ import compiler::ast::{
     annotation_span, CallExpr, CodeKind, DeclarationNode, ExpressionNode, ExprKind, FieldInit, FormatPiece, IdentifierExpr, InsertionExpr, LiteralKind,
     MatchArmNode, MemberAccessExpr, NewExpr, NodeId, PieceOfCode, ScopeResolutionExpr, StaticMatchArmNode, StructExpr, TypeAnnotation, VarDecl,
 };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ PastedCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, HirArm, HirArray, HirCode, HirExpressionId, HirExpressionKind, HirFieldValue, HirGivenCode, HirLambda, HirLiteral, HirLocalId, HirLocalKind,
     HirLoopsAround, HirLowering, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirRun, HirSegment,
@@ -139,8 +139,9 @@ implement struct HirLowering {
                 const value: HirExpressionId = this.lower_expression(n.operand);
                 this.add_expression(HirExpressionKind::Delete(value), span, origin)
             }
-            ExprKind::Insertion(n) => {
-                match (this.code_inserted(n.value)) {
+            ExprKind::Insertion(_) => {
+                if (this.answers.refused(e.id)) { return this.error_of([], span, origin); }
+                match (this.code_inserted(e)) {
                     Option::Some(pasted) if (pasted.taken.kind.takes_values()) => { this.lower_given_block(&pasted, [], []) }
                     Option::Some(pasted) => { this.lower_given(&pasted.code, span) }
                     Option::None       => {
@@ -354,13 +355,20 @@ implement struct HirLowering {
         };
     }
 
-    /// The code `written`, what an insertion pastes, names; none where it
-    /// names none.
-    code_inserted(mut &this, written: ExpressionNode*) -> Option<HirGivenCode> {
-        return match (this.answers.name(written.id)) {
-            ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(this.place.environment, name) }
-            _                                   => { Option::None }
+    /// The code the insertion `e` pastes where lowering stands; none where
+    /// `e` is no insertion, or one that is refused.
+    code_inserted(mut &this, e: ExpressionNode*) -> Option<HirGivenCode> {
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
+        if (insertion == null || this.answers.refused(e.id)) { return Option::None; }
+        const pasted: HirGivenCode = match (this.answers.name(insertion.value.id)) {
+            ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(this.place.environment, name)? }
+            _                                   => { return Option::None; }
         };
+        this.ctx.diagnostics.note_pasted(PastedCode {
+            name: ExpressionNode::spell(insertion.value, this.intern), at: this.here(e.span),
+            given: pasted.code.piece.span().pasted_by(pasted.code.place.pasted),
+        });
+        return Option::Some(pasted);
     }
 
     /// Stand where `code` was written, its bindings to be locals of their
@@ -432,7 +440,7 @@ implement struct HirLowering {
                 this.pasted_block(statements, block.as_block(), block.span)
             }
             PieceOfCode::Expression(code) => {
-                const again: HirExpressionId = this.lower_given_block(&this.code_inserted(ExpressionNode::insertion_of(code).value).unwrap(), held, statements);
+                const again: HirExpressionId = this.lower_given_block(&this.code_inserted(code).unwrap(), held, statements);
                 this.nodes.wrote_expression(code.id, again);
                 again
             }
@@ -591,17 +599,14 @@ implement struct HirLowering {
             this.answers.member(n.callee.id);
             return this.add_expression(HirExpressionKind::Site(this.site(e, n)), e.span, origin);
         }
-        const inserted: InsertionExpr* = ExpressionNode::insertion_of(n.callee);
-        if (inserted != null) {
-            match (this.code_inserted(inserted.value)) {
-                Option::Some(pasted) if (pasted.taken.kind.takes_values()) => {
-                    mut values: [HirExpressionId] = before;
-                    values.append(&this.lower_expressions(&n.arguments));
-                    values.append(&after);
-                    return this.lower_given_block(&pasted, values, []);
-                }
-                _ => { }
+        match (this.code_inserted(n.callee)) {
+            Option::Some(pasted) if (pasted.taken.kind.takes_values()) => {
+                mut values: [HirExpressionId] = before;
+                values.append(&this.lower_expressions(&n.arguments));
+                values.append(&after);
+                return this.lower_given_block(&pasted, values, []);
             }
+            _ => { }
         }
         const type_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
         const member: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);

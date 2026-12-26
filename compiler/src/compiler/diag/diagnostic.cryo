@@ -5,7 +5,7 @@
 
 namespace compiler::diag::diagnostic;
 
-import compiler::diag::{ ErrorCode, find_best_candidate, PastedFrom, Severity, SourceSpan, SpanLabel, Suggestion };
+import compiler::diag::{ ErrorCode, find_best_candidate, PastedCode, PastedFrom, Severity, SourceSpan, SpanLabel, Suggestion };
 import std::fmt;
 import std::core::hash::{ FnvHasher, Hasher };
 import std::collections::string::{ String };
@@ -123,18 +123,24 @@ type struct Diagnostic {
     }
 
     /// This diagnostic as it is reported where a macro's call pasted the code
-    /// it is about.  An error is the call's: it is headed there, and a note
-    /// shows it in the macro's code, with every call between the two.  A
-    /// warning is the macro's own, whatever calls paste it.  A fix that edits
-    /// pasted code is dropped: what suits this call may not suit another.
-    in_program(&this) -> Diagnostic {
+    /// it is about.  An error is the call's: it is headed there, with what the
+    /// call gives that part of the code marked, and a note shows it in the
+    /// macro's code, with every call between the two.  An error about code
+    /// that a macro is given shows where the macro uses it.  A warning is the
+    /// macro's own, whatever calls paste it.  A fix that edits pasted code is
+    /// dropped: what suits this call may not suit another.  `pasted_code` is
+    /// what macros were given and where they paste it.
+    in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic {
         mut r: Diagnostic = this.clone();
         r.suggestions.clear();
         for (suggestion in this.suggestions.iterate_references()) {
             if (!suggestion.edits_pasted_code()) { r.suggestions.push(suggestion.clone()); }
         }
         const pasted: PastedFrom* = this.span.pasted;
-        if (pasted == null) { return r; }
+        if (pasted == null) {
+            if (this.severity.is_error()) { r.note_uses(&this.span, pasted_code); }
+            return r;
+        }
         const call: SourceSpan = this.span.outermost();
         if (!this.severity.is_error()) {
             r.span.pasted = null;
@@ -157,8 +163,46 @@ type struct Diagnostic {
             inner = inner.call.pasted;
         }
         r.labels.insert(0, SpanLabel::primary(call, f"in this call of `{inner.name}`"));
+        for (label in this.labels.iterate_references()) { r.mark_given(&label.span, pasted_code); }
         for (child in this.children.iterate_references()) { r.children.push(child.clone()); }
         return r;
+    }
+
+    /// Mark what the program gives the macros' code at `span`, by the name
+    /// the macro called there gives it.  Code of several lines is not marked:
+    /// it is no one place.
+    private mark_given(mut &this, span: &SourceSpan, pasted_code: &[PastedCode]) -> void {
+        for (code in pasted_code.iterate_references()) {
+            if (!code.at.within(span)) { continue; }
+            if (code.given.pasted != null) {
+                this.mark_given(&code.given, pasted_code);
+                continue;
+            }
+            mut is_marked: boolean = code.given.start_line != code.given.end_line;
+            for (label in this.labels.iterate_references()) { is_marked = is_marked || label.span.is_at(&code.given); }
+            if (!is_marked) { this.labels.push(SpanLabel::secondary(code.given, f"given as `{code.name}`")); }
+        }
+    }
+
+    /// Note each place where a macro uses the code written at `given`, the
+    /// innermost macro where one hands it on to another; the first few of
+    /// many.
+    private note_uses(mut &this, given: &SourceSpan, pasted_code: &[PastedCode]) -> void {
+        const shown_most: i64 = 3;
+        for (code in pasted_code.iterate_references()) {
+            if (!code.given.is_at(given)) { continue; }
+            const before: i64 = this.children.length();
+            this.note_uses(&code.at, pasted_code);
+            if (this.children.length() > before) { continue; }
+            mut noted: i64 = 0;
+            mut is_noted: boolean = false;
+            for (child in this.children.iterate_references()) {
+                if (child.span.pasted != null) { noted += 1; }
+                is_noted = is_noted || child.span.is_at(&code.at);
+            }
+            if (is_noted || noted >= shown_most) { continue; }
+            *this = this.with_note_at(f"macro `{code.at.pasted.name}` uses it here, as `{code.name}`", code.at);
+        }
     }
 
     /// Append a help child diagnostic.
@@ -184,6 +228,12 @@ type struct Diagnostic {
         mut r: Diagnostic = this.clone();
         r.labels.push(SpanLabel::secondary(span, message));
         return r;
+    }
+
+    /// `also_at`, where `span` is code that was written elsewhere than what
+    /// this is about: what a macro is given, which its own code does not show.
+    also_given<T>(&this, span: SourceSpan, message: T) -> Diagnostic where T: Display {
+        return if (span.pasted == this.span.pasted) { this.clone() } else { this.also_at(span, message) };
     }
 
     /// A secondary label at `span`, inside the declaration named at

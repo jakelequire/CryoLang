@@ -96,6 +96,10 @@ type struct NameResolver {
     /// Whether a `return` where the walk is would be a macro's own: it is
     /// written in one, and in no lambda there.
     returns_from_macro: boolean;
+    /// The macro whose code is being walked; null outside of one.
+    walked_macro: MacroDecl*;
+    /// The macros called so far in the body being walked.
+    macros_called: [MacroDecl*];
     /// The name a type alias binds, while its target annotation is stamped:
     /// barred from the did-you-mean, since rewriting the target to it would
     /// make the alias its own meaning.  Empty elsewhere.
@@ -129,6 +133,8 @@ type struct NameResolver {
             handed_on:         null,
             in_loop:           false,
             returns_from_macro: false,
+            walked_macro:      null,
+            macros_called:     [],
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
             this_sym:          resolver.intern_table.intern("this"),
@@ -1261,10 +1267,46 @@ type struct NameResolver {
                 }
             }
         } else {
-            d = d.did_you_mean(name, this.visible_local_names(), "local", e.span, true);
+            const hidden: DeclarationNode* = this.declared_by_called(node.name);
+            const seen: [string] = this.visible_local_names();
+            mut spellings: [Str] = [];
+            for (mut i: i64 = 0; i < seen.length(); i++) { spellings.push(seen[i]); }
+            match (find_best_candidate(name, &spellings)) {
+                _ if (hidden != null) => {
+                    d = d.with_note_at(f"a macro called above declares `{name}` here, and only that macro's code sees it", hidden.name_span);
+                }
+                Option::Some(best)                        => { d = d.similar_name(seen[best], "local", e.span, true); }
+                Option::None if (this.walked_macro != null) => { d = d.help(this.name_of_a_caller(e, name)); }
+                Option::None                              => { }
+            }
         }
         this.ctx.diagnostics.emit(d);
         this.ctx.resolutions.answer(e.id, Res::Err);
+    }
+
+    /// Where a macro called so far in the body being walked declares the
+    /// variable `name`, outside any block of its own; null where none does.
+    private declared_by_called(&this, name: SymbolStr) -> DeclarationNode* {
+        for (mut i: i64 = 0; i < this.macros_called.length(); i++) {
+            const body: BlockStmt* = this.macros_called[i].body.as_block();
+            for (mut k: i64 = 0; k < body.statements.length(); k++) {
+                match (body.statements[k].kind) {
+                    StmtKind::Decl(held) => {
+                        const variable: VarDecl* = DeclarationNode::var_of(held.declaration);
+                        if (variable != null && variable.name.spelling() == name) { return held.declaration; }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// What to write in a macro's code for `name`, at `e`, which it does not
+    /// see: the name may be the caller's.
+    private name_of_a_caller(&this, e: ExpressionNode*, name: string) -> string {
+        if (this.inserted == e) { return f"`$` pastes what a parameter of the macro takes: declare it, `{name}: #expression`".into_raw(); }
+        return f"a macro's code does not see the names of its caller: take the value as a parameter, `{name}: #expression`, and write `${name}`".into_raw();
     }
 
     /// Refuse a bare identifier in expression position that names a type and
@@ -3203,7 +3245,9 @@ type struct NameResolver {
         const outside: SourcePlace = this.place();
         this.resolver.restore_scope(place.module, place.scope);
         this.this_means = place.this_means;
+        const called_outside: i64 = this.macros_called.length();
         this.visit_block_contents(body);
+        this.macros_called.truncate(called_outside);
         this.resolver.restore_scope(outside.module, outside.scope);
         this.this_means = outside.this_means;
     }
@@ -4468,7 +4512,10 @@ implement trait Walk for struct NameResolver {
         this.stamp_trait_bounds(&node.trait_bounds);
         const outside: boolean = this.ctx.resolutions.enter_macro(true);
         this.returns_from_macro = true;
+        this.walked_macro = node;
         this.visit_block_contents(node.body);
+        this.walked_macro = null;
+        this.macros_called.clear();
         this.returns_from_macro = false;
         this.ctx.resolutions.enter_macro(outside);
         this.code_parameters.clear();
