@@ -10,16 +10,15 @@ namespace compiler::hir::lower_expressions;
 
 import compiler::ast::{
     CallExpr, DeclarationNode, ExpressionNode, ExprKind, FieldInit, FormatPiece, IdentifierExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NewExpr, NodeId,
-    ScopeResolutionExpr, StaticMatchArmNode, StructExpr, TypeAnnotation, VarDecl,
+    PieceOfCode, ScopeResolutionExpr, StaticMatchArmNode, StructExpr, TypeAnnotation, VarDecl,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{
-    BinaryOperator, HirArm, HirArray, HirExpressionId, HirExpressionKind, HirFieldValue, HirLambda, HirLiteral, HirLocalId, HirLocalKind, HirLoopId,
-    HirLowering, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind, HirSegment, HirStaticArm, HirStaticMatch,
+    BinaryOperator, HirArm, HirArray, HirCode, HirExpressionId, HirExpressionKind, HirFieldValue, HirLambda, HirLiteral, HirLocalId, HirLocalKind, HirLowering,
+    HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirSegment, HirStaticArm, HirStaticMatch,
     HirTypeId, HirTypeKind, UnaryOperator, UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
-import std::core::mem::{ swap };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot };
 import compiler::resolver::{ NameResolver, Reading };
 
@@ -140,9 +139,14 @@ implement struct HirLowering {
                 const value: HirExpressionId = this.lower_expression(n.operand);
                 this.add_expression(HirExpressionKind::Delete(value), span, origin)
             }
-            ExprKind::Insertion(_) => {
-                this.fail("an insertion nothing pasted", span);
-                this.error_of([], span, origin)
+            ExprKind::Insertion(n) => {
+                match (this.code_inserted(n.value)) {
+                    Option::Some(code) => { this.lower_given(&code, span) }
+                    Option::None       => {
+                        this.fail("an insertion of what is no code", span);
+                        this.error_of([], span, origin)
+                    }
+                }
             }
             ExprKind::NamedArgument(n) => {
                 if (!this.answers.refused(e.id)) { this.fail("an argument by name that no macro is given", span); }
@@ -197,10 +201,13 @@ implement struct HirLowering {
             ExprKind::Struct(n) => { this.lower_struct_literal(e, n, origin) }
             ExprKind::New(n)    => { this.lower_new(e, n, origin) }
             ExprKind::Lambda(n) => {
-                const number: u32 = this.lambdas;
-                this.lambdas += 1;
-                this.lambda_depth += 1;
-                const depth: u32 = this.lambda_depth;
+                const number: u32 = this.lambdas[this.module_index as i64];
+                this.lambdas[this.module_index as i64] += 1;
+                // A lambda's body is in none of the loops around the lambda.
+                const around: HirPlace = this.place;
+                this.place.lambda_depth += 1;
+                this.place.around = Option::None;
+                const depth: u32 = this.place.lambda_depth;
                 const first_expression: u32 = this.nodes.expressions.next();
                 mut parameters: [HirParameter] = [];
                 for (mut i: i64 = 0; i < n.parameters.length(); i++) {
@@ -213,12 +220,8 @@ implement struct HirLowering {
                 }
                 mut result: Option<HirTypeId> = Option::None;
                 if (n.return_type_ann != null) { result = Option::Some(this.lower_type(n.return_type_ann)); }
-                // A lambda's body is in none of the loops around the lambda.
-                mut around: [HirLoopId] = [];
-                swap(&this.loops, &around);
                 const body: HirExpressionId = this.lower_block_statement(n.body, HirOrigin::Written);
-                swap(&this.loops, &around);
-                this.lambda_depth -= 1;
+                this.place = around;
                 this.add_expression(HirExpressionKind::Lambda(HirLambda {
                     number: number, parameters: parameters, result: result, body: body, moves: n.is_move,
                     depth: depth, first_expression: first_expression,
@@ -338,6 +341,43 @@ implement struct HirLowering {
         };
     }
 
+    /// The code `written`, what an insertion pastes, names; none where it
+    /// names none.
+    code_inserted(mut &this, written: ExpressionNode*) -> Option<HirCode> {
+        return match (this.answers.name(written.id)) {
+            ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(this.place.environment, name) }
+            _                                   => { Option::None }
+        };
+    }
+
+    /// Stand where `code` was written, its bindings to be locals of their
+    /// own; where lowering stood before.  In a lambda the code is not written
+    /// in, no loop around it can be left.
+    enter(mut &this, code: &HirCode) -> HirPlace {
+        const outside: HirPlace = this.place;
+        this.place = HirPlace {
+            environment: this.environments.open(Option::Some(code.place.environment)),
+            around: if (code.place.lambda_depth == outside.lambda_depth) { code.place.around } else { Option::None },
+            lambda_depth: outside.lambda_depth,
+        };
+        return outside;
+    }
+
+    /// Lower `code` where a value or a statement stands, pasted at `span`.
+    lower_given(mut &this, code: &HirCode, span: SourceSpan) -> HirExpressionId {
+        const outside: HirPlace = this.enter(code);
+        const lowered: HirExpressionId = match (code.piece) {
+            PieceOfCode::Block(block)      => { this.lower_block_statement(block, HirOrigin::Written) }
+            PieceOfCode::Expression(value) => { this.lower_expression(value) }
+            PieceOfCode::Type(_)           => {
+                this.fail("a type pasted where a value stands", span);
+                this.error_of([], span, HirOrigin::Written)
+            }
+        };
+        this.place = outside;
+        return lowered;
+    }
+
     /// A call of the f-string builder the name layer answered the node `id`
     /// with, on `arguments`.
     builder_call(mut &this, id: NodeId, arguments: [HirExpressionId], span: SourceSpan) -> HirExpressionId {
@@ -359,7 +399,7 @@ implement struct HirLowering {
         match (this.answer_of(this.answers.name(e.id), e.span)) {
             Option::Some(Res::Local(symbol)) => {
                 if (arguments.length() > 0) { this.fail("type arguments written on a local", e.span); }
-                match (this.locals.get(&symbol.table_key())) {
+                match (this.environments.local_of(this.place.environment, symbol)) {
                     Option::Some(local) => { return this.add_expression(HirExpressionKind::Local(local), e.span, origin); }
                     Option::None => {
                         this.fail("a local that its owner does not declare", e.span);

@@ -6,6 +6,11 @@
 /// an answer never read is a node lowering missed, which stops the compiler
 /// where it happened.
 ///
+/// The program is lowered once, and what a macro is written with each time it
+/// is pasted, as a piece added to the body it is pasted in: by the same
+/// functions, which read what a name stands for from the environment the code
+/// is lowered in.
+///
 /// Every refusal about syntax or names has been reported before lowering
 /// runs, so lowering reports nothing a program can cause.  Where a name was
 /// refused it writes `Error`, keeping what was written under it so its own
@@ -26,21 +31,26 @@ import compiler::ast::{
 };
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirDerivation, HirDirectivePlace, HirEnum, HirExpressionId, HirExpressionKind,
-    HirField, HirGenericParameter, HirGlobal, HirImplementation, HirImport, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopId,
-    HirMethodCall, HirModule, HirNodes, HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlacedDirectives, HirProgram, HirSegment,
-    HirSignature, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
+    HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCode, HirDerivation, HirDirectivePlace, HirEnum, HirEnvironmentId,
+    HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGlobal, HirImplementation, HirImport, HirItem, HirItemKind,
+    HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirMethodCall, HirModule, HirNodes, HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId,
+    HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId,
+    HirTypeKind, HirVariant, OwnerId,
 };
-import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
-import std::alloc::allocator::{ GlobalAllocator };
-import std::collections::hashmap::{ HashMap };
-import std::core::hash::{ FnvHasher };
+import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::pointer;
 
 /// Syntax lowering has no form for, and where it is.
 type struct HirLoweringFailure {
     reason: string;
     span:   SourceSpan;
+}
+
+/// Code lowered to be added to a body.
+type struct LoweredPiece {
+    nodes: HirNodes;
+    /// What the code is.
+    root:  HirExpressionId;
 }
 
 type struct HirLowering {
@@ -50,40 +60,65 @@ type struct HirLowering {
     /// The language items: what syntax built on one is lowered with.
     declared: Declared*;
     intern:   mut InternTable*;
-    program:  HirProgram;
+    program:  mut HirProgram*;
     /// The module being lowered, by its position in the module graph.
     module_index: u32;
     /// The nodes of the owner being lowered.
     nodes:    HirNodes;
-    /// The local each binding of the owner being lowered became.
-    locals:   HashMap<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>;
-    /// The loops around what is being lowered, the innermost last.
-    loops:    [HirLoopId];
-    /// How many lambdas of the module being lowered were met so far.
-    lambdas:  u32;
-    /// How many lambdas are around what is being lowered.
-    lambda_depth: u32;
+    environments: HirEnvironments;
+    /// Where what is being lowered is.
+    place:    HirPlace;
+    /// How many lambdas of each module were met so far.
+    lambdas:  [u32];
     failures: [HirLoweringFailure];
 
-    /// The HIR of every module of the compilation `ctx`, whose names are
-    /// resolved and whose trees nothing has rewritten yet.
-    static lower(ctx: mut NameContext*) -> HirProgram {
-        mut lowering: HirLowering = HirLowering {
+    /// The lowering of the compilation `ctx`, whose names are resolved and
+    /// whose trees nothing has rewritten yet, into `program`.
+    static into(ctx: mut NameContext*, program: mut HirProgram*) -> HirLowering {
+        mut environments: HirEnvironments = HirEnvironments::new();
+        const place: HirPlace = HirPlace { environment: environments.open(Option::None), around: Option::None, lambda_depth: 0 };
+        mut lambdas: [u32] = [];
+        lambdas.resize(ctx.module_graph.module_count() as i64, 0);
+        return HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, declared: ctx.declared,
-            intern: ctx.intern_table, program: HirProgram::new(), module_index: 0, nodes: HirNodes::new(),
-            locals: HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new(), loops: [], lambdas: 0, lambda_depth: 0, failures: [],
+            intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
+            lambdas: lambdas, failures: [],
         };
-        const count: u32 = ctx.module_graph.module_count();
+    }
+
+    /// Lower every module.
+    lower_program(mut &this) -> void {
+        const count: u32 = this.ctx.module_graph.module_count();
         for (mut i: u32 = 0; i < count; i++) {
-            const written: ProgramNode* = ctx.module_graph.get_module_ast(i);
-            if (written != null) { lowering.lower_module(i, ctx.module_graph.get_module(i as i64).def, written); }
+            const written: ProgramNode* = this.ctx.module_graph.get_module_ast(i);
+            if (written != null) { this.lower_module(i, this.ctx.module_graph.get_module(i as i64).def, written); }
         }
-        lowering.start_async_main();
-        for (mut i: i64 = 0; i < lowering.failures.length(); i++) {
-            ctx.diagnostics.ice_at(f"HIR lowering has no form for {lowering.failures[i].reason}", lowering.failures[i].span);
+        this.start_async_main();
+        if (!this.report_failures()) { this.answers.require_all_read("HIR lowering"); }
+    }
+
+    /// Lower `code`, pasted at `site` in the body of `owner`, into nodes that
+    /// follow those `owner` has.
+    lower_piece(mut &this, owner: &HirOwner, code: &HirCode, site: &HirPlace) -> LoweredPiece {
+        this.module_index = owner.module_index;
+        this.nodes = HirNodes::after(owner);
+        this.place = *site;
+        const root: HirExpressionId = this.lower_given(code, SourceSpan::none());
+        this.report_failures();
+        const nodes: HirNodes = pointer::read(&this.nodes);
+        pointer::write(&this.nodes, HirNodes::new());
+        return LoweredPiece { nodes: nodes, root: root };
+    }
+
+    /// Report each thing lowering had no form for as the compiler's own
+    /// defect; whether there was one.
+    private report_failures(mut &this) -> boolean {
+        const failed: boolean = !this.failures.is_empty();
+        for (failure in this.failures.iterate_references()) {
+            this.ctx.diagnostics.ice_at(f"HIR lowering has no form for {failure.reason}", failure.span);
         }
-        if (lowering.failures.length() == 0) { lowering.answers.require_all_read("HIR lowering"); }
-        return lowering.program;
+        this.failures.clear();
+        return failed;
     }
 
     // ---- Owners ----
@@ -94,7 +129,8 @@ type struct HirLowering {
         // The owner takes its nodes, and the next one starts with none.
         const nodes: HirNodes = pointer::read(&this.nodes);
         pointer::write(&this.nodes, HirNodes::new());
-        this.locals = HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new();
+        this.environments.keep_first(0);
+        this.place.environment = this.environments.open(Option::None);
         mut key: Option<DefKey> = Option::None;
         if (item.definition.is_valid()) { key = Option::Some(this.defs.table_key(item.definition)); }
         return this.program.add(HirOwner::new(item, origin, body, nodes), this.module_index, key);
@@ -126,9 +162,9 @@ type struct HirLowering {
     declare(mut &this, symbol: SymbolID, name: SymbolStr, kind: HirLocalKind, mutable: boolean, span: SourceSpan,
             keyword: SourceSpan) -> HirLocalId {
         const local: HirLocalId = this.nodes.add_local(HirLocal {
-            name: name, symbol: symbol, kind: kind, mutable: mutable, span: span, keyword: keyword, lambda_depth: this.lambda_depth,
+            name: name, symbol: symbol, kind: kind, mutable: mutable, span: span, keyword: keyword, lambda_depth: this.place.lambda_depth,
         });
-        if (symbol.is_valid()) { this.locals.insert(symbol.table_key(), local); }
+        if (symbol.is_valid()) { this.environments.bind(this.place.environment, symbol, local); }
         return local;
     }
 
@@ -138,7 +174,6 @@ type struct HirLowering {
         mut items: [OwnerId] = [];
         mut directives: [HirPlacedDirectives] = [];
         this.module_index = index;
-        this.lambdas = 0;
         for (mut i: i64 = 0; i < written.statements.length(); i++) {
             match (written.statements[i]) {
                 Node::Decl(d) => {

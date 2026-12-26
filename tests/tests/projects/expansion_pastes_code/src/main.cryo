@@ -1,0 +1,126 @@
+///! A macro's body pasted in a function, given a block of another macro's:
+///! both name a local `count`, and each means its own.  The block is pasted
+///! three times, its own local another one each time, and its `break` is of
+///! the loop it is written in, but in a lambda, which no `break` leaves.
+
+namespace Main;
+
+import compiler::ast::{ BlockStmt, DeclarationNode, DeclKind, MacroDecl, Node, PieceOfCode, ProgramNode, Stmt, StmtKind, VarDecl };
+import compiler::driver::{ CompilerConfig, CompilerInstance, ProjectBuild };
+import compiler::expansion::{ Pasting };
+import compiler::hir::{
+    HirCode, HirEnvironmentId, HirExpressionKind, HirLocal, HirLocalId, HirLoopId, HirOwner, HirPlace, HirType, HirTypeKind, OwnerId,
+};
+import compiler::names::{ SymbolID };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt;
+
+type struct Pasted {
+    build:     ProjectBuild;
+    pasting:   Pasting;
+    /// The function pasted in.
+    main:      OwnerId;
+
+    private owner(&this) -> &HirOwner { return this.build.ctx.program.owner(this.main); }
+
+    /// The program's macro `name`.
+    macro_named(&this, name: string) -> MacroDecl* {
+        const written: ProgramNode* = this.build.ctx.module_graph.get_module_ast(this.owner().module_index);
+        for (mut i: i64 = 0; i < written.statements.length(); i++) {
+            match (written.statements[i]) {
+                Node::Decl(d) => {
+                    match (d.kind) {
+                        DeclKind::Macro(declared) => {
+                            if (Str::new(this.build.ctx.resolve_str(declared.name.spelling())) == Str::new(name)) { return declared; }
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return null;
+    }
+
+    statement(&this, block: Stmt*, position: i64) -> Stmt* {
+        return match (block.kind) {
+            StmtKind::Block(held) => { held.statements[position] }
+            _                     => { null }
+        };
+    }
+
+    environment(mut &this) -> HirEnvironmentId { return this.pasting.lowering.environments.open(Option::None); }
+
+    /// Paste `code` at the start of the function, and print what each name and
+    /// each `break` of it became.
+    paste(mut &this, what: string, code: &HirCode) -> void {
+        const before: i64 = this.owner().expressions.length();
+        const types: i64 = this.owner().types.length();
+        this.pasting.paste(this.main, code, &Pasted::outside(code.place.environment));
+        mut said: String = f"{what}:";
+        for (mut i: i64 = before; i < this.owner().expressions.length(); i++) {
+            match (&this.owner().expressions[i].kind) {
+                HirExpressionKind::Local(local)    => { said.append(f" {this.shown(local)}"); }
+                HirExpressionKind::Break(around)   => { said.append(if (around.is_some()) { f" break {around.unwrap().index}" } else { f" break nothing" }); }
+                HirExpressionKind::Loop(repeated)  => { said.append(f" loop {repeated.id.index}"); }
+                HirExpressionKind::Lambda(lambda)  => { said.append(f" lambda {lambda.number}"); }
+                _                                  => { }
+            }
+        }
+        fmt::println(f"{said}");
+        fmt::println(f"{what}: {this.owner().types.length() - types} types");
+    }
+
+    private shown(&this, local: HirLocalId) -> String {
+        const declared: &HirLocal = this.owner().local(local);
+        return f"{this.build.ctx.resolve_str(declared.name)}#{local.index}";
+    }
+
+    static outside(environment: HirEnvironmentId) -> HirPlace {
+        return HirPlace { environment: environment, around: Option::None, lambda_depth: 0 };
+    }
+}
+
+function main() -> i32 {
+    mut options: CompilerConfig = CompilerConfig::default();
+    options.stdlib_path_override = "../../../../stdlib";
+    const compiler: CompilerInstance = CompilerInstance::new(options);
+    const build: ProjectBuild = compiler.compile_for_interpret("program/main.cryo");
+    if (!build.result.success || build.ctx == null) { return 2; }
+    const main: OwnerId = build.ctx.program.owner_of(build.ctx.defs.table_key(build.ctx.names.entry_fn)).unwrap();
+    const pasting: Pasting = Pasting::of(build.ctx.names, &build.ctx.program);
+    mut pasted: Pasted = Pasted { build: build, pasting: pasting, main: main };
+
+    const user: MacroDecl* = pasted.macro_named("user");
+    pasted.paste("user", &HirCode { piece: PieceOfCode::Block(user.body), place: Pasted::outside(pasted.environment()) });
+
+    // The block in the loop of `user`, where that was pasted: in the
+    // environment opened last and the loop made last.
+    const place: HirPlace = HirPlace {
+        environment: HirEnvironmentId { index: pasted.pasting.lowering.environments.count() as u32 - 1 },
+        around: Option::Some(HirLoopId { index: pasted.build.ctx.program.owner(main).loop_count - 1 }), lambda_depth: 0,
+    };
+    const repeated: Stmt* = pasted.statement(user.body, 1);
+    const around: Stmt* = match (repeated.kind) {
+        StmtKind::While(w) => { w.body }
+        _                  => { null }
+    };
+    const block: Stmt* = pasted.statement(around, 0);
+    const counted: DeclarationNode* = match (pasted.statement(user.body, 0).kind) {
+        StmtKind::Decl(d) => { d.declaration }
+        _                 => { null }
+    };
+    const count: VarDecl* = DeclarationNode::var_of(counted);
+
+    const several: MacroDecl* = pasted.macro_named("several");
+    const given: HirEnvironmentId = pasted.environment();
+    const pieces: [PieceOfCode] = [PieceOfCode::Block(block), PieceOfCode::Expression(count.initializer), PieceOfCode::Type(count.type_annotation)];
+    for (mut i: i64 = 0; i < pieces.length(); i++) {
+        const name: SymbolID = pasted.build.ctx.resolutions.binding(several.parameters[i].id);
+        pasted.pasting.lowering.environments.give(given, name, HirCode { piece: pieces[i], place: place });
+    }
+    pasted.paste("several", &HirCode { piece: PieceOfCode::Block(several.body), place: Pasted::outside(given) });
+    pasted.build.ctx.diagnostics.flush();
+    return 0;
+}
