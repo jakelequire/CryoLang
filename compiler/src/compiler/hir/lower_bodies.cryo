@@ -25,6 +25,19 @@ import compiler::hir::{
 };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot };
 
+/// Where a block is written, which says whether its last statement may be its
+/// value.
+type enum BlockForm {
+    /// A body, or a branch of an `if` that is a statement.
+    Statement;
+    /// `unsafe { ... }`.
+    Unsafe;
+    /// A statement of a block, whose value it may give where it is the last.
+    Inner;
+    /// Where a value is.
+    Value;
+}
+
 implement struct HirLowering {
     add_expression(mut &this, kind: HirExpressionKind, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
         return this.nodes.add_expression(HirExpression { kind: kind, span: this.here(span), origin: origin });
@@ -45,8 +58,9 @@ implement struct HirLowering {
 
     /// The block `statements` make, as an expression.
     block_of(mut &this, statements: [HirStatementId], span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
-        return this.add_expression(HirExpressionKind::Block(HirBlock { statements: statements, is_unsafe: false, is_pasted: false, gives_value: false }), span,
-            origin);
+        return this.add_expression(HirExpressionKind::Block(HirBlock {
+            statements: statements, is_unsafe: false, is_pasted: false, gives_value: false, is_value: false,
+        }), span, origin);
     }
 
     /// A block statement, as the block expression it is.  A statement of
@@ -54,10 +68,10 @@ implement struct HirLowering {
     /// braces) is the block holding it alone.
     lower_block_statement(mut &this, s: Stmt*, origin: HirOrigin) -> HirExpressionId {
         return match (s.kind) {
-            StmtKind::Block(b)        => { this.lower_block(b, false, s.span, origin) }
+            StmtKind::Block(b)        => { this.lower_block(b, BlockForm::Statement, s.span, origin) }
             StmtKind::UnsafeBlock(u)  => {
                 match (u.block.kind) {
-                    StmtKind::Block(b) => { this.lower_block(b, true, s.span, origin) }
+                    StmtKind::Block(b) => { this.lower_block(b, BlockForm::Unsafe, s.span, origin) }
                     _ => {
                         this.fail("an `unsafe` block holding no block", s.span);
                         this.add_expression(HirExpressionKind::Error([]), s.span, origin)
@@ -72,11 +86,17 @@ implement struct HirLowering {
         };
     }
 
-    lower_block(mut &this, b: BlockStmt*, is_unsafe: boolean, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+    lower_block(mut &this, b: BlockStmt*, form: BlockForm, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
         mut statements: [HirStatementId] = [];
         this.lower_statements(b, &statements);
-        return this.add_expression(HirExpressionKind::Block(HirBlock { statements: statements, is_unsafe: is_unsafe, is_pasted: false, gives_value: false }),
-            span, origin);
+        const gives_value: boolean = match (form) {
+            BlockForm::Value | BlockForm::Inner      => { b.gives_value() }
+            BlockForm::Statement | BlockForm::Unsafe => { false }
+        };
+        return this.add_expression(HirExpressionKind::Block(HirBlock {
+            statements: statements, is_unsafe: form == BlockForm::Unsafe, is_pasted: false, gives_value: gives_value,
+            is_value: form == BlockForm::Value,
+        }), span, origin);
     }
 
     /// The statements of `b`, added to `into`.
@@ -88,7 +108,7 @@ implement struct HirLowering {
     /// value `b` gives where it gives one.
     pasted_block(mut &this, statements: [HirStatementId], b: BlockStmt*, span: SourceSpan) -> HirExpressionId {
         return this.add_expression(HirExpressionKind::Block(HirBlock {
-            statements: statements, is_unsafe: false, is_pasted: true, gives_value: b.gives_value(),
+            statements: statements, is_unsafe: false, is_pasted: true, gives_value: b.gives_value(), is_value: false,
         }), span, HirOrigin::Written);
     }
 
@@ -147,7 +167,7 @@ implement struct HirLowering {
         mut statements: [HirStatementId] = [];
         for (mut i: i64 = 0; i < chosen.entries.length(); i++) { this.lower_statement(chosen.entries[i].as_stmt(), &statements); }
         return this.add_expression(HirExpressionKind::Block(HirBlock {
-            statements: statements, is_unsafe: false, is_pasted: true, gives_value: chosen.gives_value(),
+            statements: statements, is_unsafe: false, is_pasted: true, gives_value: chosen.gives_value(), is_value: false,
         }), span, origin);
     }
 
@@ -155,7 +175,8 @@ implement struct HirLowering {
     lower_statement(mut &this, s: Stmt*, into: mut &[HirStatementId]) -> void {
         const origin: HirOrigin = HirLowering::origin_of_statement(s);
         match (s.kind) {
-            StmtKind::Block(_) | StmtKind::UnsafeBlock(_) => {
+            StmtKind::Block(b)       => { into.push(this.statement_of(this.lower_block(b, BlockForm::Inner, s.span, origin), s.span, origin)); }
+            StmtKind::UnsafeBlock(_) => {
                 into.push(this.statement_of(this.lower_block_statement(s, origin), s.span, origin));
             }
             StmtKind::Expr(e) => { into.push(this.statement_of(this.lower_expression(e.expression), s.span, origin)); }

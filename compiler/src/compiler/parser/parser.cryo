@@ -22,6 +22,22 @@ import std::ffi::libc;
 import std::fmt;
 
 
+/// What a block that is read is for, which says how its last line is read.
+type enum BlockUse {
+    /// A statement: each expression in it ends with `;`.
+    Statement;
+    /// What a lambda runs: its last expression may go without `;`, and is
+    /// not what the lambda returns.
+    Lambda;
+    /// What a match arm runs, whose last line may be its value.
+    Arm;
+    /// A piece of code, which may be pasted where items stand and so may hold
+    /// any item.
+    Code;
+    /// A value, its last line.
+    Value;
+}
+
 /// A generic parameter list as written: its parameters, and the bounds
 /// written on them (`<T: Ord>`), each as the where-clause entry it means.
 type struct GenericParameterList {
@@ -67,12 +83,11 @@ implement struct Parser {
         return parsed;
     }
 
-    /// The braced body of a match arm or a lambda, or a piece of code, which
-    /// may hold any statement (for, if, while, etc.).  Unlike
+    /// The braced body of a match arm or a lambda, a block that stands for a
+    /// value, or a piece of code: each may hold any statement.  Unlike
     /// parse_block_statement(), the final expression may go without its `;`
-    /// (it is the body's value).  `is_code` says it is a piece of code: it
-    /// may be pasted where items stand, so it may hold any item.
-    parse_inner_block(mut &this, is_code: boolean) -> Stmt* {
+    /// (it is the body's value).
+    parse_inner_block(mut &this, stands: BlockUse) -> Stmt* {
         // BRACE_DEPTH_LIMIT: nested blocks (`{{{...}}}`, and the block bodies
         // of nested `if`/`match`/`while`/`for`) recurse through here with no
         // expression-level bracketing for the unary/expr/type guards to catch,
@@ -87,6 +102,7 @@ implement struct Parser {
                 "block nesting too deep (recursion limit exceeded)");
             return Stmt::block(this.current_span());
         }
+        const is_code: boolean = stands == BlockUse::Code;
         const bstart: Token = this.advance(); // consume '{'
         this.enter_scope();
         const block: mut Stmt* = Stmt::block(this.span_from_token(bstart));
@@ -129,7 +145,13 @@ implement struct Parser {
                 if (item != null) {
                     body.add_statement(item);
                 }
-            } else if (is_static_match || this.is_statement_keyword() || this.opens_block_statement()) {
+            } else if (stands != BlockUse::Lambda && this.is_last_block()) {
+                // It gives the block around it its value.
+                body.add_statement(this.parse_inner_block(if (stands == BlockUse::Value) { BlockUse::Value } else { BlockUse::Arm }));
+            } else if ((stands == BlockUse::Arm || is_code) && this.check(TokenType::KwIf) && this.is_last_if()) {
+                this.parse_last_if(body);
+            } else if (!(stands == BlockUse::Value && this.opens_last_value())
+                       && (is_static_match || this.is_statement_keyword() || this.opens_block_statement())) {
                 const stmt: Stmt* = this.parse_statement();
                 if (stmt != null) {
                     body.add_statement(stmt);
@@ -143,7 +165,11 @@ implement struct Parser {
                 }
                 if (!this.match_tok(TokenType::Semicolon)) {
                     body.ends_in_value = expr != null && this.check(TokenType::RBrace);
-                    if (!this.check(TokenType::RBrace)) { this.consume(TokenType::Semicolon, "`;`"); }
+                    if (this.check(TokenType::Comma) && !this.panic_mode && body.statements.length() == 1) {
+                        this.refuse_list_in_braces();
+                    } else if (!this.check(TokenType::RBrace)) {
+                        this.consume(TokenType::Semicolon, "`;`");
+                    }
                 }
             }
 
@@ -156,6 +182,75 @@ implement struct Parser {
         this.consume(TokenType::RBrace, "`}`");
         block.span = this.span_from(bstart);
         return block;
+    }
+
+    /// Whether what begins at the cursor with a word that begins a statement is
+    /// the value of a block that stands for one: a `match` or an `if` with
+    /// nothing after it.
+    private opens_last_value(&this) -> boolean {
+        return match (this.current().kind) {
+            TokenType::KwIf                       => { this.is_last_if() }
+            TokenType::KwMatch                    => { this.is_last_match() }
+            TokenType::KwStatic                   => { this.peek_at(1).kind == TokenType::KwMatch && this.is_last_match() }
+            _                                     => { false }
+        };
+    }
+
+    /// Parse the `if` at the cursor, the last statement of `body`, into it: as
+    /// the value of `body` where a branch gives one, and as a statement where
+    /// none does.
+    private parse_last_if(mut &this, body: mut BlockStmt*) -> void {
+        const written: Stmt* = this.parse_if_of(BlockUse::Arm);
+        const is_value: boolean = Parser::has_value_branch(written);
+        const alone: Stmt* = Parser::branch_without_else(written);
+        if (is_value && alone != null) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "expected `;`, found `}`");
+            diag = diag.at_with_label(alone.span.part(alone.span.end_line, alone.span.end_col - 1, alone.span.end_line, alone.span.end_col), "what stands before this ends without `;`, as a value does");
+            this.ctx.diagnostics.emit(diag.help("an `if` gives a value only where it has an `else` that gives one too"));
+            body.add_statement(written);
+            return;
+        }
+        body.add_statement(if (is_value) { Stmt::expr_stmt(Parser::if_as_value(written), written.span) } else { written });
+        body.ends_in_value = is_value;
+    }
+
+    /// Whether a branch of the `if` that `written` is ends in an expression
+    /// without its `;`.
+    private static has_value_branch(written: Stmt*) -> boolean {
+        return match (written.kind) {
+            StmtKind::If(node)     => { Parser::has_value_branch(node.then_stmt) || (node.else_stmt != null && Parser::has_value_branch(node.else_stmt)) }
+            StmtKind::Block(block) => {
+                if (block.ends_in_value) { return true; }
+                const count: i64 = block.statements.length();
+                count > 0 && match (block.statements[count - 1].kind) {
+                    StmtKind::Block(_) => { Parser::has_value_branch(block.statements[count - 1]) }
+                    _                  => { false }
+                }
+            }
+            _                      => { false }
+        };
+    }
+
+    /// The last branch of the `if` that `written` is, where no `else` follows
+    /// it; null where one does.
+    private static branch_without_else(written: Stmt*) -> Stmt* {
+        return match (written.kind) {
+            StmtKind::If(node) if (node.else_stmt == null) => { node.then_stmt }
+            StmtKind::If(node)                             => { Parser::branch_without_else(node.else_stmt) }
+            _                                              => { null }
+        };
+    }
+
+    /// The branch or the `if` that `written` is, as a value.
+    private static if_as_value(written: Stmt*) -> ExpressionNode* {
+        return match (written.kind) {
+            StmtKind::If(node) => {
+                const otherwise: ExpressionNode* = if (node.else_stmt == null) { null } else { Parser::if_as_value(node.else_stmt) };
+                ExpressionNode::if_expr(node.condition, Parser::if_as_value(node.then_stmt), otherwise, written.span)
+            }
+            _                  => { ExpressionNode::block_value(written) }
+        };
     }
 
     /// What `parse_declaration` parsed where a statement stands, as a
@@ -3652,7 +3747,9 @@ implement struct Parser {
         }
 
         if (tok.kind == TokenType::LBrace) {
-            return this.parse_block_statement();
+            if (!this.is_block_continued()) { return this.parse_block_statement(); }
+            this.refuse_block_continued();
+            return this.parse_expression_statement();
         }
 
         if (tok.kind == TokenType::KwIf) {
@@ -3745,6 +3842,32 @@ implement struct Parser {
         return this.parse_variable_declaration();
     }
 
+    /// Refuse what follows the block at the cursor, which begins a statement
+    /// and so ends it.  Reading goes on as if the block stood in parentheses.
+    private refuse_block_continued(mut &this) -> void {
+        const after: i64 = this.after_group(0);
+        const open: SourceSpan = this.current_span();
+        const next: Token = this.peek_at(after);
+        const closed: SourceSpan = this.span_from_token(this.peek_at(after - 1));
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected expression, found `{next.lexeme}`");
+        diag = diag.at_with_label(this.span_from_token(next), "the statement ends before this");
+        diag = diag.also_at(open, "a block that begins a statement is all of it");
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart([
+            SuggestionPart::new(open.start_point(), "("), SuggestionPart::new(closed.end_point(), ")"),
+        ], "put the block in parentheses to go on with its value", Applicability::MachineApplicable)));
+    }
+
+    /// Refuse the `,` at the cursor, which follows the first value of a block:
+    /// braces hold statements, and no list.
+    private refuse_list_in_braces(mut &this) -> void {
+        this.panic_mode = true;
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "expected `;`, found `,`");
+        diag = diag.at_with_label(this.current_span(), "braces hold statements, and a `,` ends none");
+        this.ctx.diagnostics.emit(diag.help("the values of an array are written in brackets, `[1, 2, 3]`, and those of a tuple in parentheses, `(1, 2, 3)`"));
+    }
+
     /// Parse a block statement: { statement* }
     parse_block_statement(mut &this) -> Stmt* {
         // BRACE_DEPTH_LIMIT: see parse_inner_block. Nested block statements
@@ -3815,19 +3938,27 @@ implement struct Parser {
     }
 
     /// Parse an if statement: if (cond) stmt [else stmt]
-    parse_if_statement(mut &this) -> Stmt* {
+    parse_if_statement(mut &this) -> Stmt* { return this.parse_if_of(BlockUse::Statement); }
+
+    /// Parse an `if` whose branches in braces stand as `branches` says.
+    private parse_if_of(mut &this, branches: BlockUse) -> Stmt* {
         const start: Token = this.advance(); // consume 'if'
         const condition: mut ExpressionNode* = this.parse_paren_condition();
 
-        const then_stmt: Stmt* = this.parse_statement_or_block();
+        const then_stmt: Stmt* = this.parse_branch(branches);
 
         mut else_stmt: Stmt* = null;
         if (this.match_tok(TokenType::KwElse)) {
-            else_stmt = this.parse_statement_or_block();
+            else_stmt = this.parse_branch(branches);
         }
 
         const span: SourceSpan = this.span_from(start);
         return Stmt::if_stmt(condition, then_stmt, else_stmt, span);
+    }
+
+    private parse_branch(mut &this, stands: BlockUse) -> Stmt* {
+        if (stands == BlockUse::Statement || !this.check(TokenType::LBrace) && !this.check(TokenType::KwIf)) { return this.parse_statement_or_block(); }
+        return if (this.check(TokenType::KwIf)) { this.parse_if_of(stands) } else { this.parse_inner_block(stands) };
     }
 
     /// Parse a while statement: while (cond) stmt
@@ -4107,7 +4238,7 @@ implement struct Parser {
         if (this.check(TokenType::LBrace)) {
             // Block body: only its final expression, the one before `}`,
             // may go without its `;` (`parse_inner_block`).
-            arm.set_body(this.parse_inner_block(false));
+            arm.set_body(this.parse_inner_block(BlockUse::Arm));
         } else {
             // Single statement/expression
             const stmt: Stmt* = this.parse_statement();

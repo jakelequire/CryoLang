@@ -8,10 +8,10 @@ namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, MemberCall, NameResolver, ScopeKind };
 import compiler::names::{ DefId, DefKind, Res, ResSlot, SymbolID, SymbolStr };
-import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl,
+    CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl,
     MemberAccessExpr, Node, PieceOfCode, Stmt, TypeAnnotation, VarDecl, WrittenName,
 };
 import std::collections::string::{ String };
@@ -93,8 +93,8 @@ implement struct NameResolver {
                     d = d.at_with_label(named.name_span, "the callee is no macro");
                     this.ctx.diagnostics.emit(d.help("write the value alone, in the place of its parameter"));
                 }
-                ExprKind::Code(code)           => {
-                    const what: string = code.what();
+                ExprKind::Code(code) if (code.block_as_value() == null) => {
+                    const what: string = if (code.lists_parameters) { "a block that names its values" } else { code.what() };
                     mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"only a macro is given {what}");
                     this.ctx.diagnostics.emit(d.at_with_label(arguments[i].span, f"{what}, and the callee is no macro"));
                 }
@@ -355,7 +355,8 @@ implement struct NameResolver {
         const value: ExpressionNode* = ExpressionNode::argument_value(written);
         match (value.kind) {
             // Where the macro's call is refused, it is resolved as what a
-            // function is given is.
+            // function is given is.  A block is otherwise lowered as a value
+            // only once the call is known to be a member's.
             ExprKind::Code(_) => { return read.is_refused; }
             _                 => { }
         }
@@ -719,32 +720,38 @@ implement struct NameResolver {
     /// is, or names a type and no value.
     private is_only_a_type(&this, value: ExpressionNode*) -> boolean {
         return match (value.kind) {
-            ExprKind::Code(_) => { true }
-            _                 => { this.type_and_no_value(value).is_some() }
+            ExprKind::Code(code) => {
+                const block: Stmt* = code.block_as_value();
+                const held: ExpressionNode* = if (block == null) { null } else { block.as_block().only_value() };
+                held == null || this.type_and_no_value(held).is_some()
+            }
+            _                    => { this.type_and_no_value(value).is_some() }
         };
     }
 
-    /// `value` as what a parameter that takes a value is given: braces make
-    /// it code, and a type's name is no value.
+    /// `value` as what a parameter that takes a value is given: a type's name
+    /// is no value, nor is a block that names values of its own.
     private read_as_value(&this, value: ExpressionNode*) -> Option<PieceOfCode> {
         return match (value.kind) {
-            ExprKind::Code(_)                                       => { Option::None }
+            ExprKind::Code(code) if (code.block_as_value() == null) => { Option::None }
             _ if (this.type_and_no_value(value).is_some()) => { Option::None }
             _                                                       => { Option::Some(PieceOfCode::Expression(value)) }
         };
     }
 
     /// `value` as an `#expression`: itself, or the one a pair of braces
-    /// holds and nothing else.
+    /// holds and nothing else.  A block that gives a value is one.
     private static read_as_expression(value: ExpressionNode*) -> Option<PieceOfCode> {
         match (value.kind) {
             ExprKind::Code(code) => {
                 match (code.code) {
                     PieceOfCode::Expression(held) => { return Option::Some(PieceOfCode::Expression(held)); }
                     PieceOfCode::Block(block)     => {
+                        if (code.lists_parameters) { return Option::None; }
                         const held: ExpressionNode* = block.as_block().only_value();
-                        if (held == null || code.lists_parameters) { return Option::None; }
-                        return Option::Some(PieceOfCode::Expression(held));
+                        if (held != null) { return Option::Some(PieceOfCode::Expression(held)); }
+                        const is_value: boolean = code.block_as_value() != null && block.as_block().gives_value();
+                        return if (is_value) { Option::Some(PieceOfCode::Expression(value)) } else { Option::None };
                     }
                     PieceOfCode::Type(_) => { return Option::None; }
                 }
@@ -826,9 +833,9 @@ implement struct NameResolver {
             _                                              => { "a value" }
         };
         const help: string = match (parameter.code_kind()) {
-            Option::None                       => { "write a value alone, without braces" }
+            Option::None                       => { "write a value, alone or as the last line of a block" }
             Option::Some(CodeKind::Type)       => { "write a type alone, or in braces" }
-            Option::Some(CodeKind::Expression) => { "write one expression, alone or in braces" }
+            Option::Some(CodeKind::Expression) => { "write an expression, alone or as the last line of a block, without `;`" }
             Option::Some(_)                    => { NameResolver::block_as_taken(taken_as) }
         };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
@@ -841,28 +848,14 @@ implement struct NameResolver {
     }
 
     /// The edit that makes `value` what a parameter that takes `code`, null
-    /// for a value, is given: the braces around one value taken away, or
-    /// names for the values a block is given.  None where neither is all that
-    /// is wrong.
+    /// for a value, is given: names for the values a block is given.  None
+    /// where those are not all that is wrong.
     private static given_right(value: ExpressionNode*, code: CodeAnnotation*) -> Option<Suggestion> {
         const written: CodeExpr* = match (value.kind) {
             ExprKind::Code(written) => { written }
             _                       => { return Option::None; }
         };
-        if (written.names_kind || written.lists_parameters) { return Option::None; }
-        const block: BlockStmt* = match (written.code) {
-            PieceOfCode::Block(block) => { block.as_block() }
-            _                         => { return Option::None; }
-        };
-        if (code == null) {
-            const held: ExpressionNode* = block.only_value();
-            if (held == null) { return Option::None; }
-            return Option::Some(Suggestion::multipart([
-                SuggestionPart::new(value.span.up_to(held.span), ""),
-                SuggestionPart::new(value.span.part(held.span.end_line, held.span.end_col, value.span.end_line, value.span.end_col), ""),
-            ], "write the value without braces", Applicability::MachineApplicable));
-        }
-        if (!code.kind.takes_values()) { return Option::None; }
+        if (code == null || !code.kind.takes_values() || written.block_as_value() == null) { return Option::None; }
         return Option::Some(Suggestion::single(value.span.start_point(), f"({CodeAnnotation::value_names(code.parameters.length())}) ".into_raw(),
             "name what the block is given, before it", Applicability::HasPlaceholders));
     }
@@ -883,7 +876,7 @@ implement struct NameResolver {
                 this.ctx.resolutions.refuse(argument.id);
                 this.walk_function_argument(named.value, true);
             }
-            ExprKind::Code(_) => {
+            ExprKind::Code(code) if (code.block_as_value() == null) => {
                 this.ctx.resolutions.refuse(argument.id);
                 const outside: boolean = this.ctx.resolutions.defer(true);
                 this.walk_expr(argument);

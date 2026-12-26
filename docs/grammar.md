@@ -27,11 +27,16 @@ Statement          ::= VarDecl | FunctionDecl | MacroDecl
 
 Block              ::= "{" Statement* "}"
 ValueBlock         ::= "{" Statement* Expr? "}"
-                       (* the body of a match arm, a static match arm and a
-                          closure: every expression statement ends with `;`
-                          but the final one, the one before `}`, which may go
-                          without it and is the body's value.  Two
-                          expressions side by side are refused (E0100). *)
+                       (* a block that is a value, a branch of an `if` that is
+                          one, and the body of a match arm, a static match arm
+                          and a closure: every expression statement ends with
+                          `;` but the final one, the one before `}`, which may
+                          go without it and is the block's value.  Two
+                          expressions side by side are refused (E0100).  The
+                          final one may be a Block or an If, which is then the
+                          value where its own final expression has no `;`; an
+                          If gives one only with an `else` (E0100).  In a
+                          closure it is only run: `return` gives its value. *)
 Return             ::= "return" Expr? ";"
                        (* the `;` is required before a `}` too (E0100, with a
                           fix that inserts it) *)
@@ -423,6 +428,13 @@ Primary            ::= Literal
                      | "delete" Expr           (* frees a `new` allocation; see cryo.md section 14.2 *)
                      | "await"  Expr           (* only inside an `async` body; see cryo.md section 18 *)
                      | "yield"  Expr?          (* parsed; no generator semantics yet (cryo.md section 21) *)
+                     | ValueBlock
+                       (* not where a statement begins, where `{` opens a
+                          Block that is all of the statement, and not in a Cond
+                          without parentheses, where it opens the body: write
+                          `({ ... })` there (E0102).  Braces that hold
+                          `name: value` need the struct's name before them
+                          (E0102) *)
                      | "(" Expr ")"
                      | "(" Expr "," ")"                   (* a one-element tuple *)
                      | "(" Expr ("," Expr)+ ","? ")"      (* a tuple *)
@@ -463,19 +475,17 @@ NewExpr            ::= "new" Type ("(" ArgList? ")")?
                      | "new" Type "[" Expr "]"
                      | "new" Type "{" Ident ":" Expr
                                   ("," Ident ":" Expr)* ","? "}"
-IfExpr             ::= "if" Cond "{" Expr "}" "else" "{" Expr "}"
-                       (* exactly two arms: there is no `else if` chain in
-                          expression position.  Nest the second `if` inside
-                          the `else` braces.  The statement form (If) does
-                          take `else if`.                                    *)
+IfExpr             ::= "if" Cond ValueBlock
+                       "else" (IfExpr | ValueBlock)
+                       (* the `else` is required: every branch gives a value *)
 
 
 (*  Control Flow =============================================== *)
 
 (* Cond: the `()` around a condition are OPTIONAL.  With parens, any
    expression is allowed.  Without parens, a *bare* struct literal is
-   suppressed so the following `{` reads as the body - wrap a struct-valued
-   condition in `()` (or nest it inside a call) to use one. *)
+   suppressed so the following `{` reads as the body, and so is a block that is
+   a value - wrap either in `()` (or nest it inside a call) to use one. *)
 Cond               ::= "(" Expr ")" | Expr
 
 If                 ::= "if" Cond Block
@@ -635,7 +645,9 @@ MacroArgs          ::= MacroArg ("," MacroArg)* ","?
 MacroArg           ::= (MemberName ":")? MacroArgValue | Form
 MacroArgValue      ::= Expr
                      | ("(" (MemberName ("," MemberName)*)? ")")? CodeBlock
-                       (* a block, after the names of the values it is given *)
+                       (* a block, after the names of the values it is given.
+                          One with no names is a value too, and is an Expr
+                          where more of one follows it: `f({ 1 } + 2)` *)
                      | Type
                        (* a type no expression is spelled like: one marked
                           `const`, `mut` or `virtual`, or one that ends in `*`

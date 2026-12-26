@@ -9,7 +9,7 @@ namespace compiler::parser::expr_parser;
 import compiler::lex::{ Lexer, Token, TokenType };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
-import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, Expansion,
     ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation,
@@ -19,7 +19,7 @@ import compiler::ast::{
     ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind, StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr,
     TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenPath, WrittenName,
 };
-import compiler::parser::{ ListKind, Parser, ReadName };
+import compiler::parser::{ BlockUse, ListKind, Parser, ReadName };
 import compiler::utils::{ Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, SymbolStr };
 import std::fmt;
@@ -751,6 +751,8 @@ implement struct Parser {
         }
 
         if (tok.kind == TokenType::Hash) { return this.parse_compile_time_value(); }
+
+        if (tok.kind == TokenType::LBrace) { return this.parse_block_expression(); }
 
         // An attribute as a value, `field.has(![range])`.
         if (tok.kind == TokenType::BangBracket) {
@@ -1570,7 +1572,7 @@ implement struct Parser {
         // call.  Until the form is properly desugared to `{ return expr; }`,
         // reject it with a clear diagnostic pointing at the braced form.
         if (this.check(TokenType::LBrace)) {
-            const block: Stmt* = this.parse_inner_block(false);
+            const block: Stmt* = this.parse_inner_block(BlockUse::Lambda);
             lambda.set_body(block);
         } else {
             this.report_error(ErrorCode::E0108_EXPECTED_BRACE,
@@ -1828,22 +1830,73 @@ implement struct Parser {
         return expr;
     }
 
-    /// Parse if expression: if (cond) { then } else { else }
+    /// Parse a block that stands for a value, its last line: `{ statement* }`.
+    /// In a condition without parentheses a `{` opens the body, so there the
+    /// block is in parentheses of its own.
+    parse_block_expression(mut &this) -> mut ExpressionNode* {
+        const start: Token = this.current();
+        if (this.struct_lit_suppressed() && !this.refuse_block_in_condition()) { return null; }
+        if (this.refuse_unnamed_literal() || this.refuse_unclosed_block(start)) { return null; }
+        const block: Stmt* = this.parse_inner_block(BlockUse::Value);
+        return ExpressionNode::of(ExprKind::Block(block), block.span);
+    }
+
+    /// Refuse the `{` at the cursor, where a value is missing or is a block
+    /// that needs parentheses: which, what follows its `}` says.  True for a
+    /// block, which can be read on as the value it is meant to be.
+    private refuse_block_in_condition(mut &this) -> boolean {
+        this.error_count += 1;
+        const open: SourceSpan = this.current_span();
+        const after: i64 = this.after_group(0);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, "expected expression, found `{`");
+        const is_value: boolean = this.peek_at(after).kind == TokenType::LBrace || this.is_block_continued();
+        if (is_value) {
+            diag = diag.at_with_label(open, "opens the body, where no parentheses are around the condition");
+            const closed: SourceSpan = this.span_from_token(this.peek_at(after - 1));
+            diag = diag.suggest(Suggestion::multipart([
+                SuggestionPart::new(open.start_point(), "("), SuggestionPart::new(closed.end_point(), ")"),
+            ], "put a block that is a value in parentheses here", Applicability::MachineApplicable));
+        } else {
+            this.panic_mode = true;
+            diag = diag.at(open);
+        }
+        this.ctx.diagnostics.emit(diag);
+        return is_value;
+    }
+
+    /// Whether the `{` at the cursor, where a value is, opens the fields of a
+    /// struct with no name before them.  It is refused, and reading goes on
+    /// after it.
+    refuse_unnamed_literal(mut &this) -> boolean {
+        const length: i64 = this.member_name_length(1);
+        if (length == 0 || this.peek_at(1 + length).kind != TokenType::Colon) { return false; }
+        this.error_count += 1;
+        const field: string = this.tokens_text(this.pos + 1, this.pos + 1 + length);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, "expected expression, found the fields of a struct");
+        diag = diag.at_with_label(this.current_span(), "no type is named before this");
+        this.ctx.diagnostics.emit(diag.help(f"write the name of the struct before its fields, `Name {{ {field}: ... }}`"));
+        this.pos += this.after_group(0);
+        return true;
+    }
+
+    /// Parse a branch of an `if` that is a value.
+    private parse_value_branch(mut &this) -> ExpressionNode* {
+        if (!this.check(TokenType::LBrace)) {
+            this.error_expected("`{`");
+            return null;
+        }
+        return ExpressionNode::block_value(this.parse_inner_block(BlockUse::Value));
+    }
+
+    /// Parse an `if` that is a value: `if (condition) { ... } else { ... }`,
+    /// where another `if` may stand after `else`.
     parse_if_expression(mut &this) -> mut ExpressionNode* {
         const start: Token = this.advance(); // consume 'if'
         const condition: mut ExpressionNode* = this.parse_paren_condition();
-
-        // Then branch: expect a block with a single expression
-        this.consume(TokenType::LBrace, "`{`");
-        const then_expr: mut ExpressionNode* = this.parse_expression();
-        this.consume(TokenType::RBrace, "`}`");
-
-        // Else branch
-        mut else_expr: mut ExpressionNode* = null;
+        const then_expr: ExpressionNode* = this.parse_value_branch();
+        mut else_expr: ExpressionNode* = null;
         if (this.match_tok(TokenType::KwElse)) {
-            this.consume(TokenType::LBrace, "`{`");
-            else_expr = this.parse_expression();
-            this.consume(TokenType::RBrace, "`}`");
+            else_expr = if (this.check(TokenType::KwIf)) { this.parse_if_expression() } else { this.parse_value_branch() };
         }
 
         const span: SourceSpan = this.span_from(start);
@@ -1916,7 +1969,7 @@ implement struct Parser {
         this.consume(TokenType::FatArrow, "`=>`");
 
         if (this.check(TokenType::LBrace)) {
-            const block: Stmt* = this.parse_inner_block(false);
+            const block: Stmt* = this.parse_inner_block(BlockUse::Arm);
             arm.set_body(block);
         } else {
             const body_expr: mut ExpressionNode* = this.parse_expression();
@@ -1976,7 +2029,7 @@ implement struct Parser {
         // Body is either a block, which may hold any statement, or a single
         // expression.
         if (this.check(TokenType::LBrace)) {
-            mut block: Stmt* = this.parse_inner_block(false);
+            mut block: Stmt* = this.parse_inner_block(BlockUse::Arm);
             this.promote_value_block_tail(block);
             arm.set_body(block);
         } else {
