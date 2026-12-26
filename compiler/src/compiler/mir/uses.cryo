@@ -26,8 +26,12 @@ import std::collections::str::{ Str };
 type struct NotedUses {
     /// Whether each function the body uses at types is used.
     functions: [boolean];
+    /// Those it uses by their entries.
+    declared:  [OverloadId];
     /// The types it makes values of from their parts, closures among them.
     made:      [TypeRef];
+    /// The globals it reads, writes or lends.
+    globals:   [DefId];
     /// Where it catches a panic.
     caught:    [SourceSpan];
     /// What the lambdas written in it use.
@@ -35,7 +39,7 @@ type struct NotedUses {
 
     static of(instance: MirInstance*) -> NotedUses {
         const body: MirBody* = instance.body;
-        mut noted: NotedUses = NotedUses { functions: [], made: [], caught: [], lambdas: [] };
+        mut noted: NotedUses = NotedUses { functions: [], declared: [], made: [], globals: [], caught: [], lambdas: [] };
         for (mut i: i64 = 0; i < body.uses.length(); i++) { noted.functions.push(false); }
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             if (!instance.runs(b)) { continue; }
@@ -67,14 +71,15 @@ type struct NotedUses {
         return noted;
     }
 
-    /// Note each function that is a value among `read`.
+    /// Note each function and each global that is a value among `read`.
     private values(mut &this, read: &MirOperands) -> void {
         for (mut i: i64 = 0; i < read.length(); i++) {
             match (read.at(i)) {
                 MirOperand::Constant(constant) => {
                     match (constant.value) {
-                        MirConstantValue::Function(named) => { this.function_(named); }
-                        _                                 => { }
+                        MirConstantValue::Function(named)    => { this.function_(named); }
+                        MirConstantValue::Global(definition) => { this.globals.push(definition); }
+                        _                                    => { }
                     }
                 }
                 _ => { }
@@ -84,9 +89,52 @@ type struct NotedUses {
 
     private function_(mut &this, named: MirFunction) -> void {
         match (named) {
-            MirFunction::At(position) => { this.functions[position as i64] = true; }
-            _                         => { }
+            MirFunction::At(position)    => { this.functions[position as i64] = true; }
+            MirFunction::Declared(entry) => { this.declared.push(entry); }
+            // Its call is asked for where it is made.
+            MirFunction::Closure(_)      => { }
         }
+    }
+}
+
+/// What an instance uses that no instruction names.
+type enum UnnamedUse {
+    /// The table of a value of the first type behind an object of the second.
+    Table(TypeRef, TypeRef);
+    /// What the release of a value of the type runs.
+    Release(TypeRef);
+}
+
+implement enum UnnamedUse {
+    /// Those of `instance` and of the lambdas written in it.
+    static of(instance: MirInstance*) -> [UnnamedUse] {
+        mut found: [UnnamedUse] = [];
+        UnnamedUse::find(instance, &found);
+        return found;
+    }
+
+    private static find(instance: MirInstance*, found: mut &[UnnamedUse]) -> void {
+        const body: MirBody* = instance.body;
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
+                        mut from: TypeRef = instance.type_of_operand(&value);
+                        for (step in instance.conversions(written, from, instance.type_of_place(&place))) {
+                            if (step.conversion == Conversion::Object) { found.push(UnnamedUse::Table(instance.ctx.type_arena.pointee_of(from), step.gives)); }
+                            from = step.gives;
+                        }
+                    }
+                    _ => { }
+                }
+            }
+            match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Drop(drop) => { found.push(UnnamedUse::Release(instance.type_of_place(&drop.place))); }
+                _                             => { }
+            }
+        }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { UnnamedUse::find(instance.lambda(i), found); }
     }
 }
 
@@ -149,6 +197,8 @@ implement struct MirInstances {
         for (mut i: i64 = 0; i < noted.made.length(); i++) {
             if (this.program.closure_body(noted.made[i]) != null) { this.entry_of_closure(noted.made[i]); }
         }
+        for (mut i: i64 = 0; i < noted.declared.length(); i++) { this.reach_declared(noted.declared[i]); }
+        for (mut i: i64 = 0; i < noted.globals.length(); i++) { this.reach_global(noted.globals[i]); }
         for (mut i: i64 = 0; i < noted.caught.length(); i++) { InstanceRefusals { ctx: this.ctx }.catching(noted.caught[i]); }
         // A body that names no type parameter leaves nothing to its types.
         if (!instance.is_as_written()) { this.judge_choices(instance, source); }
@@ -181,30 +231,16 @@ implement struct MirInstances {
         }
     }
 
-    /// Ask for the instances `instance` and the lambdas written in it use that
-    /// no instruction names.
+    /// Ask for what `instance` and the lambdas written in it use that no
+    /// instruction names.
     ask_for_uses(mut &this, instance: MirInstance*) -> void {
-        const body: MirBody* = instance.body;
-        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
-            if (!instance.runs(b)) { continue; }
-            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
-                match (&body.blocks[b].statements[s].kind) {
-                    MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
-                        mut from: TypeRef = instance.type_of_operand(&value);
-                        for (step in instance.conversions(written, from, instance.type_of_place(&place))) {
-                            if (step.conversion == Conversion::Object) { this.ask_for_table(this.ctx.type_arena.pointee_of(from), step.gives); }
-                            from = step.gives;
-                        }
-                    }
-                    _ => { }
-                }
-            }
-            match (&body.blocks[b].terminator.kind) {
-                MirTerminatorKind::Drop(drop) => { this.ask_for_release(instance.type_of_place(&drop.place)); }
-                _                             => { }
+        const uses: [UnnamedUse] = UnnamedUse::of(instance);
+        for (mut i: i64 = 0; i < uses.length(); i++) {
+            match (uses[i]) {
+                UnnamedUse::Table(value, object) => { this.ask_for_table(value, object); }
+                UnnamedUse::Release(released)    => { this.ask_for_release(released); }
             }
         }
-        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.ask_for_uses(instance.lambda(i)); }
     }
 
     /// Ask for what the table of a value of type `value` behind an object of

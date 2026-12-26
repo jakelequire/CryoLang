@@ -10,28 +10,20 @@ namespace compiler::mir::building;
 
 import compiler::mir::{
     Coroutine, DropElaboration, InitializationWalk, InstanceOfWritten, InstanceSource, MirBodies, MirBody, MirBuilder, MirInstance, MirInstances,
-    MirOptimization, MirPart, MirPrinter, MirProgram, MirVerifier, MoveEffects, MovePaths, NotedUses, OwnershipCheck, WaitingInstance, WrittenForTemplates,
+    MirOptimization, MirPart, MirPrinter, MirProgram, MirVerifier, MoveEffects, MovePaths, NotedUses, OwnershipCheck, SharedMir, WaitingInstance,
+    WholeRun, WrittenForTemplates, WrittenMir,
 };
-import compiler::ast::{ cryo_alloc_arena_set_active };
-import compiler::declarations::{ InstanceTypes };
+import compiler::ast::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active };
+import compiler::declarations::{ InstanceTypes, SoughtFuture };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot };
 import compiler::typeck::{ CompilationContext };
 import compiler::options::{ EmittedForm };
 import compiler::hir::{ HirModule };
 import compiler::names::{ DefId };
-import compiler::types::{ AsyncFuture, OverloadId, ProgramNames, TypeArena, TypeSubstitution };
-import compiler::thir::{ BodyOwner, ThirBody, ThirProgram };
+import compiler::types::{ AsyncFuture, AsyncFutures, OverloadId, ProgramNames, TypeArena, TypeRef, TypeSubstitution };
+import compiler::thir::{ BodyOwner, ThirBody, ThirFunctionUse, ThirProgram };
 import compiler::utils::{ Log, LogArea, LogLevel, OrderedJobs };
-import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
-import std::core::mem;
-
-/// An instance that runs a body as it is written, and which of those built
-/// from its source that is.
-type struct WrittenInstance {
-    part:     MirPart;
-    instance: MirInstance;
-}
 
 /// What is built of one item of the program: the first of `bodies` is its own
 /// and the others are those of the closures made in it.
@@ -79,34 +71,66 @@ const BUILDING_STACK: u64 = 64 * 1024 * 1024;
 type struct MirBuilding {
     ctx:       mut CompilationContext*;
     thir:      mut ThirProgram*;
+    written:   mut WrittenMir*;
     bodies:    mut MirBodies*;
     instances: mut MirInstances*;
+    /// Whether the text of what is built is written.
+    writes_text: boolean;
     /// The text of each module's bodies, by its position in the program,
-    /// where it is written, and that of the instances emitted in it.
+    /// and that of the instances emitted in it.
     texts:     [String];
     instanced: [String];
-    /// The text of each body as it was first built, by where the THIR it is
-    /// built from lies, until it is written, where that is the phase asked for.
-    built:     HashMap<u64, String>;
     /// The module of the body being built, by its position in the program.
     position:  i64;
-    /// What ownership refuses in each body of the program, by its position,
-    /// from when it is built until it is reported.
-    refused:   [[Diagnostic]];
-    /// Whether what instances share is built of each.
-    is_built:  [boolean];
+
+    /// To build what `program` asks for; `writes_text` where it is also
+    /// written.
+    private static of(ctx: mut CompilationContext*, program: mut MirProgram*, writes_text: boolean) -> MirBuilding {
+        return MirBuilding {
+            ctx: ctx, thir: program.thir, written: &program.shared.written, bodies: program.bodies, instances: &program.instances, writes_text: writes_text,
+            texts: [], instanced: [], position: 0,
+        };
+    }
+
+    /// Build the function `asked` and everything it uses, each checked first
+    /// where nothing checked it before, and keep them in `program`, one of
+    /// what it is asked for: the entry to run it by, or none where something
+    /// it comes to is refused.
+    static function(ctx: mut CompilationContext*, program: mut MirProgram*, asked: &ThirFunctionUse) -> Option<OverloadId> {
+        mut building: MirBuilding = MirBuilding::of(ctx, program, false);
+        // The passes grow a body on whatever thread runs them, and the arena
+        // is one thread's.
+        const routed: boolean = cryo_alloc_arena_is_active();
+        cryo_alloc_arena_set_active(false);
+        building.instances.depth = 0;
+        const entry: OverloadId = building.instances.entry_at(asked);
+        building.instances.ask_for_startup();
+        loop {
+            match (building.instances.next()) {
+                Option::Some(instance) => { building.instance(instance, ctx.program.modules()); }
+                Option::None           => { break; }
+            }
+        }
+        program.bodies.link();
+        cryo_alloc_arena_set_active(routed);
+        // Where nothing is refused nothing is missing.
+        return if (!ctx.diagnostics.has_errors() || WholeRun::of(ctx, program, entry)) { Option::Some(entry) } else { Option::None };
+    }
 
     /// Build the MIR of every body of `program`, and the instances they ask
     /// for.  That of a function of the library archive is built only where
     /// one of them asks for it.
     static run(ctx: mut CompilationContext*, program: mut MirProgram*, has_every_caller: boolean) -> void {
-        mut building: MirBuilding = MirBuilding { ctx: ctx, thir: program.thir, bodies: program.bodies, instances: &program.instances, texts: [], instanced: [], built: HashMap::new(), position: 0, refused: [], is_built: [] };
+        const writes_text: boolean = match (ctx.options.emitted_form) {
+            EmittedForm::Mir => { true }
+            _                => { false }
+        };
+        mut building: MirBuilding = MirBuilding::of(ctx, program, writes_text);
         const modules: &[HirModule] = ctx.program.modules();
         const count: i64 = program.thir.count();
         // A body is let go as soon as it is written, which the arena would
         // not give back before the target ends.
         cryo_alloc_arena_set_active(false);
-        building.make_room();
         building.futures();
         mut jobs: [ItemJob] = building.jobs();
         OrderedJobs::run(&jobs, ctx.options.threads, BUILDING_STACK, move (job: mut ItemJob*) -> void {
@@ -140,78 +164,116 @@ type struct MirBuilding {
         }
         if (Log::enabled(LogArea::Mir, LogLevel::Debug)) { Log::debug(LogArea::Mir, f"made {made} instances"); }
         building.instances.settle_names();
-        building.finish();
-        program.bodies.end_instances();
-        for (mut i: i64 = 0; i < modules.length(); i++) {
-            building.texts[i].append(&building.instanced[i]);
-            match (ctx.options.emitted_form) {
-                EmittedForm::Mir => { ctx.write_module_text(modules[i].index as i64, "mir", &building.texts[i]); }
-                _                => { }
+        building.finish(program.shared);
+        program.bodies.let_go_unused();
+        if (writes_text) {
+            for (mut i: i64 = 0; i < modules.length(); i++) {
+                building.texts[i].append(&building.instanced[i]);
+                ctx.write_module_text(modules[i].index as i64, "mir", &building.texts[i]);
             }
         }
         cryo_alloc_arena_set_active(true);
     }
 
-    /// Keep room for what is said of each body there is.
-    private make_room(mut &this) -> void {
-        while (this.is_built.length() < this.thir.count()) {
-            this.refused.push([]);
-            this.is_built.push(false);
-        }
-    }
-
     /// Build the body of every `async` function of the program, and with it
     /// what its future holds: whatever else has a value of the future needs
-    /// its size.  Building one needs the size of no other.
+    /// its size.
     private futures(mut &this) -> void {
         const count: i64 = this.thir.count();
-        const arena: mut TypeArena* = this.ctx.type_arena;
-        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
         const declared: &[AsyncFuture] = this.ctx.generic_registry.futures.every();
         for (mut i: i64 = 0; i < count; i++) {
             const source: ThirBody* = &this.thir.item(i).body;
-            const future: &AsyncFuture = match (this.ctx.generic_registry.futures.declaring(arena, source.future)) {
-                Option::Some(made) => { made }
-                Option::None       => { continue; }
-            };
-            const sources: [ThirBody*] = source.every_body();
-            this.lay_out(&sources);
-            this.hold(&sources, BuiltItem::of(this.ctx, source, false), i);
-            const body: mut MirBody* = this.bodies.written_body(source, MirPart::Own);
-            if (this.refused[i].is_empty() && !this.ctx.options.leaves_drops_conditional()) {
-                mut coroutine: Coroutine = Coroutine::of(this.ctx, source, body);
-                coroutine.refuse_holding_itself(future, &this.refused[i]);
-                if (this.refused[i].is_empty()) {
-                    coroutine.give_fields(future);
-                    this.bodies.hold_future(source, coroutine.split());
-                }
+            match (this.ctx.generic_registry.futures.declaring(this.ctx.type_arena, source.future)) {
+                Option::Some(future) => { this.future(source, future); }
+                Option::None         => { }
             }
         }
         // Nothing is left waiting for a future whose function has no body.
-        for (mut i: i64 = 0; i < declared.length(); i++) {
-            if (this.ctx.generic_registry.futures.is_waiting(arena, declared[i].declared)) { Coroutine::give_no_fields(this.ctx, &declared[i]); }
-        }
+        for (mut i: i64 = 0; i < declared.length(); i++) { this.end_waiting(&declared[i]); }
         for (mut i: i64 = 0; i < count; i++) {
             const source: ThirBody* = &this.thir.item(i).body;
             if (!source.is_async()) { continue; }
-            this.settle_types(source);
-            for (part in MirPart::every()) {
-                const body: mut MirBody* = this.bodies.written_body(source, part);
-                if (body == null) { continue; }
-                // A future one of its locals holds led to no type with parts
-                // when it was built.
-                for (mut l: i64 = 0; l < body.locals.length(); l++) {
-                    types.settle(body.locals[l].local_type);
-                    body.locals[l].local_type = arena.concrete(body.locals[l].local_type);
-                }
-                MirVerifier::check(this.ctx, body);
-            }
+            this.settle_future(source);
             if (this.is_run_as_written(source)) {
-                match (this.ctx.generic_registry.futures.declaring(arena, source.future)) {
+                match (this.ctx.generic_registry.futures.declaring(this.ctx.type_arena, source.future)) {
                     Option::Some(made) => { this.instances.place_poll(made, source.future); }
                     Option::None       => { }
                 }
             }
+        }
+    }
+
+    /// Build the body of the `async` function `source`, which gives `future`,
+    /// and what that holds, unless it is built.  It needs the size of no other
+    /// future.
+    private future(mut &this, source: ThirBody*, future: &AsyncFuture) -> void {
+        if (this.written.is_built(source)) { return; }
+        const sources: [ThirBody*] = source.every_body();
+        this.lay_out(&sources);
+        this.hold(&sources, BuiltItem::of(this.ctx, source, false));
+        const refused: mut &[Diagnostic] = this.written.refused_in(source);
+        if (!refused.is_empty() || this.ctx.options.leaves_drops_conditional()) { return; }
+        mut coroutine: Coroutine = Coroutine::of(this.ctx, source, this.written.body(source, MirPart::Own));
+        coroutine.refuse_holding_itself(future, refused);
+        if (refused.is_empty()) {
+            coroutine.give_fields(future);
+            this.written.hold_future(source, coroutine.split());
+        }
+    }
+
+    /// Have `future`, whose fields nothing gives, hold nothing.
+    private end_waiting(&this, future: &AsyncFuture) -> void {
+        if (this.ctx.generic_registry.futures.is_waiting(this.ctx.type_arena, future.declared)) { Coroutine::give_no_fields(this.ctx, future); }
+    }
+
+    /// Give the bodies of the `async` function `source` the parts of the
+    /// futures they hold: one led to no type with parts when they were built.
+    private settle_future(mut &this, source: ThirBody*) -> void {
+        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        this.lay_out(&[source]);
+        for (part in MirPart::every()) {
+            const body: mut MirBody* = this.written.body(source, part);
+            if (body == null) { continue; }
+            for (mut l: i64 = 0; l < body.locals.length(); l++) {
+                types.settle(body.locals[l].local_type);
+                body.locals[l].local_type = this.ctx.type_arena.concrete(body.locals[l].local_type);
+            }
+            MirVerifier::check(this.ctx, body);
+        }
+    }
+
+    /// Build the body of each `async` function whose future the body `source`
+    /// has a value of or leads to where its type parameters stand for what
+    /// `bindings` says, and of each whose future these hold in turn.
+    private give_futures(mut &this, source: ThirBody*, bindings: &TypeSubstitution) -> void {
+        const futures: &AsyncFutures = &this.ctx.generic_registry.futures;
+        if (!futures.has_waiting()) { return; }
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        mut reached: [TypeRef] = [];
+        MirBuilding::types_in(source, &reached);
+        for (mut i: i64 = 0; i < reached.length(); i++) { reached[i] = types.settled(bindings, reached[i]); }
+        mut built: [ThirBody*] = [];
+        for (mut i: i64 = 0; i < reached.length(); i++) {
+            loop {
+                const future: &AsyncFuture = match (types.future_in(reached[i], SoughtFuture::Waiting)) {
+                    Option::Some(found) => { found }
+                    Option::None        => { break; }
+                };
+                const giving: ThirBody* = this.thir.body_of(future.function);
+                if (giving != null) {
+                    this.future(giving, future);
+                    built.push(giving);
+                }
+                this.end_waiting(future);
+            }
+            const led_to: TypeRef = arena.pointee_of(arena.concrete(reached[i]));
+            if (led_to.is_valid()) { reached.push(led_to); }
+        }
+        for (mut i: i64 = 0; i < built.length(); i++) {
+            for (item in built[i].every_body()) { this.give_futures(item, &TypeSubstitution::empty()); }
+            this.settle_future(built[i]);
+            this.accept(&built[i].every_body());
         }
     }
 
@@ -230,24 +292,23 @@ type struct MirBuilding {
         mut jobs: [ItemJob] = [];
         for (mut i: i64 = 0; i < this.thir.count(); i++) {
             const source: ThirBody* = &this.thir.item(i).body;
-            const is_left: boolean = source.is_async() || this.ctx.is_archived_function(this.ctx.program.owner(this.thir.item(i).owner));
+            const is_left: boolean = this.written.is_built(source) || this.ctx.is_archived_function(this.ctx.program.owner(this.thir.item(i).owner));
             if (!is_left) { this.lay_out(&source.every_body()); }
             jobs.push(ItemJob { source: source, is_left: is_left, is_run_as_written: this.is_run_as_written(source), built: Option::None });
         }
         return jobs;
     }
 
-    /// Keep `built`, the bodies built from `sources`, of the item at
-    /// `position`, for their instances, and what is refused of them to be
-    /// reported; what its own body uses is given back.
-    private hold(mut &this, sources: &[ThirBody*], built: BuiltItem, position: i64) -> Option<NotedUses> {
+    /// Keep `built`, the bodies built from `sources`, an item's own first,
+    /// for their instances, and what is refused of them to be reported; what
+    /// its own body uses is given back.
+    private hold(mut &this, sources: &[ThirBody*], built: BuiltItem) -> Option<NotedUses> {
         mut { bodies, uses, texts, refused }: BuiltItem = built;
-        this.is_built[position] = true;
-        this.refused[position] = refused;
+        this.written.note_built(sources[0], refused);
         for (mut i: i64 = sources.length() - 1; i >= 0; i--) {
-            this.bodies.hold_written(sources[i], bodies.pop().unwrap());
+            this.written.hold(sources[i], bodies.pop().unwrap());
             match (texts.pop()) {
-                Option::Some(text) => { this.built.insert(sources[i] as u64, text); }
+                Option::Some(text) => { this.written.keep_text(sources[i], text); }
                 Option::None       => { }
             }
         }
@@ -262,43 +323,35 @@ type struct MirBuilding {
         // The item's own is the first.
         const sources: [ThirBody*] = source.every_body();
         mut uses: Option<NotedUses> = match (built.take()) {
-            Option::Some(whole) => { this.hold(&sources, whole, position) }
+            Option::Some(whole) => { this.hold(&sources, whole) }
             Option::None        => { Option::None }
         };
-        mut written: [WrittenInstance] = [];
+        mut written: [MirInstance] = [];
         if (this.is_run_as_written(source)) {
             this.instances.depth = 0;
-            const own: MirBody* = this.bodies.written_body(source, MirPart::Own);
-            written.push(WrittenInstance { part: MirPart::Own, instance: MirInstance::as_written(this.ctx, own) });
-            const poll: MirBody* = this.bodies.written_body(source, MirPart::Poll);
+            const own: MirBody* = this.written.body(source, MirPart::Own);
+            written.push(MirInstance::as_written(this.ctx, own));
+            const poll: MirBody* = this.written.body(source, MirPart::Poll);
             if (poll != null) {
                 const entry: OverloadId = this.instances.entry_of_poll(source.future);
-                written.push(WrittenInstance { part: MirPart::Poll, instance: MirInstance::of(this.ctx, poll, BodyOwner::Function(entry), &TypeSubstitution::empty()) });
+                written.push(MirInstance::of(this.ctx, poll, BodyOwner::Function(entry), &TypeSubstitution::empty()));
             }
             for (mut i: i64 = 0; i < written.length(); i++) {
                 const noted: NotedUses = match (uses.take()) {
                     Option::Some(found) => { found }
-                    Option::None        => { NotedUses::of(&written[i].instance) }
+                    Option::None        => { NotedUses::of(&written[i]) }
                 };
-                this.instances.find_uses(&written[i].instance, source, &noted);
+                this.instances.find_uses(&written[i], source, &noted);
             }
         }
-        const accepted: boolean = this.refused[position].is_empty();
-        this.report(position);
-        if (!accepted) {
-            for (mut i: i64 = 0; i < sources.length(); i++) { this.bodies.drop_written(sources[i]); }
-            return;
-        }
+        if (!this.accept(&sources)) { return; }
         for (mut i: i64 = 0; i < written.length(); i++) {
-            if (this.instances.judge_types(&written[i].instance)) { this.instances.ask_for_uses(&written[i].instance); }
+            if (this.instances.judge_types(&written[i])) { this.instances.ask_for_uses(&written[i]); }
         }
         written.reverse();
         loop {
             match (written.pop()) {
-                Option::Some(made) => {
-                    const { part, instance }: WrittenInstance = made;
-                    this.keep(source, part, instance);
-                }
+                Option::Some(made) => { this.keep(made); }
                 Option::None       => { break; }
             }
         }
@@ -307,21 +360,30 @@ type struct MirBuilding {
     /// Build what the instances of the item `source` is written in share,
     /// unless it is built.
     private share(mut &this, source: ThirBody*) -> void {
-        this.make_room();
-        const position: i64 = this.thir.position_of(source);
-        if (this.is_built[position]) { return; }
-        const sources: [ThirBody*] = this.thir.item(position).body.every_body();
-        if (sources[0].is_async()) { return; }
-        this.lay_out(&sources);
-        this.hold(&sources, BuiltItem::of(this.ctx, sources[0], false), position);
-        this.report(position);
+        const sources: [ThirBody*] = this.thir.item_of(source).body.every_body();
+        for (mut i: i64 = 0; i < sources.length(); i++) { this.give_futures(sources[i], &TypeSubstitution::empty()); }
+        if (this.written.is_built(sources[0])) { return; }
+        match (this.ctx.generic_registry.futures.declaring(this.ctx.type_arena, sources[0].future)) {
+            Option::Some(future) => {
+                this.future(sources[0], future);
+                this.settle_future(sources[0]);
+            }
+            Option::None         => {
+                this.lay_out(&sources);
+                this.hold(&sources, BuiltItem::of(this.ctx, sources[0], false));
+            }
+        }
+        this.accept(&sources);
     }
 
-    /// Report what ownership refuses in the item at `position`.
-    private report(mut &this, position: i64) -> void {
-        mut refused: [Diagnostic] = [];
-        mem::swap(&refused, &this.refused[position]);
+    /// Report what ownership refuses in the item whose bodies are built from
+    /// `sources`, and let go of them where it does: whether they are kept.
+    private accept(mut &this, sources: &[ThirBody*]) -> boolean {
+        const refused: [Diagnostic] = this.written.take_refused(sources[0]);
+        if (refused.is_empty()) { return true; }
         MirBuilding::report_refused(this.ctx, refused);
+        for (mut i: i64 = 0; i < sources.length(); i++) { this.written.drop_body(sources[i]); }
+        return false;
     }
 
     private instance(mut &this, asked: WaitingInstance, modules: &[HirModule]) -> void {
@@ -333,48 +395,39 @@ type struct MirBuilding {
             InstanceSource::OfArray(method)  => {
                 const instance: MirInstance* = this.bodies.add(this.ctx, method.body(this.ctx));
                 MirVerifier::check(this.ctx, instance.body);
-                if (this.writes_text()) { this.instanced[this.position].append(MirPrinter::print(this.ctx, instance.body)); }
+                if (this.writes_text) { this.instanced[this.position].append(MirPrinter::print(this.ctx, instance.body)); }
                 this.trace_placed(instance.owner);
                 return;
             }
         };
         this.share(made.source);
-        const owner: BodyOwner = BodyOwner::Function(made.entry);
-        const body: MirBody* = this.bodies.written_body(made.source, made.part);
+        this.give_futures(made.source, &made.bindings);
+        const body: MirBody* = this.written.body(made.source, made.part);
         // One refused where it is written has none.
         if (body == null) { return; }
-        mut instance: MirInstance = MirInstance::of(this.ctx, body, owner, &made.bindings);
+        mut instance: MirInstance = MirInstance::of(this.ctx, body, made.owner, &made.bindings);
         this.instances.depth = asked.depth;
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         this.instances.find_uses(&instance, made.source, &NotedUses::of(&instance));
         if (this.ctx.diagnostics.errors_since(before) > 0 || !this.instances.judge_types(&instance)) { return; }
         this.instances.ask_for_uses(&instance);
-        if (this.writes_text()) { this.instanced[this.position].append(MirPrinter::instance(this.ctx, &instance)); }
-        this.keep(made.source, made.part, instance);
-    }
-
-    /// Whether the build was asked for the text of what is built.
-    private writes_text(&this) -> boolean {
-        return match (this.ctx.options.emitted_form) {
-            EmittedForm::Mir => { true }
-            _                => { false }
-        };
+        if (this.writes_text) { this.instanced[this.position].append(MirPrinter::instance(this.ctx, &instance)); }
+        this.keep(instance);
     }
 
     /// Write the text of what was first built from `source`: its own body,
     /// from which the others of a future are made later.
     private write_built(mut &this, source: ThirBody*, part: MirPart) -> void {
         match (part) {
-            MirPart::Own => { this.texts[this.position].append(this.built.remove(&(source as u64)).unwrap()); }
+            MirPart::Own => { this.texts[this.position].append(this.written.take_text(source)); }
             _            => { }
         }
     }
 
-    /// Keep `instance`, of the `part` of what is built from `source`, where it
-    /// is read after this.
-    private keep(mut &this, source: ThirBody*, part: MirPart, instance: MirInstance) -> void {
+    /// Keep `instance`, where it is read after this.
+    private keep(mut &this, instance: MirInstance) -> void {
         this.trace_placed(instance.owner);
-        if (this.ctx.options.keeps_mir()) { this.bodies.add_instance(source, part, instance); }
+        if (this.ctx.options.keeps_mir()) { this.bodies.keep(instance); }
     }
 
     private trace_placed(&this, owner: BodyOwner) -> void {
@@ -387,36 +440,39 @@ type struct MirBuilding {
     /// Settle every type a value of a body of `sources` has: what is built
     /// reads their parts.
     private lay_out(&this, sources: &[ThirBody*]) -> void {
-        for (mut i: i64 = 0; i < sources.length(); i++) { this.settle_types(sources[i]); }
+        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        mut settled: [TypeRef] = [];
+        for (mut i: i64 = 0; i < sources.length(); i++) { MirBuilding::types_in(sources[i], &settled); }
+        for (mut i: i64 = 0; i < settled.length(); i++) { types.settle(settled[i]); }
     }
 
-    private settle_types(&this, source: ThirBody*) -> void {
-        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
-        types.settle(source.result);
-        for (mut i: i64 = 0; i < source.locals.length(); i++) { types.settle(source.locals[i].local_type); }
-        for (mut i: i64 = 0; i < source.expressions.length(); i++) { types.settle(source.expressions[i].value_type); }
-        for (mut i: i64 = 0; i < source.patterns.length(); i++) { types.settle(source.patterns[i].matched_type); }
-        for (mut i: i64 = 0; i < source.nested.length(); i++) { this.settle_types(&source.nested[i]); }
+    /// Add the type of each value of `source` and of the lambdas written in it
+    /// to `found`.
+    private static types_in(source: ThirBody*, found: mut &[TypeRef]) -> void {
+        found.push(source.result);
+        for (mut i: i64 = 0; i < source.locals.length(); i++) { found.push(source.locals[i].local_type); }
+        for (mut i: i64 = 0; i < source.expressions.length(); i++) { found.push(source.expressions[i].value_type); }
+        for (mut i: i64 = 0; i < source.patterns.length(); i++) { found.push(source.patterns[i].matched_type); }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { MirBuilding::types_in(&source.nested[i], found); }
     }
 
     /// Run the passes the build asks for over the bodies of the program, and
     /// write each as it is then.  What a body is refused for, at whatever
     /// types, is found in it as it was written: a pass takes out what is not
     /// read or does not run, and a build that runs none must refuse the same.
-    private finish(mut &this) -> void {
+    private finish(mut &this, shared: mut SharedMir*) -> void {
         const modules: &[HirModule] = this.ctx.program.modules();
-        const writes: boolean = this.writes_text();
-        if (!writes) { this.bodies.let_go_unused(); }
+        if (!this.writes_text) { this.bodies.let_go_unused(); }
         if (!this.ctx.diagnostics.has_errors()) { this.bodies.link(); }
-        if (this.ctx.options.optimizes_mir()) { MirOptimization::run(this.ctx, &this.instances.functions, this.bodies, this.thir); }
-        if (!writes) { return; }
+        if (this.ctx.options.optimizes_mir()) { MirOptimization::run(this.ctx, &this.instances.functions, this.bodies, shared); }
+        if (!this.writes_text) { return; }
         mut next: i64 = 0;
         for (mut i: i64 = 0; i < modules.length(); i++) {
             this.position = i;
             while (next < this.thir.count() && this.thir.item(next).module_index == modules[i].index) {
                 for (source in this.thir.item(next).body.every_body()) {
                     for (part in MirPart::every()) {
-                        const body: MirBody* = this.bodies.written_body(source, part);
+                        const body: MirBody* = this.written.body(source, part);
                         if (body == null) { continue; }
                         if (this.ctx.options.writes_built_mir()) { this.write_built(source, part); } else { this.texts[i].append(MirPrinter::print(this.ctx, body)); }
                     }

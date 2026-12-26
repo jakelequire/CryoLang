@@ -10,27 +10,18 @@
 namespace compiler::typeck::bodies;
 
 import compiler::ast::{ ReceiverForm };
-import compiler::declarations::{ ItemScope, OpaqueResult, SignatureDeclarations };
+import compiler::declarations::{ OpaqueResult, TypeBounds };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::typeck::{
-    BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, ResultOrder, TypeckResults, WaitingExpression,
+    BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, TypeckResults, WaitingExpression,
 };
 import compiler::hir::{
-    HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirLocalKind, HirModule, HirOrigin, HirOwner, HirParameter, HirPatternId,
+    HirAssembly, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirItemKind, HirLocalKind, HirOrigin, HirOwner, HirParameter, HirPatternId,
     HirPatternKind, HirProgram, HirSignature, HirStatement, HirStatementId, HirStatementKind, HirType, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::types::{ CallableBound, MeasuredType, ResolutionContext, Type, TypeChecker, TypeKind, TypeRef };
 import std::collections::string::{ String };
-
-/// When a body of a module is checked: after those whose types it may read.
-type enum CheckedWhen with [Eq] {
-    /// A value whose global has no written type: it is the value's.
-    Values;
-    /// A body that decides its function's result.
-    Results;
-    Others;
-}
 
 type struct BodyChecker {
     ctx:      mut CompilationContext*;
@@ -96,95 +87,6 @@ type struct BodyChecker {
     /// Whether a type of the owner holds a `typeof`.
     measures:  boolean;
 
-    /// Check every body of `program` but those left to the library archive;
-    /// what was decided about each, in the order of the modules and of their
-    /// items.
-    static run(ctx: mut CompilationContext*, program: &HirProgram) -> [TypeckResults] {
-        mut checked: [TypeckResults] = [];
-        const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            ctx.options.yield_between_modules();
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => {
-                    // A message writes a type as the module it is read in does.
-                    ctx.names.switch_to_module(order[i] as i64);
-                    BodyChecker::module_bodies(ctx, program, &checker, module_, &checked);
-                }
-                Option::None => { }
-            }
-        }
-        BodyChecker::field_defaults(ctx, program, &checker, &checked);
-        BodyChecker::forms(ctx, program, &checker, &checked);
-        return checked;
-    }
-
-    private static module_bodies(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, module_: &HirModule,
-                                 checked: mut &[TypeckResults]) -> void {
-        // A body reads the type such a value decides, and a caller the
-        // result such a body does.
-        BodyChecker::bodies_at(ctx, program, checker, module_, CheckedWhen::Values, checked);
-        BodyChecker::bodies_at(ctx, program, checker, module_, CheckedWhen::Results, checked);
-        BodyChecker::bodies_at(ctx, program, checker, module_, CheckedWhen::Others, checked);
-    }
-
-    /// Check each body of `module_` that is checked at `when`.  One that
-    /// decides its function's result gives the function the signature that
-    /// waited for it.
-    private static bodies_at(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, module_: &HirModule,
-                             when: CheckedWhen, checked: mut &[TypeckResults]) -> void {
-        mut chosen: [OwnerId] = [];
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const id: OwnerId = module_.items[i];
-            const members: &Slice<OwnerId> = program.owner(id).item.members();
-            if (BodyChecker::is_checked_at(ctx, program.owner(id), when)) { chosen.push(id); }
-            for (mut k: i64 = 0; k < members.length(); k++) {
-                if (BodyChecker::is_checked_at(ctx, program.owner(members[k]), when)) { chosen.push(members[k]); }
-            }
-        }
-        if (when == CheckedWhen::Results) { chosen = ResultOrder::of(program, &chosen); }
-        mut scoped: Option<OwnerId> = Option::None;
-        mut scope: ResolutionContext = ResolutionContext::new();
-        mut open: [OwnerId] = [];
-        for (mut i: i64 = 0; i < chosen.length(); i++) {
-            if (when == CheckedWhen::Values) {
-                BodyChecker::untyped_value(ctx, program, checker, chosen[i], &open, checked);
-                continue;
-            }
-            BodyChecker::values_read_by(ctx, program, checker, chosen[i], &open, checked);
-            const item: OwnerId = program.holder_of(chosen[i]).unwrap_or(chosen[i]);
-            if (scoped.is_none() || scoped.unwrap() != item) {
-                scope = ItemScope::within(ctx, program, item);
-                scoped = Option::Some(item);
-            }
-            const result: TypeRef = BodyChecker::check(ctx, program, checker, chosen[i], &scope, checked);
-            if (when != CheckedWhen::Results) { continue; }
-            if (result.is_valid()) { SignatureDeclarations::decide(ctx, program, item, chosen[i], result); }
-            else { SignatureDeclarations::refuse(ctx, program, item, chosen[i]); }
-        }
-    }
-
-    private static is_checked_at(ctx: CompilationContext*, owner: &HirOwner, when: CheckedWhen) -> boolean {
-        return BodyChecker::checked_when(ctx, owner) == when && !ctx.leaves_unchecked(owner);
-    }
-
-    /// The check of the body of `id`, one that was left (`leaves_unchecked`),
-    /// now that something needs it.
-    static left(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> TypeckResults {
-        mut checked: [TypeckResults] = [];
-        BodyChecker::check(ctx, program, &TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), id,
-            &ItemScope::within(ctx, program, program.holder_of(id).unwrap_or(id)), &checked);
-        return checked.pop().unwrap();
-    }
-
-    private static checked_when(ctx: CompilationContext*, owner: &HirOwner) -> CheckedWhen {
-        if (BodyChecker::is_untyped_value(&owner.item)) { return CheckedWhen::Values; }
-        return match (&owner.item.kind) {
-            HirItemKind::Function(signature) if (OpaqueResult::is_decided_by_body(ctx, owner, &signature)) => { CheckedWhen::Results }
-            _                                                                                              => { CheckedWhen::Others }
-        };
-    }
-
     /// The check of `id`, whose types are read in `scope`, with nothing
     /// checked yet.
     static of(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId, scope: &ResolutionContext) -> BodyChecker {
@@ -212,57 +114,56 @@ type struct BodyChecker {
         };
     }
 
-    /// Check the body of `id`, if it is a function with one, its signature
-    /// read in `scope`, or its value, if it is a global or a constant; the
-    /// type a function returns, invalid where it is not known.
-    static check(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId,
-                 scope: &ResolutionContext, checked: mut &[TypeckResults]) -> TypeRef {
-        const owner: &HirOwner = program.owner(id);
-        match (&owner.item.kind) {
-            HirItemKind::Global(declared) => {
-                mut check: BodyChecker = BodyChecker::of(ctx, program, checker, id, scope);
-                check.global(&declared);
-                checked.push(check.results);
-                return TypeRef::invalid();
+    /// Whether `owner` has a body, a value or the default value of a field to
+    /// check.
+    static has_check(owner: &HirOwner) -> boolean {
+        return match (&owner.item.kind) {
+            HirItemKind::Global(_)                                         => { true }
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_)           => { owner.body.is_some() }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                declared.fields.iterate_references().any((field: &HirField) -> boolean { return field.default_value.is_some(); })
             }
-            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
-                const body: HirExpressionId = match (owner.body) {
-                    Option::Some(written) => { written }
-                    Option::None          => { return TypeRef::invalid(); }
-                };
-                const results: TypeckResults = BodyChecker::of_function(ctx, program, checker, id, scope, &signature, body, Option::None);
-                const returned: TypeRef = results.returned;
-                checked.push(results);
-                return returned;
-            }
-            HirItemKind::Assembly(assembly) => {
-                const refusals: BodyRefusals = BodyRefusals { ctx: ctx, checker: checker };
-                if (assembly.architecture.length() == 0) { refusals.assembly_without_architecture(owner.item.span); }
-                if (!assembly.operands.is_empty()) { refusals.assembly_operands_outside_function(owner.item.span); }
-                return TypeRef::invalid();
-            }
-            _ => { return TypeRef::invalid(); }
-        }
+            _                                                              => { false }
+        };
     }
 
-    /// The check of `body`, that of the function `id` declared by
-    /// `signature`: as it is written, or in the form of it that takes
-    /// closures where there is one.
-    static of_function(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId, scope: &ResolutionContext,
-                       signature: &HirSignature, body: HirExpressionId, form: Option<u32>) -> TypeckResults {
+    /// The check of `id`, which has one: of its body, its value or the
+    /// default values of its fields, what it writes read in `scope`; or of the
+    /// `form` of the function it is that takes closures.
+    static check(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId, form: Option<u32>, scope: &ResolutionContext) -> TypeckResults {
+        const owner: &HirOwner = program.owner(id);
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        mut check: BodyChecker = BodyChecker::of(ctx, program, checker, id, scope);
-        check.returned_as = signature.result;
-        check.receiver = signature.receiver;
-        check.form = form;
-        check.function(signature, body);
-        check.opaque_result(signature);
-        check.results.returned = check.returned;
+        // A form writes what the function does.
+        if (form.is_none()) { TypeBounds::of(ctx, program).body(id); }
+        const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
+        mut check: BodyChecker = BodyChecker::of(ctx, program, &checker, id, scope);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
+                check.form = form;
+                check.function(&signature, owner.body.unwrap());
+                check.opaque_result(&signature);
+                check.results.returned = check.returned;
+            }
+            HirItemKind::Global(declared)                                        => { check.global(&declared); }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared)         => { check.field_defaults(&declared.fields); }
+            _                                                                    => { }
+        }
         check.results.is_refused = ctx.diagnostics.errors_since(before) > 0;
         return check.results;
     }
 
+    /// Refuse what the `asm` block `written` at `span`, an item of its
+    /// module, may not say there.
+    static module_assembly(ctx: mut CompilationContext*, written: &HirAssembly, span: SourceSpan) -> void {
+        const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
+        const refusals: BodyRefusals = BodyRefusals { ctx: ctx, checker: &checker };
+        if (written.architecture.length() == 0) { refusals.assembly_without_architecture(span); }
+        if (!written.operands.is_empty()) { refusals.assembly_operands_outside_function(span); }
+    }
+
     private function(mut &this, signature: &HirSignature, body: HirExpressionId) -> void {
+        this.returned_as = signature.result;
+        this.receiver = signature.receiver;
         this.ctx.type_resolver.bind_written_generics(&signature.generics, &this.scope);
         this.returned = match (signature.result) {
             Option::Some(_) if (OpaqueResult::is_written(this.owner, signature)) => {

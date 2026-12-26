@@ -1,0 +1,166 @@
+/// What the programs made of one compilation's bodies share: the bodies, the
+/// MIR built of each as it is written, and the entry each instance is linked
+/// by.  Which of them a program runs is its own (`MirBodies`,
+/// `MirInstances`), so a function that runs only while the program is
+/// compiled is in no program that is emitted, and none is built or refused
+/// twice.
+
+namespace compiler::mir::shared;
+
+import compiler::declarations::{ NamedDefinition };
+import compiler::diag::{ Diagnostic };
+import compiler::mir::{ FutureBodies, MirBody };
+import compiler::names::{ DefId };
+import compiler::thir::{ ThirBody, ThirProgram };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OverloadId, TypeKey };
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+
+/// Which of the bodies built from one source.  An `async` function has all
+/// of them, and any other one only the first.
+type enum MirPart {
+    Own;
+    /// What a poll of its future runs.
+    Poll;
+    /// What releases its future.
+    Release;
+}
+
+implement enum MirPart {
+    static every() -> [MirPart] { return [MirPart::Own, MirPart::Poll, MirPart::Release]; }
+}
+
+/// The bodies built from one source.
+type struct BuiltParts {
+    own:     Option<Box<MirBody>>;
+    poll:    Option<Box<MirBody>>;
+    release: Option<Box<MirBody>>;
+
+    part(mut &this, asked: MirPart) -> mut &Option<Box<MirBody>> {
+        return match (asked) {
+            MirPart::Own     => { &this.own }
+            MirPart::Poll    => { &this.poll }
+            MirPart::Release => { &this.release }
+        };
+    }
+}
+
+/// The MIR built of each body as it is written.
+type struct WrittenMir {
+private:
+    /// By where the THIR each is built from lies.
+    built:    HashMap<u64, BuiltParts>;
+    /// The items whose bodies are built, by where their own bodies lie.
+    items:    HashSet<u64>;
+    /// What ownership refuses in each of these, until it is reported.
+    refused:  HashMap<u64, [Diagnostic]>;
+    /// The text of each body as it was first built, until it is written, where
+    /// that is the phase asked for.
+    texts:    HashMap<u64, String>;
+
+public:
+    static new() -> WrittenMir {
+        return WrittenMir {
+            built: HashMap::<u64, BuiltParts>::new(), items: HashSet::<u64>::new(), refused: HashMap::<u64, [Diagnostic]>::new(), texts: HashMap::<u64, String>::new(),
+        };
+    }
+
+    /// Whether the bodies of the item whose own is `item` were built, kept or
+    /// refused.
+    is_built(&this, item: ThirBody*) -> boolean { return this.items.contains(&(item as u64)); }
+
+    /// The bodies of the item whose own is `item` are built, and ownership
+    /// refuses `refused` in them.
+    note_built(mut &this, item: ThirBody*, refused: [Diagnostic]) -> void {
+        this.items.insert(item as u64);
+        this.refused.insert(item as u64, refused);
+    }
+
+    /// What ownership refuses in the bodies of `item`, for more to be added.
+    refused_in(mut &this, item: ThirBody*) -> mut &[Diagnostic] { return this.refused.get_mutable(&(item as u64)).unwrap(); }
+
+    /// What ownership refuses in the bodies of `item` and was not taken yet.
+    take_refused(mut &this, item: ThirBody*) -> [Diagnostic] { return this.refused.remove(&(item as u64)).unwrap_or([]); }
+
+    /// Hold `body`, which is built from `source`.
+    hold(mut &this, source: ThirBody*, body: MirBody) -> void {
+        this.built.insert(source as u64, BuiltParts { own: Option::Some(Box::new(body)), poll: Option::None, release: Option::None });
+    }
+
+    /// Hold the bodies of the future of the `async` function whose own body
+    /// is built from `source`.
+    hold_future(mut &this, source: ThirBody*, bodies: FutureBodies) -> void {
+        const { poll, release }: FutureBodies = bodies;
+        const parts: mut &BuiltParts = this.built.get_mutable(&(source as u64)).unwrap();
+        parts.poll = Option::Some(Box::new(poll));
+        parts.release = Option::Some(Box::new(release));
+    }
+
+    /// The `part` of what is built from `source`; null where there is none.
+    body(mut &this, source: ThirBody*, part: MirPart) -> mut MirBody* {
+        const parts: mut &BuiltParts = match (this.built.get_mutable(&(source as u64))) {
+            Option::Some(found) => { found }
+            Option::None        => { return null; }
+        };
+        return match (parts.part(part)) {
+            Option::Some(body) => { body.get_mutable() }
+            Option::None       => { null }
+        };
+    }
+
+    /// Let go of the body built from `source`.
+    drop_body(mut &this, source: ThirBody*) -> void { this.built.remove(&(source as u64)); }
+
+    /// Let go of every body that is not among `used`, by where it lies.
+    keep_only(mut &this, used: &HashSet<u64>) -> void {
+        for (key in this.built.keys()) {
+            const parts: mut &BuiltParts = this.built.get_mutable(&key).unwrap();
+            for (part in MirPart::every()) {
+                const is_unused: boolean = match (parts.part(part)) {
+                    Option::Some(body) => { !used.contains(&(body.as_pointer() as u64)) }
+                    Option::None       => { false }
+                };
+                if (is_unused) { parts.part(part).take(); }
+            }
+        }
+    }
+
+    keep_text(mut &this, source: ThirBody*, text: String) -> void { this.texts.insert(source as u64, text); }
+
+    take_text(mut &this, source: ThirBody*) -> String { return this.texts.remove(&(source as u64)).unwrap(); }
+}
+
+/// The entry each instance is linked by, made once however many programs run
+/// it.
+type struct InstanceEntries {
+    /// By the instance's function and the types it is at.
+    functions: HashMap<u64, OverloadId>;
+    /// The `poll` of each future.
+    polls:     HashMap<TypeKey, OverloadId>;
+    /// The definition of what a call of each closure runs, by the type
+    /// declaring what the closure holds.
+    calls:     HashMap<TypeKey, DefId>;
+    /// The copies linked under a name written for them, by their entries.
+    named:     HashMap<OverloadId, NamedDefinition>;
+
+    static new() -> InstanceEntries {
+        return InstanceEntries {
+            functions: HashMap::<u64, OverloadId>::new(), polls: HashMap::<TypeKey, OverloadId>::new(), calls: HashMap::<TypeKey, DefId>::new(),
+            named: HashMap::<OverloadId, NamedDefinition>::new(),
+        };
+    }
+}
+
+type struct SharedMir {
+    thir:    ThirProgram;
+    written: WrittenMir;
+    entries: InstanceEntries;
+
+    /// Of the bodies of `ctx`, none of them built.
+    static new(ctx: mut CompilationContext*) -> SharedMir {
+        return SharedMir { thir: ThirProgram::new(ctx), written: WrittenMir::new(), entries: InstanceEntries::new() };
+    }
+}

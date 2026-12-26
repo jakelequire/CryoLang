@@ -1,0 +1,105 @@
+///! Functions of a program whose bodies nothing has checked, taken alone: each
+///! is checked, built and run with everything it uses when it is asked for,
+///! and nothing else is.  One with something wrong in it, or in what it
+///! calls, is refused and leaves the others to run.
+
+namespace Main;
+
+import compiler::diag::{ SourceSpan };
+import compiler::driver::{ CompilerConfig, CompilerInstance, InterpretedProgram, ProjectBuild };
+import compiler::hir::{ HirOwner, OwnerId };
+import compiler::interpret::{ Machine, MachineArgument, MirInterpreter, Scalar, Stop };
+import compiler::mir::{ MirBuilding, MirProgram };
+import compiler::thir::{ IntegerKind, ThirFunctionUse };
+import compiler::types::{ OverloadId };
+import std::collections::str::{ Str };
+import std::fmt;
+
+type struct Alone {
+    build:   ProjectBuild;
+    /// What everything is made of, never built itself, and what is asked of it.
+    whole:   mut MirProgram*;
+    asked:   mut MirProgram*;
+
+    /// The program's own item `name`.
+    private item(&this, name: string) -> OwnerId {
+        for (mut i: i64 = 0; i < this.build.ctx.program.owner_count(); i++) {
+            const owner: &HirOwner = this.build.ctx.program.owner(OwnerId { index: i as u32 });
+            if (!owner.item.definition.is_valid()) { continue; }
+            if (Str::new(this.build.ctx.names.shown_path(owner.item.definition)) == f"Main::{name}".as_str()) { return owner.id; }
+        }
+        fmt::println(f"no item {name}");
+        return OwnerId { index: 0 };
+    }
+
+    /// Take `name` alone and run it with `number`: what it gave, or that it is
+    /// refused.
+    run(&this, name: string, number: i32) -> void {
+        const entry: OverloadId = this.build.ctx.decl_index.entry_of_def(this.build.ctx.program.owner(this.item(name)).item.definition);
+        const taken: Option<OverloadId> = MirBuilding::function(this.build.ctx, this.asked, &ThirFunctionUse::of(entry));
+        match (taken) {
+            Option::Some(built) => { this.interpret(name, built, number); }
+            Option::None        => { fmt::println(f"{name}: refused"); }
+        }
+    }
+
+    private interpret(&this, name: string, entry: OverloadId, number: i32) -> void {
+        mut program: InterpretedProgram = InterpretedProgram::new(this.build.ctx, this.asked, Machine::NO_STEP_LIMIT);
+        const interpreter: mut MirInterpreter* = program.interpreter();
+        const kind: IntegerKind = IntegerKind::new(32, true);
+        const values: [MachineArgument] = [MachineArgument { value: Scalar::Integer(kind.reduce(number as u32), kind), argument_type: this.build.ctx.type_arena.get_i32() }];
+        const ending: Result<Option<Scalar>, Stop> = interpreter.run_function(entry, &values);
+        match (ending) {
+            Result::Ok(Option::Some(Scalar::Integer(bits, _))) => { fmt::println(f"{name}: {bits as i32}"); }
+            Result::Ok(_)                                      => { fmt::println(f"{name}: another value"); }
+            Result::Err(stop)                                  => { fmt::println(f"{name}: {stop.message}"); }
+        }
+    }
+
+    is_checked(&this, name: string) -> void { fmt::println(f"{name} is checked: {this.build.ctx.checked_bodies.of(this.item(name)).is_some()}"); }
+}
+
+function main() -> i32 {
+    mut options: CompilerConfig = CompilerConfig::default();
+    options.stdlib_path_override = "../../../../stdlib";
+    const compiler: CompilerInstance = CompilerInstance::new(options);
+    const build: ProjectBuild = compiler.compile_for_interpret("program/main.cryo");
+    if (build.result.success || build.ctx == null || build.program != null) { return 2; }
+    fmt::println(f"checked by the build: {build.ctx.checked_bodies.count()}");
+    const whole: mut MirProgram* = new MirProgram::new(build.ctx);
+    const asked: mut MirProgram* = new MirProgram::of_asked(build.ctx, whole);
+    const alone: Alone = Alone { build: build, whole: whole, asked: asked };
+
+    alone.run("added", 5);
+    alone.is_checked("started_at");
+    alone.is_checked("g_unread");
+    alone.is_checked("twice");
+    alone.run("defaults", 1);
+    alone.is_checked("twice");
+    alone.run("opaque", 3);
+    alone.run("through_an_object", 5);
+    alone.run("closures", 10);
+    alone.is_checked("later");
+    alone.run("awaited_alone", 20);
+    alone.run("awaited", 20);
+    alone.run("awaited_twice", 20);
+    alone.run("calls_a_wrong_one", 1);
+    alone.run("gives_away_twice", 1);
+    alone.run("names_no_type", 1);
+    alone.run("measures_unfinished", 1);
+    alone.run("reads_past_unfinished", 1);
+    alone.run("fills_unfinished", 1);
+    alone.run("takes_no_type", 1);
+    alone.run("uses_an_option", 6);
+    alone.run("chosen_after_use", 6);
+    const kept: i64 = asked.bodies.count_kept();
+    alone.run("added", 5);
+    alone.run("awaited", 21);
+    fmt::println(f"built again: {asked.bodies.count_kept() - kept}");
+    alone.is_checked("is_not_asked_for");
+    alone.is_checked("main");
+    alone.build.ctx.diagnostics.flush();
+    delete alone.asked;
+    delete alone.whole;
+    return 0;
+}

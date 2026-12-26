@@ -12,9 +12,7 @@ import compiler::mir::{ MirInstances };
 import compiler::names::{ DefId };
 import compiler::types::{ ArrayType, HirConstants, OverloadId, StaticData, StaticForm, StructType, Type, TypeKind, TypeRef };
 import compiler::thir::{ BodyOwner, ThirBuilder };
-import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
-import std::core::hash::{ FnvHasher };
 import std::fmt;
 
 type struct GlobalValues {
@@ -25,22 +23,18 @@ type struct GlobalValues {
     /// The functions of the program; null while no static data is made but
     /// asked about.
     functions: mut MirInstances*;
-    /// What was decided about each owner with a value or a body, by its
-    /// number, where static data is made.
-    decided:   HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
 
-    /// Refuse each global `checked` holds the check of that must start from
-    /// static data and does not.
-    static check(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> void {
+    /// Refuse each global that must start from static data and does not, once
+    /// every value is checked.
+    static check(ctx: mut CompilationContext*, program: &HirProgram) -> void {
         const values: GlobalValues = GlobalValues::of(ctx, program);
-        for (mut i: i64 = 0; i < checked.length(); i++) { values.global(&checked[i]); }
+        for (mut i: i64 = 0; i < ctx.checked_bodies.count(); i++) { values.global(ctx.checked_bodies.at(i)); }
     }
 
     private static of(ctx: mut CompilationContext*, program: &HirProgram) -> GlobalValues {
         const instances: InstanceTypes = InstanceTypes { ctx: ctx };
         return GlobalValues {
             ctx: ctx, program: program, instances: instances, functions: null,
-            decided: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(),
             constants: HirConstants::new(program, ctx.const_table, ctx.intern_table).with_layouts(instances),
         };
     }
@@ -49,10 +43,8 @@ type struct GlobalValues {
     /// they are: a module's after those of the modules it depends on, and
     /// each module's as declared.  A standard library one's is computed when
     /// it is first reached: nothing a program sees tells the two apart.
-    static started(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> [DefId] {
+    static started(ctx: mut CompilationContext*, program: &HirProgram) -> [DefId] {
         const values: GlobalValues = GlobalValues::of(ctx, program);
-        mut by_owner: HashMap<u32, i64> = HashMap::<u32, i64>::new();
-        for (mut i: i64 = 0; i < checked.length(); i++) { by_owner.insert(checked[i].owner.index, i); }
         mut started: [DefId] = [];
         const order: &[u32] = &ctx.module_graph.topo_order;
         for (mut i: i64 = 0; i < order.length(); i++) {
@@ -62,9 +54,9 @@ type struct GlobalValues {
                 Option::None          => { continue; }
             };
             for (mut k: i64 = 0; k < items.length(); k++) {
-                match (by_owner.get(&items[k].index)) {
-                    Option::Some(position) if (!values.starts_static(&checked[position])) => { started.push(program.owner(items[k]).item.definition); }
-                    _                                                                    => { }
+                match (ctx.checked_bodies.of(items[k])) {
+                    Option::Some(results) if (!values.starts_static(results)) => { started.push(program.owner(items[k]).item.definition); }
+                    _                                                         => { }
                 }
             }
         }
@@ -73,16 +65,16 @@ type struct GlobalValues {
 
     /// What each global that starts from static data starts from, by the
     /// number of its owner, the functions named in it being `functions`.
-    static starting(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults], functions: mut MirInstances*) -> HashMap<u32, StaticData> {
+    static starting(ctx: mut CompilationContext*, program: &HirProgram, functions: mut MirInstances*) -> HashMap<u32, StaticData> {
         mut values: GlobalValues = GlobalValues::of(ctx, program);
         values.functions = functions;
-        for (mut i: i64 = 0; i < checked.length(); i++) { values.decided.insert(checked[i].owner.index, &checked[i]); }
         mut starting: HashMap<u32, StaticData> = HashMap::<u32, StaticData>::new();
-        for (mut i: i64 = 0; i < checked.length(); i++) {
-            match (values.initializer_of(&checked[i])) {
+        for (mut i: i64 = 0; i < ctx.checked_bodies.count(); i++) {
+            const results: &TypeckResults = ctx.checked_bodies.at(i);
+            match (values.initializer_of(results)) {
                 Option::Some(initializer) => {
-                    match (values.static_data(&checked[i], initializer)) {
-                        Option::Some(data) => { starting.insert(checked[i].owner.index, data); }
+                    match (values.static_data(results, initializer)) {
+                        Option::Some(data) => { starting.insert(results.owner.index, data); }
                         Option::None       => { }
                     }
                 }
@@ -229,7 +221,7 @@ type struct StaticValue {
     private function_named(&this, id: HirExpressionId) -> OverloadId {
         if (this.values.functions == null) { return OverloadId::invalid(); }
         const ctx: mut CompilationContext* = this.values.ctx;
-        const naming: ThirBuilder = ThirBuilder::new(ctx, this.values.program, &this.values.decided, this.owner, this.results,
+        const naming: ThirBuilder = ThirBuilder::new(ctx, this.values.program, this.owner, this.results,
             BodyOwner::Global(this.owner.item.definition), ctx.type_arena.get_void(), this.owner.item.span);
         return this.values.functions.entry_at(&naming.function_named(id));
     }

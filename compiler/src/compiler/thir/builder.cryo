@@ -23,9 +23,6 @@ import compiler::thir::{
     BodyOwner, DereferenceOrigin, ExpressionId, LocalId, LocalKind, LoopId, ScopeId, ScopeKind, ThirBody, ThirExpression, ThirExpressionKind, ThirLocal,
 };
 
-import std::alloc::allocator::{ GlobalAllocator };
-import std::collections::hashmap::{ HashMap };
-import std::core::hash::{ FnvHasher };
 
 /// Why a body has no THIR: what lowering met and where.
 type struct LoweringFailure {
@@ -45,9 +42,6 @@ type struct ThirBuilder {
     program:     &HirProgram;
     owner:       &HirOwner;
     results:     &TypeckResults;
-    /// What was decided about every owner with a body or a value, by its
-    /// number.
-    decided:     &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
     /// The tables whose bounds hold where the code being built stands.
     holding:     &TypeckResults;
     /// The struct the default being built is a field's of, in whose
@@ -77,8 +71,7 @@ type struct ThirBuilder {
     caller_location: Option<LocalId>;
 
     /// The THIR of the body or the value `results` is the check of.
-    static build(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
-                 results: &TypeckResults) -> Result<ThirBody, LoweringFailure> {
+    static build(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults) -> Result<ThirBody, LoweringFailure> {
         const owner: &HirOwner = program.owner(results.owner);
         const span: SourceSpan = owner.item.span;
         if (!results.waiting.is_empty()) {
@@ -89,18 +82,18 @@ type struct ThirBuilder {
             HirItemKind::Global(declared) => {
                 const initializer: HirExpressionId = declared.initializer.unwrap();
                 const held: TypeRef = ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
-                mut builder: ThirBuilder = ThirBuilder::new(ctx, program, decided, owner, results, BodyOwner::Global(owner.item.definition), held,
+                mut builder: ThirBuilder = ThirBuilder::new(ctx, program, owner, results, BodyOwner::Global(owner.item.definition), held,
                     owner.expression(initializer).span);
                 builder.body.value = builder.value(initializer)?;
                 Result::Ok(builder.body)
             }
-            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { ThirBuilder::function(ctx, program, decided, owner, results, &signature) }
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { ThirBuilder::function(ctx, program, owner, results, &signature) }
             _ => { Result::Err(LoweringFailure::of("default value of a field", span)) }
         };
     }
 
-    static new(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
-               owner: &HirOwner, results: &TypeckResults, of: BodyOwner, result: TypeRef, span: SourceSpan) -> ThirBuilder {
+    static new(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, results: &TypeckResults, of: BodyOwner, result: TypeRef,
+               span: SourceSpan) -> ThirBuilder {
         mut body: ThirBody = ThirBody::new(of, ctx.type_arena.concrete(result));
         body.is_open = results.is_open;
         if (results.is_open) {
@@ -113,7 +106,7 @@ type struct ThirBuilder {
         mut loops: [Option<LoopId>] = [];
         for (mut i: u32 = 0; i < owner.loop_count; i++) { loops.push(Option::None); }
         mut builder: ThirBuilder = ThirBuilder {
-            ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results, decided: decided,
+            ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results,
             holding: results, defaulted: TypeRef::invalid(), matched: TypeSubstitution::empty(),
             checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), body: body, locals: locals, loops: loops, given: [],
             block: outermost, temporaries: outermost, inside: ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition)),
@@ -123,13 +116,13 @@ type struct ThirBuilder {
         return builder;
     }
 
-    private static function(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
-                            owner: &HirOwner, results: &TypeckResults, signature: &HirSignature) -> Result<ThirBody, LoweringFailure> {
+    private static function(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, results: &TypeckResults,
+                            signature: &HirSignature) -> Result<ThirBody, LoweringFailure> {
         const entry: OverloadId = ctx.decl_index.entry_of_def(owner.item.definition);
         const of: BodyOwner = if (entry.is_valid()) { BodyOwner::Function(entry) } else { BodyOwner::TraitDefault(owner.item.definition) };
         const whole: HirExpressionId = owner.body.unwrap();
         const span: SourceSpan = owner.expression(whole).span;
-        mut builder: ThirBuilder = ThirBuilder::new(ctx, program, decided, owner, results, of, results.returned, span);
+        mut builder: ThirBuilder = ThirBuilder::new(ctx, program, owner, results, of, results.returned, span);
 
         for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
             const parameter: &HirParameter = &signature.parameters[i];
@@ -138,7 +131,7 @@ type struct ThirBuilder {
             const is_receiver: boolean = written.kind == HirLocalKind::Receiver;
             // One of no type names a variadic function's other arguments.
             if (!is_receiver && parameter.parameter_type.is_none()) {
-                builder.declare(local, LocalKind::Arguments, ctx.type_arena.get_va_list(), true, written.span);
+                builder.declare(local, LocalKind::Arguments, ctx.type_arena.get_va_list(), true, written.span)?;
                 continue;
             }
             const borrowed: boolean = match (signature.receiver) {
@@ -149,9 +142,9 @@ type struct ThirBuilder {
             // The `mut` of `mut &this` is the reference's: nothing gives
             // `this` another value.
             builder.body.parameters.push(if (borrowed) {
-                builder.declare(local, LocalKind::Receiver, taken, false, written.span)
+                builder.declare(local, LocalKind::Receiver, taken, false, written.span)?
             } else {
-                builder.declare(local, LocalKind::Parameter, taken, written.mutable, written.span)
+                builder.declare(local, LocalKind::Parameter, taken, written.mutable, written.span)?
             });
         }
         if (ctx.decl_index.is_caller_located(owner.item.definition)) {
@@ -211,8 +204,9 @@ type struct ThirBuilder {
     // ---- Locals and scopes ----
 
     /// Make the local the owner's `local` is, in the block being built.
-    declare(mut &this, local: HirLocalId, kind: LocalKind, local_type: TypeRef, mutable: boolean, span: SourceSpan) -> LocalId {
+    declare(mut &this, local: HirLocalId, kind: LocalKind, local_type: TypeRef, mutable: boolean, span: SourceSpan) -> Result<LocalId, LoweringFailure> {
         const written: &HirLocal = this.owner.local(local);
+        if (!local_type.is_valid()) { return this.unbuilt("local with no type", written.span); }
         const name: SymbolStr = match (kind) {
             LocalKind::Synthetic => { SymbolStr::empty() }
             LocalKind::Pattern if (written.kind == HirLocalKind::Generated) => { SymbolStr::empty() }
@@ -225,7 +219,7 @@ type struct ThirBuilder {
             name_span: written.span, value_point: SourceSpan::none(),
         });
         this.locals[local.index as i64] = Option::Some(made);
-        return made;
+        return Result::Ok(made);
     }
 
     /// Make a local no name reaches.

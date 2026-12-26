@@ -1,0 +1,249 @@
+/// What was decided about each body and each value of the program, checked
+/// the first time something asks: the stage that checks the whole program,
+/// or what needs one before or after it.
+///
+/// A body is checked after what it reads.  A global with no written type is
+/// of its value's type, and a function whose result is written `implement
+/// Trait` may return what only its body says.  Which function a call is of is
+/// not known before the body is checked, so a body is held to read the result
+/// of each function whose name it writes: one that only shares the name moves
+/// nothing but the order.  Where some read each other in a circle, the one
+/// asked for is checked last, and what the others read of it is refused where
+/// they read it.
+
+namespace compiler::typeck::checked_bodies;
+
+import compiler::declarations::{ ItemScope, OpaqueResult, SignatureDeclarations };
+import compiler::hir::{ HirExpressionKind, HirItemKind, HirOwner, HirPath, HirProgram, OwnerId };
+import compiler::names::{ DefId, ResBase, SymbolStr };
+import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
+import compiler::types::{ ResolutionContext };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::core::hash::{ FnvHasher };
+
+type struct CheckedBodies {
+private:
+    /// In the order they were checked.  Whoever is given one keeps it, so none
+    /// moves when another is added.
+    checks:   [Box<TypeckResults>];
+    /// The position of each owner's.
+    by_owner: HashMap<u32, i64, GlobalAllocator, FnvHasher>;
+    /// The owners asked for, whose check may still wait for what they read.
+    begun:    HashSet<u32, GlobalAllocator, FnvHasher>;
+    /// The functions whose bodies say their results, by their names, among
+    /// the first `searched` owners of the program.
+    deciding: HashMap<u32, [OwnerId], GlobalAllocator, FnvHasher>;
+    searched: i64;
+    /// The item whose members were checked last, and what they are read in.
+    item:     Option<OwnerId>;
+    scope:    ResolutionContext;
+
+public:
+    static new() -> CheckedBodies {
+        return CheckedBodies {
+            checks: [], by_owner: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(), begun: HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
+            deciding: HashMap::<u32, [OwnerId], GlobalAllocator, FnvHasher>::new(), searched: 0, item: Option::None, scope: ResolutionContext::new(),
+        };
+    }
+
+    count(&this) -> i64 { return this.checks.length(); }
+
+    at(&this, position: i64) -> &TypeckResults { return this.checks[position].get_reference(); }
+
+    /// What was decided about `id`; none for one not checked yet, or with
+    /// nothing to check.
+    of(&this, id: OwnerId) -> Option<&TypeckResults> {
+        return match (this.by_owner.get(&id.index)) {
+            Option::Some(position) => { Option::Some(this.at(position)) }
+            Option::None           => { Option::None }
+        };
+    }
+
+    /// Whether the check of `id` is asked for the first time.
+    begin(mut &this, id: OwnerId) -> boolean { return this.begun.insert(id.index); }
+
+    keep(mut &this, results: TypeckResults) -> void {
+        this.by_owner.insert(results.owner.index, this.checks.length());
+        this.checks.push(Box::new(results));
+    }
+
+    /// The functions named `name` whose bodies say their results.
+    deciding_named(mut &this, ctx: CompilationContext*, program: &HirProgram, name: SymbolStr) -> [OwnerId] {
+        for (; this.searched < program.owner_count(); this.searched++) {
+            const owner: &HirOwner = program.owner(OwnerId { index: this.searched as u32 });
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) if (OpaqueResult::is_decided_by_body(ctx, owner, &signature)) => {
+                    const named: mut [OwnerId]* = this.deciding.get_or_insert(owner.item.name.id, []);
+                    (*named).push(owner.id);
+                }
+                _ => { }
+            }
+        }
+        mut named: [OwnerId] = [];
+        match (this.deciding.get_reference(&name.id)) {
+            Option::Some(found) => { named.append(found); }
+            Option::None        => { }
+        }
+        return named;
+    }
+
+    /// What `item`, or a member it holds, is read in.
+    scope_of(mut &this, ctx: mut CompilationContext*, program: &HirProgram, item: OwnerId) -> &ResolutionContext {
+        if (this.item.is_none() || this.item.unwrap() != item) {
+            this.scope = ItemScope::within(ctx, program, item);
+            this.item = Option::Some(item);
+        }
+        return &this.scope;
+    }
+}
+
+implement struct BodyChecker {
+    /// Check every body and value of `program`, in the order of the modules
+    /// and of their items, but the bodies left to the library archive.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        ctx.type_arena.put_open_parts_aside();
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            ctx.options.yield_between_modules();
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => {
+                    ctx.names.switch_to_module(order[i] as i64);
+                    for (mut k: i64 = 0; k < module_.items.length(); k++) {
+                        BodyChecker::unless_left(ctx, program, module_.items[k]);
+                        const members: &Slice<OwnerId> = program.owner(module_.items[k]).item.members();
+                        for (mut m: i64 = 0; m < members.length(); m++) { BodyChecker::unless_left(ctx, program, members[m]); }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        for (mut form: u32 = 0; form < ctx.closure_forms.count(); form++) { BodyChecker::checked_form(ctx, program, form); }
+        ctx.type_arena.return_open_parts();
+    }
+
+    private static unless_left(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> void {
+        const owner: &HirOwner = program.owner(id);
+        if (ctx.leaves_unchecked(owner)) { return; }
+        match (&owner.item.kind) {
+            HirItemKind::Assembly(written) => { BodyChecker::module_assembly(ctx, &written, owner.item.span); }
+            _                              => { BodyChecker::checked(ctx, program, id); }
+        }
+    }
+
+    /// What the check of `id` decided, made now where nothing asked for it
+    /// before; none for an item with nothing to check, and for one asked for
+    /// by what it reads itself.
+    static checked(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> Option<&TypeckResults> {
+        const bodies: mut &CheckedBodies = &ctx.checked_bodies;
+        const known: Option<&TypeckResults> = bodies.of(id);
+        if (known.is_some() || !BodyChecker::has_check(program.owner(id)) || !bodies.begin(id)) { return known; }
+        BodyChecker::check_what_is_read(ctx, program, id);
+        const item: OwnerId = program.holder_of(id).unwrap_or(id);
+        const stood_in: i64 = BodyChecker::enter_module_of(ctx, program.owner(id));
+        bodies.keep(BodyChecker::check(ctx, program, id, Option::None, bodies.scope_of(ctx, program, item)));
+        const results: Option<&TypeckResults> = bodies.of(id);
+        BodyChecker::decide_result(ctx, program, item, results.unwrap());
+        BodyChecker::return_to_module(ctx, stood_in);
+        return results;
+    }
+
+    /// What the check of the body of `form` decided, made now where nothing
+    /// asked for it before; none where its function is refused as it is
+    /// written, since the form would be for the same.
+    static checked_form(ctx: mut CompilationContext*, program: &HirProgram, form: u32) -> Option<&TypeckResults> {
+        const known: Option<&TypeckResults> = ctx.closure_forms.results_of(form);
+        if (known.is_some()) { return known; }
+        const id: OwnerId = ctx.closure_forms.at(form).function;
+        match (BodyChecker::checked(ctx, program, id)) {
+            Option::Some(written) if (!written.is_refused) => { }
+            _                                              => { return Option::None; }
+        }
+        const stood_in: i64 = BodyChecker::enter_module_of(ctx, program.owner(id));
+        ctx.closure_forms.decide(form, BodyChecker::check(ctx, program, id, Option::Some(form), ctx.checked_bodies.scope_of(ctx, program, id)));
+        BodyChecker::return_to_module(ctx, stood_in);
+        return ctx.closure_forms.results_of(form);
+    }
+
+    /// Check each value with no written type, and each function whose body
+    /// says its result, that `reader` may read.
+    private static check_what_is_read(ctx: mut CompilationContext*, program: &HirProgram, reader: OwnerId) -> void {
+        const owner: &HirOwner = program.owner(reader);
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            const kind: &HirExpressionKind = &owner.expressions[i].kind;
+            match (kind) {
+                HirExpressionKind::Path(path) => {
+                    match (BodyChecker::untyped_value_named(ctx, program, &path)) {
+                        Option::Some(read) => { BodyChecker::checked(ctx, program, read); }
+                        Option::None       => { }
+                    }
+                }
+                _ => { }
+            }
+            match (BodyChecker::function_named(kind)) {
+                Option::Some(name) => {
+                    const named: [OwnerId] = ctx.checked_bodies.deciding_named(ctx, program, name);
+                    for (mut k: i64 = 0; k < named.length(); k++) { BodyChecker::checked(ctx, program, named[k]); }
+                }
+                Option::None => { }
+            }
+        }
+    }
+
+    /// The name of the function an expression may name; none where it names
+    /// none.
+    private static function_named(kind: &HirExpressionKind) -> Option<SymbolStr> {
+        return match (kind) {
+            HirExpressionKind::Path(path)             => { Option::Some(BodyChecker::last_name(&path)) }
+            HirExpressionKind::QualifiedPath(path, _) => { Option::Some(BodyChecker::last_name(&path)) }
+            HirExpressionKind::Member(_, segment)     => { Option::Some(segment.name) }
+            HirExpressionKind::MethodCall(call)       => { Option::Some(call.method.name) }
+            _                                         => { Option::None }
+        };
+    }
+
+    private static last_name(path: &HirPath) -> SymbolStr {
+        return if (path.relative.is_empty()) { path.name } else { path.relative[path.relative.length() - 1].name };
+    }
+
+    /// The global or the constant with no written type that `path` names.
+    private static untyped_value_named(ctx: CompilationContext*, program: &HirProgram, path: &HirPath) -> Option<OwnerId> {
+        const named: DefId = match (path.base) {
+            ResBase::Def(definition) if (path.relative.is_empty()) => { definition }
+            _                                                      => { BodyChecker::type_constant(ctx, path) }
+        };
+        if (!named.is_valid()) { return Option::None; }
+        return match (program.owner_of(ctx.defs.table_key(named))) {
+            Option::Some(id) if (BodyChecker::is_untyped_value(&program.owner(id).item)) => { Option::Some(id) }
+            _                                                                          => { Option::None }
+        };
+    }
+
+    /// Give the function `results` is the check of the signature that waited
+    /// for its result, where its body says it.  `item` is the item it is a
+    /// member of, or itself.
+    private static decide_result(ctx: mut CompilationContext*, program: &HirProgram, item: OwnerId, results: &TypeckResults) -> void {
+        const owner: &HirOwner = program.owner(results.owner);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) if (OpaqueResult::is_decided_by_body(ctx, owner, &signature)) => {
+                if (results.returned.is_valid()) { SignatureDeclarations::decide(ctx, program, item, owner.id, results.returned); }
+                else { SignatureDeclarations::refuse(ctx, program, item, owner.id); }
+            }
+            _ => { }
+        }
+    }
+
+    /// Stand in the module that declares `owner`, which its names are read
+    /// from and messages write its types as; the module stood in before.
+    private static enter_module_of(ctx: mut CompilationContext*, owner: &HirOwner) -> i64 {
+        const stood_in: i64 = ctx.source.active_module_index;
+        if (owner.module_index as i64 != stood_in) { ctx.names.switch_to_module(owner.module_index as i64); }
+        return stood_in;
+    }
+
+    private static return_to_module(ctx: mut CompilationContext*, stood_in: i64) -> void {
+        if (stood_in >= 0 && stood_in != ctx.source.active_module_index) { ctx.names.switch_to_module(stood_in); }
+    }
+}

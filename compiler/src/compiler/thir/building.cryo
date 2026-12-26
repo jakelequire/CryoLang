@@ -13,12 +13,9 @@ import compiler::typeck::{ ClosureForms, CompilationContext, TypeckResults };
 import compiler::options::{ EmittedForm };
 import compiler::hir::{ HirItemKind, HirModule, HirOwner, HirProgram, OwnerId };
 import compiler::types::{ OverloadId, ProgramNames };
-import compiler::thir::{ ItemBody, LoweringFailure, ThirBody, ThirBuilder, ThirPrinter };
+import compiler::thir::{ ItemBody, LoweringFailure, ThirBody, ThirBuilder, ThirPrinter, ThirProgram };
 import compiler::utils::{ OrderedJobs };
-import std::alloc::allocator::{ GlobalAllocator };
-import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
-import std::core::hash::{ FnvHasher };
 
 /// A body to build, and what came of it.
 type struct BodyJob {
@@ -28,12 +25,15 @@ type struct BodyJob {
     /// The form of the owner's function it is the body of, one that takes
     /// closures; none for the owner as it is written.
     form:    Option<u32>;
+    /// Whether something asked for it before.
+    is_built: boolean;
     built:   Option<ThirBody>;
     /// Why it was not built.
     failure: Option<LoweringFailure>;
 
-    build(mut &this, ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>) -> void {
-        match (ThirBuilder::build(ctx, program, decided, this.results)) {
+    build(mut &this, ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        if (this.is_built) { return; }
+        match (ThirBuilder::build(ctx, program, this.results)) {
             Result::Ok(body)    => { this.built = Option::Some(body); }
             Result::Err(failed) => {
                 // The default of a field may be refused where it is built.
@@ -53,21 +53,17 @@ const BUILDING_STACK: u64 = 64 * 1024 * 1024;
 type struct ThirBuilding {
     ctx:      mut CompilationContext*;
     program:  &HirProgram;
-    /// What was decided about each owner with a body, by its number.
-    results:  HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
+    thir:     mut ThirProgram*;
     /// The bodies to build, module by module, each one's globals before its
     /// functions.
     jobs:     [BodyJob];
 
-    /// Build the body of every owner `checked` holds the check of, none of
-    /// which was refused; `kept` takes them.  One that cannot be built holds
-    /// something the check left undecided, which is reported as this
-    /// compiler's own error: nothing after this stage decides it.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults], kept: mut &[ItemBody]) -> void {
-        mut building: ThirBuilding = ThirBuilding {
-            ctx: ctx, program: program, results: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(), jobs: [],
-        };
-        for (mut i: i64 = 0; i < checked.length(); i++) { building.results.insert(checked[i].owner.index, &checked[i]); }
+    /// Build the body of every owner checked so far, none of which was
+    /// refused; `thir` takes them.  One that cannot be built holds something
+    /// the check left undecided, which is reported as this compiler's own
+    /// error: nothing after this stage decides it.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, thir: mut ThirProgram*) -> void {
+        mut building: ThirBuilding = ThirBuilding { ctx: ctx, program: program, thir: thir, jobs: [] };
         const modules: &[HirModule] = program.modules();
         // A body is let go as soon as it is written, which the arena would
         // not give back before the target ends.
@@ -78,21 +74,27 @@ type struct ThirBuilding {
             building.bodies(&modules[i], false);
             ends.push(building.jobs.length());
         }
-        const decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher> = &building.results;
-        OrderedJobs::run(&building.jobs, ctx.options.threads, BUILDING_STACK, move (job: mut BodyJob*) -> void { job.build(ctx, program, decided); });
+        ctx.type_arena.put_open_parts_aside();
+        OrderedJobs::run(&building.jobs, ctx.options.threads, BUILDING_STACK, move (job: mut BodyJob*) -> void { job.build(ctx, program); });
+        ctx.type_arena.return_open_parts();
+        mut order: [ItemBody*] = [];
         mut next: i64 = 0;
         for (mut i: i64 = 0; i < modules.length(); i++) {
-            building.write(&modules[i], next, ends[i]);
+            const first: i64 = next;
             for (; next < ends[i]; next++) {
                 match (building.jobs[next].built.take()) {
                     Option::Some(body) => {
-                        kept.push(ItemBody { owner: building.jobs[next].owner.id, form: building.jobs[next].form, module_index: modules[i].index, body: body });
+                        thir.add(ItemBody { owner: building.jobs[next].owner.id, form: building.jobs[next].form, module_index: modules[i].index, body: body });
                     }
                     Option::None       => { }
                 }
+                const item: ItemBody* = thir.built(building.jobs[next].owner.id, building.jobs[next].form);
+                if (item != null) { order.push(item); }
             }
+            building.write(&modules[i], first, next);
             ctx.options.yield_between_modules();
         }
+        thir.arrange(order);
         cryo_alloc_arena_set_active(true);
     }
 
@@ -106,10 +108,8 @@ type struct ThirBuilding {
         mut text: String = String::new();
         for (mut i: i64 = first; i < end; i++) {
             const job: &BodyJob = &this.jobs[i];
-            match (&job.built) {
-                Option::Some(body) => { text.append(ThirPrinter::print(this.ctx, &body)); }
-                Option::None       => { }
-            }
+            const item: ItemBody* = this.thir.built(job.owner.id, job.form);
+            if (item != null) { text.append(ThirPrinter::print(this.ctx, &item.body)); }
             match (&job.failure) {
                 Option::Some(failed) => { text.append(f"unbuilt {this.name_of(job.owner)}: {failed.reason}\n\n"); }
                 Option::None         => { }
@@ -133,31 +133,32 @@ type struct ThirBuilding {
     /// closures.
     private body(mut &this, id: OwnerId, globals: boolean) -> void {
         const owner: &HirOwner = this.program.owner(id);
-        // One defined by a C library has nothing to build.
+        // One defined by a C library has nothing to build, and the default
+        // values of a struct's fields are built where a literal takes them.
+        if (owner.value_or_body().is_none()) { return; }
         const is_global: boolean = match (&owner.item.kind) {
-            HirItemKind::Global(declared) if (declared.initializer.is_some())                => { true }
-            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) if (owner.body.is_some()) => { false }
-            // The default values of a struct's fields are built where a
-            // literal takes them.
-            _                                                                                => { return; }
+            HirItemKind::Global(_) => { true }
+            _                      => { false }
         };
         if (is_global != globals) { return; }
-        match (this.results.get(&id.index)) {
+        match (this.ctx.checked_bodies.of(id)) {
             Option::Some(decided) => { this.ask(owner, decided, Option::None); }
             Option::None          => { return; }
         }
         const forms: &ClosureForms = &this.ctx.closure_forms;
         for (mut form: u32 = 0; form < forms.count(); form++) {
             if (forms.at(form).function != id) { continue; }
-            match (&forms.at(form).results) {
-                Option::Some(decided) => { this.ask(owner, &decided, Option::Some(form)); }
+            match (forms.results_of(form)) {
+                Option::Some(decided) => { this.ask(owner, decided, Option::Some(form)); }
                 Option::None          => { }
             }
         }
     }
 
     private ask(mut &this, owner: &HirOwner, results: &TypeckResults, form: Option<u32>) -> void {
-        this.jobs.push(BodyJob { owner: owner, results: results, form: form, built: Option::None, failure: Option::None });
+        this.jobs.push(BodyJob {
+            owner: owner, results: results, form: form, is_built: this.thir.built(owner.id, form) != null, built: Option::None, failure: Option::None,
+        });
     }
 
     /// What `owner` is the body of, as the text of one that is built names

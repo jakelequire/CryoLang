@@ -1,21 +1,16 @@
-/// The MIR of a program: every body built, and its instances found by what
-/// each computes.
+/// The bodies a program runs: its instances of those built as they are
+/// written, found by what each computes, and the ones no source writes.
 
 namespace compiler::mir::bodies;
 
-import compiler::thir::{ BodyOwner, ThirBody, ThirProgram };
+import compiler::thir::{ BodyOwner, ThirBody };
 import compiler::typeck::{ CompilationContext };
-import compiler::mir::{ DropGlue, FutureBodies, MirBody, MirConstant, MirInstance, MirTerminatorKind, MirVerifier };
+import compiler::mir::{ DropGlue, MirBody, MirConstant, MirInstance, MirPart, MirTerminatorKind, MirVerifier, SharedMir };
 import compiler::types::{ DeclarationIndex, OverloadId, TypeKey, TypeRef };
 import compiler::names::{ DefId, DefKey, DefTable, SymbolStr };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
-
-/// A body, and whether an instance is kept of it.
-type struct HeldBody {
-    body:      Box<MirBody>;
-    is_used:   boolean;
-}
+import std::collections::hashset::{ HashSet };
 
 /// A constant of the program, and the number it is once the passes have run
 /// over its body, which has the place `position` in their order.
@@ -24,45 +19,15 @@ type struct OrderedConstant {
     number:   Option<MirConstant>;
 }
 
-/// Which of the bodies built from one source.  An `async` function has all
-/// of them, and any other one only the first.
-type enum MirPart {
-    Own;
-    /// What a poll of its future runs.
-    Poll;
-    /// What releases its future.
-    Release;
-}
-
-implement enum MirPart {
-    static every() -> [MirPart] { return [MirPart::Own, MirPart::Poll, MirPart::Release]; }
-}
-
-/// Where the bodies built from one source are.
-type struct WrittenBodies {
-    own:     i64;
-    poll:    Option<i64>;
-    release: Option<i64>;
-
-    at(&this, part: MirPart) -> Option<i64> {
-        return match (part) {
-            MirPart::Own     => { Option::Some(this.own) }
-            MirPart::Poll    => { this.poll }
-            MirPart::Release => { this.release }
-        };
-    }
-}
-
 type struct MirBodies {
     private defs:      DefTable*;
     private index:     mut DeclarationIndex*;
-    private thir:      mut ThirProgram*;
+    private shared:    mut SharedMir*;
     private kept:      [Box<MirInstance>];
-    /// None where a body no instance is of was let go.
-    private held:      [Option<HeldBody>];
-    /// The bodies the program is written with, by where the THIR each is
-    /// built from lies, while instances of them are being made.
-    private written:   HashMap<u64, WrittenBodies>;
+    /// The bodies no source writes.
+    private made:      [Box<MirBody>];
+    /// Where each body an instance is kept of lies.
+    private used:      HashSet<u64>;
     /// The functions by the symbol each is linked under, which is what a
     /// call reaches: a declaration finds the definition another module
     /// gives it, and a `![weak]` one gives way to another's.  Filled once
@@ -73,84 +38,19 @@ type struct MirBodies {
     /// The bodies that release values, by the type they release.
     private releases:  HashMap<TypeKey, i64>;
 
-    static new(defs: DefTable*, index: mut DeclarationIndex*, thir: mut ThirProgram*) -> MirBodies {
+    static new(defs: DefTable*, index: mut DeclarationIndex*, shared: mut SharedMir*) -> MirBodies {
         return MirBodies {
-            defs: defs, index: index, thir: thir, kept: [], held: [], written: HashMap::<u64, WrittenBodies>::new(),
+            defs: defs, index: index, shared: shared, kept: [], made: [], used: HashSet::<u64>::new(),
             functions: HashMap::<u32, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
             constants: HashMap::<DefKey, OrderedConstant>::new(),
             releases: HashMap::<TypeKey, i64>::new(),
         };
     }
 
-    /// Keep `body`, which is a function's or a global's, as it is written: a
-    /// lambda's is kept within the body it is written in.
+    /// Keep `body`, which no source writes, as what runs it.
     add(mut &this, ctx: mut CompilationContext*, body: MirBody) -> mut MirInstance* {
-        const held: i64 = this.hold(body);
-        return this.keep(MirInstance::as_written(ctx, this.body_at(held)), held);
-    }
-
-    private hold(mut &this, body: MirBody) -> i64 {
-        this.held.push(Option::Some(HeldBody { body: Box::new(body), is_used: false }));
-        return this.held.length() - 1;
-    }
-
-    private body_at(mut &this, held: i64) -> mut MirBody* {
-        return match (&this.held[held]) {
-            Option::Some(whole) => { whole.body.get_mutable() }
-            Option::None        => { null }
-        };
-    }
-
-    /// Hold `body`, which is built from `source`, for its instances.
-    hold_written(mut &this, source: ThirBody*, body: MirBody) -> mut MirBody* {
-        const held: i64 = this.hold(body);
-        this.written.insert(source as u64, WrittenBodies { own: held, poll: Option::None, release: Option::None });
-        return this.body_at(held);
-    }
-
-    /// Hold the bodies of the future of the `async` function whose own body
-    /// is built from `source`.
-    hold_future(mut &this, source: ThirBody*, bodies: FutureBodies) -> void {
-        const { poll, release }: FutureBodies = bodies;
-        const polled: i64 = this.hold(poll);
-        const released: i64 = this.hold(release);
-        match (this.written.get_mutable(&(source as u64))) {
-            Option::Some(written) => {
-                written.poll = Option::Some(polled);
-                written.release = Option::Some(released);
-            }
-            Option::None          => { }
-        }
-    }
-
-    /// The `part` of what is built from `source`; null where there is none.
-    written_body(mut &this, source: ThirBody*, part: MirPart) -> mut MirBody* {
-        return match (this.position_of(source, part)) {
-            Option::Some(held) => { this.body_at(held) }
-            Option::None       => { null }
-        };
-    }
-
-    private position_of(&this, source: ThirBody*, part: MirPart) -> Option<i64> { return this.written.get(&(source as u64))?.at(part); }
-
-    /// Let go of the body built from `source`, which has no instances.
-    drop_written(mut &this, source: ThirBody*) -> void {
-        match (this.written.remove(&(source as u64))) {
-            Option::Some(written) => { this.held[written.own] = Option::None; }
-            Option::None          => { }
-        }
-    }
-
-    /// Keep `instance`, one of those of the `part` of what is built from
-    /// `source`.
-    add_instance(mut &this, source: ThirBody*, part: MirPart, instance: MirInstance) -> mut MirInstance* {
-        return this.keep(instance, this.position_of(source, part).unwrap());
-    }
-
-    /// No instance is made of a body the program is written with any more.
-    end_instances(mut &this) -> void {
-        this.let_go_unused();
-        this.written.clear();
+        this.made.push(Box::new(body));
+        return this.keep(MirInstance::as_written(ctx, this.made[this.made.length() - 1].as_pointer()));
     }
 
     /// The instances kept, by where the body each is of is, those of the
@@ -173,28 +73,18 @@ type struct MirBodies {
     }
 
     /// Let go of the bodies no instance is of, once every one is made.
-    let_go_unused(mut &this) -> void {
-        for (mut i: i64 = 0; i < this.held.length(); i++) {
-            match (&this.held[i]) {
-                Option::Some(whole) if (!whole.is_used) => { }
-                _                                             => { continue; }
-            }
-            this.held[i] = Option::None;
-        }
-    }
+    let_go_unused(mut &this) -> void { this.shared.written.keep_only(&this.used); }
 
-    private keep(mut &this, instance: MirInstance, held: i64) -> mut MirInstance* {
+    /// Keep `instance`.
+    keep(mut &this, instance: MirInstance) -> mut MirInstance* {
         const position: i64 = this.kept.length();
         match (instance.owner) {
             BodyOwner::Global(definition) => { this.globals.insert(this.defs.table_key(definition), position); }
             BodyOwner::Release(released) => { this.releases.insert(released.table_key(), position); }
             BodyOwner::Function(_) | BodyOwner::TraitDefault(_) | BodyOwner::Lambda | BodyOwner::Closure(_) | BodyOwner::Poll(_) => { }
         }
+        this.used.insert(instance.body as u64);
         this.kept.push(Box::new(instance));
-        match (&this.held[held]) {
-            Option::Some(whole) => { whole.is_used = true; }
-            Option::None        => { }
-        }
         return this.kept[position].get_mutable();
     }
 
@@ -239,10 +129,10 @@ type struct MirBodies {
     add_release(mut &this, ctx: mut CompilationContext*, released: TypeRef) -> mut MirInstance* {
         match (ctx.generic_registry.futures.declaring(ctx.type_arena, released)) {
             Option::Some(future) => {
-                const source: ThirBody* = this.thir.body_of(future.function);
-                const written: MirBody* = if (source == null) { null } else { this.written_body(source, MirPart::Release) };
+                const source: ThirBody* = this.shared.thir.body_of(future.function);
+                const written: MirBody* = if (source == null) { null } else { this.shared.written.body(source, MirPart::Release) };
                 if (written == null) { return null; }
-                return this.add_instance(source, MirPart::Release, MirInstance::of(ctx, written, BodyOwner::Release(released), &future.bindings_at(ctx, released)));
+                return this.keep(MirInstance::of(ctx, written, BodyOwner::Release(released), &future.bindings_at(ctx, released)));
             }
             Option::None         => { }
         }

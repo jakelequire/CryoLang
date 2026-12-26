@@ -1,0 +1,140 @@
+/// Whether a function can be run: whether everything it comes to was built.
+/// What is refused in one function of a program stops those that use it and
+/// no other.
+
+namespace compiler::mir::whole_run;
+
+import compiler::declarations::{ InstanceTypes };
+import compiler::mir::{
+    MirBody, MirFunction, MirInstance, MirLocalId, MirProgram, MirRvalue, MirStatementKind, NotedUses, ObjectTable, UnnamedUse, UsedCallee,
+};
+import compiler::names::{ DefId, SymbolStr };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OverloadId, TypeArena, TypeRef };
+import std::collections::hashset::{ HashSet };
+
+type struct WholeRun {
+    private ctx:      mut CompilationContext*;
+    private program:  MirProgram*;
+    private seen:     HashSet<u64>;
+    private reached:  [MirInstance*];
+    /// The types met, by their keys.
+    private types:    HashSet<u64>;
+    /// Whether nothing met so far is missing.
+    private is_whole: boolean;
+
+    /// Whether `entry` and all it uses are among the bodies of `program`,
+    /// linked, but for what is written in no Cryo.
+    static of(ctx: mut CompilationContext*, program: MirProgram*, entry: OverloadId) -> boolean {
+        mut run: WholeRun = WholeRun { ctx: ctx, program: program, seen: HashSet::<u64>::new(), reached: [], types: HashSet::<u64>::new(), is_whole: true };
+        run.function_(entry);
+        for (mut i: i64 = 0; i < run.reached.length() && run.is_whole; i++) {
+            run.named(run.reached[i], &NotedUses::of(run.reached[i]));
+            run.unnamed(&UnnamedUse::of(run.reached[i]));
+            run.typed(run.reached[i]);
+        }
+        return run.is_whole;
+    }
+
+    private function_(mut &this, entry: OverloadId) -> void {
+        // One used where nothing gives it was refused there.
+        if (!entry.is_valid()) { this.is_whole = false; return; }
+        this.body(this.program.bodies.function_body(entry), this.program.thir.has_body(entry));
+    }
+
+    /// Meet `found`, null where there is none; `is_written` where there has to
+    /// be one.
+    private body(mut &this, found: MirInstance*, is_written: boolean) -> void {
+        if (found == null) {
+            this.is_whole = this.is_whole && !is_written;
+            return;
+        }
+        if (this.seen.insert(found as u64)) { this.reached.push(found); }
+    }
+
+    private named(mut &this, instance: MirInstance*, noted: &NotedUses) -> void {
+        for (mut i: i64 = 0; i < noted.functions.length(); i++) {
+            if (!noted.functions[i]) { continue; }
+            match (instance.callee_found(MirFunction::At(i as u32))) {
+                Option::Some(UsedCallee::Entry(entry)) => { this.function_(entry); }
+                _                                      => { }
+            }
+        }
+        for (mut i: i64 = 0; i < noted.declared.length(); i++) { this.function_(noted.declared[i]); }
+        for (mut i: i64 = 0; i < noted.made.length(); i++) {
+            if (this.program.thir.closure_body(noted.made[i]) != null) { this.function_(this.ctx.closure_call(this.ctx.type_arena.concrete(noted.made[i]))); }
+        }
+        for (mut i: i64 = 0; i < noted.globals.length(); i++) { this.global(noted.globals[i]); }
+        for (mut i: i64 = 0; i < noted.lambdas.length(); i++) { this.named(instance.lambda(i), &noted.lambdas[i]); }
+    }
+
+    private global(mut &this, definition: DefId) -> void {
+        const has_value: boolean = match (this.ctx.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(owner) => { this.ctx.program.owner(owner).value_or_body().is_some() }
+            Option::None        => { false }
+        };
+        this.body(this.program.bodies.global_body(definition), has_value);
+    }
+
+    private unnamed(mut &this, uses: &[UnnamedUse]) -> void {
+        for (mut i: i64 = 0; i < uses.length(); i++) {
+            match (uses[i]) {
+                UnnamedUse::Release(released)    => {
+                    if (this.ctx.needs_release(released)) { this.body(this.program.bodies.release_body(released), true); }
+                }
+                UnnamedUse::Table(value, object) => { this.table(this.ctx.object_table_symbol(object, value)); }
+            }
+        }
+    }
+
+    /// Meet the types `instance` and the lambdas written in it hold values of,
+    /// lead to and measure.
+    private typed(mut &this, instance: MirInstance*) -> void {
+        const body: MirBody* = instance.body;
+        for (mut i: i64 = 0; i < body.locals.length(); i++) { this.type_(instance.local_type(MirLocalId { index: i as u32 })); }
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(_, MirRvalue::SizeOf(measured)) | MirStatementKind::Assign(_, MirRvalue::AlignOf(measured))
+                        | MirStatementKind::Assign(_, MirRvalue::StorageSizeOf(measured)) => { this.type_(instance.settled(measured)); }
+                    _ => { }
+                }
+            }
+        }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.typed(instance.lambda(i)); }
+    }
+
+    /// Meet `used` and every type it is written with or holds.  One whose
+    /// declaration was refused has not the parts it is written with.
+    private type_(mut &this, used: TypeRef) -> void {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut waiting: [TypeRef] = [used];
+        loop {
+            const met: TypeRef = match (waiting.pop()) {
+                Option::Some(next) => { arena.concrete(next) }
+                Option::None       => { return; }
+            };
+            if (!this.types.insert(met.key())) { continue; }
+            const template: TypeRef = arena.inst_generic_base(met);
+            if (!met.is_valid() || this.ctx.defs.is_refused(this.ctx.decl_index.registered_def(if (template.is_valid()) { template } else { met }))) {
+                this.is_whole = false;
+                return;
+            }
+            for (mut i: i64 = 0; i < arena.part_count(met); i++) { waiting.push(arena.part_at(met, i)); }
+            waiting.append(&InstanceTypes::held_by(arena.lookup(met)));
+        }
+    }
+
+    private table(mut &this, symbol: SymbolStr) -> void {
+        for (mut i: i64 = 0; i < this.program.instances.tables.length(); i++) {
+            const table: &ObjectTable = &this.program.instances.tables[i].table;
+            if (table.symbol != symbol) { continue; }
+            for (mut m: i64 = 0; m < table.methods.length(); m++) {
+                if (table.methods[m].entry.is_valid()) { this.function_(table.methods[m].entry); }
+            }
+            this.unnamed(&[UnnamedUse::Release(table.owner)]);
+            return;
+        }
+        this.is_whole = false;
+    }
+}
