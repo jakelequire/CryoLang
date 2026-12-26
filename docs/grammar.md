@@ -544,9 +544,9 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    and imported like a function, and the names in it are resolved where it is
    declared.  What nothing expands yet is refused where it is written (E0120):
    a macro or another item declared in a macro or in a function, a parameter
-   with `...`, a `#block` that is given values, an insertion longer than a
-   name, one that stands for a name, and what `#` begins except the types
-   `#block`, `#expression` and `#type` of a macro's parameters.  *)
+   with `...`, an insertion longer than a name, one that stands for a name,
+   and what `#` begins except `#return` and the types `#block`, `#loop`,
+   `#expression` and `#type` of a macro's parameters.  *)
 
 MacroDecl          ::= Visibility? "macro" MemberName Generics?
                        "(" MacroParams? ")" ("where" WhereClause)? CodeBlock

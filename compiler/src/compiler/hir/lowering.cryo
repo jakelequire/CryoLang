@@ -25,17 +25,17 @@ namespace compiler::hir::lowering;
 
 import compiler::resolver::{ AnswersRead, Declared, MacroArgument, MacroCall, NameContext };
 import compiler::ast::{
-    CallExpr, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode, ExternBlock, MacroDecl, NodeId, PieceOfCode,
-    FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node, ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind,
-    StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility,
+    CallExpr, CodeAnnotation, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode, ExternBlock, MacroDecl, NodeId,
+    PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node, ProgramNode, ReceiverForm, StaticAssertItem, Stmt,
+    StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility,
 };
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::hir::{
     HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCode, HirDerivation, HirDirectivePlace, HirEnum, HirEnvironmentId,
-    HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenValue, HirGlobal, HirImplementation, HirImport, HirItem,
-    HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirMethodCall, HirModule, HirNodes, HirOrigin, HirOwner, HirParameter, HirPath,
-    HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite, HirSiteId, HirStatementId, HirStatementKind,
-    HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
+    HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenValue, HirGlobal, HirImplementation, HirImport,
+    HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes, HirOrigin, HirOwner,
+    HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite, HirSiteId,
+    HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::pointer;
@@ -104,7 +104,9 @@ type struct HirLowering {
     /// whose trees nothing has rewritten yet, into `program`.
     static into(ctx: mut NameContext*, program: mut HirProgram*) -> HirLowering {
         mut environments: HirEnvironments = HirEnvironments::new();
-        const place: HirPlace = HirPlace { environment: environments.open(Option::None), around: Option::None, lambda_depth: 0 };
+        const place: HirPlace = HirPlace {
+            environment: environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: 0, return_depth: 0,
+        };
         mut lambdas: [u32] = [];
         lambdas.resize(ctx.module_graph.module_count() as i64, 0);
         return HirLowering {
@@ -147,12 +149,17 @@ type struct HirLowering {
         const given: &[MacroArgument] = &this.answers.table().macro_call(site.call).unwrap().arguments;
         const called: MacroDecl* = this.macro_at(written.id);
         const inside: HirPlace = HirPlace {
-            environment: this.environments.open(Option::None), around: Option::None, lambda_depth: site.place.lambda_depth,
+            environment: this.environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: site.place.lambda_depth,
+            return_depth: site.place.return_depth,
         };
         for (mut i: i64 = 0; i < given.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[given[i].parameter];
-            if (DeclarationNode::var_of(parameter).code_kind().is_none()) { continue; }
-            this.environments.give(inside.environment, this.answers.binding(parameter.id), HirCode { piece: given[i].given, place: site.place });
+            const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
+            if (taken == null) { continue; }
+            this.environments.give(inside.environment, HirGivenCode {
+                name: this.answers.binding(parameter.id), taken: taken, code: HirCode { piece: given[i].given, place: site.place },
+                block: given[i].block,
+            });
         }
         mut type_parameters: [SymbolID] = [];
         for (mut i: i64 = 0; i < called.generic_params.length(); i++) {
@@ -578,14 +585,16 @@ type struct HirLowering {
     }
 
     /// A parameter of a function, a lambda or a macro: its local and its
-    /// written type, which one that takes code has none of.
+    /// written type, or the types of what the code it takes is given.
     lower_parameter(mut &this, d: DeclarationNode*, p: VarDecl*) -> HirParameter {
         const kind: HirLocalKind = if (p.is_receiver()) { HirLocalKind::Receiver } else { HirLocalKind::Parameter };
         const local: HirLocalId = this.declare(this.answers.binding(d.id), p.name.spelling(), kind, p.is_mutable, d.span,
             p.kw_span);
+        const taken: CodeAnnotation* = p.code_taken();
+        if (taken != null) { return HirParameter { local: local, parameter_type: Option::None, given_types: this.lower_types(&taken.parameters) }; }
         mut parameter_type: Option<HirTypeId> = Option::None;
-        if (p.type_annotation != null && p.code_kind().is_none()) { parameter_type = Option::Some(this.lower_type(p.type_annotation)); }
-        return HirParameter { local: local, parameter_type: parameter_type };
+        if (p.type_annotation != null) { parameter_type = Option::Some(this.lower_type(p.type_annotation)); }
+        return HirParameter { local: local, parameter_type: parameter_type, given_types: [] };
     }
 
     lower_generics(mut &this, generics: &[DeclarationNode*]) -> [HirGenericParameter] {

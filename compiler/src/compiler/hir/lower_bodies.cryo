@@ -14,13 +14,14 @@
 namespace compiler::hir::lower_bodies;
 
 import compiler::ast::{
-    AsmBlockStmt, AsmOperand, BlockStmt, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, ExpressionNode, ForInStmt, Stmt, StmtKind, VarDecl,
+    AsmBlockStmt, AsmOperand, BlockStmt, CompileTimeForm, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, ExpressionNode, ForInStmt, Stmt,
+    StmtKind, VarDecl,
 };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
     HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirFieldPattern, HirLocalId, HirLocalKind, HirLoop,
-    HirLoopId, HirLowering, HirMethodCall, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind, HirSegment, HirStatement, HirStatementId,
-    HirStatementKind, HirTypeId, UnaryOperator,
+    HirLoopId, HirLoopsAround, HirLowering, HirMethodCall, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind, HirSegment, HirStatement,
+    HirStatementId, HirStatementKind, HirTypeId, UnaryOperator,
 };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot };
 
@@ -115,7 +116,7 @@ implement struct HirLowering {
             StmtKind::Return(r) => {
                 mut value: Option<HirExpressionId> = Option::None;
                 if (r.expression != null) { value = Option::Some(this.lower_expression(r.expression)); }
-                into.push(this.statement_of(this.add_expression(HirExpressionKind::Return(value), s.span, origin), s.span, origin));
+                into.push(this.statement_of(this.leaving(HirExpressionKind::Return(value), "`return`", s.span, origin), s.span, origin));
             }
             StmtKind::If(n) => {
                 const condition: HirExpressionId = this.lower_expression(n.condition);
@@ -141,12 +142,21 @@ implement struct HirLowering {
                     s.span, origin));
             }
             StmtKind::Break => {
-                into.push(this.statement_of(this.add_expression(HirExpressionKind::Break(this.place.around), s.span, origin), s.span, origin));
+                into.push(this.statement_of(this.add_expression(HirExpressionKind::Break(this.place.loops.left), s.span, origin), s.span, origin));
             }
             StmtKind::Continue => {
-                into.push(this.statement_of(this.add_expression(HirExpressionKind::Continue(this.place.around), s.span, origin), s.span, origin));
+                into.push(this.statement_of(this.add_expression(HirExpressionKind::Continue(this.place.loops.continued), s.span, origin), s.span, origin));
             }
-            StmtKind::Form(_) | StmtKind::StaticAssertion(_) => { this.fail("code nothing pasted", s.span); }
+            StmtKind::Form(form) => {
+                match (*form) {
+                    CompileTimeForm::Return(returned) => {
+                        const value: Option<HirExpressionId> = if (returned == null) { Option::None } else { Option::Some(this.lower_expression(returned)) };
+                        into.push(this.statement_of(this.leaving(HirExpressionKind::Return(value), "`#return`", s.span, origin), s.span, origin));
+                    }
+                    _ => { this.fail("code nothing pasted", s.span); }
+                }
+            }
+            StmtKind::StaticAssertion(_) => { this.fail("code nothing pasted", s.span); }
             StmtKind::Loop(l) => {
                 const id: HirLoopId = this.nodes.add_loop();
                 const body: HirExpressionId = this.loop_body(id, l.body);
@@ -178,12 +188,22 @@ implement struct HirLowering {
         }
     }
 
+    /// `leaves`, which leaves the function `written` is in.  In a lambda that
+    /// its code is only pasted in, it would leave the lambda, and is refused.
+    leaving(mut &this, leaves: HirExpressionKind, written: string, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        if (this.place.return_depth == this.place.lambda_depth) { return this.add_expression(leaves, span, origin); }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{written} cannot leave a function from a lambda inside it");
+        d = d.at_with_label(span, "in code a macro pastes in a lambda");
+        this.ctx.diagnostics.emit(d.help("the lambda may run after the function has returned"));
+        return this.add_expression(HirExpressionKind::Error([]), span, origin);
+    }
+
     /// `body`, whose `break` and `continue` are of the loop `id`.
     loop_body(mut &this, id: HirLoopId, body: Stmt*) -> HirExpressionId {
-        const around: Option<HirLoopId> = this.place.around;
-        this.place.around = Option::Some(id);
+        const around: HirLoopsAround = this.place.loops;
+        this.place.loops = around.and(id);
         const lowered: HirExpressionId = this.lower_block_statement(body, HirOrigin::Written);
-        this.place.around = around;
+        this.place.loops = around;
         return lowered;
     }
 
