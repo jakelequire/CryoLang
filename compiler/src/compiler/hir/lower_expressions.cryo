@@ -10,14 +10,15 @@ namespace compiler::hir::lower_expressions;
 
 import compiler::ast::{
     annotation_span, CallExpr, CodeKind, CompileTimeForm, CompileTimeIf, DeclarationNode, ExpressionNode, ExprKind, FieldInit, FormatPiece, FormEntries,
-    IdentifierExpr, InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NewExpr, Node, NodeId, PieceOfCode, ScopeResolutionExpr, StaticMatchArmNode,
-    StructExpr, TypeAnnotation, VarDecl,
+    IdentifierExpr, InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NewExpr, Node, NodeId, PieceOfCode, ReportedAs, RunExpr, ScopeResolutionExpr,
+    StaticMatchArmNode, StructExpr, TypeAnnotation, VarDecl,
 };
 import compiler::diag::{ PastedCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, HirArm, HirArray, HirChosenCode, HirCode, HirExpressionId, HirExpressionKind, HirFieldValue, HirGivenCode, HirLambda, HirLiteral,
     HirLocalId, HirLocalKind, HirLoopsAround, HirLowering, HirMethodCall, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath, HirPatternId, HirPatternKind,
-    HirPlace, HirRun, HirSegment, HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, UnaryOperator, UnmarkedArguments,
+    HirPlace, HirReport, HirRun, HirSegment, HirStatementId, HirStatementKind, HirStaticArm, HirStaticMatch, HirTypeId, HirTypeKind, UnaryOperator,
+    UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot };
@@ -49,6 +50,16 @@ implement struct HirLowering {
 
     /// `e` as code that runs while compiling, written at `span`.
     run_of(mut &this, e: ExpressionNode*, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        return this.add_run(HirExpressionKind::Run(this.run(e)), span, origin);
+    }
+
+    private add_run(mut &this, kind: HirExpressionKind, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        const run: HirExpressionId = this.add_expression(kind, span, origin);
+        this.nodes.runs.push(run);
+        return run;
+    }
+
+    private run(mut &this, e: ExpressionNode*) -> HirRun {
         const first_expression: u32 = this.nodes.expressions.next();
         // It is in no loop that runs while it does.
         const around: HirPlace = this.place;
@@ -56,9 +67,27 @@ implement struct HirLowering {
         this.place.loops = HirLoopsAround::none();
         const called: HirExpressionId = this.lower_expression(e);
         this.place = around;
-        const run: HirExpressionId = this.add_expression(HirExpressionKind::Run(HirRun { called: called, first_expression: first_expression }), span, origin);
-        this.nodes.runs.push(run);
-        return run;
+        return HirRun { called: called, first_expression: first_expression };
+    }
+
+    /// `#f(x)`, or `#error` or `#warning` with its message.
+    private lower_run(mut &this, n: RunExpr*, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        const reported: ReportedAs = match (n.reports()) {
+            Option::Some(reported) => { reported }
+            Option::None           => { return this.run_of(n.call, span, origin); }
+        };
+        return this.add_run(HirExpressionKind::Report(HirReport {
+            reported: reported, message: this.run(ExpressionNode::call_of(n.call).arguments[0]), is_guarded: this.place.is_guarded,
+            is_in_macro: this.place.pasted != null,
+        }), span, origin);
+    }
+
+    /// Say that what is lowered next stands where the program chooses as it
+    /// runs; where lowering stood before.
+    guard(mut &this) -> HirPlace {
+        const around: HirPlace = this.place;
+        this.place.is_guarded = true;
+        return around;
     }
 
     /// An expression the name layer refused, or syntax built on a language
@@ -189,7 +218,7 @@ implement struct HirLowering {
                 if (!this.answers.refused(e.id)) { this.fail("a piece of code that no macro is given", span); }
                 this.error_of([], span, origin)
             }
-            ExprKind::Run(n) => { this.run_of(n.call, span, origin) }
+            ExprKind::Run(n) => { this.lower_run(n, span, origin) }
             ExprKind::CompileTimeFunction(_) => {
                 this.fail("a function of the compiler's that nothing calls", span);
                 this.error_of([], span, origin)
@@ -264,15 +293,19 @@ implement struct HirLowering {
             }
             ExprKind::If(n) => {
                 const condition: HirExpressionId = this.lower_expression(n.condition);
+                const around: HirPlace = this.guard();
                 const then_branch: HirExpressionId = this.lower_expression(n.then_expr);
                 mut else_branch: Option<HirExpressionId> = Option::None;
                 if (n.else_expr != null) { else_branch = Option::Some(this.lower_expression(n.else_expr)); }
+                this.place = around;
                 this.add_expression(HirExpressionKind::If(condition, then_branch, else_branch), span, origin)
             }
             ExprKind::Ternary(n) => {
                 const condition: HirExpressionId = this.lower_expression(n.condition);
+                const around: HirPlace = this.guard();
                 const then_branch: HirExpressionId = this.lower_expression(n.true_expr);
                 const else_branch: HirExpressionId = this.lower_expression(n.false_expr);
+                this.place = around;
                 this.add_expression(HirExpressionKind::If(condition, then_branch, Option::Some(else_branch)), span, origin)
             }
             ExprKind::Match(n) => {
@@ -410,6 +443,7 @@ implement struct HirLowering {
             return_depth: code.place.return_depth,
             runs: outside.runs,
             return_runs: code.place.return_runs,
+            is_guarded: code.place.is_guarded,
             pasted: code.place.pasted,
         };
         return outside;
@@ -787,7 +821,9 @@ implement struct HirLowering {
 
     lower_arms(mut &this, written: &[MatchArmNode*]) -> [HirArm] {
         mut arms: [HirArm] = [];
+        const around: HirPlace = this.guard();
         for (mut a: i64 = 0; a < written.length(); a++) { this.lower_arm(written[a], &arms); }
+        this.place = around;
         return arms;
     }
 

@@ -9,12 +9,12 @@ namespace compiler::compile_time::function_run;
 
 import compiler::compile_time::{ OutsideRecorder, ResultReader };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::interpret::{ MirInterpreter, ProcessEnding, Scalar, Stop, StopKind, StoppedCall };
+import compiler::interpret::{ Address, Located, Machine, MirInterpreter, ProcessEnding, Scalar, ScalarForm, Stop, StopKind, StoppedCall };
 import compiler::mir::{ MirInstance, MirLocalId };
-import compiler::names::{ DefId };
+import compiler::names::{ DefId, LangItem };
 import compiler::thir::{ BodyOwner };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ StaticData, TypeRef };
+import compiler::types::{ StaticData, TypeKind, TypeRef };
 import std::collections::string::{ String };
 
 /// A run that gave no constant.
@@ -31,7 +31,7 @@ type struct FailedRun {
     private const SHOWN_LAST:  i64 = 2;
 
     private static stopped(stop: Stop) -> FailedRun {
-        const { kind, message, span: _, calls }: Stop = stop;
+        const { kind, message, span, calls }: Stop = stop;
         const headline: String = match (kind) {
             StopKind::Panic | StopKind::Abort => { f"this code panicked while it ran in the compiler: {message}" }
             StopKind::Violation               => { f"this code went wrong while it ran in the compiler: {message}" }
@@ -40,7 +40,20 @@ type struct FailedRun {
             StopKind::Process(ending)         => { f"this code ended its process while it ran in the compiler, {FailedRun::ended_by(ending)}" }
             StopKind::Ended                   => { String::from("this code ended on another thread before it gave a value") }
         };
-        return FailedRun { code: ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message: headline, calls: calls };
+        return FailedRun { code: ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message: headline, calls: FailedRun::from_place(calls, &span) };
+    }
+
+    /// `calls` without those made after the one that was at `place`, where the
+    /// stop is said to be: a function that panics for its caller is no part of
+    /// what went wrong.  All of them where none was there.
+    private static from_place(calls: [StoppedCall], place: &SourceSpan) -> [StoppedCall] {
+        for (mut i: i64 = 0; i < calls.length(); i++) {
+            if (calls[i].span.start_line != place.start_line || calls[i].span.file != place.file) { continue; }
+            mut kept: [StoppedCall] = [];
+            for (mut k: i64 = i; k < calls.length(); k++) { kept.push(calls[k]); }
+            return kept;
+        }
+        return calls;
     }
 
     private static ended_by(ending: ProcessEnding) -> String {
@@ -83,9 +96,53 @@ type struct FailedRun {
 }
 
 type struct FunctionRun {
-    /// What `body`, which takes nothing, gives when `interpreter` runs it for
-    /// the code at `span`.
+    /// The constant that `body`, which takes nothing, gives when `interpreter`
+    /// runs it for the code at `span`.
     static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<StaticData, FailedRun> {
+        const given: Option<Scalar> = FunctionRun::value(ctx, interpreter, body)?;
+        return match (ResultReader::read(ctx, &interpreter.machine, &given, FunctionRun::given_by(body), span)) {
+            Result::Ok(constant) => { Result::Ok(constant) }
+            Result::Err(unfit)   => {
+                const part: String = if (unfit.part.is_empty()) { String::from("it") } else { f"`{unfit.part}`" };
+                Result::Err(FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"what this code gives cannot be a constant: {part} {unfit.reason}", calls: [] })
+            }
+        };
+    }
+
+    /// The text that `body` gives, as by `of`: a `string`, or a value with
+    /// its text in a `Str`.
+    static text(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<String, FailedRun> {
+        const place: Address = match (FunctionRun::value(ctx, interpreter, body)?) {
+            Option::Some(Scalar::Pointer(address)) => { address }
+            _                                      => { Address::null() }
+        };
+        return match (FunctionRun::text_at(ctx, &interpreter.machine, place, FunctionRun::given_by(body), span)) {
+            Result::Ok(text)  => { Result::Ok(text) }
+            Result::Err(stop) => { Result::Err(FailedRun::stopped(stop)) }
+        };
+    }
+
+    /// The text of the value of type `held` at `place`; of a `string`, the one
+    /// that starts there.
+    private static text_at(ctx: CompilationContext*, machine: Machine*, place: Address, held: TypeRef, span: SourceSpan) -> Result<String, Stop> {
+        if (ctx.type_arena.kind_of(held) == TypeKind::String) { return machine.c_string(place, span); }
+        const view: TypeRef = ctx.decl_index.type_of_def(ctx.declared.wellknown(LangItem::Str));
+        const parts: [Located] = machine.parts(place, held, span)?;
+        if (held != view) {
+            for (part in parts.iterate_references()) { if (part.held == view) { return FunctionRun::text_at(ctx, machine, part.address, view, span); } }
+            return Result::Err(Stop::not_covered(String::from("a text that is held as no `Str`"), span));
+        }
+        const start: Scalar = machine.load(parts[0].address, ScalarForm::Pointer, span)?;
+        const length: Scalar = machine.load(parts[1].address, machine.layout.form(parts[1].held).unwrap(), span)?;
+        return match ((start, length)) {
+            (Scalar::Pointer(address), Scalar::Integer(count, _)) => { machine.byte_run(address, count as i64, span) }
+            _                                                     => { Result::Err(Stop::not_covered(String::from("a `Str` that is no address and length"), span)) }
+        };
+    }
+
+    private static given_by(body: MirInstance*) -> TypeRef { return body.local_type(MirLocalId { index: 0 }); }
+
+    private static value(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*) -> Result<Option<Scalar>, FailedRun> {
         mut recorder: OutsideRecorder = OutsideRecorder::into(&ctx.source.outside_reads);
         interpreter.machine.fixed_random = true;
         interpreter.machine.c.witness = Option::Some(&recorder);
@@ -93,17 +150,9 @@ type struct FunctionRun {
         interpreter.machine.c.witness = Option::None;
         ctx.source.outside_reads.settle();
 
-        const given: Option<Scalar> = match (ended) {
-            Result::Ok(value) => { value }
-            Result::Err(stop) => { return Result::Err(FailedRun::stopped(stop)); }
-        };
-        const held: TypeRef = body.local_type(MirLocalId { index: 0 });
-        return match (ResultReader::read(ctx, &interpreter.machine, &given, held, span)) {
-            Result::Ok(constant) => { Result::Ok(constant) }
-            Result::Err(unfit)   => {
-                const part: String = if (unfit.part.is_empty()) { String::from("it") } else { f"`{unfit.part}`" };
-                Result::Err(FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"what this code gives cannot be a constant: {part} {unfit.reason}", calls: [] })
-            }
+        return match (ended) {
+            Result::Ok(value) => { Result::Ok(value) }
+            Result::Err(stop) => { Result::Err(FailedRun::stopped(stop)) }
         };
     }
 }

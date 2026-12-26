@@ -8,11 +8,13 @@ import compiler::compile_time::{ FailedRun, FunctionRun };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::driver::{ InterpretedProgram };
 import compiler::hir::{ HirExpressionId };
-import compiler::interpret::{ Machine };
+import compiler::interpret::{ Machine, MirInterpreter };
 import compiler::mir::{ MirBuilding, MirInstance, MirProgram };
 import compiler::options::{ CompileMode };
 import compiler::thir::{ ThirBody, ThirBuilder };
 import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, TypeckResults };
+import compiler::types::{ StaticData };
+import std::collections::string::{ String };
 
 type struct CompileTimeRuns {
     ctx:     mut CompilationContext*;
@@ -22,13 +24,17 @@ type struct CompileTimeRuns {
     /// a run would use may be none that can be built, so nothing runs.
     is_held_back: boolean;
 
-    private answer(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer {
+    /// What `given` reads from the run of `called`, written at `span` in the
+    /// body `results` is the check of; none where it is refused, which is
+    /// reported.
+    private answer<T>(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan,
+                      given: (mut CompilationContext*, mut MirInterpreter*, MirInstance*, SourceSpan) -> Result<T, FailedRun>) -> Option<T> {
         const ctx: mut CompilationContext* = this.ctx;
         const source: ThirBody* = match (ThirBuilder::run(ctx, &ctx.program, results, called)) {
             Result::Ok(body)    => { this.program.thir.add_run(results.owner, body) }
             Result::Err(failed) => {
                 if (!failed.is_refused) { ctx.ice_at(f"the check of code that runs while compiling left something undecided: {failed.reason}", failed.span); }
-                return CompileTimeAnswer::Refused;
+                return Option::None;
             }
         };
         mut asked: MirProgram = MirProgram::of_asked(ctx, this.program);
@@ -37,16 +43,25 @@ type struct CompileTimeRuns {
             Option::None        => {
                 // One that was refused has said why.
                 if (!ctx.diagnostics.has_errors()) { this.refuse_circle(span); }
-                return CompileTimeAnswer::Refused;
+                return Option::None;
             }
         };
         mut program: InterpretedProgram = InterpretedProgram::new(ctx, &asked, Machine::NO_STEP_LIMIT);
-        return match (FunctionRun::of(ctx, program.interpreter(), body, span)) {
-            Result::Ok(constant) => { CompileTimeAnswer::Constant(constant) }
-            Result::Err(failed)  => {
+        return match (given(ctx, program.interpreter(), body, span)) {
+            Result::Ok(read)    => { Option::Some(read) }
+            Result::Err(failed) => {
                 ctx.emit_diagnostic(failed.explaining(ctx, Diagnostic::error(failed.code, failed.message.clone()).at_with_label(span, "run while the program is compiled")));
-                CompileTimeAnswer::Refused
+                Option::None
             }
+        };
+    }
+
+    /// Whether code runs in this build.  An editor runs none of a project it
+    /// was only opened on.
+    private runs(&this) -> boolean {
+        return match (this.ctx.options.mode) {
+            CompileMode::Lsp => { false }
+            _                => { !this.is_held_back }
         };
     }
 
@@ -63,16 +78,22 @@ type struct CompileTimeRuns {
 
 implement trait CompileTimeRunner for struct CompileTimeRuns {
     run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer {
-        if (this.is_held_back) { return CompileTimeAnswer::NotRun; }
-        match (this.ctx.options.mode) {
-            // An editor runs no code of a project it was only opened on.
-            CompileMode::Lsp => { return CompileTimeAnswer::NotRun; }
-            _                => { }
-        }
+        if (!this.runs()) { return CompileTimeAnswer::NotRun; }
         // A generic body is built with the parts its types have.
         const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
-        const answer: CompileTimeAnswer = this.answer(results, called, span);
+        const constant: Option<StaticData> = this.answer(results, called, span, FunctionRun::of);
         this.ctx.type_arena.put_aside_again(put_aside);
-        return answer;
+        return match (constant) {
+            Option::Some(data) => { CompileTimeAnswer::Constant(data) }
+            Option::None       => { CompileTimeAnswer::Refused }
+        };
+    }
+
+    text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<String> {
+        if (!this.runs()) { return Option::None; }
+        const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
+        const text: Option<String> = this.answer(results, called, span, FunctionRun::text);
+        this.ctx.type_arena.put_aside_again(put_aside);
+        return text;
     }
 }

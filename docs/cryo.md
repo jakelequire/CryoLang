@@ -1372,6 +1372,21 @@ An `#if` stands among the statements of a body, the arms of a `match`, the eleme
 
 `#const` stands among statements. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a generic function, among declarations and members, in a `static match` and among a macro's arguments these forms are refused (`E0120`).
 
+**Reporting.** `#error("message")` stops the build with the message (`E0652`), and `#warning("message")` says it and lets the build go on (`W0024`):
+
+```cryo
+const SLOTS: i32 = 12;
+
+macro slot(index: i32) {
+    #if (index >= SLOTS) { #error(f"there is no slot {index}: there are {SLOTS}"); }
+    index
+}
+
+function main() -> i32 { return slot(3) - 3; }   // slot(12) would stop the build, at this call
+```
+
+Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Outside a function or a macro both are refused (`E0120`).
+
 ## 4. Functions
 
 ### 4.1 Function Declarations

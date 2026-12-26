@@ -5,10 +5,13 @@
 
 namespace compiler::typeck::compile_time_runs;
 
+import compiler::ast::{ ReportedAs };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirProgram, OwnerId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirProgram, HirReport, OwnerId };
+import compiler::names::{ DefId, LangItem };
 import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
-import compiler::types::{ CompileTimeItems, StaticData, Type, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeItems, OverloadId, StaticData, Type, TypeKind, TypeRef };
+import std::collections::string::{ String };
 import std::core::mem;
 
 /// What a run came to.
@@ -27,6 +30,18 @@ type trait CompileTimeRunner {
     /// Run the expression `called`, written at `span` in the body `results`
     /// is the check of and decided there, on its own.
     run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer;
+
+    /// The text that `called` gives, run as by `run`: a `string`, a `Str`, or
+    /// a value that holds its text as one.  None where nothing runs, or it
+    /// gave none for a reason that is reported.
+    text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<String>;
+}
+
+/// Code that runs while compiling, its types decided.
+type struct CheckedCode {
+    given:  TypeRef;
+    /// What runs it; none where it is refused.
+    runner: Option<virtual mut &CompileTimeRunner>;
 }
 
 /// Checks the items whose constants are asked for before the check of the
@@ -56,12 +71,86 @@ implement struct BodyChecker {
     }
 
     /// Check `id`, which runs `called` while compiling, where a value of type
-    /// `expected` is expected, and run it.  It runs on its own, so nothing
-    /// after it says what a value in it is.
+    /// `expected` is expected, and run it.
     compile_time_run(mut &this, id: HirExpressionId, called: HirExpressionId, expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
         // Until it gives one.
         this.ctx.const_table.record_no_constant(this.owner.id, id);
+        const code: CheckedCode = this.check_code(called, span, expected);
+        match (code.runner) {
+            Option::Some(runner) => {
+                match (runner.run(&this.results, called, span)) {
+                    CompileTimeAnswer::Constant(data)                       => { this.record_run(id, code.given, data); }
+                    CompileTimeAnswer::Refused | CompileTimeAnswer::NotRun => { }
+                }
+            }
+            Option::None         => { }
+        }
+        return code.given;
+    }
+
+    /// Check `report`, written at `span`, and say its message.  No code comes
+    /// after an error.
+    report(mut &this, report: &HirReport, span: SourceSpan) -> TypeRef {
+        const called: HirExpressionId = report.message.called;
+        const code: CheckedCode = this.check_code(called, span, TypeRef::invalid());
+        match (code.runner) {
+            Option::Some(runner) => {
+                if (this.is_message(code.given)) {
+                    match (runner.text(&this.results, called, span)) {
+                        Option::Some(message) => { this.say(report, message, span); }
+                        Option::None          => { }
+                    }
+                } else {
+                    this.refuse_message(report, code.given);
+                }
+            }
+            Option::None         => { }
+        }
+        // What stands around one that is refused has nothing more to say.
+        if (code.runner.is_some() && report.reported == ReportedAs::Error) { return TypeRef::invalid(); }
+        return this.completed(report.reported == ReportedAs::Warning);
+    }
+
+    private say(&this, report: &HirReport, message: String, span: SourceSpan) -> void {
+        const word: string = report.reported.word();
+        const text: String = if (message.trim().is_empty()) { f"`{word}` with an empty message" } else { message };
+        mut said: Diagnostic = match (report.reported) {
+            ReportedAs::Error   => { Diagnostic::error(ErrorCode::E0652_REPORTED_BY_CODE, text) }
+            ReportedAs::Warning => { Diagnostic::warning(ErrorCode::W0024_REPORTED_BY_CODE, text) }
+        };
+        said = said.at_with_label(span, "reported here").of_call();
+        if (report.is_guarded) {
+            said = said.help(f"`{word}` is reported wherever its code is compiled, even under an `if` that never runs; write `#if` to choose while compiling");
+            if (!report.is_in_macro) { said = said.help("in a function that `#` runs, panic instead: that is an error at the `#` call"); }
+        }
+        this.ctx.emit_diagnostic(said);
+    }
+
+    /// Whether a value of type `given` is text a message can be: a `string`, a
+    /// `Str`, or what a format string gives.
+    private is_message(&this, given: TypeRef) -> boolean {
+        if (this.ctx.type_arena.kind_of(given) == TypeKind::String) { return true; }
+        const text: DefId = this.ctx.declared.wellknown(LangItem::Str);
+        if (text.is_valid() && given == this.ctx.decl_index.type_of_def(text)) { return true; }
+        const formatted: DefId = this.ctx.declared.wellknown(LangItem::FormatNew);
+        if (!formatted.is_valid()) { return false; }
+        const maker: OverloadId = this.ctx.decl_index.family_entries_of_def(formatted)[0];
+        return given == this.signature_rules().function(this.ctx.decl_index.entry_signature(maker)).return_type;
+    }
+
+    private refuse_message(&this, report: &HirReport, given: TypeRef) -> void {
+        const word: string = report.reported.word();
+        const held: string = this.ctx.type_arena.resolve_display_name(given);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"the message of `{word}` is text, and this is of type `{held}`");
+        refusal = refusal.at_with_label(this.owner.expression(report.message.called).span, f"expected `string`, found `{held}`");
+        this.ctx.emit_diagnostic(refusal.help(f"put the value into a text: `{word}(f\"... {{value}}\")`"));
+    }
+
+    /// Check `called`, which code at `span` runs while compiling, where a value
+    /// of type `expected` is expected.  It runs on its own, so nothing after it
+    /// says what a value in it is.
+    private check_code(mut &this, called: HirExpressionId, span: SourceSpan, expected: TypeRef) -> CheckedCode {
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         if (this.is_open) {
             mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "running code while compiling is not available yet in generic code");
@@ -74,17 +163,11 @@ implement struct BodyChecker {
         const given: TypeRef = this.expression(called, expected);
         this.refuse_undecided();
         mem::swap(&around, &this.undecided);
-        if (this.ctx.diagnostics.errors_since(before) > 0 || !given.is_valid() || this.results.waiting.length() > waiting) { return given; }
-        match (this.ctx.runner) {
-            Option::Some(runner) => {
-                match (runner.run(&this.results, called, span)) {
-                    CompileTimeAnswer::Constant(data)                       => { this.record_run(id, given, data); }
-                    CompileTimeAnswer::Refused | CompileTimeAnswer::NotRun => { }
-                }
-            }
-            Option::None         => { this.ctx.ice_at("code that runs while compiling was checked after the check of the program", span); }
+        if (this.ctx.diagnostics.errors_since(before) > 0 || !given.is_valid() || this.results.waiting.length() > waiting) {
+            return CheckedCode { given: given, runner: Option::None };
         }
-        return given;
+        if (this.ctx.runner.is_none()) { this.ctx.ice_at("code that runs while compiling was checked after the check of the program", span); }
+        return CheckedCode { given: given, runner: this.ctx.runner };
     }
 
     private record_run(&this, id: HirExpressionId, given: TypeRef, data: StaticData) -> void {

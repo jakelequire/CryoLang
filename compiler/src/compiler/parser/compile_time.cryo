@@ -10,7 +10,7 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Sugge
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf,
     DeclarationNode, DeclKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl, MatchArmNode,
-    NamedArgumentExpr, Node, PastedAnnotation, PieceOfCode, Replacement, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, TraitBound,
+    NamedArgumentExpr, Node, PastedAnnotation, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, TraitBound,
     TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
 import compiler::names::{ SymbolStr };
@@ -479,7 +479,10 @@ implement struct Parser {
                 given = this.parse_expression();
                 if (given != null) {
                     match (&given.kind) {
-                        // A word is refused by its own name.
+                        ExprKind::Run(run) if (run.reports().is_some()) => {
+                            this.note_unavailable(f"`{run.reports().unwrap().word()}` outside a function or a macro".into_raw(), given.span, head);
+                        }
+                        // Another word is refused by its own name.
                         ExprKind::Run(run) if (!run.calls_a_word()) => {
                             this.note_unavailable("declaring what a function run with `#` gives", given.span, head);
                         }
@@ -951,9 +954,36 @@ implement struct Parser {
             return null;
         }
         const span: SourceSpan = this.span_from(start);
-        if (is_word) { this.note_unavailable(f"`#{ExpressionNode::spell(call.callee, this.ctx.intern_table)}`".into_raw(), span, head); }
-        else if (!gives_value) { this.note_unavailable("a type that a function run with `#` gives", span, head); }
-        return ExpressionNode::of(ExprKind::Run(new RunExpr { call: called }), span);
+        const run: RunExpr* = new RunExpr { call: called };
+        match (run.reports()) {
+            Option::Some(reported) if (gives_value) => { this.require_message(call, reported, span); }
+            _ if (is_word) => { this.note_unavailable(f"`#{ExpressionNode::spell(call.callee, this.ctx.intern_table)}`".into_raw(), span, head); }
+            _ if (!gives_value) => { this.note_unavailable("a type that a function run with `#` gives", span, head); }
+            _ => { }
+        }
+        return ExpressionNode::of(ExprKind::Run(run), span);
+    }
+
+    /// Refuse the call `call` of `#error` or `#warning`, at `span`, where it is
+    /// not given its one message.
+    private require_message(mut &this, call: CallExpr*, reported: ReportedAs, span: SourceSpan) -> void {
+        const count: i64 = call.arguments.length();
+        const word: string = reported.word();
+        mut refusal: Diagnostic = Diagnostic::error(if (count == 0) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS }, f"`{word}` takes one message");
+        if (count == 0) {
+            refusal = refusal.at_with_label(span, "no message is given").help_with_example("write what the reader has to know", f"{word}(\"what is wrong\");".into_raw());
+        } else if (count > 1) {
+            refusal = refusal.at_with_label(SourceSpan::covering(call.arguments[1].span, call.arguments[count - 1].span), "given after the message");
+            refusal = refusal.help_with_example("put values into the text of the message", f"{word}(f\"... {{value}}\");".into_raw());
+        } else if (CompileTimeForm::in_place_of(Node::Expr(call.arguments[0])) != null) {
+            refusal = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"the message of `{word}` is one value");
+            refusal = refusal.at_with_label(call.arguments[0].span, "stands for any number of values");
+            refusal = refusal.help(f"write the `#if` around `{word}`, or an ordinary `if` that gives a text as the message");
+        } else {
+            return;
+        }
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(refusal);
     }
 
     /// Parse the word of the language that names what `#` runs: `error`,
