@@ -15,16 +15,19 @@ namespace compiler::typeck::method_calls;
 import compiler::ast::{ ReceiverForm };
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ Applicability, Diagnostic, DiagnosticSnapshot, SourceSpan };
-import compiler::hir::{ HirBound, HirExpressionId, HirExpressionKind, HirItemKind, HirMethodCall, HirOrigin, HirOwner, HirSignature, HirTypeId, OwnerId };
+import compiler::hir::{
+    HirBound, HirExpressionId, HirExpressionKind, HirItem, HirItemKind, HirMethodCall, HirOrigin, HirOwner, HirSignature, HirTypeId, OwnerId,
+};
 import compiler::types::{
     DeclarationIndex, FamilyOwner, FunctionType, HeadBound, HeadTerms, HeadUnifier, OverloadId, OwnershipQuery, RefMutability, ResolutionContext, TraitImplHead,
     Type, TypeArena, TypeKind, TypeRef,
 };
+import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, ArgumentFit, BodyChecker, BorrowOrigin, BoundsAnswer, CalledFunction, CallInference, GenericFunction, MemberAnswer, MethodHeads,
-    MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, PlaceAccess, ReceiverUse, ShadowedTypes, SignatureRules, StructShape,
-    TypeArguments, UnmetBound, WrittenMethodCall,
+    Adjustment, AdjustmentStep, ArgumentFit, ArgumentPlace, BodyChecker, BorrowOrigin, BoundsAnswer, CalledFunction, CallInference, GenericFunction,
+    MemberAnswer, MethodHeads, MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, PlaceAccess, ReceiverUse, ShadowedTypes,
+    SignatureRules, StructShape, TypeArguments, UnmetBound, WrittenMethodCall,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -641,6 +644,23 @@ implement struct BodyChecker {
         return false;
     }
 
+    /// Whether `name` is a macro's that is visible where the body is written.
+    private names_macro(&this, name: SymbolStr) -> boolean {
+        const caller: ModulePath = this.ctx.names.module_of_file(this.owner.item.span.file);
+        for (written in this.program.modules().iterate_references()) {
+            for (item in written.items.iterate_references()) {
+                const declared: &HirItem = &this.program.owner(*item).item;
+                match (&declared.kind) {
+                    HirItemKind::Macro(_) if (declared.name == name) => {
+                        if (!this.ctx.names.hidden_from(declared.definition, caller)) { return true; }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        return false;
+    }
+
     /// The traits of the program that declare a method `name`.
     private traits_declaring(&this, name: SymbolStr) -> [DefId] {
         mut declaring: [DefId] = [];
@@ -1206,10 +1226,12 @@ implement struct BodyChecker {
                 Option::None if (this.is_of_text(receiver.value, name))     => {
                     MissingMethod::OfText(this.place_text(receiver.expression), this.is_local(receiver.expression))
                 }
+                Option::None if (this.names_macro(name))                    => { MissingMethod::OfMacro }
                 Option::None if (declaring.is_empty())                      => { MissingMethod::Unknown(this.member_names(receiver.value, owner)) }
                 Option::None                                                => { MissingMethod::OfTrait(declaring[0]) }
             };
-            this.ctx.emit_diagnostic(this.offer_shadowed(refusals.missing(name, receiver.value, &known, span), owner, name));
+            this.ctx.emit_diagnostic(this.offer_shadowed(refusals.missing(name, receiver.value, &known, span)
+                .also_given(this.owner.expression(receiver.expression).span, f"this is `{refusals.shown(receiver.value)}`"), owner, name));
         }
         return TypeRef::invalid();
     }
@@ -1287,7 +1309,7 @@ implement struct BodyChecker {
     is_taken(&this, position: i64, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> boolean {
         if (!given.is_valid() || given == wanted) { return true; }
         if (this.checker.gives_write_access(wanted)) { return false; }
-        return match (this.calls().argument_fit(position, given, wanted, this.is_held(id, wanted))) {
+        return match (this.calls().argument_fit(&ArgumentPlace::InOrder(position), given, wanted, this.is_held(id, wanted))) {
             ArgumentFit::Taken => { true }
             _                  => { false }
         };
