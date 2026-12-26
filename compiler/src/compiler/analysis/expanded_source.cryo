@@ -1,6 +1,7 @@
 ///! A file of a checked program with every macro's call filled in: the text of
 ///! the file, and in place of each call the text of the macro's code, with
-///! what the call gives it.
+///! what the call gives it.  Where the code has an `#if`, the code it chose
+///! stands in its place.
 ///!
 ///! What a call pastes is what the compiler recorded as it pasted it: the
 ///! macro, the code each parameter is given, and the types of its type
@@ -11,9 +12,9 @@
 namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
-    annotation_span, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, ExpressionNode, ExprKind, ExprStmt,
-    IfStmt, InsertionExpr, MacroDecl, NodeId, PathSegment, PieceOfCode, ProgramNode, ReturnStmt, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl,
-    Walk, WhileStmt,
+    annotation_span, ArrayExpr, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, CompileTimeIf, DeclarationNode,
+    ExpressionNode, ExprKind, ExprStmt, FormEntries, IfStmt, InsertionExpr, MacroDecl, Node, NodeId, PathSegment, PieceOfCode,
+    ProgramNode, ReturnStmt, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, Walk, WhileStmt,
 };
 import compiler::diag::{ ByteEdit, SourceSpan, SourceText };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirSiteId, HirWrittenSite, OwnerId };
@@ -224,6 +225,12 @@ type struct CodeFiller {
         return Option::None;
     }
 
+    /// Whether the condition of `form` was met where this code is pasted; none
+    /// where it never ran.
+    private is_met(&this, form: CompileTimeIf*) -> Option<boolean> {
+        return this.program.ctx.pasting.lowering.came_to(form, this.site);
+    }
+
     /// The code `insertion` pastes; none where it names none.
     private code_named(&this, insertion: InsertionExpr*) -> Option<GivenCode> {
         const name: SymbolID = match (this.program.ctx.resolutions.name(insertion.value.id)) {
@@ -338,6 +345,80 @@ type struct CodeFiller {
         }
     }
 
+    // ---- What `#if` chose ----
+
+    /// The entries of the list `entries`, with those chosen in place of each
+    /// `#if`; none where an `#if` among them never ran.
+    private chosen_entries(&this, entries: &[Node]) -> Option<[Node]> {
+        mut chosen: [Node] = [];
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            const form: CompileTimeIf* = CompileTimeForm::choice_in_place_of(entries[i]);
+            if (form == null) {
+                chosen.push(entries[i]);
+                continue;
+            }
+            const inner: [Node] = this.chosen_entries(&form.entries(this.is_met(form)?).entries)?;
+            chosen.append(&inner);
+        }
+        return Option::Some(chosen);
+    }
+
+    /// The values a list written `values` holds, each filled in.
+    private chosen_values(&this, values: &[ExpressionNode*]) -> [string] {
+        mut entries: [Node] = [];
+        for (mut i: i64 = 0; i < values.length(); i++) { entries.push(Node::Expr(values[i])); }
+        const chosen: [Node] = match (this.chosen_entries(&entries)) {
+            Option::Some(chosen) => { chosen }
+            Option::None         => { entries }
+        };
+        mut texts: [string] = [];
+        for (mut i: i64 = 0; i < chosen.length(); i++) { texts.push(this.expression(chosen[i].as_expr(), this.code, true).into_raw()); }
+        return texts;
+    }
+
+    /// Fill in the values of a call or an array.  A list that has an `#if` is
+    /// written anew, since what is chosen says where its commas are.
+    private fill_values(mut &this, values: &[ExpressionNode*]) -> void {
+        if (values.is_empty()) { return; }
+        mut has_choice: boolean = false;
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            has_choice = has_choice || CompileTimeForm::choice_in_place_of(Node::Expr(values[i])) != null;
+        }
+        if (has_choice) {
+            const texts: [string] = this.chosen_values(values);
+            mut list: String = String::new();
+            for (mut i: i64 = 0; i < texts.length(); i++) {
+                if (i > 0) { list.append(", "); }
+                list.append(Str::new(texts[i]));
+            }
+            const first: SourceSpan = values[0].span;
+            this.replace(&SourceSpan::covering(first, values[values.length() - 1].span), list.into_raw());
+            return;
+        }
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            this.alone.push(values[i].id);
+            this.walk_expr(values[i]);
+        }
+    }
+
+    /// Leave of the `#if` `form` at `span` the code it chose, in its braces
+    /// where they are a block of their own.
+    private leave_chosen(mut &this, span: &SourceSpan, form: CompileTimeIf*) -> void {
+        const is_met: boolean = match (this.is_met(form)) {
+            Option::Some(is_met) => { is_met }
+            Option::None         => { return; }
+        };
+        const chosen: &FormEntries = form.entries(is_met);
+        if (chosen.entries.is_empty()) {
+            this.replace(span, "");
+            return;
+        }
+        const inside: i64 = if (chosen.are_statements()) { 0 } else { 1 };
+        this.edits.push(ByteEdit { start: this.start(span), end: this.start(&chosen.span) + inside, replacement: "" });
+        for (mut i: i64 = 0; i < chosen.entries.length(); i++) { this.walk_node(chosen.entries[i]); }
+        this.edits.push(ByteEdit { start: this.end(&chosen.span) - inside, end: this.end(span), replacement: "" });
+    }
+
     /// What `e` becomes where it is a macro's call or pastes code; none for
     /// any other expression.
     private filled_in(&this, e: ExpressionNode*) -> Option<FilledPiece> {
@@ -350,8 +431,7 @@ type struct CodeFiller {
                 }
                 const insertion: InsertionExpr* = ExpressionNode::insertion_of(call.callee);
                 if (insertion == null) { return Option::None; }
-                mut values: [string] = [];
-                for (mut i: i64 = 0; i < call.arguments.length(); i++) { values.push(this.expression(call.arguments[i], this.code, true).into_raw()); }
+                const values: [string] = this.chosen_values(&call.arguments);
                 return this.inserted(insertion, &values, this.stands_alone(e));
             }
             _ => { return Option::None; }
@@ -367,10 +447,16 @@ implement trait Walk for CodeFiller {
         match (this.filled_in(e)) {
             Option::Some(piece) => { this.replace(&e.span, piece.text); }
             Option::None        => {
-                for (mut i: i64 = 0; i < n.arguments.length(); i++) { this.alone.push(n.arguments[i].id); }
-                CallExpr::walk_children(n, this);
+                this.walk_expr(n.callee);
+                this.fill_values(&n.arguments);
+                this.walk_annotations(&n.generic_args);
             }
         }
+    }
+
+    walk_array_literal(mut &this, e: ExpressionNode*, n: ArrayExpr*) -> void {
+        this.fill_values(&n.elements);
+        this.walk_expr(n.repeat_count_expr);
     }
 
     walk_binary(mut &this, e: ExpressionNode*, n: BinaryExpr*) -> void {
@@ -416,13 +502,17 @@ implement trait Walk for CodeFiller {
     }
 
     /// `#return` leaves the function the code is pasted in, as `return` does
-    /// there.
+    /// there, and of an `#if` the code it chose is left.
     walk_form(mut &this, span: SourceSpan, n: CompileTimeForm*) -> void {
         match (n) {
             CompileTimeForm::Return(value) => {
                 const at: i64 = this.start(&span);
                 this.edits.push(ByteEdit { start: at, end: at + 1, replacement: "" });
                 if (value != null) { this.alone.push(value.id); }
+            }
+            CompileTimeForm::If(choice)    => {
+                this.leave_chosen(&span, choice);
+                return;
             }
             _ => { }
         }
