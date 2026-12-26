@@ -1,0 +1,477 @@
+/// One program read for two machines, and what carries from the one into the
+/// other: code that runs while compiling is written in the program being
+/// built and runs in the same program as this machine has it, and what it
+/// gives goes back.
+///
+/// The two are compilations of their own.  A definition, a type or a function
+/// of one is found in the other by what it is declared as, and is the same
+/// only where it is declared alike: a name that `![windows]` and `![linux]`
+/// each declare is one name with two bodies.  What has no counterpart, or
+/// one declared otherwise, is refused by name and never guessed.
+
+namespace compiler::compile_time::crossing;
+
+import compiler::declarations::{ InstanceTypes };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ OwnerId };
+import compiler::mir::{ MirProgram };
+import compiler::names::{ DeclName, DefId, DefKey, DefKind, SymbolStr };
+import compiler::ast::{ Visibility };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{
+    AssocProjectionType, AsyncFuture, EnumType, FamilyOwner, FieldInfo, MethodInfo, ObjectType, OverloadId, StaticBlockId, StructType,
+    TemplateKind, Type, TypeArena, TypeKey, TypeKind, TypeRef,
+};
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+import std::core::hash::{ FnvHasher };
+
+/// Why something of one program is not in the other.
+type enum Difference {
+    /// The other declares nothing like it.
+    Absent;
+    /// The other declares it, but not alike: how, to be read after its name.
+    Otherwise(String);
+    /// It is refused in the program it is of, which has been reported.
+    Refused;
+    /// It is still being checked: it holds the code that names it.
+    Unfinished;
+}
+
+/// What could not be carried.
+type struct NotCarried {
+    /// What it is, as its program names it.
+    name:       String;
+    difference: Difference;
+    /// Where its program declares it; no location for what nothing declares.
+    declared:   SourceSpan;
+}
+
+/// Carries from the program `from` into the program `to`, which stay the same
+/// two for as long as it lives: what was carried once is carried to the same
+/// thing again.
+type struct Crossing {
+    from:         mut CompilationContext*;
+    from_program: mut MirProgram*;
+    to:           mut CompilationContext*;
+    to_program:   mut MirProgram*;
+    definitions:  HashMap<DefKey, DefId, GlobalAllocator, FnvHasher>;
+    types:        HashMap<TypeKey, TypeRef, GlobalAllocator, FnvHasher>;
+    /// The types found to be laid out the same in both, or being compared.
+    alike_shapes: HashMap<TypeKey, boolean, GlobalAllocator, FnvHasher>;
+    /// What stands for each global carried with its value.
+    globals:      HashMap<DefKey, DefId, GlobalAllocator, FnvHasher>;
+    blocks:       HashMap<i64, StaticBlockId, GlobalAllocator, FnvHasher>;
+    /// The closures' types and the globals made in `to`, beside those in
+    /// `from` they are.
+    made:         [CarriedDefinition];
+
+    static new(from: mut CompilationContext*, from_program: mut MirProgram*, to: mut CompilationContext*, to_program: mut MirProgram*) -> Crossing {
+        return Crossing {
+            from: from, from_program: from_program, to: to, to_program: to_program,
+            definitions: HashMap::<DefKey, DefId, GlobalAllocator, FnvHasher>::new(), types: HashMap::<TypeKey, TypeRef, GlobalAllocator, FnvHasher>::new(),
+            alike_shapes: HashMap::<TypeKey, boolean, GlobalAllocator, FnvHasher>::new(), globals: HashMap::<DefKey, DefId, GlobalAllocator, FnvHasher>::new(),
+            blocks: HashMap::<i64, StaticBlockId, GlobalAllocator, FnvHasher>::new(), made: [],
+        };
+    }
+
+    /// Carry each closure's type and each global that `other`, which carries
+    /// the other way, made back to the one it was made of.
+    returns(mut &this, other: &Crossing) -> void {
+        for (pair in other.made.iterate_references()) {
+            const key: DefKey = this.from.defs.table_key(pair.to);
+            if (this.from.defs.kind_of(pair.to) == DefKind::Value) { this.globals.insert(key, pair.from); } else { this.definitions.insert(key, pair.from); }
+        }
+    }
+
+    // ---- Definitions ----
+
+    /// The definition `named` is in the other program.
+    definition(mut &this, named: DefId) -> Result<DefId, NotCarried> {
+        if (!named.is_valid()) { return Result::Ok(named); }
+        const key: DefKey = this.from.defs.table_key(named);
+        match (this.definitions.get(&key)) {
+            Option::Some(known) => { return Result::Ok(known); }
+            Option::None        => { }
+        }
+        const found: DefId = match (this.from.defs.kind_of(named)) {
+            DefKind::Primitive => { this.to.defs.primitive(this.text_of(this.from.defs.leaf_of(named).spelling())) }
+            DefKind::Module    => { this.module_named(named)? }
+            _                  => { this.declared(named)? }
+        };
+        this.definitions.insert(key, found);
+        return Result::Ok(found);
+    }
+
+    private module_named(mut &this, named: DefId) -> Result<DefId, NotCarried> {
+        const path: SymbolStr = this.text_of(this.from.defs.path_of(named).spelling());
+        for (candidate in this.to.defs.of_kind(DefKind::Module)) { if (this.to.defs.path_of(candidate).spelling() == path) { return Result::Ok(candidate); } }
+        return Result::Err(this.absent(named));
+    }
+
+    /// The definition written where `named` is, or else the one declared under
+    /// its path as the same kind of thing.  Of several functions it is the
+    /// one that takes and gives the same types.
+    private declared(mut &this, named: DefId) -> Result<DefId, NotCarried> {
+        const home: DefId = match (this.definition(this.from.defs.module_of(named))) {
+            Result::Ok(found) => { found }
+            Result::Err(_)    => { return Result::Err(this.absent(named)); }
+        };
+        const kind: DefKind = this.from.defs.kind_of(named);
+        const path: SymbolStr = this.text_of(this.from.defs.path_of(named).spelling());
+        const written: SourceSpan = this.from.defs.span_of(named);
+        mut among: [DefId] = [];
+        for (candidate in this.to.defs.of_module(home)) {
+            if (this.to.defs.kind_of(candidate) != kind || this.to.defs.path_of(candidate).spelling() != path) { continue; }
+            if (this.to.defs.span_of(candidate).is_at(&written)) { return Result::Ok(candidate); }
+            among.push(candidate);
+        }
+        if (among.length() == 1) { return Result::Ok(among[0]); }
+        const signature: TypeRef = this.from.decl_index.entry_signature(this.from.decl_index.entry_of_def(named));
+        for (candidate in among) {
+            const entry: OverloadId = this.to.decl_index.entry_of_def(candidate);
+            if (signature.is_valid() && entry.is_valid() && this.is_alike(signature, this.to.decl_index.entry_signature(entry))) { return Result::Ok(candidate); }
+        }
+        return Result::Err(this.absent(named));
+    }
+
+    /// The module of the other program that what `written_in` holds is made
+    /// in: its counterpart's, or the program's first where only one program
+    /// has the module.
+    home_of(mut &this, written_in: DefId) -> DefId {
+        return match (this.definition(this.from.defs.module_of(written_in))) {
+            Result::Ok(found) => { found }
+            Result::Err(_)    => { this.to.defs.of_kind(DefKind::Module)[0] }
+        };
+    }
+
+    /// The item of the other program that stands for the one written at
+    /// `written`: the same, or another of its file where only one program has
+    /// it.
+    item_at(&this, written: SourceSpan) -> OwnerId {
+        mut beside: OwnerId = OwnerId { index: 0 };
+        for (mut i: i64 = 0; i < this.to.program.owner_count(); i++) {
+            const candidate: OwnerId = OwnerId { index: i as u32 };
+            const span: SourceSpan = this.to.program.owner(candidate).item.span;
+            if (span.is_at(&written)) { return candidate; }
+            if (beside.index == 0 && Str::new(span.file) == Str::new(written.file)) { beside = candidate; }
+        }
+        return beside;
+    }
+
+    // ---- Functions ----
+
+    /// The declared function `entry` is in the other program.
+    entry(mut &this, entry: OverloadId) -> Result<OverloadId, NotCarried> {
+        const named: DefId = this.from.decl_index.entry_definition(entry);
+        const counterpart: DefId = this.definition(named)?;
+        const found: OverloadId = match (this.from.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner) => { this.to.decl_index.method_entry_on(this.carried_type(owner)?, counterpart) }
+            _                        => { this.to.decl_index.entry_of_def(counterpart) }
+        };
+        if (!found.is_valid()) { return Result::Err(this.absent(named)); }
+        if (!this.is_alike(this.from.decl_index.entry_signature(entry), this.to.decl_index.entry_signature(found))) {
+            return Result::Err(this.otherwise(named, String::from("takes or gives other types")));
+        }
+        return Result::Ok(found);
+    }
+
+    // ---- Types ----
+
+    /// The type `t` is in the other program, settled there.
+    carried_type(mut &this, t: TypeRef) -> Result<TypeRef, NotCarried> {
+        if (!t.is_valid()) { return Result::Ok(t); }
+        const known: TypeRef = this.from.type_arena.concrete(t);
+        match (this.types.get(&known.table_key())) {
+            Option::Some(found) => { return Result::Ok(found); }
+            Option::None        => { }
+        }
+        const found: TypeRef = this.found_type(known)?;
+        InstanceTypes { ctx: this.to }.settle(found);
+        this.types.insert(known.table_key(), found);
+        return Result::Ok(found);
+    }
+
+    carried_types(mut &this, types: &[TypeRef]) -> Result<[TypeRef], NotCarried> {
+        mut found: [TypeRef] = [];
+        for (mut i: i64 = 0; i < types.length(); i++) { found.push(this.carried_type(types[i])?); }
+        return Result::Ok(found);
+    }
+
+    private found_type(mut &this, t: TypeRef) -> Result<TypeRef, NotCarried> {
+        const arena: mut TypeArena* = this.from.type_arena;
+        const into: mut TypeArena* = this.to.type_arena;
+        const template: TypeRef = arena.inst_generic_base(t);
+        if (template.is_valid()) {
+            mut arguments: [TypeRef] = [];
+            for (mut i: i64 = 0; i < arena.inst_type_arg_count(t); i++) { arguments.push(this.carried_type(arena.inst_type_arg_at(t, i))?); }
+            return Result::Ok(into.create_instantiation(this.nominal(template)?, &arguments));
+        }
+        const shape: Type* = arena.lookup(t);
+        return match (shape.kind) {
+            TypeKind::Pointer   => { Result::Ok(into.get_pointer_to_q(this.carried_type(shape.as_pointer().pointee)?, shape.as_pointer().const_pointee)) }
+            TypeKind::Reference => { Result::Ok(into.get_reference_to(this.carried_type(shape.as_reference().referent)?, shape.as_reference().mutability)) }
+            TypeKind::Array     => { Result::Ok(into.get_array_of(this.carried_type(shape.as_array().element)?, shape.as_array().size)) }
+            TypeKind::Optional  => { Result::Ok(into.get_optional_of(this.carried_type(shape.as_optional().wrapped)?)) }
+            TypeKind::Tuple     => { Result::Ok(into.get_tuple(this.carried_types(&shape.as_tuple().elements)?)) }
+            TypeKind::Function  => {
+                const parameters: [TypeRef] = this.carried_types(&shape.as_function().param_types)?;
+                Result::Ok(into.get_function(this.carried_type(shape.as_function().return_type)?, &parameters, shape.as_function().is_variadic))
+            }
+            TypeKind::Object    => {
+                const object: ObjectType* = shape.as_object();
+                const arguments: [TypeRef] = this.carried_types(&object.args)?;
+                const trait_: DefId = this.definition(object.trait_def)?;
+                Result::Ok(into.get_object(trait_, this.to.decl_index.type_of_def(trait_), arguments, object.form))
+            }
+            TypeKind::Struct | TypeKind::Enum | TypeKind::Trait => { Result::Ok(this.nominal(t)?) }
+            _                                                   => { this.built_in(t) }
+        };
+    }
+
+    /// The declared type `t`, a generic one as its template, by its
+    /// definition.  An `async` function's future is that function's, and the
+    /// struct of a closure written in the code carried is made anew.
+    private nominal(mut &this, t: TypeRef) -> Result<TypeRef, NotCarried> {
+        match (this.from.generic_registry.futures.declaring(this.from.type_arena, t)) {
+            Option::Some(future) => {
+                const function_: DefId = this.from.program.owner(future.function).item.definition;
+                const counterpart: DefId = this.definition(function_)?;
+                return match (this.to.generic_registry.futures.of(this.to.defs.table_key(counterpart))) {
+                    Option::Some(found) => { Result::Ok(found.declared) }
+                    Option::None        => { Result::Err(this.otherwise(function_, String::from("is not `async`"))) }
+                };
+            }
+            Option::None         => { }
+        }
+        const named: DefId = this.from.decl_index.registered_def(t);
+        if (!named.is_valid()) { return Result::Err(this.type_otherwise(t, Difference::Absent)); }
+        if (!this.definitions.contains_key(&this.from.defs.table_key(named)) && this.from_program.thir.closure_body(t) != null) { return this.closure(t, named); }
+        const found: TypeRef = this.to.decl_index.type_of_def(this.definition(named)?);
+        return if (found.is_valid()) { Result::Ok(found) } else { Result::Err(this.absent(named)) };
+    }
+
+    /// Declare the struct of a closure, `t`, whose body is carried with the
+    /// code that makes it.
+    private closure(mut &this, t: TypeRef, named: DefId) -> Result<TypeRef, NotCarried> {
+        // One the other program's code made is of no body here.
+        if (!this.to.options.mode.is_within_build()) { return Result::Err(this.type_otherwise(t, Difference::Absent)); }
+        const written: StructType* = this.from.type_arena.lookup(t).as_struct();
+        const span: SourceSpan = this.from.defs.span_of(named);
+        const leaf: String = f"__Carried_{this.made.length()}_{this.from.resolve_str(this.from.defs.leaf_of(named).spelling())}";
+        const home: DefId = this.home_of(named);
+        const definition: DefId = this.to.defs.register_generated(home, home, this.to.intern(leaf.as_str()), DefKind::Type, span);
+        const made: TypeRef = this.to.declare_made_type(definition, TemplateKind::Struct, span, &[]);
+        this.definitions.insert(this.from.defs.table_key(named), definition);
+        this.made.push(CarriedDefinition { from: named, to: definition });
+        mut fields: [FieldInfo] = [];
+        for (mut i: i64 = 0; i < written.fields.length(); i++) {
+            fields.push(FieldInfo::new(this.text_of(written.fields[i].decl_name().spelling()), this.carried_type(written.fields[i].field_type)?, Visibility::Public, false));
+        }
+        const signature: TypeRef = this.carried_type(this.from.type_resolver.call_signature_of(t))?;
+        mut called: MethodInfo = MethodInfo::new(this.to.closure_call_name(), signature, false);
+        called.param_types.append(&this.to.type_arena.lookup(signature).as_function().param_types);
+        const held: mut StructType* = this.to.type_arena.lookup(made).as_struct();
+        held.borrows_frame = written.borrows_frame;
+        held.add_method(called);
+        held.set_display_name(DeclName::of(this.to.intern(written.display_name())));
+        this.to.give_made_fields(definition, made, fields);
+        return Result::Ok(made);
+    }
+
+    /// The type `t` that nothing declares.
+    private built_in(&this, t: TypeRef) -> Result<TypeRef, NotCarried> {
+        const known: [TypeRef] = Crossing::built_in_types(this.from.type_arena);
+        const there: [TypeRef] = Crossing::built_in_types(this.to.type_arena);
+        for (mut i: i64 = 0; i < known.length(); i++) { if (known[i] == t) { return Result::Ok(there[i]); } }
+        return Result::Err(this.type_otherwise(t, Difference::Absent));
+    }
+
+    private static built_in_types(arena: TypeArena*) -> [TypeRef] {
+        mut types: [TypeRef] = arena.primitive_types();
+        types.append(&[arena.get_void(), arena.get_unit(), arena.get_never(), arena.get_va_list()]);
+        return types;
+    }
+
+    /// Whether `here`, of this program, is written as `there` is in the other;
+    /// type parameters are by their names.
+    is_alike(mut &this, here: TypeRef, there: TypeRef) -> boolean {
+        if (!here.is_valid() || !there.is_valid()) { return here.is_valid() == there.is_valid(); }
+        const arena: TypeArena* = this.from.type_arena;
+        const into: TypeArena* = this.to.type_arena;
+        const written: TypeRef = arena.concrete(here);
+        const other: TypeRef = into.concrete(there);
+        if (!arena.contains_generic_param(written) && !arena.contains_projection(written)) {
+            return match (this.carried_type(written)) {
+                Result::Ok(found) => { into.concrete(found) == other }
+                Result::Err(_)    => { false }
+            };
+        }
+        const parts: i64 = arena.part_count(written);
+        if (parts != into.part_count(other)) { return false; }
+        for (mut i: i64 = 0; i < parts; i++) { if (!this.is_alike(arena.part_at(written, i), into.part_at(other, i))) { return false; } }
+        const template: TypeRef = arena.inst_generic_base(written);
+        if (template.is_valid()) { return this.is_alike(template, into.inst_generic_base(other)); }
+        const shape: Type* = arena.lookup(written);
+        const found: Type* = into.lookup(other);
+        if (shape.kind != found.kind) { return false; }
+        return match (shape.kind) {
+            TypeKind::Pointer         => { shape.as_pointer().const_pointee == found.as_pointer().const_pointee }
+            TypeKind::Reference       => { shape.as_reference().is_mutable() == found.as_reference().is_mutable() }
+            TypeKind::Array           => { shape.as_array().size == found.as_array().size }
+            TypeKind::Function        => { shape.as_function().is_variadic == found.as_function().is_variadic }
+            TypeKind::GenericParam    => { this.text_of(shape.as_generic_param().param_name) == found.as_generic_param().param_name }
+            TypeKind::AssocProjection => {
+                const projection: AssocProjectionType* = shape.as_assoc_projection();
+                this.text_of(projection.member) == found.as_assoc_projection().member && this.is_alike(projection.base, found.as_assoc_projection().base)
+            }
+            TypeKind::Object          => { this.is_alike(shape.as_object().trait_type, found.as_object().trait_type) && shape.as_object().form == found.as_object().form }
+            TypeKind::Struct | TypeKind::Enum | TypeKind::Trait => {
+                match (this.nominal(written)) {
+                    Result::Ok(same) => { same == other }
+                    Result::Err(_)   => { false }
+                }
+            }
+            _                         => { true }
+        };
+    }
+
+    // ---- Layout ----
+
+    /// Require that the bytes of a value of type `t` mean the same in both
+    /// programs, and those of every value its addresses lead to.  Both
+    /// machines lay a type out by the same rule, so it is enough that it is
+    /// declared of the same parts in the same order.
+    require_same_layout(mut &this, t: TypeRef) -> Result<(), NotCarried> {
+        const written: TypeRef = this.from.type_arena.concrete(t);
+        if (this.alike_shapes.contains_key(&written.table_key())) { return Result::Ok(()); }
+        const counterpart: TypeRef = this.carried_type(written)?;
+        this.alike_shapes.insert(written.table_key(), true);
+        const found: Result<(), NotCarried> = this.compare_layout(written, counterpart);
+        // One that is not is refused each time it is asked about.
+        if (found.is_err()) { this.alike_shapes.remove(&written.table_key()); }
+        return found;
+    }
+
+    private compare_layout(mut &this, written: TypeRef, counterpart: TypeRef) -> Result<(), NotCarried> {
+        const here: Type* = InstanceTypes { ctx: this.from }.stored(written);
+        const there: Type* = InstanceTypes { ctx: this.to }.stored(counterpart);
+        if (here == null || there == null) { return Result::Ok(()); }
+        match (here.kind) {
+            TypeKind::Struct => { return this.compare_structs(written, here.as_struct(), there.as_struct()); }
+            TypeKind::Enum   => { return this.compare_enums(written, here.as_enum(), there.as_enum()); }
+            // What stands behind the address of a function or an object is
+            // carried by what it is.
+            TypeKind::Function | TypeKind::Object => { return Result::Ok(()); }
+            _                                     => { }
+        }
+        for (mut i: i64 = 0; i < this.from.type_arena.part_count(written); i++) { this.require_same_layout(this.from.type_arena.part_at(written, i))?; }
+        return Result::Ok(());
+    }
+
+    private compare_structs(mut &this, written: TypeRef, here: StructType*, there: StructType*) -> Result<(), NotCarried> {
+        if (here.repr_c != there.repr_c || here.repr_packed != there.repr_packed || here.repr_transparent != there.repr_transparent
+            || here.min_alignment != there.min_alignment || here.is_union != there.is_union) {
+            return Result::Err(this.type_otherwise(written, Difference::Otherwise(String::from("is laid out otherwise"))));
+        }
+        if (here.fields.length() != there.fields.length()) {
+            return Result::Err(this.type_otherwise(written, Difference::Otherwise(f"has {there.fields.length()} fields and not {here.fields.length()}")));
+        }
+        for (mut i: i64 = 0; i < here.fields.length(); i++) {
+            const name: SymbolStr = here.fields[i].decl_name().spelling();
+            if (this.text_of(name) != there.fields[i].decl_name().spelling() || !this.is_alike(here.fields[i].field_type, there.fields[i].field_type)) {
+                return Result::Err(this.type_otherwise(written, Difference::Otherwise(f"has something else in place of the field `{this.from.resolve_str(name)}`")));
+            }
+            this.require_same_layout(here.fields[i].field_type)?;
+        }
+        return Result::Ok(());
+    }
+
+    private compare_enums(mut &this, written: TypeRef, here: EnumType*, there: EnumType*) -> Result<(), NotCarried> {
+        if (here.min_alignment != there.min_alignment || !this.is_alike(here.discriminant_type, there.discriminant_type)) {
+            return Result::Err(this.type_otherwise(written, Difference::Otherwise(String::from("is laid out otherwise"))));
+        }
+        if (here.variants.length() != there.variants.length()) {
+            return Result::Err(this.type_otherwise(written, Difference::Otherwise(f"has {there.variants.length()} variants and not {here.variants.length()}")));
+        }
+        for (mut i: i64 = 0; i < here.variants.length(); i++) {
+            if (this.variant_position(written, i)? != i) {
+                const name: string = here.variants[i].display_name(this.from.intern_table);
+                return Result::Err(this.type_otherwise(written, Difference::Otherwise(f"has something else in place of the variant `{name}`")));
+            }
+            for (mut p: i64 = 0; p < here.variants[i].payload_types.length(); p++) { this.require_same_layout(here.variants[i].payload_types[p])?; }
+        }
+        return Result::Ok(());
+    }
+
+    /// Where the field at `position` of the type `of` is in the other program.
+    field_position(mut &this, of: TypeRef, position: i64) -> Result<i64, NotCarried> {
+        const here: Type* = InstanceTypes { ctx: this.from }.stored(of);
+        const there: Type* = InstanceTypes { ctx: this.to }.stored(this.carried_type(of)?);
+        if (here == null || there == null || here.kind != TypeKind::Struct || there.kind != TypeKind::Struct) { return Result::Ok(position); }
+        const written: &FieldInfo = &here.as_struct().fields[position];
+        const name: string = this.from.resolve_str(written.decl_name().spelling());
+        const found: i64 = there.as_struct().field_position(this.to.intern(name));
+        if (found < 0) { return Result::Err(this.type_otherwise(of, Difference::Otherwise(f"has no field `{name}`"))); }
+        if (!this.is_alike(written.field_type, there.as_struct().fields[found].field_type)) {
+            return Result::Err(this.type_otherwise(of, Difference::Otherwise(f"has a field `{name}` of another type")));
+        }
+        return Result::Ok(found);
+    }
+
+    /// Require that a value of the struct `of` is made of the same fields in
+    /// the other program: a literal gives each of them.
+    require_same_fields(mut &this, of: TypeRef) -> Result<(), NotCarried> {
+        const here: Type* = InstanceTypes { ctx: this.from }.stored(of);
+        const there: Type* = InstanceTypes { ctx: this.to }.stored(this.carried_type(of)?);
+        if (here == null || there == null || here.kind != TypeKind::Struct || there.kind != TypeKind::Struct) { return Result::Ok(()); }
+        if (here.as_struct().fields.length() == there.as_struct().fields.length()) { return Result::Ok(()); }
+        return Result::Err(this.type_otherwise(of, Difference::Otherwise(
+            f"has {there.as_struct().fields.length()} fields and not {here.as_struct().fields.length()}")));
+    }
+
+    /// Where the variant at `position` of the enum `of` is in the other
+    /// program.
+    variant_position(mut &this, of: TypeRef, position: i64) -> Result<i64, NotCarried> {
+        const here: EnumType* = InstanceTypes { ctx: this.from }.stored(of).as_enum();
+        const there: EnumType* = InstanceTypes { ctx: this.to }.stored(this.carried_type(of)?).as_enum();
+        const name: string = here.variants[position].display_name(this.from.intern_table);
+        const found: i64 = there.variant_index(this.to.intern(name));
+        if (found < 0) { return Result::Err(this.type_otherwise(of, Difference::Otherwise(f"has no variant `{name}`"))); }
+        mut is_same: boolean = here.variants[position].tag_value == there.variants[found].tag_value
+            && here.variants[position].payload_types.length() == there.variants[found].payload_types.length();
+        for (mut i: i64 = 0; is_same && i < here.variants[position].payload_types.length(); i++) {
+            is_same = this.is_alike(here.variants[position].payload_types[i], there.variants[found].payload_types[i]);
+        }
+        if (!is_same) { return Result::Err(this.type_otherwise(of, Difference::Otherwise(f"has another variant `{name}`"))); }
+        return Result::Ok(found);
+    }
+
+    // ---- What cannot be carried ----
+
+    /// `written`, a name of this program, in the other's table.
+    text_of(&this, written: SymbolStr) -> SymbolStr { return this.to.intern(this.from.resolve_str(written)); }
+
+    absent(&this, named: DefId) -> NotCarried { return this.differing(named, Difference::Absent); }
+
+    otherwise(&this, named: DefId, how: String) -> NotCarried { return this.differing(named, Difference::Otherwise(how)); }
+
+    differing(&this, named: DefId, difference: Difference) -> NotCarried {
+        return NotCarried { name: String::from(this.from.names.shown_path(named)), difference: difference, declared: this.from.defs.span_of(named) };
+    }
+
+    type_otherwise(&this, t: TypeRef, difference: Difference) -> NotCarried {
+        const named: DefId = this.from.decl_index.def_of(t, this.from.type_arena);
+        return NotCarried {
+            name: String::from(this.from.type_arena.resolve_display_name(t)), difference: difference,
+            declared: if (named.is_valid()) { this.from.defs.span_of(named) } else { SourceSpan::none() },
+        };
+    }
+}
+
+/// A definition made in one program for one of the other.
+type struct CarriedDefinition {
+    from: DefId;
+    to:   DefId;
+}

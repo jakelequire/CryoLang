@@ -1344,8 +1344,31 @@ function size_for(items: i64) -> i64 { return items * 16; }
 - a cast to an integer of a float that the integer's type cannot hold;
 - a value of four gigabytes or more;
 - a signal handler for a fault (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`), or one that is told where the signal came from;
-- in calls of C: `setjmp`, `longjmp` and `vfork`, a call from C of a function with variable arguments, and the parts of the system's own thread, lock and wait calls that the standard library does not use;
-- any call of a C library in a build for another target than the compiler's own.
+- in calls of C: `setjmp`, `longjmp` and `vfork`, a call from C of a function with variable arguments, and the parts of the system's own thread, lock and wait calls that the standard library does not use.
+
+**Building for another machine.** The code still runs on the machine that compiles, as a program of that machine: when a build on Windows makes a Linux program, a `#` call that comes to a function written once for each system runs the `![windows]` one, and it opens this machine's files with this machine's calls.
+
+```cryo
+![linux]
+function separator() -> string { return "/"; }
+![windows]
+function separator() -> string { return "\\"; }
+
+const HERE: string = #separator();      // the machine that compiles
+
+function main() -> i32 {
+    const there: string = separator();  // the machine the program runs on
+    return HERE.length() as i32 - there.length() as i32;
+}
+```
+
+What is written after the `#` is a part of the program, though, and is read as the program has it: in `#size_for(LONG_BYTES)` the constant is the target's, and so is a `sizeof` among the arguments. The value given back becomes one of the program's own: a function in it is the program's function, and a number, a field and a variant keep their values where the two machines lay a type out differently.
+
+The two machines must agree on what passes between them. A function, a type or a constant that only the target has, one that takes, gives or holds something else on this machine, and a function whose body does not compile here are refused at the call (`E0650`), with what differs and where it is declared. Such code is declared for both machines, or runs when the program does, without `#`. A program that runs nothing while compiling needs none of this and is read once.
+
+An address of a constant that the result leads to is the constant's own where the constant is named after the `#`, and may be that of a copy of it where only a function that was called names it: compare what is there, not the addresses.
+
+**Without the standard library.** `#` calls, `#if`, `#const`, `#error`, `#warning` and macros need nothing of the standard library or the runtime, so a freestanding program may use them all, `new`, `delete` and panics in the code that runs included. What the language makes out of the library stays out of reach there as it does in the rest of the program: a growable array, `[T]`, is refused where nothing claims the `array` item (`E0203`), and an f-string where nothing makes its text (`E0202`); the message of `#error` is then a string literal.
 
 **Choosing code.** `#if` decides while compiling which code there is, and `#const` names a value that is worked out while compiling, by an expression that needs no `#` of its own:
 

@@ -1,0 +1,116 @@
+/// Carrying values: what lies in one program's image made what lies in the
+/// other's.  The bytes stay as they are, which `require_same_layout` has to
+/// allow of the value's type first, and each address among them is made that
+/// of what it leads to there.
+
+namespace compiler::compile_time::crossing_values;
+
+import compiler::compile_time::{ Crossing, NotCarried };
+import compiler::mir::{ MirProgram };
+import compiler::names::{ DefId };
+import compiler::thir::{ FunctionInstance, ThirFunctionUse, UsedFunction };
+import compiler::typeck::{ CalledFunction };
+import compiler::types::{ OverloadId, StaticAddress, StaticBlock, StaticBlockId, StaticBytes, StaticData, TypeRef };
+import std::collections::string::{ String };
+
+implement struct Crossing {
+    /// The constant `data`, of type `held`, in the other program.
+    value(mut &this, data: &StaticData, held: TypeRef) -> Result<StaticData, NotCarried> {
+        this.require_same_layout(held)?;
+        return this.data(data);
+    }
+
+    private data(mut &this, written: &StaticData) -> Result<StaticData, NotCarried> {
+        return match (written) {
+            StaticData::Integer(number)       => { Result::Ok(StaticData::Integer(number)) }
+            StaticData::Real(number)          => { Result::Ok(StaticData::Real(number)) }
+            StaticData::Null                  => { Result::Ok(StaticData::Null) }
+            StaticData::Text(text, bytes)     => { Result::Ok(StaticData::Text(text, bytes)) }
+            StaticData::Address(at)           => { Result::Ok(StaticData::Address(at)) }
+            StaticData::Function(entry)       => { Result::Ok(StaticData::Function(this.named_function(entry)?)) }
+            StaticData::Array(elements)       => { Result::Ok(StaticData::Array(this.every_one(&elements)?)) }
+            StaticData::Record(fields)        => { Result::Ok(StaticData::Record(this.every_one(&fields)?)) }
+            StaticData::Bytes(contents)       => { Result::Ok(StaticData::Bytes(this.contents(&contents)?)) }
+            StaticData::Contents(block)       => { Result::Ok(StaticData::Contents(this.block(block)?)) }
+            StaticData::AddressIn(block)      => { Result::Ok(StaticData::AddressIn(this.block(block)?)) }
+            StaticData::Block(block, offset)  => { Result::Ok(StaticData::Block(this.block(block)?, offset)) }
+            StaticData::Global(named, offset) => { Result::Ok(StaticData::Global(this.global(named)?, offset)) }
+            StaticData::Table(object, value)  => { Result::Ok(StaticData::Table(this.carried_type(object)?, this.carried_type(value)?)) }
+        };
+    }
+
+    private every_one(mut &this, written: &[StaticData]) -> Result<[StaticData], NotCarried> {
+        mut found: [StaticData] = [];
+        for (each in written.iterate_references()) { found.push(this.data(each)?); }
+        return Result::Ok(found);
+    }
+
+    private contents(mut &this, written: &StaticBytes) -> Result<StaticBytes, NotCarried> {
+        mut found: StaticBytes = StaticBytes::zeroed(0);
+        found.bytes.append(&written.bytes);
+        for (address in written.addresses.iterate_references()) { found.addresses.push(StaticAddress { offset: address.offset, data: this.data(&address.data)? }); }
+        return Result::Ok(found);
+    }
+
+    /// The block `written` in the other program's image.
+    block(mut &this, written: StaticBlockId) -> Result<StaticBlockId, NotCarried> {
+        match (this.blocks.get(&written.index)) {
+            Option::Some(known) => { return Result::Ok(known); }
+            Option::None        => { }
+        }
+        const made: StaticBlockId = StaticBlockId { index: this.to.const_table.blocks.length() };
+        this.to.const_table.blocks.push(StaticBlock { contents: StaticBytes::zeroed(0), alignment: this.from.const_table.blocks[written.index].alignment });
+        // One that leads back to itself leads to what is made here.
+        this.blocks.insert(written.index, made);
+        match (this.contents(&this.from.const_table.blocks[written.index].contents)) {
+            Result::Ok(found)   => { this.to.const_table.blocks[made.index].contents = found; }
+            Result::Err(failed) => {
+                this.blocks.remove(&written.index);
+                return Result::Err(failed);
+            }
+        }
+        return Result::Ok(made);
+    }
+
+    /// The function `entry`, which a constant leads to: declared, or made for
+    /// the types the code that ran used it at.
+    private named_function(mut &this, entry: OverloadId) -> Result<OverloadId, NotCarried> {
+        const ran: Option<UsedFunction> = this.from_program.shared.entries.made_for_run(entry);
+        const used: ThirFunctionUse = match (ran) {
+            Option::Some(UsedFunction::Function(found))          => { this.use_of(&found, TypeRef::invalid())? }
+            Option::Some(UsedFunction::OfElements(found, array)) => { this.use_of(&found, array)? }
+            _                                                    => { return this.entry(entry); }
+        };
+        const named: DefId = this.from.decl_index.entry_definition(entry);
+        mut asked: MirProgram = MirProgram::of_asked(this.to, this.to_program);
+        if (asked.instances.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent).is_none()) { return Result::Err(this.absent(named)); }
+        const made: OverloadId = asked.instances.entry_at(&used);
+        if (!this.is_alike(this.from.decl_index.entry_signature(entry), this.to.decl_index.entry_signature(made))) {
+            return Result::Err(this.otherwise(named, String::from("takes or gives other types")));
+        }
+        return Result::Ok(made);
+    }
+
+    /// How the other program names the instance `found`: a trait's method by
+    /// the type it is given to, `array` where that is valid, and any other by
+    /// its declaration.
+    private use_of(mut &this, found: &FunctionInstance, array: TypeRef) -> Result<ThirFunctionUse, NotCarried> {
+        const named: DefId = this.from.program.owner(found.function).item.definition;
+        const entry: OverloadId = this.from.decl_index.entry_of_def(named);
+        const owner: TypeRef = if (array.is_valid()) { array } else { found.owner };
+        mut trait_arguments: [TypeRef] = [];
+        for (argument in found.trait_arguments.iterate_references()) { trait_arguments.push(if (*argument == found.owner) { owner } else { *argument }); }
+        const called: CalledFunction = match (found.form) {
+            Option::Some(form)                               => { CalledFunction::GivenClosures(entry, form) }
+            Option::None if (found.implemented.is_valid()) => {
+                CalledFunction::Required(this.from.declared.trait_item_definition(found.implemented,
+                    this.from.declared.trait_item_slot(found.implemented, this.from.defs.leaf_of(named).spelling())), 0)
+            }
+            Option::None                                     => { CalledFunction::Declared(entry) }
+        };
+        return Result::Ok(ThirFunctionUse {
+            called: this.called(called)?, owner: this.carried_type(owner)?, arguments: this.carried_types(&found.arguments)?,
+            lent: this.carried_types(&found.lent)?, trait_arguments: this.carried_types(&trait_arguments)?, signature: TypeRef::invalid(),
+        });
+    }
+}

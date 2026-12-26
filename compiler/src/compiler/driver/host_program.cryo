@@ -1,0 +1,301 @@
+/// The program of a build for another machine, read a second time for this
+/// one: the code that runs while compiling is this machine's, and so is what
+/// it calls.  Its sources are the build's own, and nothing of it is written
+/// or emitted.
+///
+/// The code that runs is checked in the program being built, whose types and
+/// constants it is written with, carried into this one to run, and what it
+/// gives carried back.
+
+namespace compiler::driver::host_program;
+
+import compiler::ast::node_arena::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active };
+import compiler::compile_time::{ Crossing, Difference, NotCarried };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::driver::{ CompilerInstance, CompileTimeRuns, ProjectBuild };
+import compiler::hir::{ HirExpressionKind, HirOwner, OwnerId };
+import compiler::link::{ LinkerConfig };
+import compiler::mir::{ MirProgram, MissingPart };
+import compiler::names::{ DefId, ResBase };
+import compiler::project::{ InputKind, OutsideReads, ProjectConfig };
+import compiler::thir::{ BodyOwner, ThirBody };
+import compiler::typeck::{ CalledFunction, CheckedItems, CompilationContext };
+import compiler::types::{ StaticData, TypeRef };
+import std::alloc::box::{ Box };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+import std::core::drop::{ Drop };
+import std::core::mem;
+
+/// Reads the program of a build again, the first time code runs in it.
+type struct HostReader {
+    instance: CompilerInstance*;
+    config:   ProjectConfig*;
+    build:    mut ProjectBuild*;
+    /// What the build is making.
+    program:  mut MirProgram*;
+
+    /// The build's program as this machine has it; none in a build for this
+    /// machine, whose own program is that.
+    host_program(&this) -> Option<mut HostProgram*> {
+        const ctx: mut CompilationContext* = this.build.ctx;
+        if (LinkerConfig::linker_config_for_triple(ctx.options.target_triple).host) { return Option::None; }
+        if (this.build.host == null) {
+            mut config: ProjectConfig = this.config.clone();
+            config.target_triple = "";
+            // The sources are parsed on several threads, which the arena is
+            // not shared between.
+            const is_routed: boolean = cryo_alloc_arena_is_active();
+            cryo_alloc_arena_set_active(false);
+            this.build.host = HostProgram::of(this.instance.compile_project_to_context(config, ctx.options.mode.for_runs(), []), ctx, this.program);
+            cryo_alloc_arena_set_active(is_routed);
+        }
+        return Option::Some(this.build.host);
+    }
+}
+
+/// What carries code into the program of this machine and values out of it.
+type struct HostCrossings {
+    inward:  Crossing;
+    outward: Crossing;
+
+    /// The code `written`, a part of the item at `written_in`.
+    code(mut &this, written: ThirBody*, written_in: SourceSpan) -> Result<ThirBody*, NotCarried> {
+        const item: OwnerId = this.inward.item_at(written_in);
+        const body: ThirBody = this.inward.code(written, BodyOwner::Run(this.inward.to.program.owner(item).item.definition))?;
+        return Result::Ok(this.inward.to_program.thir.add_run(item, body));
+    }
+
+    /// The constant `data`, given where the type `held` of the program being
+    /// built was asked for.
+    value(mut &this, data: &StaticData, held: TypeRef) -> Result<StaticData, NotCarried> {
+        this.outward.returns(&this.inward);
+        return this.outward.value(data, this.inward.carried_type(held)?);
+    }
+}
+
+type struct HostProgram {
+    private build:   ProjectBuild;
+    /// The build this one is read for.
+    private target:  mut CompilationContext*;
+    /// Runs the code that this program's own bodies run while compiling.
+    private runs:    mut CompileTimeRuns*;
+    private items:   mut CheckedItems*;
+    /// None where this machine does not have the program at all.
+    private crossings: Option<HostCrossings>;
+    /// Whether it was said that this machine does not have it.
+    private is_said: boolean;
+
+    private static of(build: ProjectBuild, target: mut CompilationContext*, target_program: mut MirProgram*) -> mut HostProgram* {
+        const made: mut HostProgram* = new HostProgram {
+            build: build, target: target, runs: null, items: null, crossings: Option::None, is_said: false,
+        };
+        const ctx: mut CompilationContext* = made.build.ctx;
+        if (made.build.program == null) { return made; }
+        made.runs = new CompileTimeRuns { ctx: ctx, program: made.build.program, is_held_back: false, host: Option::None };
+        made.items = new CheckedItems { ctx: ctx, program: &ctx.program };
+        ctx.runner = Option::Some(&*made.runs);
+        ctx.const_table.items = Option::Some(&*made.items);
+        made.crossings = Option::Some(HostCrossings {
+            inward: Crossing::new(target, target_program, ctx, made.build.program), outward: Crossing::new(ctx, made.build.program, target, target_program),
+        });
+        made.note_sources();
+        return made;
+    }
+
+    context(&this) -> mut CompilationContext* { return this.build.ctx; }
+
+    program(&this) -> mut MirProgram* { return this.build.program; }
+
+    // ---- Carrying ----
+
+    /// The code `written`, a part of the item at `written_in` that runs for the
+    /// code at `span`, as this program has it; or what is to be reported, none
+    /// where that has been.
+    code(mut &this, written: ThirBody*, written_in: SourceSpan, span: SourceSpan) -> Result<ThirBody*, Option<Diagnostic>> {
+        const carried: Result<ThirBody*, NotCarried> = match (&this.crossings) {
+            Option::Some(crossings) => { crossings.code(written, written_in) }
+            Option::None            => { return Result::Err(this.not_read(span)); }
+        };
+        return match (carried) {
+            Result::Ok(body)    => { Result::Ok(body) }
+            Result::Err(failed) => { Result::Err(this.refusal(&failed, span, true)) }
+        };
+    }
+
+    /// The constant `data`, of the type `held` of the program being built,
+    /// that the code at `span` gave, in that program.
+    given(mut &this, data: &StaticData, held: TypeRef, span: SourceSpan) -> Result<StaticData, Option<Diagnostic>> {
+        const carried: Result<StaticData, NotCarried> = match (&this.crossings) {
+            Option::Some(crossings) => { crossings.value(data, held) }
+            Option::None            => { return Result::Err(this.not_read(span)); }
+        };
+        return match (carried) {
+            Result::Ok(value)   => { Result::Ok(value) }
+            Result::Err(failed) => { Result::Err(this.refusal(&failed, span, false)) }
+        };
+    }
+
+    // ---- What the build depends on ----
+
+    /// Have the build done again when a source changes that only this
+    /// machine's program has.
+    private note_sources(&this) -> void {
+        const reads: mut &OutsideReads = &this.target.source.outside_reads;
+        for (module_ in this.build.ctx.module_graph.modules.iterate_references()) {
+            if (!this.target.names.module_of_file(module_.file_path).is_valid()) { reads.read(InputKind::File, Str::new(module_.file_path)); }
+        }
+        for (header in this.build.ctx.source.imported_headers.iterate_references()) { reads.read(InputKind::File, header.as_str()); }
+    }
+
+    /// Count what the code run so far read as read by the build.
+    note_reads(&this) -> void { this.target.source.outside_reads.add(&this.build.ctx.source.outside_reads); }
+
+    // ---- What is refused ----
+
+    /// What is reported where the declarations of the program are refused on
+    /// this machine; none once that was.
+    private not_read(mut &this, span: SourceSpan) -> Option<Diagnostic> {
+        if (this.is_said) { return Option::None; }
+        this.is_said = true;
+        mut refusal: Diagnostic = this.headed(String::from("this code cannot run: the program does not compile on this machine"), span);
+        if (this.build.ctx != null && !this.build.ctx.diagnostics.diagnostics.is_empty()) { refusal = HostProgram::because(refusal, &this.build.ctx.diagnostics.diagnostics[0]); }
+        return Option::Some(refusal);
+    }
+
+    /// What is reported of `failed`, which the code at `span` uses where
+    /// `is_used`, and else is a part of what it gives.
+    private refusal(&this, failed: &NotCarried, span: SourceSpan, is_used: boolean) -> Option<Diagnostic> {
+        const message: String = match (&failed.difference) {
+            Difference::Refused                       => { return Option::None; }
+            Difference::Unfinished                    => { return Option::Some(CompileTimeRuns::needs_itself(span)); }
+            Difference::Absent if (is_used)         => { f"this code uses `{failed.name}`, which this machine does not have" }
+            Difference::Absent                        => { f"what this code gives holds `{failed.name}`, which the program being built does not have" }
+            Difference::Otherwise(how) if (is_used) => { f"this code uses `{failed.name}`, which is not the same on this machine: there it {how}" }
+            Difference::Otherwise(how)                => { f"what this code gives holds `{failed.name}`, which is not the same in the program being built: there it {how}" }
+        };
+        mut refusal: Diagnostic = this.headed(message, span);
+        if (failed.declared.has_location()) {
+            const machine: string = if (is_used) { this.target.options.target_triple } else { this.build.ctx.options.target_triple };
+            refusal = refusal.with_note_at(f"`{failed.name}` for {machine} is declared here", failed.declared);
+        }
+        return Option::Some(refusal.help(match (&failed.difference) {
+            Difference::Absent if (is_used) => { "declare it for this machine too, or run this code when the program runs, without `#`" }
+            _                               => { "declare it alike for both machines, or run this code when the program runs, without `#`" }
+        }));
+    }
+
+    /// Report the code at `span`, which comes to `part`, that this program
+    /// lacks, where something of it was refused; false where nothing was.
+    reports_missing(&this, part: MissingPart, span: SourceSpan) -> boolean {
+        const ctx: mut CompilationContext* = this.build.ctx;
+        if (!ctx.diagnostics.has_errors()) { return false; }
+        const cause: Option<Diagnostic> = HostProgram::cause_of(ctx, part, span);
+        match (&cause) {
+            Option::Some(error) => {
+                // The code itself, refused as it would be in a build for this machine.
+                if (error.span.is_at(&span)) {
+                    this.target.emit_diagnostic(error.clone());
+                    return true;
+                }
+                // What is refused for both machines has been reported.
+                for (reported in this.target.diagnostics.reports().iterate_references()) {
+                    if (reported.code == error.code && reported.span.is_at(&error.span)) { return true; }
+                }
+            }
+            Option::None        => { }
+        }
+        const refusal: Diagnostic = this.headed(f"this code uses {part.shown(ctx)}, which does not compile on this machine", span);
+        const explained: Diagnostic = match (&cause) {
+            Option::Some(error) => { HostProgram::because(refusal, error) }
+            Option::None        => { refusal }
+        };
+        this.target.emit_diagnostic(explained
+            .help("make it compile for this machine too, or run this code when the program runs, without `#`"));
+        return true;
+    }
+
+    /// Record, in the program `ctx` that only runs code, that the code at
+    /// `span` comes to `part`, which was refused there: whatever uses the code
+    /// is told so in turn.
+    static note_missing(ctx: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"this code uses {part.shown(ctx)}, which does not compile")
+            .at_with_label(span, "run while the program is compiled");
+        ctx.emit_diagnostic(match (&HostProgram::cause_of(ctx, part, span)) {
+            Option::Some(error) => { HostProgram::because(refusal, error) }
+            Option::None        => { refusal }
+        });
+    }
+
+    /// What refused `part`: the error at the code at `span` itself, else the
+    /// one in what declares `part`, else the one in the nearest item it comes
+    /// to by the names written in it; none where no such item has one.
+    private static cause_of(ctx: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> Option<Diagnostic> {
+        const errors: [Diagnostic] = ctx.diagnostics.reports();
+        for (error in errors.iterate_references()) { if (error.severity.is_error() && error.span.is_at(&span)) { return Option::Some(error.clone()); } }
+        mut met: HashSet<u32> = HashSet::<u32>::new();
+        mut items: [OwnerId] = match (part.item(ctx)) {
+            Option::Some(item) => { [item] }
+            Option::None       => { [] }
+        };
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const id: OwnerId = items[i];
+            if (!met.insert(id.index)) { continue; }
+            const item: &HirOwner = ctx.program.owner(id);
+            for (error in errors.iterate_references()) { if (error.severity.is_error() && error.span.within(&item.item.span)) { return Option::Some(error.clone()); } }
+            for (mut e: i64 = 0; e < item.expressions.length(); e++) {
+                const named: DefId = HostProgram::named_by(ctx, item, e);
+                if (!named.is_valid()) { continue; }
+                match (ctx.program.owner_of(ctx.defs.table_key(named))) {
+                    Option::Some(declared) => { items.push(declared); }
+                    Option::None           => { }
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    /// What the expression of `item` at `position` names or calls; invalid
+    /// where that is nothing with a declaration.
+    private static named_by(ctx: mut CompilationContext*, item: &HirOwner, position: i64) -> DefId {
+        const called: Option<CalledFunction> = match (ctx.checked_bodies.of(item.id)) {
+            Option::Some(results) => { results.functions.get(&(position as u32)) }
+            Option::None          => { Option::None }
+        };
+        return match (&item.expressions[position].kind) {
+            _ if (called.is_some())       => { called.unwrap().definition(ctx) }
+            HirExpressionKind::Path(path) => {
+                match (path.base) {
+                    ResBase::Def(definition) => { definition }
+                    _                        => { DefId::invalid() }
+                }
+            }
+            _                             => { DefId::invalid() }
+        };
+    }
+
+    /// `refusal` with `error` as its cause, and what caused that where it is
+    /// code that could not run either.
+    private static because(refusal: Diagnostic, error: &Diagnostic) -> Diagnostic {
+        mut explained: Diagnostic = if (error.span.has_location()) { refusal.with_note_at(error.message.as_str(), error.span) } else { refusal.with_note(error.message.as_str()) };
+        if (error.code == ErrorCode::E0650_COMPILE_TIME_RUN_FAILED) {
+            for (child in error.children.iterate_references()) { if (child.span.has_location()) { explained = explained.with_note_at(child.message.as_str(), child.span); } }
+        }
+        return explained;
+    }
+
+    private headed(&this, message: String, span: SourceSpan) -> Diagnostic {
+        const here: string = if (this.build.ctx != null) { this.build.ctx.options.target_triple } else { "this one" };
+        return Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message).at_with_label(span, "run while the program is compiled")
+            .with_note(f"such code runs on the machine that compiles, {here}, and the program is built for {this.target.options.target_triple}");
+    }
+}
+
+implement trait Drop for struct HostProgram {
+    drop(mut &this) -> void {
+        if (this.runs != null) { delete this.runs; }
+        if (this.items != null) { delete this.items; }
+        if (this.build.program != null) { delete this.build.program; }
+        if (this.build.ctx != null) { mem::drop(Box::<CompilationContext>::from_raw(this.build.ctx)); }
+    }
+}

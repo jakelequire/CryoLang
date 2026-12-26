@@ -52,7 +52,7 @@ import compiler::options::{
     BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook,
 };
 import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, PackageLibrary, PackageRoots, PathLine };
-import compiler::driver::{ CompileTimeRuns, PassID, PassRegistry, Provision, ProvisionSet };
+import compiler::driver::{ CompileTimeRuns, HostProgram, HostReader, PassID, PassRegistry, Provision, ProvisionSet };
 
 type struct CompilerConfig {
     show_ast:           boolean;
@@ -442,9 +442,12 @@ type struct ProjectBuild {
     result:  CompilationResult;
     ctx:     mut CompilationContext*;
     program: mut MirProgram*;
+    /// The program read again for this machine, where code ran in a build for
+    /// another; null in any other.  What the build reports may name its text.
+    host:    mut HostProgram*;
 
     /// A build refused before a context was made.
-    static refused() -> ProjectBuild { return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null, program: null }; }
+    static refused() -> ProjectBuild { return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null, program: null, host: null }; }
 }
 
 
@@ -1013,6 +1016,7 @@ type struct CompilerInstance {
             result.fixes_applied = FixApplier::apply(build.ctx.diagnostics, build.ctx.options.stdlib_root);
         }
         if (build.program != null) { delete build.program; }
+        if (build.host != null) { delete build.host; }
         if (build.ctx != null) {
             mem::drop(Box::<CompilationContext>::from_raw(build.ctx));
         }
@@ -1032,7 +1036,7 @@ type struct CompilerInstance {
         // The tallies count one compilation's defects; a process that
         // compiles again (each target of a build, every analysis of the
         // language server) must not report the last one's.
-        res::reset_compile_tallies();
+        if (!mode.is_within_build()) { res::reset_compile_tallies(); }
 
         // Precedence: CLI `--release`/`--dev`/`--profile=NAME` > cryoconfig
         // `[profile] default` > built-in `debug`.  Set before the clone
@@ -1091,7 +1095,7 @@ type struct CompilerInstance {
         options.emit_llvm = this.config.emit_llvm || config.emit_llvm;
         options.mir_phase = this.config.mir_phase;
         options.skipped_mir_passes = this.config.skipped_mir_passes.clone();
-        options.emitted_form = this.config.emitted_form;
+        if (!mode.is_within_build()) { options.emitted_form = this.config.emitted_form; }
         options.trace_releases = this.config.trace_releases;
         options.warnings_as_errors = this.config.warnings_as_errors;
         options.promoted_warnings = this.config.promoted_warnings.clone();
@@ -1103,7 +1107,7 @@ type struct CompilerInstance {
         const _box_config: Box<ProjectConfig> = Box::<ProjectConfig>::new(config.clone());
         const _box_ctx: Box<CompilationContext> = Box::<CompilationContext>::new(
             CompilationContext::new(options, config.discovery_root_path(), _box_config.into_raw()));
-        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null };
+        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null, host: null };
         build.result = this.run_project(&build, config);
         return build;
     }
@@ -1127,11 +1131,15 @@ type struct CompilerInstance {
         // would free that session-owned ctx mid-compile, and deactivating here
         // would push discovery/frontend allocations back to libc (the very leak
         // this arrangement fixes).  So both are gated to the non-LSP build path.
+        //
+        // A program read again within a build lies in that build's arena, and
+        // the build's LLVM context stays too.
+        const is_within_build: boolean = ctx.options.mode.is_within_build();
         const lsp_owns_arena: boolean = match (ctx.options.mode) {
             CompileMode::Lsp => { true }
             _                => { false }
         };
-        if (!lsp_owns_arena) {
+        if (!lsp_owns_arena && !is_within_build) {
             compiler::ast::node_arena::cryo_ast_arena_reset();
             // Defensive: guarantee this target STARTS with arena routing OFF, so
             // its survivor construction (below, pre-activation) always lands in
@@ -1142,7 +1150,7 @@ type struct CompilerInstance {
         // Same defensive reset for the LLVM context: dispose any leftover from
         // a prior target so this target starts on the global-context fallback
         // until its own context is published at Frontend.
-        compiler::codegen::llvm_types::dispose_codegen_context();
+        if (!is_within_build) { compiler::codegen::llvm_types::dispose_codegen_context(); }
 
         // Phase timings.  All marks are captured regardless; the report only
         // prints (success path) when the `time` area logs at info, so the
@@ -1199,7 +1207,7 @@ type struct CompilerInstance {
             triple: Str::new(ctx.options.target_triple), links: generates && ctx.options.link, look_again: false,
         });
         if (natives.failed) { return CompilationResult::failed(1, 0); }
-        if ((generates || this.config.locked) && !natives.record(lock_path.as_path(), this.config.locked)) {
+        if ((generates || (this.config.locked && !is_within_build)) && !natives.record(lock_path.as_path(), this.config.locked)) {
             return CompilationResult::failed(1, 0);
         }
         TimeTrace::span("stage", Str::new("resolve dependencies"), Str::new(config.project_name), stage_start);
@@ -1310,10 +1318,12 @@ type struct CompilerInstance {
         loader.set_lsp_overrides(overlays);
         loader.set_options(&*ctx.options);
         // The language server analyses its open buffers, which no index
-        // cache may stand in for; it keeps none.
-        if (ctx.options.mode != CompileMode::Lsp) {
-            loader.set_namespace_index_directory(
-                config.namespace_index_dir(ctx.options.mode != CompileMode::Check));
+        // cache may stand in for; it keeps none.  Nor does a program read
+        // again, which writes nothing.
+        match (ctx.options.mode) {
+            CompileMode::Lsp | CompileMode::ForRuns(_) => { }
+            CompileMode::Check                         => { loader.set_namespace_index_directory(config.namespace_index_dir(false)); }
+            _                                          => { loader.set_namespace_index_directory(config.namespace_index_dir(true)); }
         }
 
         stage_start = TimeTrace::now();
@@ -1333,11 +1343,7 @@ type struct CompilerInstance {
             // LSP mode owns stdout for JSON-RPC, so we skip rendering
             // there and let the LSP's diagnostic-publish path surface
             // the same diagnostics through `textDocument/publishDiagnostics`.
-            const skip_flush_disc: boolean = match (ctx.options.mode) {
-                CompileMode::Lsp => { true }
-                _                => { false }
-            };
-            if (!skip_flush_disc) {
+            if (ctx.options.mode.prints_diagnostics()) {
                 ctx.diagnostics.flush();
                 if (ctx.source.diag_renderer != null) {
                     ctx.source.diag_renderer.print_summary(
@@ -1349,6 +1355,7 @@ type struct CompilerInstance {
             // flushed above (gated on non-LSP mode).  This trailing marker
             // goes to stderr (never stdout) to avoid corrupting the
             // LSP JSON-RPC stream when the daemon embeds the compiler.
+            if (is_within_build) { return CompilationResult::failed(ctx.diagnostics.error_count, ctx.diagnostics.warning_count); }
             fmt::eprintf("error: module discovery failed\n");
             // Deactivate the arena in case LSP mode activated it early (above);
             // no-op on the build path, which activates it only once the frontend has run.  Keeps the
@@ -1381,7 +1388,7 @@ type struct CompilerInstance {
         // A run that generates no code (`cryo check`, the language server)
         // only reads: it verifies under `--locked` and writes nothing.
         const used_locks: [LockedVendor] = loader.collect_vendor_locks();
-        if (used_locks.length() > 0 && (ctx.options.mode.codegen_enabled() || this.config.locked)) {
+        if (used_locks.length() > 0 && (ctx.options.mode.codegen_enabled() || (this.config.locked && !is_within_build))) {
             if (!CompilerInstance::sync_vendor_lock(lock_path.as_path(), &used_locks, this.config.locked)) {
                 // Only `--locked` returns false (a drift/missing-entry gate
                 // failure); the diagnostic was already printed.
@@ -1495,8 +1502,9 @@ type struct CompilerInstance {
             if (package.origin == ModuleOrigin::Vendor) { ctx.diagnostics.mark_vendor_file(mci_info.file_path); }
         }
         // Only the language server asks which modules exist unloaded.
-        if (ctx.options.mode == CompileMode::Lsp) {
-            ctx.module_graph.indexed = loader.indexed_modules(ctx.intern_table);
+        match (ctx.options.mode) {
+            CompileMode::Lsp => { ctx.module_graph.indexed = loader.indexed_modules(ctx.intern_table); }
+            _                => { }
         }
         // Discovery is done with the packages; the graph answers by them now.
         mem::swap(&ctx.module_graph.package_roots, &loader.package_roots);
@@ -1614,7 +1622,7 @@ type struct CompilerInstance {
                 // Render the deferred diagnostics: this early return is between
                 // the discovery and end-of-compile flush points, so without
                 // this the buffered E0505 would never reach the terminal.
-                ctx.diagnostics.flush();
+                if (ctx.options.mode.prints_diagnostics()) { ctx.diagnostics.flush(); }
                 return CompilationResult::failed(ctx.diagnostics.error_count, 0);
             }
         }
@@ -1644,7 +1652,7 @@ type struct CompilerInstance {
             // Diagnostics are buffered until flush(); an early return that
             // skips it silently discards the error (same defect the E0505
             // path above documents).
-            ctx.diagnostics.flush();
+            if (ctx.options.mode.prints_diagnostics()) { ctx.diagnostics.flush(); }
             return CompilationResult::failed(ctx.diagnostics.error_count, 0);
         }
 
@@ -1832,7 +1840,9 @@ type struct CompilerInstance {
         // clone and ctx.options.stdlib_root, both above).  Deactivated before result
         // construction below (success) and in `project_failure_release` (every
         // pass-failure path), so the active flag never leaks past a target.
-        compiler::ast::node_arena::cryo_alloc_arena_set_active(true);
+        // A program read again within a build lives as long as that build
+        // reports, which may be past its arena.
+        if (!is_within_build) { compiler::ast::node_arena::cryo_alloc_arena_set_active(true); }
 
         // -- Per-target LLVM context: CREATE -----------------------------
         // Publish a fresh LLVMContextRef for this target's codegen.  All leaf
@@ -1849,8 +1859,8 @@ type struct CompilerInstance {
         // context is logically freed each compile.  Skipping the create avoids
         // that entirely; the null disposes downstream are no-ops.
         match (ctx.options.mode) {
-            CompileMode::Lsp => { }
-            _ => { compiler::codegen::llvm_types::set_codegen_context_new(); }
+            CompileMode::Lsp | CompileMode::ForRuns(_) => { }
+            _                                          => { compiler::codegen::llvm_types::set_codegen_context_new(); }
         }
 
         // Allocate local buffers for per-module ASTs and scopes.
@@ -1877,7 +1887,16 @@ type struct CompilerInstance {
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
         if (!CompilerInstance::declare_from_hir(ctx, &ctx.program, &ctx.heads)) { return this.project_failure_release(ctx, ast_buf); }
         const program: mut MirProgram* = new MirProgram::new(ctx);
-        mut runs: CompileTimeRuns = CompileTimeRuns { ctx: ctx, program: program, is_held_back: ctx.diagnostics.has_errors() };
+        // What the code that runs uses is checked and built when it is asked
+        // for.
+        if (is_within_build) {
+            build.program = program;
+            this.end_target(ctx, ast_buf);
+            return CompilationResult::ok(PathBuf::new());
+        }
+        mut runs: CompileTimeRuns = CompileTimeRuns {
+            ctx: ctx, program: program, is_held_back: ctx.diagnostics.has_errors(), host: Option::Some(HostReader { instance: &this, config: &config, build: build, program: program }),
+        };
         ctx.runner = Option::Some(&runs);
         mut items: CheckedItems = CheckedItems { ctx: ctx, program: &ctx.program };
         ctx.const_table.items = Option::Some(&items);
@@ -1904,7 +1923,7 @@ type struct CompilerInstance {
                 build.program = null;
                 ctx.checked_program = new CheckedProgram::new(ctx);
                 if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
-                CompilerInstance::end_target(ast_buf);
+                this.end_target(ctx, ast_buf);
                 return CompilationResult::ok(PathBuf::new());
             }
             _ => { }
@@ -2138,11 +2157,7 @@ type struct CompilerInstance {
         // as a green build until the linker fails with `undefined reference`.
         // The language server reads `ctx.diagnostics.diagnostics` directly
         // and has no stream for the renderer, so it skips the flush.
-        const skip_flush: boolean = match (ctx.options.mode) {
-            CompileMode::Lsp => { true }
-            _                => { false }
-        };
-        if (!skip_flush) { CompilerInstance::print_diagnostics(ctx); }
+        if (ctx.options.mode.prints_diagnostics()) { CompilerInstance::print_diagnostics(ctx); }
 
         // -- Per-target arena: DEACTIVATE (success path) -----------------
         // Frontend -> codegen -> linking are done.  Turn routing off so the
@@ -2617,7 +2632,7 @@ type struct CompilerInstance {
     project_failure_release(&this, ctx: mut CompilationContext*,
                             ast_buf: mut void*)
             -> CompilationResult {
-        CompilerInstance::end_target(ast_buf);
+        this.end_target(ctx, ast_buf);
         return this.project_failure(ctx);
     }
 
@@ -2631,12 +2646,14 @@ type struct CompilerInstance {
     }
 
     /// Let go of what `run_project` holds for the target it stops early on.
-    static end_target(ast_buf: mut void*) -> void {
-        // The arena's active flag never leaks past a target into the next
-        // one's survivor construction.
-        compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
-        // Nor does its LLVM context, with any modules or types built in it.
-        compiler::codegen::llvm_types::dispose_codegen_context();
+    private end_target(&this, ctx: CompilationContext*, ast_buf: mut void*) -> void {
+        if (!ctx.options.mode.is_within_build()) {
+            // The arena's active flag never leaks past a target into the next
+            // one's survivor construction.
+            compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
+            // Nor does its LLVM context, with any modules or types built in it.
+            compiler::codegen::llvm_types::dispose_codegen_context();
+        }
         libc::free(ast_buf);
     }
 
@@ -2666,11 +2683,7 @@ type struct CompilerInstance {
         // as a library inside another process.  The diagnostic array stays
         // populated for the LSP to read and emit as JSON.
         CompilerInstance::report_unstamped_decls(ctx);
-        const skip_flush: boolean = match (ctx.options.mode) {
-            CompileMode::Lsp => { true }
-            _                => { false }
-        };
-        if (!skip_flush) {
+        if (ctx.options.mode.prints_diagnostics()) {
             ctx.diagnostics.flush();
             if (ctx.source.diag_renderer != null) {
                 ctx.source.diag_renderer.print_summary(

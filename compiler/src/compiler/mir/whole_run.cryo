@@ -5,6 +5,7 @@
 namespace compiler::mir::whole_run;
 
 import compiler::declarations::{ InstanceTypes };
+import compiler::hir::{ OwnerId };
 import compiler::mir::{
     MirBody, MirFunction, MirInstance, MirLocalId, MirProgram, MirRvalue, MirStatementKind, NotedUses, ObjectTable, UnnamedUse, UsedCallee,
 };
@@ -12,6 +13,54 @@ import compiler::names::{ DefId, SymbolStr };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{ OverloadId, TypeArena, TypeRef };
 import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+
+/// The first thing found that a run comes to and that was not built.
+type enum MissingPart {
+    Function(OverloadId);
+    /// The value of a global.
+    Value(DefId);
+    Type(TypeRef);
+    /// The code itself, or something of no name that it uses.
+    Itself;
+}
+
+implement enum MissingPart {
+    /// What declares it in `ctx`'s program; invalid for what nothing does.
+    definition(&this, ctx: CompilationContext*) -> DefId {
+        return match (this) {
+            MissingPart::Function(entry) => { ctx.decl_index.entry_definition(entry) }
+            MissingPart::Value(global)   => { global }
+            MissingPart::Type(t)         => { ctx.decl_index.def_of(t, ctx.type_arena) }
+            MissingPart::Itself          => { DefId::invalid() }
+        };
+    }
+
+    /// The item that declares it; none for what no item does.
+    item(&this, ctx: CompilationContext*) -> Option<OwnerId> {
+        const declared: DefId = this.definition(ctx);
+        return if (declared.is_valid()) { ctx.program.owner_of(ctx.defs.table_key(declared)) } else { Option::None };
+    }
+
+    /// Whether the check of it has begun and not ended: it holds the code
+    /// that comes to it, or waits for what does.
+    is_being_checked(&this, ctx: CompilationContext*) -> boolean {
+        return match (this.item(ctx)) {
+            Option::Some(item) => { ctx.checked_bodies.is_unfinished(item) }
+            Option::None       => { false }
+        };
+    }
+
+    /// How a message names it.
+    shown(&this, ctx: CompilationContext*) -> String {
+        const declared: DefId = this.definition(ctx);
+        return match (this) {
+            MissingPart::Type(t)            => { f"`{ctx.type_arena.resolve_display_name(t)}`" }
+            _ if (declared.is_valid())      => { f"`{ctx.names.shown_path(declared)}`" }
+            _                               => { String::from("something") }
+        };
+    }
+}
 
 type struct WholeRun {
     private ctx:      mut CompilationContext*;
@@ -20,48 +69,51 @@ type struct WholeRun {
     private reached:  [MirInstance*];
     /// The types met, by their keys.
     private types:    HashSet<u64>;
-    /// Whether nothing met so far is missing.
-    private is_whole: boolean;
+    /// None while nothing met so far is missing.
+    private missing:  Option<MissingPart>;
 
     /// Whether `entry` and all it uses are among the bodies of `program`,
     /// linked, but for what is written in no Cryo.
     static of(ctx: mut CompilationContext*, program: MirProgram*, entry: OverloadId) -> boolean {
         mut run: WholeRun = WholeRun::new(ctx, program);
         run.function_(entry);
-        return run.comes_to_nothing_missing();
+        return run.first_missing().is_none();
     }
 
-    /// Whether all that `instance`, one of those bodies, uses is.
-    static from(ctx: mut CompilationContext*, program: MirProgram*, instance: MirInstance*) -> boolean {
+    /// What `instance`, one of those bodies, uses that is not; none where all
+    /// of it is.
+    static missing_from(ctx: mut CompilationContext*, program: MirProgram*, instance: MirInstance*) -> Option<MissingPart> {
         mut run: WholeRun = WholeRun::new(ctx, program);
-        run.body(instance, true);
-        return run.comes_to_nothing_missing();
+        run.body(instance, true, MissingPart::Itself);
+        return run.first_missing();
     }
 
     private static new(ctx: mut CompilationContext*, program: MirProgram*) -> WholeRun {
-        return WholeRun { ctx: ctx, program: program, seen: HashSet::<u64>::new(), reached: [], types: HashSet::<u64>::new(), is_whole: true };
+        return WholeRun { ctx: ctx, program: program, seen: HashSet::<u64>::new(), reached: [], types: HashSet::<u64>::new(), missing: Option::None };
     }
 
-    private comes_to_nothing_missing(mut &this) -> boolean {
-        for (mut i: i64 = 0; i < this.reached.length() && this.is_whole; i++) {
+    private first_missing(mut &this) -> Option<MissingPart> {
+        for (mut i: i64 = 0; i < this.reached.length() && this.missing.is_none(); i++) {
             this.named(this.reached[i], &NotedUses::of(this.reached[i]));
             this.unnamed(&UnnamedUse::of(this.reached[i]));
             this.typed(this.reached[i]);
         }
-        return this.is_whole;
+        return this.missing;
     }
+
+    private miss(mut &this, part: MissingPart) -> void { if (this.missing.is_none()) { this.missing = Option::Some(part); } }
 
     private function_(mut &this, entry: OverloadId) -> void {
         // One used where nothing gives it was refused there.
-        if (!entry.is_valid()) { this.is_whole = false; return; }
-        this.body(this.program.bodies.function_body(entry), this.program.thir.has_body(entry));
+        if (!entry.is_valid()) { this.miss(MissingPart::Itself); return; }
+        this.body(this.program.bodies.function_body(entry), this.program.thir.has_body(entry), MissingPart::Function(entry));
     }
 
-    /// Meet `found`, null where there is none; `is_written` where there has to
-    /// be one.
-    private body(mut &this, found: MirInstance*, is_written: boolean) -> void {
+    /// Meet `found`, the body of `part`, null where there is none;
+    /// `is_written` where there has to be one.
+    private body(mut &this, found: MirInstance*, is_written: boolean, part: MissingPart) -> void {
         if (found == null) {
-            this.is_whole = this.is_whole && !is_written;
+            if (is_written) { this.miss(part); }
             return;
         }
         if (this.seen.insert(found as u64)) { this.reached.push(found); }
@@ -84,18 +136,14 @@ type struct WholeRun {
     }
 
     private global(mut &this, definition: DefId) -> void {
-        const has_value: boolean = match (this.ctx.program.owner_of(this.ctx.defs.table_key(definition))) {
-            Option::Some(owner) => { this.ctx.program.owner(owner).value_or_body().is_some() }
-            Option::None        => { false }
-        };
-        this.body(this.program.bodies.global_body(definition), has_value);
+        this.body(this.program.bodies.global_body(definition), this.program.thir.has_value(definition), MissingPart::Value(definition));
     }
 
     private unnamed(mut &this, uses: &[UnnamedUse]) -> void {
         for (mut i: i64 = 0; i < uses.length(); i++) {
             match (uses[i]) {
                 UnnamedUse::Release(released)    => {
-                    if (this.ctx.needs_release(released)) { this.body(this.program.bodies.release_body(released), true); }
+                    if (this.ctx.needs_release(released)) { this.body(this.program.bodies.release_body(released), true, MissingPart::Type(released)); }
                 }
                 UnnamedUse::Table(value, object) => { this.table(this.ctx.object_table_symbol(object, value)); }
             }
@@ -132,7 +180,7 @@ type struct WholeRun {
             if (!this.types.insert(met.key())) { continue; }
             const template: TypeRef = arena.inst_generic_base(met);
             if (!met.is_valid() || this.ctx.defs.is_refused(this.ctx.decl_index.registered_def(if (template.is_valid()) { template } else { met }))) {
-                this.is_whole = false;
+                this.miss(MissingPart::Type(met));
                 return;
             }
             for (mut i: i64 = 0; i < arena.part_count(met); i++) { waiting.push(arena.part_at(met, i)); }
@@ -150,6 +198,6 @@ type struct WholeRun {
             this.unnamed(&[UnnamedUse::Release(table.owner)]);
             return;
         }
-        this.is_whole = false;
+        this.miss(MissingPart::Itself);
     }
 }

@@ -1,0 +1,310 @@
+/// Carrying code: a body of one program made a body of the other, node by
+/// node, each naming what its own names there.
+///
+/// Only what the code itself names is carried.  A function it calls is the
+/// other program's own, with that program's body and the globals that body
+/// reads; a constant the code names is this program's, and goes with its
+/// value.
+
+namespace compiler::compile_time::crossing_code;
+
+import compiler::compile_time::{ CarriedDefinition, Crossing, Difference, NotCarried };
+import compiler::declarations::{ InstanceTypes };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ HirItemKind, HirOwner };
+import compiler::modules::{ ModulePath };
+import compiler::names::{ DefId, DefKey, DefKind };
+import compiler::thir::{
+    BodyOwner, ExpressionId, FieldPattern, FieldValue, NewContent, PatternId, ThirArm, ThirAssembly, ThirAwait, ThirBlock, ThirBody, ThirCall, ThirCallee, ThirExpression,
+    ThirExpressionKind, ThirFunctionUse, ThirLiteral, ThirLocal, ThirMatch, ThirNew, ThirPattern, ThirPatternKind, ThirScope, ThirStatement,
+};
+import compiler::typeck::{ CalledFunction, ClosureForm, ParameterTaken };
+import compiler::types::{ GlobalEntry, TypeRef };
+import std::collections::string::{ String };
+
+implement struct Crossing {
+    /// The body `written` in the other program, where it is the body of
+    /// `owner`.
+    code(mut &this, written: &ThirBody, owner: BodyOwner) -> Result<ThirBody, NotCarried> {
+        mut made: ThirBody = ThirBody::new(owner, this.carried_type(written.result)?);
+        made.parameters.append(&written.parameters);
+        made.context = written.context;
+        made.future = this.carried_type(written.future)?;
+        made.value = written.value;
+        made.loop_count = written.loop_count;
+        for (local in written.locals.iterate_references()) {
+            made.locals.push(ThirLocal {
+                name: this.text_of(local.name), kind: local.kind, local_type: this.carried_type(local.local_type)?, mutable: local.mutable, scope: local.scope,
+                span: local.span, name_span: local.name_span, value_point: local.value_point,
+            });
+        }
+        for (scope in written.scopes.iterate_references()) { made.scopes.push(ThirScope { kind: scope.kind, parent: scope.parent, span: scope.span }); }
+        for (expression in written.expressions.iterate_references()) {
+            made.expressions.push(ThirExpression {
+                kind: this.expression(written, expression)?, value_type: this.carried_type(expression.value_type)?, span: expression.span, scope: expression.scope,
+            });
+        }
+        for (pattern in written.patterns.iterate_references()) {
+            made.patterns.push(ThirPattern { kind: this.pattern(pattern)?, matched_type: this.carried_type(pattern.matched_type)?, span: pattern.span });
+        }
+        for (nested in written.nested.iterate_references()) { made.nested.push(this.code(nested, BodyOwner::Lambda)?); }
+        for (closure in written.closures.iterate_references()) {
+            match (closure.owner) {
+                BodyOwner::Closure(held) => { made.closures.push(this.code(closure, BodyOwner::Closure(this.carried_type(held)?))?); }
+                _                        => { this.from.ice_at("the body of a closure is no closure's", closure.expression(closure.value).span); }
+            }
+        }
+        return Result::Ok(made);
+    }
+
+    private expression(mut &this, body: &ThirBody, written: &ThirExpression) -> Result<ThirExpressionKind, NotCarried> {
+        return match (&written.kind) {
+            ThirExpressionKind::Local(local)               => { Result::Ok(ThirExpressionKind::Local(local)) }
+            ThirExpressionKind::Global(named)              => { Result::Ok(ThirExpressionKind::Global(this.global(named)?)) }
+            ThirExpressionKind::Field(whole, position)     => {
+                Result::Ok(ThirExpressionKind::Field(whole, this.field_position(body.expression(whole).value_type, position)?))
+            }
+            ThirExpressionKind::Index(whole, index)        => { Result::Ok(ThirExpressionKind::Index(whole, index)) }
+            ThirExpressionKind::Dereference(place, origin) => { Result::Ok(ThirExpressionKind::Dereference(place, origin)) }
+            ThirExpressionKind::Copy(place)                => { Result::Ok(ThirExpressionKind::Copy(place)) }
+            ThirExpressionKind::Move(place)                => { Result::Ok(ThirExpressionKind::Move(place)) }
+            ThirExpressionKind::Borrow(place, origin)      => { Result::Ok(ThirExpressionKind::Borrow(place, origin)) }
+            ThirExpressionKind::Discriminant(place)        => { Result::Ok(ThirExpressionKind::Discriminant(place)) }
+            ThirExpressionKind::Literal(literal)           => { Result::Ok(ThirExpressionKind::Literal(literal)) }
+            ThirExpressionKind::Function(used)             => { Result::Ok(ThirExpressionKind::Function(this.used(&used)?)) }
+            ThirExpressionKind::Lambda(nested)             => { Result::Ok(ThirExpressionKind::Lambda(nested)) }
+            // What a type measures is asked of the program being built.
+            ThirExpressionKind::SizeOf(measured)           => { Result::Ok(ThirExpressionKind::Literal(ThirLiteral::Integer(InstanceTypes { ctx: this.from }.stored(measured).size_bytes() as u128, false))) }
+            ThirExpressionKind::AlignOf(measured)          => { Result::Ok(ThirExpressionKind::Literal(ThirLiteral::Integer(InstanceTypes { ctx: this.from }.stored(measured).alignment() as u128, false))) }
+            ThirExpressionKind::Unary(operation, value)    => { Result::Ok(ThirExpressionKind::Unary(operation, value)) }
+            ThirExpressionKind::Binary(operation, left, right) => { Result::Ok(ThirExpressionKind::Binary(operation, left, right)) }
+            ThirExpressionKind::Convert(value, conversion) => { Result::Ok(ThirExpressionKind::Convert(value, conversion)) }
+            ThirExpressionKind::Call(call)                 => { Result::Ok(ThirExpressionKind::Call(this.call(&call)?)) }
+            ThirExpressionKind::Tuple(parts)               => { Result::Ok(ThirExpressionKind::Tuple(Crossing::copied(&parts))) }
+            ThirExpressionKind::Struct(fields)             => { Result::Ok(ThirExpressionKind::Struct(this.fields(written.value_type, &fields)?)) }
+            ThirExpressionKind::Variant(position, payload) => {
+                Result::Ok(ThirExpressionKind::Variant(this.variant_position(written.value_type, position)?, Crossing::copied(&payload)))
+            }
+            ThirExpressionKind::Array(parts)               => { Result::Ok(ThirExpressionKind::Array(Crossing::copied(&parts))) }
+            ThirExpressionKind::GrowableArray(parts)       => { Result::Ok(ThirExpressionKind::GrowableArray(Crossing::copied(&parts))) }
+            ThirExpressionKind::Repeat(repeat)             => { Result::Ok(ThirExpressionKind::Repeat(repeat)) }
+            ThirExpressionKind::Closure(captured)          => { Result::Ok(ThirExpressionKind::Closure(Crossing::copied(&captured))) }
+            ThirExpressionKind::New(made)                  => {
+                const content: NewContent = match (&made.content) {
+                    NewContent::Value(value)    => { NewContent::Value(value) }
+                    NewContent::Fields(fields)  => { NewContent::Fields(this.fields(made.allocated, &fields)?) }
+                    NewContent::Elements(count) => { NewContent::Elements(count) }
+                };
+                Result::Ok(ThirExpressionKind::New(ThirNew { allocated: this.carried_type(made.allocated)?, content: content }))
+            }
+            ThirExpressionKind::Delete(place)              => { Result::Ok(ThirExpressionKind::Delete(place)) }
+            ThirExpressionKind::Release(place)             => { Result::Ok(ThirExpressionKind::Release(place)) }
+            ThirExpressionKind::Assign(place, value)       => { Result::Ok(ThirExpressionKind::Assign(place, value)) }
+            ThirExpressionKind::Block(block)               => { Result::Ok(ThirExpressionKind::Block(Crossing::block_of(&block))) }
+            ThirExpressionKind::If(choice)                 => { Result::Ok(ThirExpressionKind::If(choice)) }
+            ThirExpressionKind::Match(choice)              => { Result::Ok(ThirExpressionKind::Match(Crossing::match_of(&choice))) }
+            ThirExpressionKind::Loop(repeated)             => { Result::Ok(ThirExpressionKind::Loop(repeated)) }
+            ThirExpressionKind::Break(left)                => { Result::Ok(ThirExpressionKind::Break(left)) }
+            ThirExpressionKind::Continue(repeated)         => { Result::Ok(ThirExpressionKind::Continue(repeated)) }
+            ThirExpressionKind::Return(leaving)            => { Result::Ok(ThirExpressionKind::Return(leaving)) }
+            ThirExpressionKind::Await(waited)              => {
+                mut carried: ThirAwait = waited;
+                carried.ready = this.variant_position(body.expression(waited.poll).value_type, waited.ready)?;
+                Result::Ok(ThirExpressionKind::Await(carried))
+            }
+            ThirExpressionKind::Constant(block)            => {
+                this.require_same_layout(written.value_type)?;
+                Result::Ok(ThirExpressionKind::Constant(this.block(block)?))
+            }
+            ThirExpressionKind::Assembly(assembly)         => { Result::Ok(ThirExpressionKind::Assembly(Crossing::assembly_of(&assembly))) }
+            // Only a body over type parameters has one, and no code runs there.
+            ThirExpressionKind::StaticMatch(_) | ThirExpressionKind::BoundedOperator(_) => {
+                this.from.ice_at("code that runs while compiling is left to types", written.span);
+                Result::Err(NotCarried { name: String::new(), difference: Difference::Refused, declared: written.span })
+            }
+        };
+    }
+
+    private static copied(parts: &[ExpressionId]) -> [ExpressionId] {
+        mut same: [ExpressionId] = [];
+        same.append(parts);
+        return same;
+    }
+
+    private static block_of(written: &ThirBlock) -> ThirBlock {
+        mut statements: [ThirStatement] = [];
+        for (statement in written.statements.iterate_references()) { statements.push(ThirStatement { kind: statement.kind, scope: statement.scope, span: statement.span }); }
+        return ThirBlock { statements: statements, value: written.value, scope: written.scope, kept: written.kept, is_unsafe: written.is_unsafe };
+    }
+
+    private static match_of(written: &ThirMatch) -> ThirMatch {
+        mut arms: [ThirArm] = [];
+        for (arm in written.arms.iterate_references()) {
+            mut same: ThirArm = ThirArm { patterns: [], guard: arm.guard, given: [], body: arm.body, scope: arm.scope, span: arm.span };
+            same.patterns.append(&arm.patterns);
+            same.given.append(&arm.given);
+            arms.push(same);
+        }
+        return ThirMatch { subject: written.subject, arms: arms };
+    }
+
+    private static assembly_of(written: &ThirAssembly) -> ThirAssembly {
+        mut same: ThirAssembly = ThirAssembly { dialect: written.dialect, pieces: [], operands: [], clobbers: [] };
+        same.pieces.append(&written.pieces);
+        same.operands.append(&written.operands);
+        same.clobbers.append(&written.clobbers);
+        return same;
+    }
+
+    /// The fields a value of the struct `of` is made with.
+    private fields(mut &this, of: TypeRef, written: &[FieldValue]) -> Result<[FieldValue], NotCarried> {
+        this.require_same_fields(of)?;
+        mut found: [FieldValue] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { found.push(FieldValue { field: this.field_position(of, written[i].field)?, value: written[i].value }); }
+        return Result::Ok(found);
+    }
+
+    private pattern(mut &this, written: &ThirPattern) -> Result<ThirPatternKind, NotCarried> {
+        return match (&written.kind) {
+            ThirPatternKind::Wildcard               => { Result::Ok(ThirPatternKind::Wildcard) }
+            ThirPatternKind::Binding(local, mode)   => { Result::Ok(ThirPatternKind::Binding(local, mode)) }
+            ThirPatternKind::Literal(literal)       => { Result::Ok(ThirPatternKind::Literal(literal)) }
+            ThirPatternKind::Range(first, last)     => { Result::Ok(ThirPatternKind::Range(first, last)) }
+            ThirPatternKind::Constant(place)        => { Result::Ok(ThirPatternKind::Constant(place)) }
+            ThirPatternKind::Test(local, condition) => { Result::Ok(ThirPatternKind::Test(local, condition)) }
+            ThirPatternKind::Behind(inner)          => { Result::Ok(ThirPatternKind::Behind(inner)) }
+            ThirPatternKind::Variant(position, payload) => {
+                mut parts: [PatternId] = [];
+                parts.append(&payload);
+                Result::Ok(ThirPatternKind::Variant(this.variant_position(written.matched_type, position)?, parts))
+            }
+            ThirPatternKind::Fields(fields)         => {
+                mut found: [FieldPattern] = [];
+                for (mut i: i64 = 0; i < fields.length(); i++) {
+                    found.push(FieldPattern { field: this.field_position(written.matched_type, fields[i].field)?, pattern: fields[i].pattern });
+                }
+                Result::Ok(ThirPatternKind::Fields(found))
+            }
+        };
+    }
+
+    // ---- Functions ----
+
+    private call(mut &this, written: &ThirCall) -> Result<ThirCall, NotCarried> {
+        const callee: ThirCallee = match (&written.callee) {
+            ThirCallee::Function(used)        => { ThirCallee::Function(this.used(&used)?) }
+            ThirCallee::Intrinsic(kind, used) => { ThirCallee::Intrinsic(kind, this.used(&used)?) }
+            ThirCallee::Object(trait_, slot)  => {
+                const method: DefId = this.definition(this.from.declared.trait_item_definition(trait_, slot))?;
+                const declaring: DefId = this.definition(trait_)?;
+                ThirCallee::Object(declaring, this.to.declared.trait_item_slot(declaring, this.to.defs.leaf_of(method).spelling()))
+            }
+            ThirCallee::Value(value)          => { ThirCallee::Value(value) }
+            ThirCallee::Closure(held)         => { ThirCallee::Closure(this.carried_type(held)?) }
+        };
+        return Result::Ok(ThirCall { callee: callee, arguments: Crossing::copied(&written.arguments), location: written.location });
+    }
+
+    private used(mut &this, written: &ThirFunctionUse) -> Result<ThirFunctionUse, NotCarried> {
+        return Result::Ok(ThirFunctionUse {
+            called: this.called(written.called)?, owner: this.carried_type(written.owner)?, arguments: this.carried_types(&written.arguments)?,
+            lent: this.carried_types(&written.lent)?, trait_arguments: this.carried_types(&written.trait_arguments)?, signature: this.carried_type(written.signature)?,
+        });
+    }
+
+    called(mut &this, written: CalledFunction) -> Result<CalledFunction, NotCarried> {
+        return match (written) {
+            CalledFunction::Declared(entry)              => { Result::Ok(CalledFunction::Declared(this.entry(entry)?)) }
+            CalledFunction::GivenClosures(entry, form)   => { Result::Ok(CalledFunction::GivenClosures(this.entry(entry)?, this.form(form)?)) }
+            CalledFunction::Required(method, position)   => { Result::Ok(CalledFunction::Required(this.definition(method)?, position)) }
+            CalledFunction::ForEveryType(method, position) => { Result::Ok(CalledFunction::ForEveryType(this.definition(method)?, this.head_for_every_type(method, position)?)) }
+            CalledFunction::ThroughObject(method)        => { Result::Ok(CalledFunction::ThroughObject(this.definition(method)?)) }
+            CalledFunction::OfArray(method)              => { Result::Ok(CalledFunction::OfArray(this.definition(method)?)) }
+        };
+    }
+
+    /// The form a function that takes closures has where `form` is one of its
+    /// counterpart.
+    private form(mut &this, form: u32) -> Result<u32, NotCarried> {
+        const written: &ClosureForm = this.from.closure_forms.at(form);
+        const named: DefId = this.from.program.owner(written.function).item.definition;
+        const counterpart: DefId = this.definition(named)?;
+        const declared: &HirOwner = match (this.to.program.owner_of(this.to.defs.table_key(counterpart))) {
+            Option::Some(id) => { this.to.program.owner(id) }
+            Option::None     => { return Result::Err(this.absent(named)); }
+        };
+        mut taken: [ParameterTaken] = [];
+        taken.append(&written.taken);
+        mut called_by: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.parameters.length(); i++) {
+            const parameter: TypeRef = written.parameters[i];
+            called_by.push(if (parameter.is_valid()) { this.carried_type(this.from.type_arena.lookup(parameter).as_generic_param().called_by)? } else { parameter });
+        }
+        return match (&declared.item.kind) {
+            HirItemKind::Function(signature) => { Result::Ok(this.to.closure_form(declared, &signature, &called_by, taken)) }
+            _                                => { Result::Err(this.absent(named)) }
+        };
+    }
+
+    /// Where the implementation for every type at `position`, which gives
+    /// `method`, is among the other program's.
+    private head_for_every_type(&this, method: DefId, position: i64) -> Result<i64, NotCarried> {
+        for (head in this.from.heads.iterate_references()) {
+            if (!head.for_every_type || head.position != position) { continue; }
+            const written: SourceSpan = this.from.program.owner(head.implementation).item.span;
+            for (candidate in this.to.heads.iterate_references()) {
+                if (candidate.for_every_type && this.to.program.owner(candidate.implementation).item.span.is_at(&written)) { return Result::Ok(candidate.position); }
+            }
+        }
+        return Result::Err(this.otherwise(method, String::from("is implemented otherwise")));
+    }
+
+    // ---- Globals ----
+
+    /// What stands for the global `named` in the other program.  A constant
+    /// goes with its value: it is what the program being built says it is.
+    /// One that can change is the other program's own, as are those a
+    /// function called there reads.
+    global(mut &this, named: DefId) -> Result<DefId, NotCarried> {
+        const key: DefKey = this.from.defs.table_key(named);
+        match (this.globals.get(&key)) {
+            Option::Some(known) => { return Result::Ok(known); }
+            Option::None        => { }
+        }
+        const written: GlobalEntry = this.from.global_entry_of_def(named);
+        const held: TypeRef = this.carried_type(written.type_ref)?;
+        if (written.mutable || written.thread_local || !this.from_program.thir.has_value(named)) {
+            const counterpart: DefId = this.definition(named)?;
+            if (!this.is_alike(written.type_ref, this.to.global_entry_of_def(counterpart).type_ref)) {
+                return Result::Err(this.otherwise(named, String::from("is of another type")));
+            }
+            return Result::Ok(counterpart);
+        }
+        const value: ThirBody* = this.from_program.thir.value_of(named);
+        if (value == null) {
+            const is_unfinished: boolean = match (this.from.program.owner_of(key)) {
+                Option::Some(owner) => { this.from.checked_bodies.is_unfinished(owner) }
+                Option::None        => { false }
+            };
+            return Result::Err(this.differing(named, if (is_unfinished) { Difference::Unfinished } else { Difference::Refused }));
+        }
+        const home: DefId = this.home_of(named);
+        const leaf: String = f"__Carried_{this.globals.length()}_{this.from.resolve_str(written.leaf)}";
+        const made: DefId = this.to.defs.register_generated(home, home, this.to.intern(leaf.as_str()), DefKind::Value, this.from.defs.span_of(named));
+        const declared_in: ModulePath = this.to.names.declaring_module(made);
+        this.to.decl_index.register_global(made, this.to.intern(leaf.as_str()), held, this.text_of(written.source_file), declared_in, false, false, DefId::invalid());
+        // One that leads back to itself leads to what is made here.
+        this.globals.insert(key, made);
+        match (this.code(value, BodyOwner::Global(made))) {
+            Result::Ok(body)    => {
+                this.to_program.thir.add_carried(made, this.item_at(this.from.defs.span_of(named)), body);
+                this.made.push(CarriedDefinition { from: named, to: made });
+            }
+            Result::Err(failed) => {
+                this.globals.remove(&key);
+                return Result::Err(failed);
+            }
+        }
+        return Result::Ok(made);
+    }
+}

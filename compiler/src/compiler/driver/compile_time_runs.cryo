@@ -6,15 +6,23 @@ namespace compiler::driver::compile_time_runs;
 
 import compiler::compile_time::{ FailedRun, FunctionRun };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::driver::{ InterpretedProgram };
-import compiler::hir::{ HirExpressionId };
+import compiler::driver::{ HostProgram, HostReader, InterpretedProgram };
+import compiler::hir::{ HirExpressionId, OwnerId };
 import compiler::interpret::{ Machine, MirInterpreter };
-import compiler::mir::{ MirBuilding, MirInstance, MirProgram };
+import compiler::mir::{ MirBuilding, MirInstance, MirProgram, MissingPart };
 import compiler::options::{ CompileMode };
 import compiler::thir::{ ThirBody, ThirBuilder };
 import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, TypeckResults };
 import compiler::types::{ StaticData };
 import std::collections::string::{ String };
+
+/// Code to run, and the program it is a part of: the one being built, or the
+/// one this machine has of it.
+type struct RunnableCode {
+    ctx:     mut CompilationContext*;
+    program: mut MirProgram*;
+    source:  ThirBody*;
+}
 
 type struct CompileTimeRuns {
     ctx:     mut CompilationContext*;
@@ -23,6 +31,8 @@ type struct CompileTimeRuns {
     /// Whether the names or the declarations of the program are refused: what
     /// a run would use may be none that can be built, so nothing runs.
     is_held_back: boolean;
+    /// None for the program of this machine a build for another reads.
+    host:    Option<HostReader>;
 
     /// What `given` reads from the run of `called`, written at `span` in the
     /// body `results` is the check of; none where it is refused, which is
@@ -37,23 +47,77 @@ type struct CompileTimeRuns {
                 return Option::None;
             }
         };
-        mut asked: MirProgram = MirProgram::of_asked(ctx, this.program);
-        const body: MirInstance* = match (MirBuilding::alone(ctx, &asked, source)) {
-            Option::Some(built) => { built }
-            Option::None        => {
-                // One that was refused has said why.
-                if (!ctx.diagnostics.has_errors()) { this.refuse_circle(span); }
+        const code: RunnableCode = this.runnable(source, results.owner, span)?;
+        mut asked: MirProgram = MirProgram::of_asked(code.ctx, code.program);
+        const body: MirInstance* = match (MirBuilding::alone(code.ctx, &asked, code.source)) {
+            Result::Ok(built) => { built }
+            Result::Err(part) => {
+                this.refuse_missing(code.ctx, part, span);
                 return Option::None;
             }
         };
-        mut program: InterpretedProgram = InterpretedProgram::new(ctx, &asked, Machine::NO_STEP_LIMIT);
-        return match (given(ctx, program.interpreter(), body, span)) {
+        mut program: InterpretedProgram = InterpretedProgram::new(code.ctx, &asked, Machine::NO_STEP_LIMIT);
+        const ended: Result<T, FailedRun> = given(code.ctx, program.interpreter(), body, span);
+        match (this.host_program()) {
+            Option::Some(host) => { host.note_reads(); }
+            Option::None       => { }
+        }
+        return match (ended) {
             Result::Ok(read)    => { Option::Some(read) }
             Result::Err(failed) => {
-                ctx.emit_diagnostic(failed.report(ctx, span));
+                ctx.emit_diagnostic(failed.report(code.ctx, span));
                 Option::None
             }
         };
+    }
+
+    /// The program this machine has of the one being built, where that is for
+    /// another.
+    private host_program(&this) -> Option<mut HostProgram*> {
+        return match (&this.host) {
+            Option::Some(reader) => { reader.host_program() }
+            Option::None         => { Option::None }
+        };
+    }
+
+    /// The code `source`, written in `written_in` and run for the code at
+    /// `span`, where this machine can run it; none where it is refused, which
+    /// is reported.
+    private runnable(&this, source: ThirBody*, written_in: OwnerId, span: SourceSpan) -> Option<RunnableCode> {
+        const host: mut HostProgram* = match (this.host_program()) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::Some(RunnableCode { ctx: this.ctx, program: this.program, source: source }); }
+        };
+        return match (host.code(source, this.ctx.program.owner(written_in).item.span, span)) {
+            Result::Ok(body)     => { Option::Some(RunnableCode { ctx: host.context(), program: host.program(), source: body }) }
+            Result::Err(refusal) => {
+                this.report(refusal);
+                Option::None
+            }
+        };
+    }
+
+    /// The constant `data` the run of `called` gave, as the program being
+    /// built has it.
+    private carried_back(&this, data: StaticData, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<StaticData> {
+        const host: mut HostProgram* = match (this.host_program()) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::Some(data); }
+        };
+        return match (host.given(&data, results.type_of(called), span)) {
+            Result::Ok(carried)  => { Option::Some(carried) }
+            Result::Err(refusal) => {
+                this.report(refusal);
+                Option::None
+            }
+        };
+    }
+
+    private report(&this, refusal: Option<Diagnostic>) -> void {
+        match (refusal) {
+            Option::Some(found) => { this.ctx.emit_diagnostic(found); }
+            Option::None        => { }
+        }
     }
 
     /// Whether code runs in this build.  An editor runs none of a project it
@@ -65,14 +129,29 @@ type struct CompileTimeRuns {
         };
     }
 
-    /// Refuse the run of code that uses a function or a constant whose check
-    /// has not ended: one that holds the code, or that waits for one that
-    /// does.
-    private refuse_circle(&this, span: SourceSpan) -> void {
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, "this code needs its own result to run");
-        refusal = refusal.at_with_label(span, "run while the program is compiled");
-        refusal = refusal.with_note("it uses what it is written in, which is known only once this code has run");
-        this.ctx.emit_diagnostic(refusal);
+    /// Refuse the run of the code at `span`, which comes to `part`, that the
+    /// program of `ran_in` lacks.
+    private refuse_missing(&this, ran_in: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> void {
+        if (part.is_being_checked(ran_in)) {
+            this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span));
+            return;
+        }
+        const is_reported: boolean = match (this.host_program()) {
+            Option::Some(host) => { host.reports_missing(part, span) }
+            // One that was refused has said why.
+            Option::None       => { this.ctx.diagnostics.has_errors() }
+        };
+        if (!is_reported) { this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span)); }
+        if (is_reported && this.ctx.options.mode.is_within_build()) { HostProgram::note_missing(this.ctx, part, span); }
+    }
+
+    /// What is reported of the code at `span` where it uses a function or a
+    /// constant whose check has not ended: one that holds the code, or that
+    /// waits for one that does.
+    static needs_itself(span: SourceSpan) -> Diagnostic {
+        return Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, "this code needs its own result to run")
+            .at_with_label(span, "run while the program is compiled")
+            .with_note("it uses what it is written in, which is known only once this code has run");
     }
 }
 
@@ -81,7 +160,10 @@ implement trait CompileTimeRunner for struct CompileTimeRuns {
         if (!this.runs()) { return CompileTimeAnswer::NotRun; }
         // A generic body is built with the parts its types have.
         const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
-        const constant: Option<StaticData> = this.answer(results, called, span, FunctionRun::of);
+        const constant: Option<StaticData> = match (this.answer(results, called, span, FunctionRun::of)) {
+            Option::Some(data) => { this.carried_back(data, results, called, span) }
+            Option::None       => { Option::None }
+        };
         this.ctx.type_arena.put_aside_again(put_aside);
         return match (constant) {
             Option::Some(data) => { CompileTimeAnswer::Constant(data) }

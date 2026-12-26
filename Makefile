@@ -334,8 +334,8 @@ Tests and gates
                          build-logs/); DELETES the host's prebuilt stdlib
                          archives first (into build-logs/).
   make cross-check       runtime (each configuration), stdlib, compiler,
-                         the tool, CryoLSP, CryoGate and CryoSmith for the
-                         other OS's triple,
+                         the tool, CryoLSP, CryoGate, CryoSmith and a program
+                         whose macros run code for the other OS's triple,
                          objects only
                          (ARGS=--triple=...).
   make examples          Build every examples/ project.
