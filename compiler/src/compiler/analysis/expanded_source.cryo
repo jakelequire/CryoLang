@@ -4,10 +4,10 @@
 ///! stands in its place.
 ///!
 ///! What a call pastes is what the compiler recorded as it pasted it: the
-///! macro, the code each parameter is given, and the types of its type
-///! parameters.  A name is printed as it is written, so one of the macro's and
-///! one of the caller's may be spelled alike where the compiler tells them
-///! apart.
+///! macro of the name it means, the code each parameter is given, and the types
+///! of its type parameters.  A name is printed as it is written, so one of the
+///! macro's and one of the caller's may be spelled alike where the compiler
+///! tells them apart.
 
 namespace compiler::analysis::expanded_source;
 
@@ -19,7 +19,7 @@ import compiler::ast::{
 import compiler::diag::{ ByteEdit, SourceSpan, SourceText };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirSiteId, HirWrittenSite, OwnerId };
 import compiler::names::{ Res, ResBase, ResSlot, SymbolID };
-import compiler::resolver::{ MacroArgument, MacroCall };
+import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, Resolutions };
 import compiler::typeck::{ CompilationContext, PastedPiece, TypeckResults };
 import compiler::types::{ TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -58,12 +58,19 @@ type struct FilledPiece {
     is_block: boolean;
 }
 
+/// What a call that was pasted is of: the macro, by its position among those
+/// the call may mean, and the types of its type parameters.
+type struct FilledSite {
+    called: i64;
+    types:  [TypeRef];
+}
+
 type struct ExpandedSource {
     ctx:   CompilationContext*;
     codes: [FilledCode];
     files: HashMap<string, SourceText*, GlobalAllocator, FnvHasher>;
-    /// The types a macro's type parameters are at each site, by its number.
-    types: HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher>;
+    /// What each site that was pasted became, by its number.
+    pasted: HashMap<u32, FilledSite, GlobalAllocator, FnvHasher>;
 
     /// The text of the file `written` is the tree of, in the checked program
     /// of `ctx`, with its macro calls filled in.
@@ -71,7 +78,7 @@ type struct ExpandedSource {
         const program: mut ExpandedSource* = new ExpandedSource {
             ctx: ctx, codes: [FilledCode { given: [], type_parameters: [], types: [] }],
             files: HashMap::<string, SourceText*, GlobalAllocator, FnvHasher>::new(),
-            types: ExpandedSource::types_at_sites(ctx),
+            pasted: ExpandedSource::pasted_sites(ctx),
         };
         mut filler: CodeFiller = CodeFiller::over(program, file, 0, Option::None);
         filler.walk_program(written);
@@ -81,8 +88,8 @@ type struct ExpandedSource {
         return text;
     }
 
-    private static types_at_sites(ctx: CompilationContext*) -> HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher> {
-        mut types: HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher> = HashMap::<u32, [TypeRef], GlobalAllocator, FnvHasher>::new();
+    private static pasted_sites(ctx: CompilationContext*) -> HashMap<u32, FilledSite, GlobalAllocator, FnvHasher> {
+        mut pasted: HashMap<u32, FilledSite, GlobalAllocator, FnvHasher> = HashMap::<u32, FilledSite, GlobalAllocator, FnvHasher>::new();
         for (mut i: i64 = 0; i < ctx.program.owner_count(); i++) {
             const owner: &HirOwner = ctx.program.owner(OwnerId { index: i as u32 });
             const results: &TypeckResults = match (ctx.checked_bodies.of(owner.id)) {
@@ -90,17 +97,18 @@ type struct ExpandedSource {
                 Option::None          => { continue; }
             };
             for (at in results.pasted.keys()) {
-                match (&owner.expression(HirExpressionId { index: at }).kind) {
-                    HirExpressionKind::Site(site) => {
-                        mut given: [TypeRef] = [];
-                        given.append(&results.pasted.get_reference(&at).unwrap().type_arguments);
-                        types.insert(site.id.index, given);
-                    }
-                    _ => { }
-                }
+                const site: HirSiteId = match (&owner.expression(HirExpressionId { index: at }).kind) {
+                    HirExpressionKind::Site(site)       => { site.id }
+                    HirExpressionKind::MethodCall(call) => { call.as_macro.as_reference().unwrap().id }
+                    _                                   => { continue; }
+                };
+                const piece: &PastedPiece = results.pasted.get_reference(&at).unwrap();
+                mut types: [TypeRef] = [];
+                types.append(&piece.type_arguments);
+                pasted.insert(site.index, FilledSite { called: piece.called, types: types });
             }
         }
-        return types;
+        return pasted;
     }
 
     /// The text of `file`, which the compiler has read before.
@@ -214,7 +222,13 @@ type struct CodeFiller {
 
     // ---- What the compiler recorded ----
 
-    private macro_call(&this, e: ExpressionNode*) -> Option<&MacroCall> { return this.program.ctx.resolutions.macro_call(e.id); }
+    /// The macro's call `e` is.  One of a member is a macro's where a macro was
+    /// pasted for it.
+    private macro_call(&this, e: ExpressionNode*) -> Option<&MacroCall> {
+        const recorded: Resolutions* = this.program.ctx.resolutions;
+        if (recorded.member_call(e.id).is_some() && this.pasted_at(this.site_of(e.id)).is_none()) { return Option::None; }
+        return recorded.macro_called_at(e.id);
+    }
 
     /// The site of the call `call`, where this code is pasted.
     private site_of(&this, call: NodeId) -> Option<HirSiteId> {
@@ -250,13 +264,23 @@ type struct CodeFiller {
         return Option::None;
     }
 
-    /// The code of the macro `called` at `site`, given `arguments` by the code
-    /// this one is, by its position.
-    private enter(&this, called: MacroDecl*, arguments: &[MacroArgument], site: Option<HirSiteId>) -> i64 {
+    /// What the site `site` became; none where no body that has it was
+    /// checked.
+    private pasted_at(&this, site: Option<HirSiteId>) -> Option<&FilledSite> {
+        return match (site) {
+            Option::Some(id) => { this.program.pasted.get_reference(&id.index) }
+            Option::None     => { Option::None }
+        };
+    }
+
+    /// The code of the macro `called`, whose parameters at the positions
+    /// `parameters` are given `arguments` by the code this one is, where its type
+    /// parameters are what `pasted` says, by its position.
+    private enter(&this, called: MacroDecl*, parameters: &[i64], arguments: &[MacroArgument], pasted: Option<&FilledSite>) -> i64 {
         const ctx: CompilationContext* = this.program.ctx;
         mut code: FilledCode = FilledCode { given: [], type_parameters: [], types: [] };
         for (mut i: i64 = 0; i < arguments.length(); i++) {
-            const parameter: DeclarationNode* = called.parameters[arguments[i].parameter];
+            const parameter: DeclarationNode* = called.parameters[parameters[i]];
             const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
             if (taken == null) { continue; }
             code.given.push(GivenCode { name: ctx.resolutions.binding(parameter.id), argument: arguments[i], taken: taken, written_in: this.code });
@@ -264,14 +288,9 @@ type struct CodeFiller {
         for (mut i: i64 = 0; i < called.generic_params.length(); i++) {
             code.type_parameters.push(ctx.resolutions.binding(called.generic_params[i].id));
         }
-        match (site) {
-            Option::Some(id) => {
-                match (this.program.types.get_reference(&id.index)) {
-                    Option::Some(types) => {
-                        for (mut i: i64 = 0; i < types.length(); i++) { code.types.push(ctx.type_resolver.message_display(types[i])); }
-                    }
-                    Option::None => { }
-                }
+        match (pasted) {
+            Option::Some(filled) => {
+                for (mut i: i64 = 0; i < filled.types.length(); i++) { code.types.push(ctx.type_resolver.message_display(filled.types[i])); }
             }
             Option::None => { }
         }
@@ -285,12 +304,17 @@ type struct CodeFiller {
     /// worked out in the order it is written, then the macro's code.  A macro
     /// that is given no value and is one expression is that expression.
     private expanded(&this, e: ExpressionNode*, call: &MacroCall) -> FilledPiece {
-        const called: MacroDecl* = DeclarationNode::macro_of(this.program.ctx.declared.declaration_of(call.called));
         const site: Option<HirSiteId> = this.site_of(e.id);
-        const code: i64 = this.enter(called, &call.arguments, site);
+        const pasted: Option<&FilledSite> = this.pasted_at(site);
+        const chosen: &CalledMacro = &call.macros[match (pasted) {
+            Option::Some(filled) => { filled.called }
+            Option::None         => { 0 }
+        }];
+        const called: MacroDecl* = DeclarationNode::macro_of(this.program.ctx.declared.declaration_of(chosen.definition));
+        const code: i64 = this.enter(called, &chosen.parameters, &call.arguments, pasted);
         mut lines: [string] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-            const parameter: VarDecl* = DeclarationNode::var_of(called.parameters[call.arguments[i].parameter]);
+            const parameter: VarDecl* = DeclarationNode::var_of(called.parameters[chosen.parameters[i]]);
             if (parameter.code_taken() != null) { continue; }
             match (call.arguments[i].given) {
                 PieceOfCode::Expression(value) => {

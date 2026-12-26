@@ -16,6 +16,7 @@
 namespace compiler::resolver::resolutions;
 
 import compiler::ast::{ CodeExpr, DeclarationNode, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
+import compiler::diag::{ Diagnostic };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -58,8 +59,6 @@ type enum Reading {
 
 /// What the call of a macro gives one of its parameters.
 type struct MacroArgument {
-    /// The parameter's position among the macro's.
-    parameter: i64;
     /// The code given, of the kind the parameter takes; the expression whose
     /// value is given, where it takes a value.
     given:     PieceOfCode;
@@ -68,11 +67,37 @@ type struct MacroArgument {
     block:     CodeExpr*;
 }
 
-/// The call of a macro: which one, and what it is given, in the order it is
-/// written.
+/// A macro a call may mean.
+type struct CalledMacro {
+    definition: DefId;
+    /// The position among its parameters of the one each argument is for.
+    parameters: [i64];
+}
+
+/// The call of a macro.
 type struct MacroCall {
-    called:    DefId;
+    /// The one it means; or each macro of the name that takes as many
+    /// arguments by the names they are given by, where what the values are
+    /// says which.  These take the same code in the same places.
+    macros:    [CalledMacro];
+    /// What it is given, in the order it is written.
     arguments: [MacroArgument];
+}
+
+/// The call of a member that a macro called on a value shares its name with:
+/// the call of that macro where the value's type has no such member, which the
+/// type check finds out.
+type struct MemberCall {
+    /// The macro's call it may be, the value it is on the first argument; none
+    /// where that call is refused.
+    macro_call:        Option<MacroCall>;
+    /// Whether each argument of that call gives a value where it is a member's,
+    /// and is not what only a macro is given.
+    gives_value:       [boolean];
+    /// What refuses it as the macro's call.
+    refused_as_macro:  [Diagnostic];
+    /// What refuses it as the call of a member: what only a macro is given.
+    refused_as_member: [Diagnostic];
 }
 
 /// The definitions the brace entries of one import name: `definitions[k]`
@@ -113,8 +138,10 @@ private:
     readings:    HashMap<u64, Reading, GlobalAllocator, FnvHasher>;
     /// Each call of a macro that is refused nowhere, by node.
     macro_calls: HashMap<u64, MacroCall, GlobalAllocator, FnvHasher>;
+    /// Each call of a member that may be a macro's, by node.
+    member_calls: HashMap<u64, MemberCall, GlobalAllocator, FnvHasher>;
     /// The declaration of the parameter each argument of a macro's call is
-    /// for, by the argument's node.
+    /// for, by the argument's node, where the call may mean one macro only.
     given_to:    HashMap<u64, NodeId, GlobalAllocator, FnvHasher>;
     /// How many answers were recorded, for the stamping's own check: one
     /// for each node given a definition, a binding, a name, a member or a
@@ -163,6 +190,7 @@ public:
             ungrantable: HashMap::<u64, [i64], GlobalAllocator, FnvHasher>::new(),
             readings: HashMap::<u64, Reading, GlobalAllocator, FnvHasher>::new(),
             macro_calls: HashMap::<u64, MacroCall, GlobalAllocator, FnvHasher>::new(),
+            member_calls: HashMap::<u64, MemberCall, GlobalAllocator, FnvHasher>::new(),
             given_to: HashMap::<u64, NodeId, GlobalAllocator, FnvHasher>::new(),
             recorded: 0, deferred: false,
         };
@@ -440,12 +468,32 @@ public:
         return this.macro_calls.get_reference(&at);
     }
 
+    /// Record that the call `node` of a member may be `call`.
+    call_member(mut &this, node: NodeId, call: MemberCall) -> void { this.member_calls.insert(node.position(), call); }
+
+    /// The macro's call that the call `node` of a member may be; none where no
+    /// macro called on a value has the member's name.
+    member_call(&this, node: NodeId) -> Option<&MemberCall> {
+        if (!node.is_valid()) { return Option::None; }
+        const at: u64 = node.position();
+        return this.member_calls.get_reference(&at);
+    }
+
+    /// The macro's call the call `node` is, or may be.
+    macro_called_at(&this, node: NodeId) -> Option<&MacroCall> {
+        return match (this.member_call(node)) {
+            Option::Some(member) => { member.macro_call.as_reference() }
+            Option::None         => { this.macro_call(node) }
+        };
+    }
+
     /// Record that `argument` of a macro's call is for the parameter
     /// `parameter` declares.
     give(mut &this, argument: NodeId, parameter: NodeId) -> void { this.given_to.insert(argument.position(), parameter); }
 
     /// The declaration of the parameter `argument` of a macro's call is for;
-    /// none for one that is for no parameter, and for a function's.
+    /// none for one that is for no parameter, for a function's, and where the
+    /// call may mean more than one macro.
     parameter_given(&this, argument: NodeId) -> Option<NodeId> {
         const at: u64 = argument.position();
         return this.given_to.get(&at);
