@@ -8,10 +8,11 @@ namespace compiler::analysis::checked_answers;
 
 import compiler::analysis::{ Analysis, Target };
 import compiler::typeck::{ CalledFunction, CheckedProgram, MemberAnswer, PlacedExpression, PlacedLocal, StructShape, TypeckResults };
-import compiler::ast::{ DeclarationNode, DeclKind, ExpressionNode, Pattern };
+import compiler::ast::{ DeclarationNode, DeclKind, ExpressionNode, MacroDecl, Pattern };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirLocalId, HirMethodCall, HirOwner };
 import compiler::types::{ OverloadId, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
+import compiler::resolver::{ CalledMacro, MacroCall };
 
 /// An expression of a checked body with what was decided where it is.
 type struct DecidedExpression {
@@ -54,7 +55,7 @@ type struct CheckedAnswers {
             Option::None            => { }
         }
         return match (at.member(at.expression)) {
-            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.name_target(e).def_id(), position) }
+            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.name_target(e, null).def_id(), position) }
             Option::Some(MemberAnswer::Constant(constant)) => { Target::of_def(constant) }
             _                                              => { Target::Nothing }
         };
@@ -67,15 +68,13 @@ type struct CheckedAnswers {
             Option::Some(found) => { found }
             Option::None        => { return Target::Nothing; }
         };
+        match (this.macro_called(call)) {
+            Option::Some(called) => { return Target::of_def(called.definition); }
+            Option::None         => { }
+        }
         const object: HirExpressionId = match (at.kind()) {
             HirExpressionKind::Member(read, _)    => { read }
-            HirExpressionKind::MethodCall(called) => {
-                match (at.results.pasted.get_reference(&at.expression.index)) {
-                    Option::Some(piece) => { return Target::of_def(called.as_macro.as_reference().unwrap().macros[piece.called].definition); }
-                    Option::None        => { }
-                }
-                called.receiver
-            }
+            HirExpressionKind::MethodCall(called) => { called.receiver }
             _                                     => { return Target::Nothing; }
         };
         match (at.member(at.expression)) {
@@ -83,6 +82,33 @@ type struct CheckedAnswers {
             _                                           => { }
         }
         return this.method_called(&at, at.expression);
+    }
+
+    /// The macro whose code was pasted for the call `call`; none for any other
+    /// call, and for null.
+    macro_called(&this, call: ExpressionNode*) -> Option<&CalledMacro> {
+        if (call == null) { return Option::None; }
+        const recorded: &MacroCall = this.analysis.ctx.resolutions.macro_called_at(call.id)?;
+        const at: DecidedExpression = this.decided(call)?;
+        return Option::Some(&recorded.macros[at.results.pasted.get_reference(&at.expression.index)?.called]);
+    }
+
+    /// The parameter that `argument` of the call `call`, of a macro, is for.
+    parameter_given(&this, argument: ExpressionNode*, call: ExpressionNode*) -> Target {
+        const called: &CalledMacro = match (this.macro_called(call)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        const written: &[ExpressionNode*] = &ExpressionNode::call_of(call).arguments;
+        // What the macro is called on is the first it is given.
+        const before: i64 = called.parameters.length() - written.length();
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (written[i] == argument) {
+                const declared: MacroDecl* = DeclarationNode::macro_of(this.analysis.ctx.declared.declaration_of(called.definition));
+                return this.analysis.declared_target(declared.parameters[called.parameters[before + i]]);
+            }
+        }
+        return Target::Nothing;
     }
 
     /// The field the value at `index` of the struct literal `e` is given to.
