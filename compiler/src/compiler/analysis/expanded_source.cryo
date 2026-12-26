@@ -1,0 +1,462 @@
+///! A file of a checked program with every macro's call filled in: the text of
+///! the file, and in place of each call the text of the macro's code, with
+///! what the call gives it.
+///!
+///! What a call pastes is what the compiler recorded as it pasted it: the
+///! macro, the code each parameter is given, and the types of its type
+///! parameters.  A name is printed as it is written, so one of the macro's and
+///! one of the caller's may be spelled alike where the compiler tells them
+///! apart.
+
+namespace compiler::analysis::expanded_source;
+
+import compiler::ast::{
+    annotation_span, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, ExpressionNode, ExprKind, ExprStmt,
+    IfStmt, InsertionExpr, MacroDecl, NodeId, PathSegment, PieceOfCode, ProgramNode, ReturnStmt, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl,
+    Walk, WhileStmt,
+};
+import compiler::diag::{ ByteEdit, SourceSpan, SourceText };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirSiteId, HirWrittenSite, OwnerId };
+import compiler::names::{ Res, ResBase, ResSlot, SymbolID };
+import compiler::resolver::{ MacroArgument, MacroCall };
+import compiler::typeck::{ CompilationContext, PastedPiece, TypeckResults };
+import compiler::types::{ TypeRef };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::hash::{ FnvHasher };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+
+/// The code a macro is given for one parameter.
+type struct GivenCode {
+    /// What the parameter declares.
+    name:       SymbolID;
+    argument:   MacroArgument;
+    taken:      CodeAnnotation*;
+    /// The code the call is written in, by its position in
+    /// `ExpandedSource.codes`.
+    written_in: i64;
+}
+
+/// Code whose names are read together: a file's own, or a macro's at one of
+/// its calls.
+type struct FilledCode {
+    given:           [GivenCode];
+    type_parameters: [SymbolID];
+    /// How each of them is written; empty where no body that has the call was
+    /// checked.
+    types:           [string];
+}
+
+/// What stands where a macro's call or an insertion was.
+type struct FilledPiece {
+    text:     string;
+    /// Whether it is a block, which no `;` follows.
+    is_block: boolean;
+}
+
+type struct ExpandedSource {
+    ctx:   CompilationContext*;
+    codes: [FilledCode];
+    files: HashMap<string, SourceText*, GlobalAllocator, FnvHasher>;
+    /// The types a macro's type parameters are at each site, by its number.
+    types: HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher>;
+
+    /// The text of the file `written` is the tree of, in the checked program
+    /// of `ctx`, with its macro calls filled in.
+    static text_of(ctx: CompilationContext*, written: ProgramNode*, file: string) -> String {
+        const program: mut ExpandedSource* = new ExpandedSource {
+            ctx: ctx, codes: [FilledCode { given: [], type_parameters: [], types: [] }],
+            files: HashMap::<string, SourceText*, GlobalAllocator, FnvHasher>::new(),
+            types: ExpandedSource::types_at_sites(ctx),
+        };
+        mut filler: CodeFiller = CodeFiller::over(program, file, 0, Option::None);
+        filler.walk_program(written);
+        const text: String = filler.text.edited(0, filler.text.length(), &filler.edits);
+        program.release();
+        delete program;
+        return text;
+    }
+
+    private static types_at_sites(ctx: CompilationContext*) -> HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher> {
+        mut types: HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher> = HashMap::<u32, [TypeRef], GlobalAllocator, FnvHasher>::new();
+        for (mut i: i64 = 0; i < ctx.program.owner_count(); i++) {
+            const owner: &HirOwner = ctx.program.owner(OwnerId { index: i as u32 });
+            const results: &TypeckResults = match (ctx.checked_bodies.of(owner.id)) {
+                Option::Some(checked) => { checked }
+                Option::None          => { continue; }
+            };
+            for (at in results.pasted.keys()) {
+                match (&owner.expression(HirExpressionId { index: at }).kind) {
+                    HirExpressionKind::Site(site) => {
+                        mut given: [TypeRef] = [];
+                        given.append(&results.pasted.get_reference(&at).unwrap().type_arguments);
+                        types.insert(site.id.index, given);
+                    }
+                    _ => { }
+                }
+            }
+        }
+        return types;
+    }
+
+    /// The text of `file`, which the compiler has read before.
+    text_in(mut &this, file: string) -> SourceText* {
+        match (this.files.get(&file)) {
+            Option::Some(read) => { return read; }
+            Option::None       => { }
+        }
+        const read: SourceText* = new SourceText::of(match (File::read_text(Path::from(file))) {
+            Result::Ok(text) => { text }
+            Result::Err(_)   => { String::new() }
+        });
+        this.files.insert(file, read);
+        return read;
+    }
+
+    private release(mut &this) -> void {
+        for (read in this.files.values()) { delete read; }
+    }
+}
+
+/// Fills in the calls and the insertions of one piece of code.
+type struct CodeFiller {
+    program: mut ExpandedSource*;
+    text:    SourceText*;
+    /// The code whose names it is written with, by its position in
+    /// `ExpandedSource.codes`.
+    code:    i64;
+    /// The call whose macro is being pasted.
+    site:    Option<HirSiteId>;
+    edits:   [ByteEdit];
+    /// The expressions around which the syntax ends, so that what is put in
+    /// place of one needs no parentheses.
+    alone:   [NodeId];
+
+    static over(program: mut ExpandedSource*, file: string, code: i64, site: Option<HirSiteId>) -> CodeFiller {
+        return CodeFiller { program: program, text: program.text_in(file), code: code, site: site, edits: [], alone: [] };
+    }
+
+    // ---- Text ----
+
+    private start(&this, span: &SourceSpan) -> i64 { return this.text.offset_of(span.start_line, span.start_col); }
+
+    private end(&this, span: &SourceSpan) -> i64 { return this.text.offset_of(span.end_line, span.end_col); }
+
+    private replace(mut &this, span: &SourceSpan, text: string) -> void {
+        this.edits.push(ByteEdit { start: this.start(span), end: this.end(span), replacement: text });
+    }
+
+    /// Put the block `text` in place of the statement at `span` and the `;`
+    /// that ends it, on lines of its own.
+    private replace_statement(mut &this, span: &SourceSpan, text: string) -> void {
+        const source: Str = this.text.text.as_str();
+        const start: i64 = this.start(span);
+        mut end: i64 = this.end(span);
+        if (source.byte_substring(end, source.length()).starts_with(Str::new(";"))) { end += 1; }
+        const before: Str = source.byte_substring(this.text.offset_of(span.start_line, 1), start).trim();
+        const after: Str = source.byte_substring(end, source.length());
+        const opens: string = if (before.is_empty()) { "" } else { "\n" };
+        const closes: string = if (after.trim_start().starts_with(Str::new("}"))) { "\n" } else { "" };
+        this.edits.push(ByteEdit { start: start, end: end, replacement: f"{opens}{text}{closes}".into_raw() });
+    }
+
+    /// The code at `span`, filled in.
+    private filled(&this, span: &SourceSpan) -> String { return this.text.edited(this.start(span), this.end(span), &this.edits); }
+
+    /// `e`, written in the code `code`; in parentheses unless it stands alone
+    /// or nothing around it could take it apart.
+    private expression(&this, e: ExpressionNode*, code: i64, stands_alone: boolean) -> String {
+        mut filler: CodeFiller = CodeFiller::over(this.program, e.span.file, code, this.site);
+        if (stands_alone) { filler.alone.push(e.id); }
+        filler.walk_expr(e);
+        const text: String = filler.filled(&e.span);
+        return if (stands_alone || CodeFiller::holds_together(e)) { text } else { f"({text})" };
+    }
+
+    private annotation(&this, written: TypeAnnotation*, code: i64) -> String {
+        const span: SourceSpan = annotation_span(written);
+        mut filler: CodeFiller = CodeFiller::over(this.program, span.file, code, this.site);
+        filler.walk_annotation(written);
+        return filler.filled(&span);
+    }
+
+    /// A block that runs `lines` and then what `block`, of the code `code`,
+    /// holds.
+    private block(&this, lines: &[string], block: Stmt*, code: i64, site: Option<HirSiteId>) -> FilledPiece {
+        mut filler: CodeFiller = CodeFiller::over(this.program, block.span.file, code, site);
+        filler.walk_stmt(block);
+        const text: String = filler.filled(&block.span);
+        const whole: Str = text.as_str();
+        // Its own braces stand at the two ends of its span.
+        const held: Str = whole.byte_substring(1, whole.length() - 1).trim();
+        mut made: String = String::from_string("{\n");
+        for (mut i: i64 = 0; i < lines.length(); i++) { made.append(f"{lines[i]}\n"); }
+        if (!held.is_empty()) { made.append(f"{held}\n"); }
+        made.append("}");
+        return FilledPiece { text: made.into_raw(), is_block: true };
+    }
+
+    /// Whether `e` is one thing whatever is written beside it.  A call or an
+    /// insertion is filled in with something that is.
+    private static holds_together(e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::Identifier(_) | ExprKind::Literal(_) | ExprKind::Call(_) | ExprKind::Insertion(_) | ExprKind::MemberAccess(_)
+                | ExprKind::ArrayAccess(_) | ExprKind::ScopeResolution(_) | ExprKind::Array(_) | ExprKind::Tuple(_) | ExprKind::FormatString(_) => { true }
+            _ => { false }
+        };
+    }
+
+    private stands_alone(&this, e: ExpressionNode*) -> boolean { return this.alone.contains(&e.id); }
+
+    // ---- What the compiler recorded ----
+
+    private macro_call(&this, e: ExpressionNode*) -> Option<&MacroCall> { return this.program.ctx.resolutions.macro_call(e.id); }
+
+    /// The site of the call `call`, where this code is pasted.
+    private site_of(&this, call: NodeId) -> Option<HirSiteId> {
+        const sites: &[HirWrittenSite] = &this.program.ctx.pasting.lowering.sites;
+        for (mut i: i64 = 0; i < sites.length(); i++) {
+            if (sites[i].call == call && sites[i].within == this.site) { return Option::Some(HirSiteId { index: i as u32 }); }
+        }
+        return Option::None;
+    }
+
+    /// The code `insertion` pastes; none where it names none.
+    private code_named(&this, insertion: InsertionExpr*) -> Option<GivenCode> {
+        const name: SymbolID = match (this.program.ctx.resolutions.name(insertion.value.id)) {
+            ResSlot::Answered(Res::Local(local)) => { local }
+            _                                    => { return Option::None; }
+        };
+        const given: &[GivenCode] = &this.program.codes[this.code].given;
+        for (mut i: i64 = 0; i < given.length(); i++) { if (given[i].name == name) { return Option::Some(given[i]); } }
+        return Option::None;
+    }
+
+    /// How the type parameter `symbol` of the macro is written; none for a
+    /// parameter of anything else.
+    private type_named(&this, symbol: SymbolID) -> Option<string> {
+        const code: &FilledCode = &this.program.codes[this.code];
+        for (mut i: i64 = 0; i < code.types.length(); i++) { if (code.type_parameters[i] == symbol) { return Option::Some(code.types[i]); } }
+        return Option::None;
+    }
+
+    /// The code of the macro `called` at `site`, given `arguments` by the code
+    /// this one is, by its position.
+    private enter(&this, called: MacroDecl*, arguments: &[MacroArgument], site: Option<HirSiteId>) -> i64 {
+        const ctx: CompilationContext* = this.program.ctx;
+        mut code: FilledCode = FilledCode { given: [], type_parameters: [], types: [] };
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            const parameter: DeclarationNode* = called.parameters[arguments[i].parameter];
+            const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
+            if (taken == null) { continue; }
+            code.given.push(GivenCode { name: ctx.resolutions.binding(parameter.id), argument: arguments[i], taken: taken, written_in: this.code });
+        }
+        for (mut i: i64 = 0; i < called.generic_params.length(); i++) {
+            code.type_parameters.push(ctx.resolutions.binding(called.generic_params[i].id));
+        }
+        match (site) {
+            Option::Some(id) => {
+                match (this.program.types.get_reference(&id.index)) {
+                    Option::Some(types) => {
+                        for (mut i: i64 = 0; i < types.length(); i++) { code.types.push(ctx.type_resolver.message_display(types[i])); }
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        this.program.codes.push(code);
+        return this.program.codes.length() - 1;
+    }
+
+    // ---- What stands in place of a call ----
+
+    /// What the call `e`, recorded as `call`, becomes: each value it is given
+    /// worked out in the order it is written, then the macro's code.  A macro
+    /// that is given no value and is one expression is that expression.
+    private expanded(&this, e: ExpressionNode*, call: &MacroCall) -> FilledPiece {
+        const called: MacroDecl* = DeclarationNode::macro_of(this.program.ctx.declared.declaration_of(call.called));
+        const site: Option<HirSiteId> = this.site_of(e.id);
+        const code: i64 = this.enter(called, &call.arguments, site);
+        mut lines: [string] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            const parameter: VarDecl* = DeclarationNode::var_of(called.parameters[call.arguments[i].parameter]);
+            if (parameter.code_taken() != null) { continue; }
+            match (call.arguments[i].given) {
+                PieceOfCode::Expression(value) => {
+                    const word: string = if (parameter.is_mutable) { "mut" } else { "const" };
+                    const held: String = this.expression(value, this.code, true);
+                    const declared: String = this.annotation(parameter.type_annotation, code);
+                    lines.push(f"{word} {parameter.name.text(this.program.ctx.intern_table)}: {declared} = {held};".into_raw());
+                }
+                _ => { }
+            }
+        }
+        const body: BlockStmt* = called.body.as_block();
+        if (lines.is_empty() && body.ends_in_value && body.statements.length() == 1) {
+            match (body.statements[0].kind) {
+                StmtKind::Expr(only) => {
+                    mut inside: CodeFiller = CodeFiller::over(this.program, called.body.span.file, code, site);
+                    return FilledPiece { text: inside.expression(only.expression, code, this.stands_alone(e)).into_raw(), is_block: false };
+                }
+                _ => { }
+            }
+        }
+        return this.block(&lines, called.body, code, site);
+    }
+
+    /// What `insertion`, which gives the code it pastes `values`, becomes; none
+    /// where it pastes no code.
+    private inserted(&this, insertion: InsertionExpr*, values: &[string], stands_alone: boolean) -> Option<FilledPiece> {
+        const pasted: GivenCode = this.code_named(insertion)?;
+        mut lines: [string] = [];
+        if (pasted.argument.block != null) {
+            for (mut i: i64 = 0; i < values.length(); i++) {
+                const name: string = DeclarationNode::var_of(pasted.argument.block.parameters[i]).name.text(this.program.ctx.intern_table);
+                const declared: String = this.annotation(pasted.taken.parameters[i], this.code);
+                lines.push(if (name == "_") { f"{values[i]};".into_raw() } else { f"const {name}: {declared} = {values[i]};".into_raw() });
+            }
+        }
+        match (pasted.argument.given) {
+            PieceOfCode::Block(block) => { return Option::Some(this.block(&lines, block, pasted.written_in, this.site)); }
+            PieceOfCode::Type(written) => {
+                return Option::Some(FilledPiece { text: this.annotation(written, pasted.written_in).into_raw(), is_block: false });
+            }
+            PieceOfCode::Expression(code) => {
+                // Code that takes values may be the caller's own such code,
+                // handed on by its name.
+                const handed_on: InsertionExpr* = if (pasted.taken.kind.takes_values()) { ExpressionNode::insertion_of(code) } else { null };
+                if (handed_on != null) {
+                    const outside: CodeFiller = CodeFiller::over(this.program, code.span.file, pasted.written_in, this.site);
+                    return outside.inserted(handed_on, values, stands_alone);
+                }
+                return Option::Some(FilledPiece { text: this.expression(code, pasted.written_in, stands_alone).into_raw(), is_block: false });
+            }
+        }
+    }
+
+    /// What `e` becomes where it is a macro's call or pastes code; none for
+    /// any other expression.
+    private filled_in(&this, e: ExpressionNode*) -> Option<FilledPiece> {
+        match (e.kind) {
+            ExprKind::Insertion(insertion) => { return this.inserted(insertion, &[], this.stands_alone(e)); }
+            ExprKind::Call(call) => {
+                match (this.macro_call(e)) {
+                    Option::Some(recorded) => { return Option::Some(this.expanded(e, recorded)); }
+                    Option::None           => { }
+                }
+                const insertion: InsertionExpr* = ExpressionNode::insertion_of(call.callee);
+                if (insertion == null) { return Option::None; }
+                mut values: [string] = [];
+                for (mut i: i64 = 0; i < call.arguments.length(); i++) { values.push(this.expression(call.arguments[i], this.code, true).into_raw()); }
+                return this.inserted(insertion, &values, this.stands_alone(e));
+            }
+            _ => { return Option::None; }
+        }
+    }
+}
+
+implement trait Walk for CodeFiller {
+    /// A macro is printed as it is declared.
+    walk_macro(mut &this, d: DeclarationNode*, n: MacroDecl*) -> void { }
+
+    walk_call(mut &this, e: ExpressionNode*, n: CallExpr*) -> void {
+        match (this.filled_in(e)) {
+            Option::Some(piece) => { this.replace(&e.span, piece.text); }
+            Option::None        => {
+                for (mut i: i64 = 0; i < n.arguments.length(); i++) { this.alone.push(n.arguments[i].id); }
+                CallExpr::walk_children(n, this);
+            }
+        }
+    }
+
+    walk_binary(mut &this, e: ExpressionNode*, n: BinaryExpr*) -> void {
+        if (n.op.kind.is_assignment_op()) { this.alone.push(n.right.id); }
+        BinaryExpr::walk_children(n, this);
+    }
+
+    walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void {
+        match (this.filled_in(e)) {
+            Option::Some(piece) => { this.replace(&e.span, piece.text); }
+            Option::None        => { InsertionExpr::walk_children(n, this); }
+        }
+    }
+
+    walk_expr_stmt(mut &this, s: Stmt*, n: ExprStmt*) -> void {
+        this.alone.push(n.expression.id);
+        match (this.filled_in(n.expression)) {
+            Option::Some(piece) => {
+                if (piece.is_block) { this.replace_statement(&s.span, piece.text); } else { this.replace(&n.expression.span, piece.text); }
+            }
+            Option::None        => { ExprStmt::walk_children(n, this); }
+        }
+    }
+
+    walk_var(mut &this, d: DeclarationNode*, n: VarDecl*) -> void {
+        if (n.initializer != null) { this.alone.push(n.initializer.id); }
+        VarDecl::walk_children(n, this);
+    }
+
+    walk_return(mut &this, s: Stmt*, n: ReturnStmt*) -> void {
+        if (n.expression != null) { this.alone.push(n.expression.id); }
+        ReturnStmt::walk_children(n, this);
+    }
+
+    walk_if(mut &this, s: Stmt*, n: IfStmt*) -> void {
+        this.alone.push(n.condition.id);
+        IfStmt::walk_children(n, this);
+    }
+
+    walk_while(mut &this, s: Stmt*, n: WhileStmt*) -> void {
+        this.alone.push(n.condition.id);
+        WhileStmt::walk_children(n, this);
+    }
+
+    /// `#return` leaves the function the code is pasted in, as `return` does
+    /// there.
+    walk_form(mut &this, span: SourceSpan, n: CompileTimeForm*) -> void {
+        match (n) {
+            CompileTimeForm::Return(value) => {
+                const at: i64 = this.start(&span);
+                this.edits.push(ByteEdit { start: at, end: at + 1, replacement: "" });
+                if (value != null) { this.alone.push(value.id); }
+            }
+            _ => { }
+        }
+        CompileTimeForm::walk_children(n, this);
+    }
+
+    walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
+        const head: Option<string> = match (this.program.ctx.resolutions.name(e.id)) {
+            ResSlot::Answered(Res::GenericParam(symbol))                             => { this.type_named(symbol) }
+            ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), _)) => { this.type_named(symbol) }
+            _                                                                        => { Option::None }
+        };
+        match (head) {
+            Option::Some(written) => { this.replace(&n.scope.segments[0].span, written); }
+            Option::None          => { }
+        }
+        ScopeResolutionExpr::walk_children(n, this);
+    }
+
+    walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
+        if (ann == null) { return; }
+        match (*ann) {
+            TypeAnnotation::Named(named) => {
+                match (this.program.ctx.resolutions.name(named.id)) {
+                    ResSlot::Answered(Res::GenericParam(symbol)) => {
+                        match (this.type_named(symbol)) {
+                            Option::Some(written) => { this.replace(&named.span, written); }
+                            Option::None          => { }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+            _ => { TypeAnnotation::walk_children(ann, this); }
+        }
+    }
+}
