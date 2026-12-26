@@ -587,7 +587,10 @@ Insertion          ::= "$" MemberName
                      | "(" "$" MemberName ")"
                      | "(" "$" InsertedMember ")"
                      | "(" "$" InsertedText ")"
-InsertedMember     ::= Expr                              (* a MemberName, then "." *)
+InsertedMember     ::= Expr                              (* a MemberName and a path of
+                                                            members of it, `$x.y.z`;
+                                                            `($x.y + 1)` and
+                                                            `($x.y())` group *)
 InsertedText       ::= Expr                              (* a sum, a string literal
                                                             beside one of its "+" *)
 
