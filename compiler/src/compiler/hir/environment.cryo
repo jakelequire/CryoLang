@@ -10,10 +10,11 @@
 
 namespace compiler::hir::environment;
 
-import compiler::ast::{ CodeAnnotation, CodeExpr, CompileTimeIf, PieceOfCode };
+import compiler::ast::{ CodeAnnotation, CodeExpr, CompileTimeFor, CompileTimeIf, ExpressionNode, PieceOfCode };
 import compiler::diag::{ PastedFrom };
-import compiler::hir::{ HirLocalId, HirLoopId };
-import compiler::names::{ SymbolID, SymbolKey };
+import compiler::hir::{ HirExpressionId, HirLocalId, HirLoopId };
+import compiler::names::{ SymbolID, SymbolKey, SymbolStr };
+import compiler::resolver::{ NameMeant };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
@@ -93,15 +94,44 @@ type struct HirDecision {
     is_met: boolean;
 }
 
+/// The passes of a `#for`, each the environment of what it repeats in it.
+type struct HirPasses {
+    form:   CompileTimeFor*;
+    passes: [HirEnvironmentId];
+}
+
+/// A name that `$` inserts, once it is known.
+type struct HirInsertedName {
+    /// What inserts it: an expression whose kind is `ExprKind::Insertion`.
+    insertion: ExpressionNode*;
+    name:      SymbolStr;
+    /// The code that gave it, which ran while compiling.
+    given:     HirExpressionId;
+    meant:     NameMeant;
+}
+
+/// What a binding is where its name is read.
+type enum HirMeaning {
+    Local(HirLocalId);
+    /// What a `#for` kept for it, the value of the expression, in the pass.
+    Kept(HirExpressionId, u32);
+}
+
 type struct HirEnvironment {
     /// The environment of the code around this code; none for a body.
     inside: Option<HirEnvironmentId>;
-    /// The local each binding became.
-    locals: HashMap<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>;
+    /// The pass of a `#for` it is that of; null for any other.
+    pass:   PastedFrom*;
+    /// What each binding became.
+    bound:  HashMap<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>;
     given:  [HirGivenCode];
     types:  [HirPastedParameter];
     /// What each `#if` of the code whose condition has run came to.
     decided: [HirDecision];
+    /// The passes of each `#for` of the code whose items are known.
+    repeated: [HirPasses];
+    /// Each name that `$` inserts in the code and that is known.
+    named:    [HirInsertedName];
 }
 
 type struct HirEnvironments {
@@ -115,9 +145,31 @@ type struct HirEnvironments {
     open(mut &this, inside: Option<HirEnvironmentId>) -> HirEnvironmentId {
         const id: HirEnvironmentId = HirEnvironmentId { index: this.held.length() as u32 };
         this.held.push(HirEnvironment {
-            inside: inside, locals: HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new(), given: [], types: [], decided: [],
+            inside: inside, pass: null, bound: HashMap::<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>::new(), given: [], types: [], decided: [],
+            repeated: [], named: [],
         });
         return id;
+    }
+
+    /// The environment of the pass `from` of a `#for` written in the environment
+    /// `inside`, where each of `names` is what was kept for it.
+    open_pass(mut &this, inside: HirEnvironmentId, names: &[SymbolID], kept: &[HirExpressionId], pass: u32, from: PastedFrom*) -> HirEnvironmentId {
+        const id: HirEnvironmentId = this.open(Option::Some(inside));
+        const opened: mut &HirEnvironment = &this.held[id.index as i64];
+        opened.pass = from;
+        for (mut i: i64 = 0; i < names.length(); i++) { opened.bound.insert(names[i].table_key(), HirMeaning::Kept(kept[i], pass)); }
+        return id;
+    }
+
+    /// The pass of a `#for` that the code of the environment `id` is repeated
+    /// in, the innermost; null for code no `#for` repeats.
+    pass_around(&this, id: HirEnvironmentId) -> PastedFrom* {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        if (environment.pass != null) { return environment.pass; }
+        return match (environment.inside) {
+            Option::Some(around) => { this.pass_around(around) }
+            Option::None         => { null }
+        };
     }
 
     /// Forget every environment but the first `count`: nothing is lowered in
@@ -126,7 +178,7 @@ type struct HirEnvironments {
 
     /// Say that `name`, bound in the environment `id`, is `local`.
     bind(mut &this, id: HirEnvironmentId, name: SymbolID, local: HirLocalId) -> void {
-        this.held[id.index as i64].locals.insert(name.table_key(), local);
+        this.held[id.index as i64].bound.insert(name.table_key(), HirMeaning::Local(local));
     }
 
     /// Say what a name pastes in the environment `id`.
@@ -166,12 +218,38 @@ type struct HirEnvironments {
         return Option::None;
     }
 
-    /// The local `name` is, seen from the environment `id`.
-    local_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirLocalId> {
+    /// Say that `form`, written in the environment `id`, has `passes`.
+    repeat(mut &this, id: HirEnvironmentId, form: CompileTimeFor*, passes: [HirEnvironmentId]) -> void {
+        this.held[id.index as i64].repeated.push(HirPasses { form: form, passes: passes });
+    }
+
+    /// The passes of `form`, written in the environment `id`; none before its
+    /// items are known.
+    passes_of(&this, id: HirEnvironmentId, form: CompileTimeFor*) -> Option<&[HirEnvironmentId]> {
+        for (repeated in this.held[id.index as i64].repeated.iterate_references()) {
+            if (repeated.form == form) { return Option::Some(&repeated.passes); }
+        }
+        return Option::None;
+    }
+
+    /// Say what a name inserted in the environment `id` is.
+    name(mut &this, id: HirEnvironmentId, named: HirInsertedName) -> void { this.held[id.index as i64].named.push(named); }
+
+    /// The name that `insertion`, written in the environment `id`, inserts;
+    /// none before it is known.
+    name_of(&this, id: HirEnvironmentId, insertion: ExpressionNode*) -> Option<&HirInsertedName> {
+        for (named in this.held[id.index as i64].named.iterate_references()) {
+            if (named.insertion == insertion) { return Option::Some(named); }
+        }
+        return Option::None;
+    }
+
+    /// What `name` is, seen from the environment `id`.
+    meaning_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirMeaning> {
         const environment: &HirEnvironment = &this.held[id.index as i64];
-        const found: Option<HirLocalId> = environment.locals.get(&name.table_key());
+        const found: Option<HirMeaning> = environment.bound.get(&name.table_key());
         if (found.is_some()) { return found; }
-        return this.local_of(environment.inside?, name);
+        return this.meaning_of(environment.inside?, name);
     }
 
     /// The code `$name` pastes, seen from the environment `id`.

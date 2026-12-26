@@ -7,16 +7,16 @@ namespace compiler::typeck::compile_time_runs;
 
 import compiler::ast::{ ReportedAs };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirProgram, HirReport, OwnerId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirProgram, HirReport, HirRun, OwnerId };
 import compiler::names::{ DefId, LangItem };
 import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
-import compiler::types::{ CompileTimeItems, OverloadId, StaticData, Type, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeItems, OverloadId, StaticData, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::core::mem;
 
 /// What a run came to.
-type enum CompileTimeAnswer {
-    Constant(StaticData);
+type enum CompileTimeAnswer<T> {
+    Given(T);
     /// It gave no constant, for a reason that is reported.
     Refused;
     /// Nothing runs code in this build, which makes no program.
@@ -29,12 +29,23 @@ type enum CompileTimeAnswer {
 type trait CompileTimeRunner {
     /// Run the expression `called`, written at `span` in the body `results`
     /// is the check of and decided there, on its own.
-    run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer;
+    run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer<StaticData>;
+
+    /// Run `called`, which goes through the items of a `#for`, as by `run`:
+    /// what each of the values `kept` was in each pass, in order.
+    passes(mut &this, results: &TypeckResults, called: HirExpressionId, kept: &[HirExpressionId], span: SourceSpan) -> CompileTimeAnswer<[[StaticData]]>;
 
     /// The text that `called` gives, run as by `run`: a `string`, a `Str`, or
     /// a value that holds its text as one.  None where nothing runs, or it
     /// gave none for a reason that is reported.
     text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<String>;
+}
+
+/// What `$` inserts where a name stands.
+type enum InsertedRun {
+    /// A piece of the program.
+    Piece;
+    Text(String);
 }
 
 /// Code that runs while compiling, its types decided.
@@ -61,7 +72,7 @@ implement struct BodyChecker {
     run_what_makes(mut &this, id: HirExpressionId) -> void {
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Run(run)               => {
-                if (!this.ctx.const_table.is_decided(this.owner.id, id)) { this.compile_time_run(id, run.called, TypeRef::invalid()); }
+                if (!this.ctx.const_table.is_decided(this.owner.id, id)) { this.compile_time_run(id, &run, TypeRef::invalid()); }
             }
             HirExpressionKind::Cast(value, _)         => { this.run_what_makes(value); }
             HirExpressionKind::Unary(_, value)        => { this.run_what_makes(value); }
@@ -70,24 +81,115 @@ implement struct BodyChecker {
         }
     }
 
-    /// Check `id`, which runs `called` while compiling, where a value of type
-    /// `expected` is expected, and run it.
-    compile_time_run(mut &this, id: HirExpressionId, called: HirExpressionId, expected: TypeRef) -> TypeRef {
+    /// Check `id`, which is `run`, where a value of type `expected` is expected,
+    /// and run it.
+    compile_time_run(mut &this, id: HirExpressionId, run: &HirRun, expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
+        const called: HirExpressionId = run.called;
+        match (run.pass) {
+            Option::Some(pass) => {
+                this.ctx.const_table.record_kept(this.owner.id, id, called, pass);
+                return this.results.type_of(called);
+            }
+            Option::None       => { }
+        }
         // Until it gives one.
         this.ctx.const_table.record_no_constant(this.owner.id, id);
         const code: CheckedCode = this.check_code(called, span, expected);
-        match (code.runner) {
-            Option::Some(runner) => {
-                match (runner.run(&this.results, called, span)) {
-                    CompileTimeAnswer::Constant(data) => { this.record_run(id, code.given, data); }
-                    CompileTimeAnswer::Refused        => { this.has_refused_run = true; }
-                    CompileTimeAnswer::NotRun         => { }
-                }
-            }
-            Option::None         => { }
-        }
+        this.run_checked(id, called, &code, span);
         return code.given;
+    }
+
+    /// Run `called`, which `code` is the check of, for `id` to be what it
+    /// gives.
+    private run_checked(mut &this, id: HirExpressionId, called: HirExpressionId, code: &CheckedCode, span: SourceSpan) -> void {
+        const runner: virtual mut &CompileTimeRunner = match (code.runner) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        match (runner.run(&this.results, called, span)) {
+            CompileTimeAnswer::Given(data) => { this.record_run(id, code.given, data); }
+            CompileTimeAnswer::Refused     => { this.has_refused_run = true; }
+            CompileTimeAnswer::NotRun      => { this.ctx.const_table.times_lacking += 1; }
+        }
+    }
+
+    /// What `run`, which `$` at `span` inserts as a name, gives: the value of
+    /// `called`, a piece of the program where `run` then is it, or a text.
+    /// None where it is refused, or nothing runs in this build.
+    inserted_run(mut &this, run: HirExpressionId, called: HirExpressionId, span: SourceSpan) -> Option<InsertedRun> {
+        const code: CheckedCode = this.check_code(called, span, TypeRef::invalid());
+        const runner: virtual mut &CompileTimeRunner = code.runner?;
+        if (this.ctx.type_arena.holds_code(code.given)) {
+            this.run_checked(run, called, &code, span);
+            return Option::Some(InsertedRun::Piece);
+        }
+        if (this.is_message(code.given)) {
+            const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+            const written: Option<String> = runner.text(&this.results, called, span);
+            if (written.is_none() && this.ctx.diagnostics.errors_since(said) == 0) { this.ctx.const_table.times_lacking += 1; }
+            return Option::Some(InsertedRun::Text(written?));
+        }
+        const shown: string = this.ctx.source_text(this.owner.expression(called).span);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{shown}` is a value");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, f"a value of type `{this.ctx.type_arena.resolve_display_name(code.given)}`, not code or a name"));
+        return Option::None;
+    }
+
+    /// Run the question `id`, of type `given`, whose subject is known, for the
+    /// program to have its answer.
+    answer_now(mut &this, id: HirExpressionId, given: TypeRef) -> void {
+        const span: SourceSpan = this.owner.expression(id).span;
+        const runner: virtual mut &CompileTimeRunner = match (this.ctx.runner) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.ctx.ice_at("a question about the program was checked after the check of the program", span);
+                return;
+            }
+        };
+        match (runner.run(&this.results, id, span)) {
+            CompileTimeAnswer::Given(data) => { this.record_run(id, given, data); }
+            CompileTimeAnswer::Refused     => { this.has_refused_run = true; }
+            CompileTimeAnswer::NotRun      => { }
+        }
+    }
+
+    /// Check `items`, which goes through the items of a `#for`, and run it: how
+    /// many passes it has, what each of `kept` was in each recorded.  None
+    /// where it is refused, or nothing runs in this build.
+    passes_of(mut &this, items: HirExpressionId, kept: &[HirExpressionId]) -> Option<[[string]]> {
+        const called: HirExpressionId = match (&this.owner.expression(items).kind) {
+            HirExpressionKind::Run(run) => { run.called }
+            _                           => { return Option::None; }
+        };
+        const span: SourceSpan = this.owner.expression(items).span;
+        this.results.expressions[items.index as i64] = this.ctx.type_arena.get_void();
+        const runner: virtual mut &CompileTimeRunner = this.check_code(called, span, TypeRef::invalid()).runner?;
+        return match (runner.passes(&this.results, called, kept, span)) {
+            CompileTimeAnswer::Given(passes) => {
+                mut shown: [[string]] = [];
+                for (pass in passes) {
+                    mut at: i64 = 0;
+                    mut texts: [string] = [];
+                    for (value in pass) {
+                        const held: TypeRef = this.results.type_of(kept[at]);
+                        texts.push(this.shown_value(&value, held));
+                        this.ctx.const_table.record_pass(this.owner.id, kept[at], value, this.primitive_name(held), this.alignment_of(held));
+                        at += 1;
+                    }
+                    shown.push(texts);
+                }
+                Option::Some(shown)
+            }
+            CompileTimeAnswer::Refused       => {
+                this.has_refused_run = true;
+                Option::None
+            }
+            CompileTimeAnswer::NotRun        => {
+                this.ctx.const_table.times_lacking += 1;
+                Option::None
+            }
+        };
     }
 
     /// Check `report`, written at `span`, and say its message.  No code comes
@@ -174,8 +276,14 @@ implement struct BodyChecker {
     }
 
     private record_run(&this, id: HirExpressionId, given: TypeRef, data: StaticData) -> void {
-        const held: Type* = this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(given));
-        const primitive: string = if (held.kind == TypeKind::Int) { this.ctx.type_arena.resolve_display_name(given) } else { "" };
-        this.ctx.const_table.record_run(this.owner.id, id, data, primitive, held.alignment() as i64);
+        this.ctx.const_table.record_run(this.owner.id, id, data, this.primitive_name(given), this.alignment_of(given));
     }
+
+    /// The name of the primitive integer type `given` is; "" for any other.
+    private primitive_name(&this, given: TypeRef) -> string {
+        const kind: TypeKind = this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(given));
+        return if (kind == TypeKind::Int) { this.ctx.type_arena.resolve_display_name(given) } else { "" };
+    }
+
+    private alignment_of(&this, given: TypeRef) -> i64 { return this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(given)).alignment() as i64; }
 }

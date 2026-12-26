@@ -19,12 +19,15 @@ import compiler::mir::{ MirProgram, MissingPart };
 import compiler::names::{ DefId, ResBase };
 import compiler::project::{ InputKind, OutsideReads, ProjectConfig };
 import compiler::thir::{ BodyOwner, ThirBody };
-import compiler::typeck::{ AskedProgram, CalledFunction, CheckedItems, CodeAnswer, CodeQuestions, CompilationContext };
+import compiler::typeck::{ AskedProgram, CalledFunction, CheckedItems, CodeAnswer, CodeQuestions, CodeValue, CompilationContext };
 import compiler::types::{ StaticData, TypeRef };
 import std::alloc::box::{ Box };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::collections::string::{ String };
 import std::core::drop::{ Drop };
+import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
 import std::core::mem;
 
@@ -84,12 +87,16 @@ type struct HostProgram {
     private items:   mut CheckedItems*;
     /// None where this machine does not have the program at all.
     private crossings: Option<HostCrossings>;
+    /// What each piece of the program being built that this one's code inserts
+    /// is among this one's pieces, by its number; none for one it lacks.
+    private pieces: HashMap<u64, Option<u64>, GlobalAllocator, FnvHasher>;
     /// Whether it was said that this machine does not have it.
     private is_said: boolean;
 
     private static of(build: ProjectBuild, target: mut CompilationContext*, target_program: mut MirProgram*) -> mut HostProgram* {
         const made: mut HostProgram* = new HostProgram {
-            build: build, target: target, runs: null, items: null, crossings: Option::None, is_said: false,
+            build: build, target: target, runs: null, items: null, crossings: Option::None,
+            pieces: HashMap::<u64, Option<u64>, GlobalAllocator, FnvHasher>::new(), is_said: false,
         };
         const ctx: mut CompilationContext* = made.build.ctx;
         if (made.build.program == null) { return made; }
@@ -296,6 +303,29 @@ type struct HostProgram {
 /// What this machine's program asks of the program, the one being built says.
 implement trait AskedProgram for struct HostProgram {
     asked_context(&this) -> mut CompilationContext* { return this.target; }
+
+    piece_here(mut &this, number: u64, span: SourceSpan) -> Option<u64> {
+        match (this.pieces.get(&number)) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        const carried: Result<CodeValue, NotCarried> = match (&this.crossings) {
+            Option::Some(crossings) => { crossings.inward.piece(this.target.code_values.at(number)?) }
+            Option::None            => { return Option::None; }
+        };
+        const here: Option<u64> = match (carried) {
+            Result::Ok(piece)   => { Option::Some(this.build.ctx.code_values.held(piece)) }
+            Result::Err(failed) => {
+                match (this.refusal(&failed, span, true)) {
+                    Option::Some(refusal) => { this.build.ctx.emit_diagnostic(refusal); }
+                    Option::None          => { }
+                }
+                Option::None
+            }
+        };
+        this.pieces.insert(number, here);
+        return here;
+    }
 
     type_named(mut &this, held: TypeRef) -> CodeAnswer {
         const carried: Result<TypeRef, NotCarried> = match (&this.crossings) {

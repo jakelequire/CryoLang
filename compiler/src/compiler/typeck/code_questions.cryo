@@ -8,7 +8,7 @@ import compiler::ast::{ AskedOfCode, CodeAnswerKind, CodeFunction, CodeKind, Cod
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirMethodCall, HirSegment, HirTypeValue };
 import compiler::names::{ DefId };
-import compiler::typeck::{ BodyChecker, CheckedReceiver, CompilationContext, MissingMember };
+import compiler::typeck::{ BodyChecker, CheckedReceiver, CompilationContext, MissingMember, TypeckResults };
 import compiler::types::{ RefMutability, Type, TypeArena, TypeKind, TypeRef };
 
 implement struct BodyChecker {
@@ -120,21 +120,6 @@ implement struct BodyChecker {
     ask(mut &this, id: HirExpressionId, question: CodeQuestion, subject: HirExpressionId) -> TypeRef {
         this.about_type(subject, f"what `{question.name()}` takes".into_raw());
         return this.row_of(CodeFunction::gives(question));
-    }
-
-    /// What the expression `kind`, a question, is asked of, and after it what
-    /// the question is about.
-    static asked_in(kind: &HirExpressionKind) -> [HirExpressionId] {
-        return match (kind) {
-            HirExpressionKind::Member(object, _) => { [object] }
-            HirExpressionKind::Index(row, at)    => { [row, at] }
-            HirExpressionKind::MethodCall(call)  => {
-                mut subjects: [HirExpressionId] = [call.receiver];
-                subjects.append(&call.arguments);
-                subjects
-            }
-            _                                    => { [] }
-        };
     }
 
     /// Check `id`, the fact `name` of `object`, a piece of code of type
@@ -255,12 +240,46 @@ implement struct BodyChecker {
 
     // ---- Bodies that run only while compiling ----
 
-    /// Note that `id`, of type `given`, holds a piece of code, where it does
-    /// and the program would run it: the function is then one that runs only
-    /// while compiling.
+    /// Note what `id`, of type `given`, is to a body the program runs.  A
+    /// piece of code it holds makes the function one that runs only while
+    /// compiling, but where the piece is known and only asked: the question is
+    /// answered while compiling too, and the program has nothing of the piece.
+    /// A list of pieces is asked by the calls and the `[]` it has as a value.
     note_code(mut &this, id: HirExpressionId, given: TypeRef) -> void {
-        if (this.runs == 0 && this.results.only_compiles.is_none() && this.ctx.type_arena.holds_code(given)) {
-            this.results.only_compiles = Option::Some(this.owner.expression(id).span);
+        if (this.runs > 0) { return; }
+        const holds_code: boolean = this.ctx.type_arena.holds_code(given);
+        if (given.is_valid() && this.asks_what_is_known(id, holds_code)) {
+            const subjects: [HirExpressionId] = TypeckResults::asked_in(&this.owner.expression(id).kind);
+            for (mut i: i64 = 0; i < subjects.length(); i++) { this.release_code(subjects[i]); }
+            this.results.answered.insert(id.index);
+            this.answer_now(id, given);
+        }
+        if (holds_code) { this.code_held.push(id); }
+    }
+
+    /// Whether `id`, which gives code where `gives_code`, asks a piece of the
+    /// program that is known, about nothing that is not.
+    private asks_what_is_known(&this, id: HirExpressionId, gives_code: boolean) -> boolean {
+        const written: &HirExpressionKind = &this.owner.expression(id).kind;
+        const asks: boolean = this.results.asked.contains_key(&id.index) || match (written) {
+            HirExpressionKind::Index(row, _)    => { this.ctx.type_arena.holds_code(this.results.type_of(row)) }
+            HirExpressionKind::MethodCall(call) => { !gives_code && this.ctx.type_arena.holds_code(this.results.type_of(call.receiver)) }
+            _                                   => { false }
+        };
+        if (!asks) { return false; }
+        const subjects: [HirExpressionId] = TypeckResults::asked_in(written);
+        for (mut i: i64 = 0; i < subjects.length(); i++) { if (!this.results.is_known(this.owner, subjects[i])) { return false; } }
+        return true;
+    }
+
+    /// Say that the program has nothing of the piece of code `id`, checked
+    /// last or before what it is asked.
+    release_code(mut &this, id: HirExpressionId) -> void {
+        for (mut i: i64 = this.code_held.length() - 1; i >= 0; i--) {
+            if (this.code_held[i] == id) {
+                this.code_held.remove(i);
+                return;
+            }
         }
     }
 }

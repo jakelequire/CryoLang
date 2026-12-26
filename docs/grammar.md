@@ -559,10 +559,11 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    and imported like a function, and called with a `!` after its name; the
    names in it are resolved where it is declared.  What nothing expands yet is refused where it is written (E0120):
    a macro or another item declared in a macro or in a function, a parameter
-   with `...`, an insertion longer than a name, one that stands for a name,
-   and what `#` begins except `#return`, `#const` among statements, `#if`
-   among statements, the arms of a `match`, the elements of an array and the
-   arguments of a call that is no macro's, `#error` and `#warning` in a body, a
+   with `...`, an insertion that names a declaration, a macro or what a struct
+   literal makes, one in a type outside a body, one that is a pattern alone or
+   stands for items, and what `#` begins except `#return`, `#const` among
+   statements, `#if` and `#for` among statements, the arms of a `match`, the
+   elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
    call of the program's own function where a value is, `#type T` as a value,
    the types `#field`, `#variant`, `#function`, `#parameter` and `#type` of
    what code that runs while compiling holds, and the types `#block`, `#loop`,

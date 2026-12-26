@@ -7,8 +7,8 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, Node, Stmt, StmtKind,
-    TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
+    annotation_span, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, Pattern,
+    PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 
@@ -377,43 +377,15 @@ implement enum CompileTimeForm {
         };
     }
 
-    /// The forms in place of an entry of the list that `e` is written with:
-    /// an array's elements, the arguments of a call, or a match's arms.
-    static written_in(e: ExpressionNode*) -> [CompileTimeForm*] {
-        return match (e.kind) {
-            ExprKind::Array(array)   => { CompileTimeForm::among_values(&array.elements) }
-            ExprKind::Call(call)     => { CompileTimeForm::among_values(&call.arguments) }
-            ExprKind::Pipe(pipe)     => { CompileTimeForm::written_in(pipe.callable) }
-            ExprKind::Match(matched) => { CompileTimeForm::among_arms(&matched.arms) }
-            _                        => { [] }
+    /// The `#if` or `#for` that stands in place of the entry `node` and says
+    /// what the list has there; null where none does.
+    static listing_in_place_of(node: Node) -> CompileTimeForm* {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(node);
+        if (form == null) { return null; }
+        return match (*form) {
+            CompileTimeForm::If(_) | CompileTimeForm::For(_) => { form }
+            _                                                => { null }
         };
-    }
-
-    /// The forms that decide what the statement `s` is: itself, or those
-    /// among a match's arms.
-    static deciding(s: Stmt*) -> [CompileTimeForm*] {
-        return match (s.kind) {
-            StmtKind::Form(form)     => { [form] }
-            StmtKind::Match(matched) => { CompileTimeForm::among_arms(&matched.arms) }
-            _                        => { [] }
-        };
-    }
-
-    private static among_values(values: &[ExpressionNode*]) -> [CompileTimeForm*] {
-        mut forms: [CompileTimeForm*] = [];
-        for (mut i: i64 = 0; i < values.length(); i++) { CompileTimeForm::add_form(Node::Expr(values[i]), &forms); }
-        return forms;
-    }
-
-    private static among_arms(arms: &[MatchArmNode*]) -> [CompileTimeForm*] {
-        mut forms: [CompileTimeForm*] = [];
-        for (mut i: i64 = 0; i < arms.length(); i++) { CompileTimeForm::add_form(Node::Arm(arms[i]), &forms); }
-        return forms;
-    }
-
-    static add_form(entry: Node, forms: mut &[CompileTimeForm*]) -> void {
-        const form: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
-        if (form != null) { forms.push(form); }
     }
 
     /// What the form holds, in source order; an absent part is a null node.
@@ -447,6 +419,112 @@ implement enum CompileTimeForm {
     }
 }
 
+/// What has to be known before it is known what the code around it is.
+type enum DecidesCode {
+    /// A form in place of an entry of a list the code is written with.
+    Form(CompileTimeForm*);
+    /// What `$` inserts where the code has a name: an expression whose kind is
+    /// `ExprKind::Insertion`.
+    Name(ExpressionNode*);
+}
+
+implement enum DecidesCode {
+    /// What decides what the expression `e` is, but for the expressions it is
+    /// made of, each of which is decided by itself: the forms among an array's
+    /// elements, a call's arguments or a match's arms, and the names inserted in
+    /// `e`, in what it calls and in the patterns of its arms.
+    static written_in(e: ExpressionNode*) -> [DecidesCode] {
+        mut found: [DecidesCode] = [];
+        match (e.kind) {
+            ExprKind::Array(array)   => { DecidesCode::add_values(&array.elements, &found); }
+            ExprKind::Call(call)     => {
+                DecidesCode::add_callee(call.callee, &found);
+                DecidesCode::add_values(&call.arguments, &found);
+            }
+            ExprKind::Pipe(pipe)     => { return DecidesCode::written_in(pipe.callable); }
+            ExprKind::Match(matched) => { DecidesCode::add_arms(&matched.arms, &found); }
+            _                        => { DecidesCode::add_named(e, &found); }
+        }
+        return found;
+    }
+
+    /// What decides what the statement `s` is: the form it is, or what does so
+    /// among a match's arms.
+    static deciding(s: Stmt*) -> [DecidesCode] {
+        mut found: [DecidesCode] = [];
+        match (s.kind) {
+            StmtKind::Form(form)     => { found.push(DecidesCode::Form(form)); }
+            StmtKind::Match(matched) => { DecidesCode::add_arms(&matched.arms, &found); }
+            _                        => { }
+        }
+        return found;
+    }
+
+    /// Add what decides what the entry `entry` of a list is, as far as that
+    /// decides the list.
+    static add_entry(entry: Node, into: mut &[DecidesCode]) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
+        if (form != null) {
+            into.push(DecidesCode::Form(form));
+            return;
+        }
+        match (entry) {
+            Node::Arm(arm) => { for (mut i: i64 = 0; i < arm.patterns.length(); i++) { DecidesCode::add_pattern(arm.patterns[i], into); } }
+            _              => { }
+        }
+    }
+
+    private static add_values(values: &[ExpressionNode*], into: mut &[DecidesCode]) -> void {
+        for (mut i: i64 = 0; i < values.length(); i++) { DecidesCode::add_entry(Node::Expr(values[i]), into); }
+    }
+
+    private static add_arms(arms: &[MatchArmNode*], into: mut &[DecidesCode]) -> void {
+        for (mut i: i64 = 0; i < arms.length(); i++) { DecidesCode::add_entry(Node::Arm(arms[i]), into); }
+    }
+
+    /// Add the names inserted in `pattern`, those of the patterns in it too.
+    private static add_pattern(pattern: Pattern*, into: mut &[DecidesCode]) -> void {
+        match (pattern.kind) {
+            PatternKind::Enum(named)  => {
+                DecidesCode::add_name(&named.variant_name, into);
+                DecidesCode::add_elements(&named.elements, into);
+            }
+            PatternKind::Tuple(parts) => { DecidesCode::add_elements(&parts.elements, into); }
+            _                         => { }
+        }
+    }
+
+    private static add_elements(elements: &[PatternElement], into: mut &[DecidesCode]) -> void {
+        for (mut i: i64 = 0; i < elements.length(); i++) {
+            match (elements[i]) {
+                PatternElement::Sub(inner) => { DecidesCode::add_pattern(inner.pattern, into); }
+                _                          => { }
+            }
+        }
+    }
+
+    /// Add the name inserted in `callee`, which is called: one in parentheses is
+    /// a value of its own.
+    private static add_callee(callee: ExpressionNode*, into: mut &[DecidesCode]) -> void {
+        const member: MemberAccessExpr* = ExpressionNode::member_access_of(callee);
+        if (member == null || !member.parenthesized) { DecidesCode::add_named(callee, into); }
+    }
+
+    private static add_named(e: ExpressionNode*, into: mut &[DecidesCode]) -> void {
+        match (e.kind) {
+            ExprKind::Insertion(_)          => { into.push(DecidesCode::Name(e)); }
+            ExprKind::MemberAccess(member)  => { DecidesCode::add_name(&member.member, into); }
+            ExprKind::ScopeResolution(path) => { DecidesCode::add_name(&path.member_name, into); }
+            _                               => { }
+        }
+    }
+
+    private static add_name(name: &WrittenName, into: mut &[DecidesCode]) -> void {
+        const inserted: ExpressionNode* = name.inserted();
+        if (inserted != null) { into.push(DecidesCode::Name(inserted)); }
+    }
+}
+
 /// What the braces of a form hold: entries of the list the form stands in.
 type struct FormEntries {
     entries:       [Node];
@@ -464,13 +542,13 @@ type struct FormEntries {
         return last != null && last.ends_as_value();
     }
 
-    /// The forms among them that say what the list around them holds.  One
+    /// What among them decides what the list around them is.  What does so
     /// among statements says it of its own place alone.
-    deciding(&this) -> [CompileTimeForm*] {
-        mut forms: [CompileTimeForm*] = [];
-        if (this.are_statements()) { return forms; }
-        for (mut i: i64 = 0; i < this.entries.length(); i++) { CompileTimeForm::add_form(this.entries[i], &forms); }
-        return forms;
+    deciding(&this) -> [DecidesCode] {
+        mut found: [DecidesCode] = [];
+        if (this.are_statements()) { return found; }
+        for (mut i: i64 = 0; i < this.entries.length(); i++) { DecidesCode::add_entry(this.entries[i], &found); }
+        return found;
     }
 
     /// Whether they are statements, which declare for each other alone.
@@ -495,6 +573,9 @@ type struct CompileTimeFor {
     /// `DeclKind::Destructure` for a tuple pattern.
     binding:    DeclarationNode*;
     collection: ExpressionNode*;
+    /// The same as the statement a `for` loop is, a `ForInStmt` with no body,
+    /// which says how the items are gone through; null after a mistake in it.
+    header:     Stmt*;
     body:       FormEntries;
 }
 
