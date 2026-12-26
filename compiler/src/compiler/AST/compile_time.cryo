@@ -1,12 +1,13 @@
 /// AST Compile-Time Nodes
 ///
-/// What macros are written with: the declaration of one, the kinds of code it
-/// takes, what `$` inserts, and the arguments only a macro is given.
+/// What macros and the code that runs while compiling are written with: the
+/// declaration of a macro, the kinds of code, what `$` inserts, what `#` runs,
+/// and the arguments only a macro is given.
 
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    cryo_ast_arena_alloc, DeclarationNode, ExpressionNode, Stmt, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
+    cryo_ast_arena_alloc, DeclarationNode, ExpressionNode, Node, Stmt, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 
@@ -66,6 +67,22 @@ implement enum CodeKind {
             _               => { false }
         };
     }
+
+    /// Whether code of this kind is written as a value, `#block { ... }`.
+    is_written(&this) -> boolean {
+        return match (this) {
+            CodeKind::Block | CodeKind::Expression | CodeKind::Type => { true }
+            _                                                       => { false }
+        };
+    }
+
+    /// Whether an attribute is written on a thing of this kind.
+    takes_attributes(&this) -> boolean {
+        return match (this) {
+            CodeKind::Struct | CodeKind::Enum | CodeKind::Function | CodeKind::Field => { true }
+            _                                                                        => { false }
+        };
+    }
 }
 
 
@@ -102,9 +119,9 @@ type struct InsertionExpr {
     }
 }
 
-/// `$name` where a type is written.
+/// `$name` or `#name(...)` where a type is written.
 type struct PastedAnnotation {
-    /// An expression whose kind is `ExprKind::Insertion`.
+    /// An expression whose kind is `ExprKind::Insertion` or `ExprKind::Run`.
     inserted: ExpressionNode*;
     span:     SourceSpan;
 }
@@ -122,9 +139,12 @@ type struct NamedArgumentExpr {
     }
 }
 
-/// A piece of code written where a value is.
+/// A piece of code written where a value is: an argument that is code, or
+/// `#block { ... }`, `#expression value`, `#type T`.
 type struct CodeExpr {
     code:             PieceOfCode;
+    /// Whether `#` and the kind of the code are written before it.
+    names_kind:       boolean;
     /// The names a block gives the values it is pasted with,
     /// `(column, row) { ... }`, each a declaration whose shape is
     /// `DeclKind::Variable`.
@@ -135,8 +155,9 @@ type struct CodeExpr {
     static walk_children<V>(n: CodeExpr*, v: mut &V) -> void where V: Walk {
         for (mut i: i64 = 0; i < n.parameters.length(); i++) { v.walk_decl(n.parameters[i]); }
         match (n.code) {
-            PieceOfCode::Block(block)     => { v.walk_stmt(block); }
-            PieceOfCode::Type(annotation) => { v.walk_annotation(annotation); }
+            PieceOfCode::Block(block)      => { v.walk_stmt(block); }
+            PieceOfCode::Expression(value) => { v.walk_expr(value); }
+            PieceOfCode::Type(annotation)  => { v.walk_annotation(annotation); }
         }
     }
 }
@@ -144,42 +165,149 @@ type struct CodeExpr {
 type enum PieceOfCode {
     /// `{ statements }`.
     Block(Stmt*);
-    /// A type that no value is spelled like, `Player*`.
+    Expression(ExpressionNode*);
+    /// As an argument, only a type that no value is spelled like, `Player*`.
     Type(TypeAnnotation*);
 }
 
 
-/// What stands in a list of declarations - a file, a type's body, a trait, an
-/// implementation, an enum - in place of one.
+/// `#name(arguments)`: a call made while compiling.
+type struct RunExpr {
+    /// An expression whose kind is `ExprKind::Call`.  What it calls is a
+    /// name, a path, or an `ExprKind::CompileTimeFunction`.
+    call: ExpressionNode*;
+
+    static walk_children<V>(n: RunExpr*, v: mut &V) -> void where V: Walk { v.walk_expr(n.call); }
+}
+
+/// What `#` calls when a word of the language follows it.
+type enum CompileTimeFunction {
+    /// `#error(message)`: the build fails, saying so.
+    Error;
+    /// `#warning(message)`.
+    Warning;
+    /// `#original()`: the replaced function as it was first written.
+    Original;
+    /// `#block::parse(text)`: a function that belongs to a kind of code.
+    OfCode(CodeKind, WrittenName, SourceSpan);
+}
+
+
+/// What stands in a list - of statements, declarations, match arms, array
+/// elements or arguments - in place of an entry of it.
 type enum CompileTimeForm {
-    /// `$name;`: the items the expression gives.
+    /// `$name;` or `#name(...);` among declarations: the ones it gives.
     Code(ExpressionNode*);
+    /// `#if (condition) { ... } #else { ... }`.
+    If(CompileTimeIf*);
+    /// `#for (name in collection) { ... }`.
+    For(CompileTimeFor*);
+    /// `#const name = value;`, a declaration whose shape is
+    /// `DeclKind::Variable` or `DeclKind::Destructure`.
+    Const(DeclarationNode*);
+    /// `#return value;`, null when no value is written: the function that
+    /// called the macro returns it.
+    Return(ExpressionNode*);
+    /// `#replace target { ... }`.
+    Replace(Replacement*);
 }
 
 implement enum CompileTimeForm {
-    static walk_children<V>(n: CompileTimeForm*, v: mut &V) -> void where V: Walk {
-        match (*n) {
-            CompileTimeForm::Code(code) => { v.walk_expr(code); }
+    /// What the form holds, in source order; an absent part is a null node.
+    children(&this) -> [Node] {
+        mut held: [Node] = [];
+        match (this) {
+            CompileTimeForm::Code(code)         => { held.push(Node::Expr(code)); }
+            CompileTimeForm::If(choice)         => {
+                held.push(Node::Expr(choice.condition));
+                held.append(&choice.chosen.entries);
+                held.append(&choice.otherwise.entries);
+            }
+            CompileTimeForm::For(repeated)      => {
+                held.push(Node::Decl(repeated.binding));
+                held.push(Node::Expr(repeated.collection));
+                held.append(&repeated.body.entries);
+            }
+            CompileTimeForm::Const(declaration) => { held.push(Node::Decl(declaration)); }
+            CompileTimeForm::Return(value)      => { held.push(Node::Expr(value)); }
+            CompileTimeForm::Replace(replacement) => {
+                held.push(Node::Expr(replacement.target));
+                held.append(&replacement.body.entries);
+            }
         }
+        return held;
+    }
+
+    static walk_children<V>(n: CompileTimeForm*, v: mut &V) -> void where V: Walk {
+        const held: [Node] = n.children();
+        for (mut i: i64 = 0; i < held.length(); i++) { v.walk_node(held[i]); }
     }
 }
 
+/// What the braces of a form hold: entries of the list the form stands in.
+type struct FormEntries {
+    entries:       [Node];
+    /// Whether the last of them is an expression among statements, written
+    /// without its `;`, which makes it a value.
+    ends_in_value: boolean;
+}
 
-/// `macro name<T>(parameters) { body }`.
+type struct CompileTimeIf {
+    condition:     ExpressionNode*;
+    chosen:        FormEntries;
+    /// What `#else` holds.  `#else #if` holds one entry, the second form.
+    otherwise:     FormEntries;
+    has_otherwise: boolean;
+}
+
+type struct CompileTimeFor {
+    /// A declaration whose shape is `DeclKind::Variable`, or
+    /// `DeclKind::Destructure` for a tuple pattern.
+    binding:    DeclarationNode*;
+    collection: ExpressionNode*;
+    body:       FormEntries;
+}
+
+type struct Replacement {
+    /// What is given a new body.
+    target: ExpressionNode*;
+    /// Statements for a function, members for a type.
+    body:   FormEntries;
+}
+
+
+/// `type Name = T;` in an implementation.
+type struct AssociatedTypeBinding {
+    name:       WrittenName;
+    annotation: TypeAnnotation*;
+    span:       SourceSpan;
+}
+
+
+/// `macro name<T>(parameters) { body }`, or a macro used as an attribute:
+/// `macro ![name(parameters)] on target: #struct { body }`, and the tag
+/// `macro ![name(parameters)];`.
 type struct MacroDecl {
     name:           WrittenName;
+    /// Whether it is used as an attribute, `![name]`.
+    is_attribute:   boolean;
+    /// `target: #struct` after `on`, a declaration whose shape is
+    /// `DeclKind::Variable`; null for a tag, and for a macro that is called.
+    target:         DeclarationNode*;
     generic_params: [DeclarationNode*];
     /// Each a declaration whose shape is `DeclKind::Variable`.
     parameters:     [DeclarationNode*];
     trait_bounds:   [TraitBound];
     /// A block, whose last expression is the macro's value where it is
-    /// written without its `;`.
+    /// written without its `;`; null for a tag.
     body:           Stmt*;
     visibility:     Visibility;
 
     static new(name: WrittenName) -> mut MacroDecl* {
         return new MacroDecl {
             name:           name,
+            is_attribute:   false,
+            target:         null,
             generic_params: [],
             parameters:     [],
             trait_bounds:   [],
@@ -192,6 +320,7 @@ type struct MacroDecl {
         v.walk_name(&n.name);
         v.walk_generic_params(&n.generic_params);
         for (mut i: i64 = 0; i < n.parameters.length(); i++) { v.walk_decl(n.parameters[i]); }
+        v.walk_decl(n.target);
         v.walk_bounds(&n.trait_bounds);
         v.walk_stmt(n.body);
     }
@@ -216,6 +345,36 @@ implement trait Allocate for struct CodeExpr {
 }
 
 implement trait Allocate for struct MacroDecl {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+implement trait Allocate for struct RunExpr {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+implement trait Allocate for struct CompileTimeIf {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+implement trait Allocate for struct CompileTimeFor {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+implement trait Allocate for struct Replacement {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+implement trait Allocate for struct AssociatedTypeBinding {
     static allocate(size: u64, align: u64) -> mut void* {
         return cryo_ast_arena_alloc(size, align);
     }

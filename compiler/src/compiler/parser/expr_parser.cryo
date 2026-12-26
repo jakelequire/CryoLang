@@ -11,15 +11,15 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import compiler::ast::{
-    annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, DeclarationNode, DeclKind, EnumPattern, Expansion, ExpressionNode, FieldInit,
-    FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation, InsertionExpr, LambdaExpr, LiteralKind, LiteralPattern,
-    MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, NamedAnnotation, NewExpr, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation,
+    annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, Expansion,
+    ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation, InsertionExpr, LambdaExpr, LiteralKind, LiteralPattern,
+    MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, NamedAnnotation, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation,
     PathSegment, Pattern, PatternBinding, PatternElement, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation,
     PointerMark, PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt,
     StmtKind, StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenPath,
     WrittenName,
 };
-import compiler::parser::{ Parser, ReadName };
+import compiler::parser::{ ListKind, Parser, ReadName };
 import compiler::utils::{ Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, SymbolStr };
 import std::fmt;
@@ -474,6 +474,35 @@ implement struct Parser {
         return this.parse_postfix(expr);
     }
 
+    /// Parse the `::member` at the cursor, which continues the path `expr`.  A
+    /// path continued past its member (`alpha::utils::run`) makes the member
+    /// a segment of the new node's scope, with the type arguments written on
+    /// it (`future::Ready::<i32>::new`), so every segment of the qualifier is
+    /// kept as written.
+    parse_path_step(mut &this, expr: mut ExpressionNode*) -> mut ExpressionNode* {
+        this.advance(); // consume '::'
+        mut scope: WrittenPath = WrittenPath::empty();
+        const psr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
+        if (psr != null) {
+            // An impl-qualified path names one member of one implementation;
+            // folding it into a longer scope would drop the trait that
+            // qualifies it.
+            if (psr.impl_trait != null) {
+                this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN,
+                    "`(Trait for Type)::member` names one member; it cannot be extended with `::`");
+                return expr;
+            }
+            scope = this.continued_scope(psr);
+        } else {
+            scope.push(this.get_expr_name(expr), expr.span, []);
+        }
+        const head_id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
+        const this_type_head: boolean = head_id != null && head_id.is_this_type_keyword;
+        const longer: mut ExpressionNode* = this.parse_scope_member(scope, expr.span);
+        Expansion::writable(ExpressionNode::scope_resolution_of(longer)).scope_is_this_type = this_type_head;
+        return longer;
+    }
+
     /// Parse postfix operations: call, index, member access, ++/--.
     parse_postfix(mut &this, mut expr: mut ExpressionNode*) -> mut ExpressionNode* {
         // Postfix chains (`a.b.b.b...`, `a()()()...`, `a[i][i]...`) are parsed
@@ -518,31 +547,7 @@ implement struct Parser {
                 this.ctx.diagnostics.emit(diag);
                 expr = this.parse_member_access_expr(expr);
             } else if (this.check(TokenType::ColonColon)) {
-                // Scope resolution.  A path continued past its member
-                // (`alpha::utils::run`) makes the member a segment of the new
-                // node's scope, with the type arguments written on it
-                // (`future::Ready::<i32>::new`), so every segment of the
-                // qualifier is kept as written.
-                this.advance();
-                mut scope: WrittenPath = WrittenPath::empty();
-                const psr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
-                if (psr != null) {
-                    // An impl-qualified path names one member of one
-                    // implementation; folding it into a longer scope would
-                    // drop the trait that qualifies it.
-                    if (psr.impl_trait != null) {
-                        this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN,
-                            "`(Trait for Type)::member` names one member; it cannot be extended with `::`");
-                        break;
-                    }
-                    scope = this.continued_scope(psr);
-                } else {
-                    scope.push(this.get_expr_name(expr), expr.span, []);
-                }
-                const head_id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
-                const this_type_head: boolean = head_id != null && head_id.is_this_type_keyword;
-                expr = this.parse_scope_member(scope, expr.span);
-                Expansion::writable(ExpressionNode::scope_resolution_of(expr)).scope_is_this_type = this_type_head;
+                expr = this.parse_path_step(expr);
             } else if (this.check(TokenType::LBrace)
                        && ExpressionNode::scope_resolution_of(expr) != null
                        && !this.struct_lit_suppressed()
@@ -732,6 +737,15 @@ implement struct Parser {
             lambda.is_move = true;
             inner.span     = this.span_from(move_tok);
             return inner;
+        }
+
+        if (tok.kind == TokenType::Hash) { return this.parse_compile_time_value(); }
+
+        // An attribute as a value, `field.has(![range])`.
+        if (tok.kind == TokenType::BangBracket) {
+            const attribute: DirectiveNode* = this.parse_directive();
+            this.note_unavailable("an attribute as a value", attribute.span, attribute.span);
+            return ExpressionNode::of(ExprKind::Attribute(attribute), attribute.span);
         }
 
         // A name, written or inserted (including scope resolution, generic
@@ -1378,7 +1392,7 @@ implement struct Parser {
         while (off < 4096) {
             const k: TokenType = this.peek_at(off).kind;
             if (k == TokenType::EOF) { return false; }
-            if (k == TokenType::LParen || k == TokenType::LSquare || k == TokenType::LBrace) {
+            if (k == TokenType::LParen || k == TokenType::LSquare || k == TokenType::BangBracket || k == TokenType::LBrace) {
                 depth += 1;
             } else if (k == TokenType::RParen || k == TokenType::RSquare || k == TokenType::RBrace) {
                 depth -= 1;
@@ -1578,34 +1592,36 @@ implement struct Parser {
         mut arr_e: mut ExpressionNode* = ExpressionNode::array_expr(this.span_from_token(start));
         mut arr: mut ArrayExpr* = Expansion::writable(ExpressionNode::array_of(arr_e));
 
-        if (!this.check(TokenType::RSquare)) {
-            const first: mut ExpressionNode* = this.parse_expression();
-            if (first != null) {
-                arr.add_element(first);
+        const elements: [Node] = this.parse_elements(TokenType::RSquare);
+        for (mut i: i64 = 0; i < elements.length(); i++) { arr.add_element(elements[i].as_expr()); }
 
-                // Check for repeat syntax: [value; count]
-                if (this.check(TokenType::Semicolon)) {
-                    this.advance();
-                    const count_expr: mut ExpressionNode* = this.parse_expression();
-                    if (count_expr != null) {
-                        arr.set_repeat_count_expr(count_expr);
-                    }
-                } else {
-                    // Regular array: [a, b, c]
-                    while (this.match_tok(TokenType::Comma)) {
-                        if (this.check(TokenType::RSquare)) { break; }
-                        const elem: mut ExpressionNode* = this.parse_expression();
-                        if (elem != null) {
-                            arr.add_element(elem);
-                        }
-                    }
-                }
-            }
+        // The repeat form: [value; count]
+        if (elements.length() == 1 && this.match_tok(TokenType::Semicolon)) {
+            const count_expr: mut ExpressionNode* = this.parse_expression();
+            if (count_expr != null) { arr.set_repeat_count_expr(count_expr); }
         }
 
         this.consume(TokenType::RSquare, "`]`");
         arr_e.span = this.span_from(start);
         return arr_e;
+    }
+
+    /// Parse the elements of an array literal, or of a form among them, up to
+    /// `close`.
+    parse_elements(mut &this, close: TokenType) -> [Node] {
+        mut elements: [Node] = [];
+        while (!this.check(close)) {
+            if (this.at_form()) {
+                elements.push(this.parse_form_entry(ListKind::Elements));
+                this.match_tok(TokenType::Comma);
+                continue;
+            }
+            const element: ExpressionNode* = this.parse_expression();
+            if (element == null) { break; }
+            elements.push(Node::Expr(element));
+            if (!this.match_tok(TokenType::Comma)) { break; }
+        }
+        return elements;
     }
 
     /// Consume `::segment` pairs and append them to `path`.
@@ -1828,22 +1844,8 @@ implement struct Parser {
         mut match_expr: mut ExpressionNode* = ExpressionNode::match_expr(subject, this.span_from_token(start));
         mut payload: mut MatchExpr* = Expansion::writable(ExpressionNode::match_of(match_expr));
 
-        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
-            const before_pos: i64 = this.pos;
-            const arm: mut MatchArmNode* = this.parse_expr_match_arm();
-            if (arm != null) {
-                payload.add_arm(arm);
-            }
-            if (this.panic_mode) {
-                this.synchronize();
-            }
-            // Progress guard: synchronize() stops at statement-start tokens
-            // without advancing.  Without this, a malformed scrutinee can
-            // leave the cursor on a non-pattern token and we loop forever.
-            if (this.pos == before_pos) {
-                this.advance();
-            }
-        }
+        const arms: [Node] = this.parse_match_arms(true);
+        for (mut i: i64 = 0; i < arms.length(); i++) { payload.add_arm(arms[i].as_arm()); }
 
         this.consume(TokenType::RBrace, "`}`");
         match_expr.span = this.span_from(start);
@@ -1866,19 +1868,8 @@ implement struct Parser {
             scrutinee, this.span_from_token(start));
         mut payload: mut StaticMatchExpr* = Expansion::writable(ExpressionNode::static_match_of(sm));
 
-        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
-            const before_pos: i64 = this.pos;
-            const arm: mut StaticMatchArmNode* = this.parse_static_match_arm();
-            if (arm != null) {
-                payload.add_arm(arm);
-            }
-            if (this.panic_mode) {
-                this.synchronize();
-            }
-            if (this.pos == before_pos) {
-                this.advance();
-            }
-        }
+        const arms: [Node] = this.parse_static_match_arms();
+        for (mut i: i64 = 0; i < arms.length(); i++) { payload.add_arm(arms[i].as_static_arm()); }
 
         this.consume(TokenType::RBrace, "`}`");
         sm.span = this.span_from(start);
@@ -2005,16 +1996,49 @@ implement struct Parser {
             StmtKind::Block(block) => {
                 if (block.statements.length() == 0) { return; }
                 const last: i64 = block.statements.length() - 1;
-                const s: Stmt* = block.statements[last];
-                if (s == null) { return; }
-                match (s.kind) {
-                    StmtKind::Match(ms) => {
-                        Expansion::writable(block).statements[last] = this.match_stmt_as_expr(s, ms);
-                    }
-                    _ => {}
-                }
+                Expansion::writable(block).statements[last] = this.promoted_tail(block.statements[last]);
             }
             _ => {}
+        }
+    }
+
+    /// `tail`, the last statement of a value block, as the value it is: a
+    /// `match` as an expression, and what stands in place of the last statement
+    /// with the last of each list it holds so.
+    promoted_tail(&this, tail: Stmt*) -> Stmt* {
+        if (tail == null) { return null; }
+        match (tail.kind) {
+            StmtKind::Match(ms)  => { return this.match_stmt_as_expr(tail, ms); }
+            StmtKind::Form(form) => {
+                match (*form) {
+                    CompileTimeForm::If(choice)    => {
+                        this.promote_entries_tail(&Expansion::writable(choice).chosen.entries);
+                        this.promote_entries_tail(&Expansion::writable(choice).otherwise.entries);
+                    }
+                    CompileTimeForm::For(repeated) => { this.promote_entries_tail(&Expansion::writable(repeated).body.entries); }
+                    _                              => { }
+                }
+            }
+            _                    => { }
+        }
+        return tail;
+    }
+
+    promote_entries_tail(&this, entries: mut &[Node]) -> void {
+        if (entries.length() == 0) { return; }
+        const last: i64 = entries.length() - 1;
+        entries[last] = Node::Stmt(this.promoted_tail(entries[last].as_stmt()));
+    }
+
+    /// `promote_value_block_tail` for `arm`, and for each arm of a form that
+    /// stands in its place.
+    promote_arm(&this, arm: MatchArmNode*) -> void {
+        this.promote_value_block_tail(arm.body);
+        if (arm.form == null) { return; }
+        const held: [Node] = arm.form.children();
+        for (mut i: i64 = 0; i < held.length(); i++) {
+            const inner: MatchArmNode* = held[i].as_arm();
+            if (inner != null) { this.promote_arm(inner); }
         }
     }
 
@@ -2035,7 +2059,7 @@ implement struct Parser {
             // an arm already parsed in expression context: its tail is an
             // ExpressionStatement by then and no longer matches.
             if (a != null) {
-                this.promote_value_block_tail(a.body);
+                this.promote_arm(a);
             }
             me.add_arm(a);
         }
