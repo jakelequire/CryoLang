@@ -2730,7 +2730,7 @@ type struct Settings<T> {
 const s: Settings<i64> = Settings::<i64> { inner: 1 };  // -> { 10, 1, None }
 
 type struct Counter<T> {
-    start: T = 1;       // E0200: `1` is a value of `T` only for some `T`
+    start: T = 1;       // error[E0200]: `1` is a value of `T` only for some `T`
 }
 ```
 
