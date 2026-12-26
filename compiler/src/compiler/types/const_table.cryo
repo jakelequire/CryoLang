@@ -18,12 +18,13 @@ namespace compiler::types::const_table;
 import compiler::resolver::{ Declared };
 import compiler::ast::{ LiteralKind };
 import compiler::types::{ InstantiatedType, IntegerKind, OverloadId, Type, TypeArena, TypeKind, TypeRef };
-import compiler::hir::{ HirLocalId, OwnerId };
+import compiler::hir::{ HirExpressionId, HirLocalId, OwnerId };
 import compiler::names::{ DefId, DefKey, DefTable, InternTable, ResBase, SymbolStr };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import std::core::option::{ Option };
 import std::core::cmp::{ Ord, Ordering };
 import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 import std::fmt;
 import compiler::lex::{ Lexer, TokenType };
 import std::core::hash::{ FnvHasher };
@@ -56,6 +57,15 @@ type struct ConstantTable {
     folding:       [DefId];
     /// The storage that only constants lead to.
     blocks:        [StaticBlock];
+    /// What each expression that ran while compiling gave, by the body it is
+    /// in and its number there; none for one that gave no constant.
+    private given: HashMap<u64, Option<CompileTimeConstant>, GlobalAllocator, FnvHasher>;
+    /// What has the code an item holds run; none before its declarations are
+    /// complete, when nothing can.
+    items:         Option<virtual mut &CompileTimeItems>;
+    /// How many times something was to be made of what ran, which gave no
+    /// constant.
+    times_lacking: i64;
 
     static new(declared: Declared*) -> ConstantTable {
         return ConstantTable {
@@ -66,7 +76,77 @@ type struct ConstantTable {
             folded:        [],
             folding:       [],
             blocks:        [],
+            given:         HashMap::<u64, Option<CompileTimeConstant>, GlobalAllocator, FnvHasher>::new(),
+            items:         Option::None,
+            times_lacking: 0,
         };
+    }
+
+    // ---- What ran while compiling ----
+
+    /// Record that the expression `id` of `owner`, which ran while compiling,
+    /// gave `data`: a value of the primitive `primitive`, "" for any other
+    /// type, that lies in memory aligned to `alignment`.
+    record_run(mut &this, owner: OwnerId, id: HirExpressionId, data: StaticData, primitive: string, alignment: i64) -> void {
+        const value: CompileTimeValue = match (data) {
+            StaticData::Integer(number) => { CompileTimeValue::Integer(number) }
+            StaticData::Real(number)    => { CompileTimeValue::Real(number) }
+            StaticData::Bytes(contents) => { CompileTimeValue::Stored(this.add_block(contents, alignment)) }
+            _                           => { CompileTimeValue::Stored(this.add_block(StaticBytes::of_address(data), alignment)) }
+        };
+        this.given.insert(ConstantTable::run_key(owner, id), Option::Some(CompileTimeConstant { value: value, primitive: primitive }));
+    }
+
+    /// Record that the expression `id` of `owner` gives no constant, which is
+    /// reported, or is no error of the program's.
+    record_no_constant(mut &this, owner: OwnerId, id: HirExpressionId) -> void { this.given.insert(ConstantTable::run_key(owner, id), Option::None); }
+
+    /// Whether `given_by` has its answer, a constant or none.
+    is_decided(&this, owner: OwnerId, id: HirExpressionId) -> boolean { return this.given.contains_key(&ConstantTable::run_key(owner, id)); }
+
+    private static run_key(owner: OwnerId, id: HirExpressionId) -> u64 { return (owner.index as u64 << 32) | id.index as u64; }
+
+    private add_block(mut &this, contents: StaticBytes, alignment: i64) -> StaticBlockId {
+        this.blocks.push(StaticBlock { contents: contents, alignment: alignment });
+        return StaticBlockId { index: this.blocks.length() - 1 };
+    }
+
+    /// What the expression `id` of `owner` gave while compiling, run now where
+    /// nothing asked for it before; none for one that gave no constant, or
+    /// that cannot run yet.
+    given_by(mut &this, owner: OwnerId, id: HirExpressionId) -> Option<CompileTimeConstant> {
+        if (!this.is_decided(owner, id)) {
+            match (this.items) {
+                Option::Some(items) => { items.run(owner); }
+                Option::None        => { }
+            }
+        }
+        return this.given.get(&ConstantTable::run_key(owner, id)).flatten();
+    }
+
+    /// What the addresses in the block `first`, and in every block they lead
+    /// to, are the addresses of.
+    leads_to(&this, first: StaticBlockId) -> ConstantUses {
+        mut uses: ConstantUses = ConstantUses { functions: [], globals: [], tables: [] };
+        mut met: HashSet<i64, GlobalAllocator, FnvHasher> = HashSet::<i64, GlobalAllocator, FnvHasher>::new();
+        mut waiting: [i64] = [first.index];
+        loop {
+            const next: i64 = match (waiting.pop()) {
+                Option::Some(index) => { index }
+                Option::None        => { return uses; }
+            };
+            if (!met.insert(next)) { continue; }
+            const addresses: &[StaticAddress] = &this.blocks[next].contents.addresses;
+            for (mut i: i64 = 0; i < addresses.length(); i++) {
+                match (&addresses[i].data) {
+                    StaticData::Block(id, _)         => { waiting.push(id.index); }
+                    StaticData::Function(entry)      => { uses.functions.push(entry); }
+                    StaticData::Global(named, _)     => { uses.globals.push(named); }
+                    StaticData::Table(object, value) => { uses.tables.push(ConstantTableUse { object: object, value: value }); }
+                    _                                => { }
+                }
+            }
+        }
     }
 
     private static local_key(owner: OwnerId, local: HirLocalId) -> u64 { return (owner.index as u64 << 32) | local.index as u64; }
@@ -789,6 +869,10 @@ type enum StaticData {
     Record([StaticData]);
     /// A value of any type as it lies in memory.
     Bytes(StaticBytes);
+    /// The value that lies in the block.
+    Contents(StaticBlockId);
+    /// The one address that lies in the block.
+    AddressIn(StaticBlockId);
     /// The address of the byte that far into storage only constants lead to.
     Block(StaticBlockId, i64);
     /// The address of the byte that far into a global.
@@ -811,6 +895,13 @@ type struct StaticBytes {
         mut bytes: [u8] = [];
         bytes.resize(count, 0);
         return StaticBytes { bytes: bytes, addresses: [] };
+    }
+
+    /// Those of the one address `data`.
+    static of_address(data: StaticData) -> StaticBytes {
+        mut contents: StaticBytes = StaticBytes::zeroed(StaticAddress::BYTES);
+        contents.addresses.push(StaticAddress { offset: 0, data: data });
+        return contents;
     }
 
     /// The bytes in the runs they are made of: each address, and what lies
@@ -856,6 +947,44 @@ type struct StaticBlock {
 
 /// A block's position in `ConstantTable.blocks`.
 type struct StaticBlockId { index: i64; }
+
+/// What an expression that ran while compiling gave.
+type enum CompileTimeValue {
+    /// An integer, a boolean's truth or a character's scalar value.
+    Integer(FoldedInteger);
+    Real(f64);
+    /// Any other value, as it lies in the block.
+    Stored(StaticBlockId);
+}
+
+/// How a constant's value is had before the check of its item comes to it.
+/// The check is a later stage than the constants: it hands this over.
+type trait CompileTimeItems {
+    /// Check the item `owner`, where that has not begun, which runs what it
+    /// holds that runs while compiling.
+    run(mut &this, owner: OwnerId) -> void;
+}
+
+type struct CompileTimeConstant {
+    value:     CompileTimeValue;
+    /// The primitive integer type it is of; "" for any other type.
+    primitive: string;
+}
+
+/// The table of the methods a trait object of type `object` calls on a
+/// `value`.
+type struct ConstantTableUse {
+    object: TypeRef;
+    value:  TypeRef;
+}
+
+/// What the program has to define for a constant's addresses to lead
+/// somewhere.
+type struct ConstantUses {
+    functions: [OverloadId];
+    globals:   [DefId];
+    tables:    [ConstantTableUse];
+}
 
 implement enum StaticData {
     /// The address a literal is; none for one that is a number.

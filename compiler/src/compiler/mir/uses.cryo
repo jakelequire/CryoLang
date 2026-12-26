@@ -15,7 +15,7 @@ import compiler::mir::{
     InstanceRefusals, MirAggregateKind, MirBlock, MirBody, MirCallee, MirConstantValue, MirFunction, MirInstance, MirInstances, MirOperand, MirOperands,
     MirRvalue, MirStatementKind, MirTerminatorKind, ObjectTable, TableMethod,
 };
-import compiler::types::{ FunctionType, HeadTerms, ObjectType, OverloadId, TraitImplHead, TypeArena, TypeRef };
+import compiler::types::{ ConstantTable, ConstantUses, FunctionType, HeadTerms, ObjectType, OverloadId, TraitImplHead, TypeArena, TypeRef };
 import compiler::thir::{ ThirBody };
 import compiler::typeck::{ Conversion };
 import std::collections::str::{ Str };
@@ -39,20 +39,21 @@ type struct NotedUses {
 
     static of(instance: MirInstance*) -> NotedUses {
         const body: MirBody* = instance.body;
+        const constants: ConstantTable* = instance.ctx.const_table;
         mut noted: NotedUses = NotedUses { functions: [], declared: [], made: [], globals: [], caught: [], lambdas: [] };
         for (mut i: i64 = 0; i < body.uses.length(); i++) { noted.functions.push(false); }
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             if (!instance.runs(b)) { continue; }
             const block: &MirBlock = &body.blocks[b];
             for (mut s: i64 = 0; s < block.statements.length(); s++) {
-                noted.values(&block.statements[s].kind.operands());
+                noted.values(constants, &block.statements[s].kind.operands());
                 match (&block.statements[s].kind) {
                     MirStatementKind::Assign(_, MirRvalue::Intrinsic(_, named, _))                    => { noted.function_(named); }
                     MirStatementKind::Assign(place, MirRvalue::Aggregate(MirAggregateKind::Whole, _)) => { noted.made.push(instance.type_of_place(&place)); }
                     _                                                                                 => { }
                 }
             }
-            noted.values(&block.terminator.kind.operands());
+            noted.values(constants, &block.terminator.kind.operands());
             match (&block.terminator.kind) {
                 MirTerminatorKind::Call(call) => {
                     match (&call.callee) {
@@ -71,14 +72,20 @@ type struct NotedUses {
         return noted;
     }
 
-    /// Note each function and each global that is a value among `read`.
-    private values(mut &this, read: &MirOperands) -> void {
+    /// Note each function and each global that is a value among `read`, or
+    /// that a constant among them leads to.
+    private values(mut &this, constants: ConstantTable*, read: &MirOperands) -> void {
         for (mut i: i64 = 0; i < read.length(); i++) {
             match (read.at(i)) {
                 MirOperand::Constant(constant) => {
                     match (constant.value) {
                         MirConstantValue::Function(named)    => { this.function_(named); }
                         MirConstantValue::Global(definition) => { this.globals.push(definition); }
+                        MirConstantValue::Block(block)       => {
+                            const uses: ConstantUses = constants.leads_to(block);
+                            this.declared.append(&uses.functions);
+                            this.globals.append(&uses.globals);
+                        }
                         _                                    => { }
                     }
                 }
@@ -117,7 +124,9 @@ implement enum UnnamedUse {
         const body: MirBody* = instance.body;
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             if (!instance.runs(b)) { continue; }
+            UnnamedUse::find_tables(instance, &body.blocks[b].terminator.kind.operands(), found);
             for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                UnnamedUse::find_tables(instance, &body.blocks[b].statements[s].kind.operands(), found);
                 match (&body.blocks[b].statements[s].kind) {
                     MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
                         mut from: TypeRef = instance.type_of_operand(&value);
@@ -135,6 +144,24 @@ implement enum UnnamedUse {
             }
         }
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { UnnamedUse::find(instance.lambda(i), found); }
+    }
+
+    /// Add the tables the constants among `read` lead to.
+    private static find_tables(instance: MirInstance*, read: &MirOperands, found: mut &[UnnamedUse]) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Block(block) => {
+                            const uses: ConstantUses = instance.ctx.const_table.leads_to(block);
+                            for (mut t: i64 = 0; t < uses.tables.length(); t++) { found.push(UnnamedUse::Table(uses.tables[t].value, uses.tables[t].object)); }
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
     }
 }
 

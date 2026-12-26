@@ -8,16 +8,18 @@
 namespace compiler::compile_time::function_run;
 
 import compiler::compile_time::{ OutsideRecorder, ResultReader };
-import compiler::diag::{ Diagnostic, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::interpret::{ MirInterpreter, ProcessEnding, Scalar, Stop, StopKind, StoppedCall };
+import compiler::mir::{ MirInstance, MirLocalId };
 import compiler::names::{ DefId };
 import compiler::thir::{ BodyOwner };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ OverloadId, StaticData, TypeRef };
+import compiler::types::{ StaticData, TypeRef };
 import std::collections::string::{ String };
 
 /// A run that gave no constant.
 type struct FailedRun {
+    code:    ErrorCode;
     /// Why, as the headline of what is reported at the call.
     message: String;
     /// Where it stopped, and the calls that led there, the last one made
@@ -38,7 +40,7 @@ type struct FailedRun {
             StopKind::Process(ending)         => { f"this code ended its process while it ran in the compiler, {FailedRun::ended_by(ending)}" }
             StopKind::Ended                   => { String::from("this code ended on another thread before it gave a value") }
         };
-        return FailedRun { message: headline, calls: calls };
+        return FailedRun { code: ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message: headline, calls: calls };
     }
 
     private static ended_by(ending: ProcessEnding) -> String {
@@ -69,6 +71,7 @@ type struct FailedRun {
         return match (call.body.owner) {
             BodyOwner::Function(entry)                  => { FailedRun::path_of(ctx, ctx.decl_index.entry_definition(entry)) }
             BodyOwner::TraitDefault(method)             => { FailedRun::path_of(ctx, method) }
+            BodyOwner::Run(_)                           => { String::from("the code that runs") }
             BodyOwner::Global(variable)                 => { f"the value of {FailedRun::path_of(ctx, variable)}" }
             BodyOwner::Lambda | BodyOwner::Closure(_)   => { String::from("a closure") }
             BodyOwner::Release(released)                => { f"the release of a `{ctx.type_arena.resolve_display_name(released)}`" }
@@ -80,13 +83,13 @@ type struct FailedRun {
 }
 
 type struct FunctionRun {
-    /// What `entry`, a function that takes nothing, gives when `interpreter`
-    /// runs it for the code at `span`.
-    static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, entry: OverloadId, span: SourceSpan) -> Result<StaticData, FailedRun> {
+    /// What `body`, which takes nothing, gives when `interpreter` runs it for
+    /// the code at `span`.
+    static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<StaticData, FailedRun> {
         mut recorder: OutsideRecorder = OutsideRecorder::into(&ctx.source.outside_reads);
         interpreter.machine.fixed_random = true;
         interpreter.machine.c.witness = Option::Some(&recorder);
-        const ended: Result<Option<Scalar>, Stop> = interpreter.run_function(entry, &[]);
+        const ended: Result<Option<Scalar>, Stop> = interpreter.run_body(body);
         interpreter.machine.c.witness = Option::None;
         ctx.source.outside_reads.settle();
 
@@ -94,12 +97,12 @@ type struct FunctionRun {
             Result::Ok(value) => { value }
             Result::Err(stop) => { return Result::Err(FailedRun::stopped(stop)); }
         };
-        const held: TypeRef = ctx.type_arena.lookup(ctx.decl_index.entry_signature(entry)).as_function().return_type;
+        const held: TypeRef = body.local_type(MirLocalId { index: 0 });
         return match (ResultReader::read(ctx, &interpreter.machine, &given, held, span)) {
             Result::Ok(constant) => { Result::Ok(constant) }
             Result::Err(unfit)   => {
                 const part: String = if (unfit.part.is_empty()) { String::from("it") } else { f"`{unfit.part}`" };
-                Result::Err(FailedRun { message: f"what this code gives cannot be a constant: {part} {unfit.reason}", calls: [] })
+                Result::Err(FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"what this code gives cannot be a constant: {part} {unfit.reason}", calls: [] })
             }
         };
     }

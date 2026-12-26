@@ -1,0 +1,74 @@
+/// The code a program runs while it is compiled: each call the check comes to
+/// is built with what it uses, out of what the program itself is built of,
+/// and run by an interpreter of its own.
+
+namespace compiler::driver::compile_time_runs;
+
+import compiler::compile_time::{ FailedRun, FunctionRun };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::driver::{ InterpretedProgram };
+import compiler::hir::{ HirExpressionId };
+import compiler::interpret::{ Machine };
+import compiler::mir::{ MirBuilding, MirInstance, MirProgram };
+import compiler::options::{ CompileMode };
+import compiler::thir::{ ThirBody, ThirBuilder };
+import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, TypeckResults };
+
+type struct CompileTimeRuns {
+    ctx:     mut CompilationContext*;
+    /// The program being checked, no body of which is built but for a run.
+    program: mut MirProgram*;
+
+    private answer(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer {
+        const ctx: mut CompilationContext* = this.ctx;
+        const source: ThirBody* = match (ThirBuilder::run(ctx, &ctx.program, results, called)) {
+            Result::Ok(body)    => { this.program.thir.add_run(results.owner, body) }
+            Result::Err(failed) => {
+                if (!failed.is_refused) { ctx.ice_at(f"the check of code that runs while compiling left something undecided: {failed.reason}", failed.span); }
+                return CompileTimeAnswer::Refused;
+            }
+        };
+        mut asked: MirProgram = MirProgram::of_asked(ctx, this.program);
+        const body: MirInstance* = match (MirBuilding::alone(ctx, &asked, source)) {
+            Option::Some(built) => { built }
+            Option::None        => {
+                // One that was refused has said why.
+                if (!ctx.diagnostics.has_errors()) { this.refuse_circle(span); }
+                return CompileTimeAnswer::Refused;
+            }
+        };
+        mut program: InterpretedProgram = InterpretedProgram::new(ctx, &asked, Machine::NO_STEP_LIMIT);
+        return match (FunctionRun::of(ctx, program.interpreter(), body, span)) {
+            Result::Ok(constant) => { CompileTimeAnswer::Constant(constant) }
+            Result::Err(failed)  => {
+                ctx.emit_diagnostic(failed.explaining(ctx, Diagnostic::error(failed.code, failed.message.clone()).at_with_label(span, "run while the program is compiled")));
+                CompileTimeAnswer::Refused
+            }
+        };
+    }
+
+    /// Refuse the run of code that uses a function or a constant whose check
+    /// has not ended: one that holds the code, or that waits for one that
+    /// does.
+    private refuse_circle(&this, span: SourceSpan) -> void {
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, "this code needs its own result to run");
+        refusal = refusal.at_with_label(span, "run while the program is compiled");
+        refusal = refusal.with_note("it uses what it is written in, which is known only once this code has run");
+        this.ctx.emit_diagnostic(refusal);
+    }
+}
+
+implement trait CompileTimeRunner for struct CompileTimeRuns {
+    run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer {
+        match (this.ctx.options.mode) {
+            // An editor runs no code of a project it was only opened on.
+            CompileMode::Lsp => { return CompileTimeAnswer::NotRun; }
+            _                => { }
+        }
+        // A generic body is built with the parts its types have.
+        const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
+        const answer: CompileTimeAnswer = this.answer(results, called, span);
+        this.ctx.type_arena.put_aside_again(put_aside);
+        return answer;
+    }
+}

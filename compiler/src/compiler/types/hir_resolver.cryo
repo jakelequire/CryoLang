@@ -18,7 +18,7 @@
 namespace compiler::types::hir_resolver;
 
 import compiler::ast::{ ObjectForm };
-import compiler::diag::{ Diagnostic, ErrorCode };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
     HirArrayLength, HirBound, HirGenericParameter, HirItemKind, HirOwner, HirParameterBound, HirPath, HirProgram, HirProjection, HirTraitReference, HirType,
     HirTypeId, HirTypeKind,
@@ -26,7 +26,7 @@ import compiler::hir::{
 import compiler::names::{ DefId, LangItem, ResBase, SymbolID, SymbolStr };
 import compiler::types::{
     CallableBound, HeadBound, HeadUnifier, HirConstants, RefMutability, ResolutionContext, TemplateEntry, TemplateKind, Type, TypeKind, TypeRef, TypeResolver,
-    TypeSubstitution,
+    TypeSubstitution, WrittenRun,
 };
 
 implement struct TypeResolver {
@@ -56,6 +56,10 @@ implement struct TypeResolver {
                     HirArrayLength::Fixed(size)  => { return this.arena.get_array_of(inner, size); }
                     HirArrayLength::Computed(size) => {
                         const constants: HirConstants = HirConstants::new(program, this.const_table, this.intern_table);
+                        match (constants.without_constant(owner, size)) {
+                            Option::Some(run) => { this.refuse_early_run(program, run, "the length of an array in a declaration", owner.expression(size).span); return TypeRef::invalid(); }
+                            Option::None      => { }
+                        }
                         return match (this.array_length(constants.fold(owner, size), owner.expression(size).span, written.span)) {
                             Option::Some(length_there) => { this.arena.get_array_of(inner, length_there) }
                             Option::None               => { TypeRef::invalid() }
@@ -110,6 +114,19 @@ implement struct TypeResolver {
             HirTypeKind::ImplementationOf(_) => { return true; }
             HirTypeKind::TypeOf(_) | HirTypeKind::ThisType | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return false; }
         }
+    }
+
+    /// Refuse `run`, which `place`, written at `needed`, is made of, where
+    /// nothing can run yet: every other one that gave no constant has said
+    /// why.
+    refuse_early_run(&this, program: &HirProgram, run: WrittenRun, place: string, needed: SourceSpan) -> void {
+        if (this.const_table.is_decided(run.owner, run.expression)) { return; }
+        this.const_table.record_no_constant(run.owner, run.expression);
+        const written: SourceSpan = program.owner(run.owner).expression(run.expression).span;
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"running a function with `#` for {place} is not available yet");
+        refusal = refusal.at_with_label(written, "written correctly, but needed before anything can run");
+        if (!written.within(&needed)) { refusal = refusal.with_note_at("needed here", needed); }
+        this.diagnostics.emit(refusal);
     }
 
     /// Whether the type `id`, written in `owner`, holds a name the name

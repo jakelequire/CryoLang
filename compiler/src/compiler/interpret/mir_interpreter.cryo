@@ -11,11 +11,11 @@ import compiler::mir::{ MirInstance, MirLocalId, MirProgram, ObjectTable, Placed
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind };
-import compiler::interpret::{
+import compiler::interpret::{ AllocationKind,
     Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, Scalar, Stop, Threads,
     Translation, hold_signals, sends_signals,
 };
-import compiler::types::{ GlobalEntry, OverloadId, Type, TypeRef };
+import compiler::types::{ GlobalEntry, OverloadId, StaticAddress, StaticBlock, StaticBlockId, StaticData, Type, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
@@ -28,6 +28,8 @@ import std::thread;
 private type enum Task {
     Program;
     Function(OverloadId, [MachineArgument]);
+    /// A body that takes nothing.
+    Body(MirInstance*);
 }
 
 type struct MirInterpreter {
@@ -37,6 +39,8 @@ type struct MirInterpreter {
     tables:  HashMap<u32, ObjectTable*>;
     /// The code of each body called so far, by the body.
     private codes: HashMap<u64, Box<Code>>;
+    /// Where the constant blocks met so far lie, by their numbers.
+    private blocks: HashMap<i64, Address>;
 
     /// An interpreter over `program`, stopping after `step_limit` steps.
     static new(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64) -> MirInterpreter {
@@ -44,12 +48,15 @@ type struct MirInterpreter {
         mut tables: HashMap<u32, ObjectTable*> = HashMap::<u32, ObjectTable*>::new();
         const placed: &[PlacedTable] = &program.instances.tables;
         for (mut i: i64 = 0; i < placed.length(); i++) { tables.insert(placed[i].table.symbol.id, &placed[i].table); }
-        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, codes: HashMap::<u64, Box<Code>>::new() };
+        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, codes: HashMap::<u64, Box<Code>>::new(), blocks: HashMap::<i64, Address>::new() };
     }
 
     /// Run the program to its end: the exit code `main` gives, if any, or
     /// why it stopped.
     run_program(mut &this) -> Result<Option<Scalar>, Stop> { return this.run(Task::Program); }
+
+    /// Run `body`, which takes nothing, as `run_function` does.
+    run_body(mut &this, body: MirInstance*) -> Result<Option<Scalar>, Stop> { return this.run(Task::Body(body)); }
 
     /// Run the function `entry` with `values`, which are the interpreter's:
     /// what it gives, an aggregate where it lies in the interpreter's
@@ -105,6 +112,7 @@ type struct MirInterpreter {
         const ending: Result<Option<Scalar>, Stop> = match (task) {
             Task::Program                 => { this.call_main() }
             Task::Function(entry, values) => { this.call_function(entry, values) }
+            Task::Body(body)              => { this.call_alone(body) }
         };
         const code: i32 = match (&ending) {
             Result::Ok(Option::Some(Scalar::Integer(given, _))) => { given as i32 }
@@ -118,6 +126,12 @@ type struct MirInterpreter {
             _                                 => { }
         }
         return ending;
+    }
+
+    /// Call `body`, which takes nothing.
+    private call_alone(mut &this, body: MirInstance*) -> Result<Option<Scalar>, Stop> {
+        this.begin(SourceSpan::none())?;
+        return this.call_body(body, &[], SourceSpan::none());
     }
 
     /// Call the function `entry` with `values`.
@@ -450,6 +464,43 @@ type struct MirInterpreter {
             }
         }
         return Result::Ok(place);
+    }
+
+    /// Where the bytes of the constant block `id` lie, read-only: made once,
+    /// and known before what it holds is made, which may lead back to it.
+    constant_block(mut &this, id: StaticBlockId, span: SourceSpan) -> Result<Address, Stop> {
+        match (this.blocks.get(&id.index)) {
+            Option::Some(made) => { return Result::Ok(made); }
+            Option::None       => { }
+        }
+        const block: &StaticBlock = &this.machine.ctx.const_table.blocks[id.index];
+        const place: Address = this.machine.memory.allocate(block.contents.bytes.length(), block.alignment, AllocationKind::Stack);
+        if (place.is_null()) { return Result::Err(Machine::out_of_memory(block.contents.bytes.length(), span)); }
+        this.blocks.insert(id.index, place);
+        Machine::checked(this.machine.memory.put_bytes(place, block.contents.bytes.as_pointer(), block.contents.bytes.length()), span)?;
+        const addresses: &[StaticAddress] = &block.contents.addresses;
+        for (mut i: i64 = 0; i < addresses.length(); i++) {
+            this.machine.store(place.advanced(addresses[i].offset), Scalar::Pointer(this.constant_address(&addresses[i].data, span)?), span)?;
+        }
+        this.machine.memory.seal(place.allocation);
+        return Result::Ok(place);
+    }
+
+    /// The address `data`, which lies among the bytes of a constant, is.
+    private constant_address(mut &this, data: &StaticData, span: SourceSpan) -> Result<Address, Stop> {
+        return Result::Ok(match (data) {
+            StaticData::Null                => { Address::null() }
+            StaticData::Text(text, length)  => { this.machine.literal(text, length) }
+            StaticData::Function(entry)     => { this.machine.function_address(entry) }
+            StaticData::Block(led_to, into) => { this.constant_block(led_to, span)?.advanced(into) }
+            StaticData::Global(named, into) => { this.global(named, span)?.advanced(into) }
+            StaticData::Address(number)     => { Address::outside(number) }
+            StaticData::Table(_, value)     => { this.machine.table_address(value) }
+            StaticData::Integer(_) | StaticData::Real(_) | StaticData::Array(_) | StaticData::Record(_) | StaticData::Bytes(_)
+                | StaticData::Contents(_) | StaticData::AddressIn(_) => {
+                return Result::Err(Machine::violation("an address among a constant's bytes that is none", span));
+            }
+        });
     }
 
     /// Whether the module-level variable `definition`, which is at `place`,

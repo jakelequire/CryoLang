@@ -1,0 +1,95 @@
+/// The calls written `#f(x)`, which run while the program is compiled.  The
+/// check decides the types of one as it would of any call, then has it run by
+/// the stages after it, and records what it gave: from there on the call is
+/// that constant.
+
+namespace compiler::typeck::compile_time_runs;
+
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirProgram, OwnerId };
+import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
+import compiler::types::{ CompileTimeItems, StaticData, Type, TypeKind, TypeRef };
+import std::core::mem;
+
+/// What a run came to.
+type enum CompileTimeAnswer {
+    Constant(StaticData);
+    /// It gave no constant, for a reason that is reported.
+    Refused;
+    /// Nothing runs code in this build, which makes no program.
+    NotRun;
+}
+
+/// How code is run while the program is compiled.  The check comes to a call
+/// that has to run long before the stages that can run it: it asks through
+/// this trait, which the driver hands over.
+type trait CompileTimeRunner {
+    /// Run the expression `called`, written at `span` in the body `results`
+    /// is the check of and decided there, on its own.
+    run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer;
+}
+
+/// Checks the items whose constants are asked for before the check of the
+/// program comes to them.
+type struct CheckedItems {
+    ctx:     mut CompilationContext*;
+    program: HirProgram*;
+}
+
+implement trait CompileTimeItems for struct CheckedItems {
+    run(mut &this, owner: OwnerId) -> void { BodyChecker::checked(this.ctx, &*this.program, owner); }
+}
+
+implement struct BodyChecker {
+    /// Run what runs while compiling in `id`, a constant expression that is
+    /// folded and not checked.
+    run_what_makes(mut &this, id: HirExpressionId) -> void {
+        match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Run(run)               => {
+                if (!this.ctx.const_table.is_decided(this.owner.id, id)) { this.compile_time_run(id, run.called, TypeRef::invalid()); }
+            }
+            HirExpressionKind::Cast(value, _)         => { this.run_what_makes(value); }
+            HirExpressionKind::Unary(_, value)        => { this.run_what_makes(value); }
+            HirExpressionKind::Binary(_, left, right) => { this.run_what_makes(left); this.run_what_makes(right); }
+            _                                         => { }
+        }
+    }
+
+    /// Check `id`, which runs `called` while compiling, where a value of type
+    /// `expected` is expected, and run it.  It runs on its own, so nothing
+    /// after it says what a value in it is.
+    compile_time_run(mut &this, id: HirExpressionId, called: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        // Until it gives one.
+        this.ctx.const_table.record_no_constant(this.owner.id, id);
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        if (this.is_open) {
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "running a function with `#` in generic code is not available yet");
+            refusal = refusal.at_with_label(span, "written correctly, but the types it runs with are not known here");
+            this.ctx.emit_diagnostic(refusal);
+        }
+        const waiting: i64 = this.results.waiting.length();
+        mut around: [HirExpressionId] = [];
+        mem::swap(&around, &this.undecided);
+        const given: TypeRef = this.expression(called, expected);
+        this.refuse_undecided();
+        mem::swap(&around, &this.undecided);
+        if (this.ctx.diagnostics.errors_since(before) > 0 || !given.is_valid() || this.results.waiting.length() > waiting) { return given; }
+        match (this.ctx.runner) {
+            Option::Some(runner) => {
+                match (runner.run(&this.results, called, span)) {
+                    CompileTimeAnswer::Constant(data)                       => { this.record_run(id, given, data); }
+                    CompileTimeAnswer::Refused | CompileTimeAnswer::NotRun => { }
+                }
+            }
+            Option::None         => { this.ctx.ice_at("code that runs while compiling was checked after the check of the program", span); }
+        }
+        return given;
+    }
+
+    private record_run(&this, id: HirExpressionId, given: TypeRef, data: StaticData) -> void {
+        const held: Type* = this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(given));
+        const primitive: string = if (held.kind == TypeKind::Int) { this.ctx.type_arena.resolve_display_name(given) } else { "" };
+        this.ctx.const_table.record_run(this.owner.id, id, data, primitive, held.alignment() as i64);
+    }
+}

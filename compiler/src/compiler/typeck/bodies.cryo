@@ -16,7 +16,7 @@ import compiler::typeck::{
     BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, TypeckResults, WaitingExpression,
 };
 import compiler::hir::{
-    HirAssembly, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirExtent, HirField, HirItemKind, HirLocal, HirLocalKind, HirOrigin, HirOwner,
+    HirArrayLength, HirAssembly, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirExtent, HirField, HirItemKind, HirLocal, HirLocalKind, HirOrigin, HirOwner,
     HirParameter, HirPatternId, HirPatternKind, HirProgram, HirSignature, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::names::{ DefId, SymbolStr };
@@ -82,7 +82,8 @@ type struct BodyChecker {
     /// How many lambdas what is checked is in.  A local declared in fewer is
     /// captured.
     lambda_depth: u32;
-    /// Whether a type of the owner holds a `typeof`.
+    /// Whether a type of the owner may hold a `typeof`, or a length that runs
+    /// while compiling.
     measures:  boolean;
 
     /// The check of `id`, whose types are read in `scope`, with nothing
@@ -115,6 +116,7 @@ type struct BodyChecker {
                 _                      => { }
             }
         }
+        this.measures = this.measures || !this.owner.runs.is_empty();
     }
 
     /// Whether `owner` has a body, a value or the default value of a field to
@@ -122,6 +124,7 @@ type struct BodyChecker {
     static has_check(owner: &HirOwner) -> boolean {
         return match (&owner.item.kind) {
             HirItemKind::Global(_)                                         => { true }
+            HirItemKind::StaticAssertion(_, _)                             => { !owner.runs.is_empty() }
             HirItemKind::Function(_) | HirItemKind::Intrinsic(_)           => { owner.body.is_some() }
             HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
                 declared.fields.iterate_references().any((field: &HirField) -> boolean { return field.default_value.is_some(); })
@@ -136,6 +139,7 @@ type struct BodyChecker {
     static check(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId, form: Option<u32>, scope: &ResolutionContext) -> TypeckResults {
         const owner: &HirOwner = program.owner(id);
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const lacking: i64 = ctx.const_table.times_lacking;
         // A form writes what the function does.
         if (form.is_none()) { TypeBounds::of(ctx, program).body(id, &HirExtent::nothing()); }
         const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
@@ -149,9 +153,11 @@ type struct BodyChecker {
             }
             HirItemKind::Global(declared)                                        => { check.global(&declared); }
             HirItemKind::Struct(declared) | HirItemKind::Union(declared)         => { check.field_defaults(&declared.fields); }
+            HirItemKind::StaticAssertion(condition, _)                           => { check.run_what_makes(condition); }
             _                                                                    => { }
         }
         check.results.is_refused = ctx.diagnostics.errors_since(before) > 0;
+        check.results.lacks_constant = ctx.const_table.times_lacking > lacking;
         return check.results;
     }
 
@@ -251,13 +257,17 @@ type struct BodyChecker {
 
     /// Check the value of each `typeof` that the types `written`, about to be
     /// read, hold: its type is the one they name there.  The value is not
-    /// evaluated.
+    /// evaluated.  What a length in them runs while compiling runs.
     measure(mut &this, written: &[HirTypeId]) -> void {
         for (mut i: i64 = 0; i < written.length(); i++) {
             match (&this.owner.type_at(written[i]).kind) {
                 HirTypeKind::TypeOf(value) => {
                     const named: TypeRef = this.expression(value, TypeRef::invalid());
                     this.scope.measured.push(MeasuredType { owner: this.owner.item.definition, written: written[i], named: named });
+                }
+                HirTypeKind::Array(element, HirArrayLength::Computed(size)) => {
+                    this.measure(&[element]);
+                    this.run_what_makes(size);
                 }
                 _ => { this.measure(&this.owner.parts_of(written[i])); }
             }

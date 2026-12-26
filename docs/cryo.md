@@ -1306,6 +1306,38 @@ function main() -> i32 {
 
 ---
 
+### 3.1 Running Code While Compiling
+
+`#f(x)` calls `f` while the program is compiled, and stands for what the call gave. The function is an ordinary one: nothing marks it, and the running program may call it too.
+
+```cryo
+function squares() -> [i32; 5] {
+    mut made: [i32; 5] = [0; 5];
+    for (mut i: i64 = 0; i < 5; i++) { made[i] = (i * i) as i32; }
+    return made;
+}
+
+const SQUARES: [i32; 5] = #squares();   // lies in the program: nothing is computed at start
+const LARGEST: i32 = SQUARES[4];
+
+function main() -> i32 {
+    const room: [u8; #size_for(3)] = [0; #size_for(3)];
+    return room[0] as i32 + LARGEST - 16;
+}
+
+function size_for(items: i64) -> i64 { return items * 16; }
+```
+
+**Where it stands.** Wherever a value does: in a body, as the initializer of a global, of a type's constant or of a field's default, in a `static_assert`, and, giving an integer, as the length or the repeat count of an array in a body. A constant made of one is a constant like any other: a pattern may name it and an array in a body may be sized by it, wherever the constant is declared. The length of an array in a declaration - a field's, a parameter's, a global's type - and an enum variant's value are needed before anything can run, and one that is made of a call with `#` is refused (`E0120`); so is a call in generic code.
+
+**What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, and locals and parameters of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
+
+**What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. A result that owns something - an `Array`, a `Box` - or that leads to something that does not outlive the call is no constant (`E0651`).
+
+**Each call starts afresh.** Globals have their first values at the start of each `#` call, and what the call leaves in them is seen by nothing, the running program included.
+
+**When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more.
+
 ## 4. Functions
 
 ### 4.1 Function Declarations
@@ -6921,7 +6953,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | A `macro` is declared, exported and imported like a function, and shares the names of functions; the names in its body are resolved in its own module, and `$name` in it stands for the code its parameter `name` is given. A call is the code the macro writes, pasted where it stands: a `#block`, `#expression` or `#type` parameter is given code, which is pasted at each `$name` and means what it does where the caller wrote it, and any other parameter is given a value, worked out once, in the order the call is written, before the macro's code. No name in the macro's code is the caller's, and none of its own is seen by the caller. The last line, without its `;`, is what the call gives. `return` in the macro's own code is refused (`E0111`), and a caller's block returns, breaks and awaits as it reads. Arguments are given in order and then by name, in any order (`E0214`, `E0215`, `E0216`). Macros that paste each other without end are refused (`E0323`). A call of a macro with type parameters, a block that takes values, an attribute a macro declares, what `#` writes and longer insertions are read and refused where they are written (`E0120`). An argument given by name or as a block or a type, and a comma after a call's last argument, belong to a macro's call alone (`E0111`). The syntax is in [`grammar.md`](grammar.md). `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). |
+| Macros                                        | A `macro` is declared, exported and imported like a function, and shares the names of functions; the names in its body are resolved in its own module, and `$name` in it stands for the code its parameter `name` is given. A call is the code the macro writes, pasted where it stands: a `#block`, `#expression` or `#type` parameter is given code, which is pasted at each `$name` and means what it does where the caller wrote it, and any other parameter is given a value, worked out once, in the order the call is written, before the macro's code. No name in the macro's code is the caller's, and none of its own is seen by the caller. The last line, without its `;`, is what the call gives. `return` in the macro's own code is refused (`E0111`), and a caller's block returns, breaks and awaits as it reads. Arguments are given in order and then by name, in any order (`E0214`, `E0215`, `E0216`). Macros that paste each other without end are refused (`E0323`). A call of a macro with type parameters, a block that takes values, an attribute a macro declares, the pieces of code and the forms `#` begins and longer insertions are read and refused where they are written (`E0120`). An argument given by name or as a block or a type, and a comma after a call's last argument, belong to a macro's call alone (`E0111`). The syntax is in [`grammar.md`](grammar.md). `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |

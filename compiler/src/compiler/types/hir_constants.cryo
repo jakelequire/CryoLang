@@ -18,10 +18,10 @@ import compiler::diag::{ SourceSpan };
 import compiler::ast::{ LiteralKind };
 import compiler::hir::{
     BinaryOperator, HirEnum, HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirLocalId, HirLocalKind, HirOwner, HirPath,
-    HirPatternKind, HirProgram, HirStatementKind, HirTypeId, HirTypeKind, UnaryOperator,
+    HirPatternKind, HirProgram, HirStatementKind, HirTypeId, HirTypeKind, OwnerId, UnaryOperator,
 };
 import compiler::lex::{ Lexer };
-import compiler::types::{ ConstantTable, ConstantValue, DeclaredConstant, FoldedInteger, FoldedOperation, ResolutionContext, Type };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, ConstantTable, ConstantValue, DeclaredConstant, FoldedInteger, FoldedOperation, ResolutionContext, Type };
 import compiler::names::{ DefId, InternTable, ResBase, SymbolStr };
 import std::fmt;
 
@@ -54,6 +54,19 @@ implement trait FoldedOperation for struct HirOperation {
             _ => { ".." }
         };
     }
+}
+
+/// What a local that is never written is declared to hold.
+type struct LocalInitializer {
+    /// The type written for it.
+    written: Option<HirTypeId>;
+    value:   HirExpressionId;
+}
+
+/// An expression that runs while compiling.
+type struct WrittenRun {
+    owner:      OwnerId;
+    expression: HirExpressionId;
 }
 
 type struct HirConstants {
@@ -94,6 +107,13 @@ type struct HirConstants {
             }
             HirExpressionKind::Path(path) => { return if (this.reads_names) { this.named(&path) } else { Option::None }; }
             HirExpressionKind::Local(local) => { return if (this.reads_names) { this.local_constant(owner, local) } else { Option::None }; }
+            HirExpressionKind::Run(_) => {
+                const given: CompileTimeConstant = this.table.given_by(owner.id, id)?;
+                return match (given.value) {
+                    CompileTimeValue::Integer(number) => { Option::Some(ConstantValue::typed(number, given.primitive)) }
+                    _                                 => { Option::None }
+                };
+            }
             HirExpressionKind::Cast(value, target) => {
                 return match (this.fold(owner, value)) {
                     Option::Some(folded) => { folded.cast_to(this.primitive_of(owner, target)) }
@@ -179,6 +199,15 @@ type struct HirConstants {
                 const named: DefId = this.constant_named(&path);
                 if (named.is_valid()) { return this.real_constant(named); }
             }
+            HirExpressionKind::Run(_) => {
+                match (this.table.given_by(owner.id, id)?.value) {
+                    CompileTimeValue::Real(number) => { return Option::Some(number); }
+                    _                              => { }
+                }
+            }
+            HirExpressionKind::Local(local) if (this.reads_names && this.local_constant(owner, local).is_none()) => {
+                return this.real(owner, HirConstants::initializer_of(owner, local)?.value);
+            }
             HirExpressionKind::Cast(value, _) => { return this.real(owner, value); }
             HirExpressionKind::Unary(UnaryOperator::Negate, operand) => {
                 return match (this.real(owner, operand)) {
@@ -244,24 +273,28 @@ type struct HirConstants {
         };
     }
 
-    /// The value of `local`, a `const` declared in the body of `owner`; none
-    /// for any other local, as for `constant`.  Its initializer names only
-    /// what is declared before it, so no local is reached from its own fold.
-    private local_constant(&this, owner: &HirOwner, local: HirLocalId) -> Option<ConstantValue> {
-        const declared: &HirLocal = owner.local(local);
-        if (declared.kind != HirLocalKind::Variable || declared.mutable) { return Option::None; }
+    /// The value of `local`, a `const` declared in the body of `owner` or what
+    /// a macro called in it is given; none for any other local, as for
+    /// `constant`.  Its initializer names only what is declared before it, so
+    /// no local is reached from its own fold.
+    local_constant(&this, owner: &HirOwner, local: HirLocalId) -> Option<ConstantValue> {
         const known: Option<ConstantValue> = this.table.folded_value(DeclaredConstant::Local(owner.id, local));
         if (known.is_some()) { return known; }
+        const given: LocalInitializer = HirConstants::initializer_of(owner, local)?;
+        return this.recorded(DeclaredConstant::Local(owner.id, local), this.initial_value(owner, given.written, Option::Some(given.value)));
+    }
+
+    /// What `local` of `owner` always holds; none for one that may be written,
+    /// and for one no declaration of its own gives a value.
+    static initializer_of(owner: &HirOwner, local: HirLocalId) -> Option<LocalInitializer> {
+        const declared: &HirLocal = owner.local(local);
+        if (declared.mutable || (declared.kind != HirLocalKind::Variable && declared.kind != HirLocalKind::Parameter)) { return Option::None; }
         for (mut i: i64 = 0; i < owner.statements.length(); i++) {
             match (&owner.statements[i].kind) {
-                HirStatementKind::Let(pattern, written, initializer) => {
+                HirStatementKind::Let(pattern, written, Option::Some(value)) => {
                     match (&owner.pattern(pattern).kind) {
-                        HirPatternKind::Binding(bound) => {
-                            if (bound == local) {
-                                return this.recorded(DeclaredConstant::Local(owner.id, local), this.initial_value(owner, written, initializer));
-                            }
-                        }
-                        _ => { }
+                        HirPatternKind::Binding(bound) if (bound == local) => { return Option::Some(LocalInitializer { written: written, value: value }); }
+                        _                                                  => { }
                     }
                 }
                 _ => { }
@@ -371,6 +404,43 @@ type struct HirConstants {
             _ => { }
         }
         return Option::None;
+    }
+
+    /// The first of what runs while compiling that the value of `id`, written
+    /// in `owner`, is made of and that gave no constant, if any did not:
+    /// `id` is then no constant for that reason.
+    without_constant(&this, owner: &HirOwner, id: HirExpressionId) -> Option<WrittenRun> {
+        return match (&owner.expression(id).kind) {
+            HirExpressionKind::Run(_) => {
+                if (this.table.given_by(owner.id, id).is_some()) { return Option::None; }
+                this.table.times_lacking += 1;
+                Option::Some(WrittenRun { owner: owner.id, expression: id })
+            }
+            HirExpressionKind::Path(path)          => { this.item_without_constant(this.constant_named(&path)) }
+            HirExpressionKind::Local(local)        => { this.without_constant(owner, HirConstants::initializer_of(owner, local)?.value) }
+            HirExpressionKind::Cast(value, _)      => { this.without_constant(owner, value) }
+            HirExpressionKind::Unary(_, value)     => { this.without_constant(owner, value) }
+            HirExpressionKind::Binary(_, left, right) => {
+                match (this.without_constant(owner, left)) {
+                    Option::Some(run) => { Option::Some(run) }
+                    Option::None      => { this.without_constant(owner, right) }
+                }
+            }
+            _ => { Option::None }
+        };
+    }
+
+    private item_without_constant(&this, definition: DefId) -> Option<WrittenRun> {
+        if (!definition.is_valid() || this.table.folding.contains(&definition)) { return Option::None; }
+        const owner: &HirOwner = this.program.owner(this.program.owner_of(this.table.defs.table_key(definition))?);
+        const initializer: HirExpressionId = match (&owner.item.kind) {
+            HirItemKind::Global(declared) if (!declared.mutable) => { declared.initializer? }
+            _                                                    => { return Option::None; }
+        };
+        this.table.folding.push(definition);
+        const found: Option<WrittenRun> = this.without_constant(owner, initializer);
+        this.table.folding.pop();
+        return found;
     }
 
     /// The primitive the type `id`, written in `owner`, names, or "" for any

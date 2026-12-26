@@ -1,0 +1,95 @@
+/// Building what code gave while it was compiled, and what such code reads of
+/// the body it is written in.
+
+namespace compiler::thir::build_constants;
+
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind };
+import compiler::thir::{ ExpressionId, LoweringFailure, ScopeId, ScopeKind, ThirBlock, ThirBuilder, ThirExpressionKind, ThirLiteral };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, TypeKind, TypeRef };
+
+implement struct ThirBuilder {
+    /// The call `called` that `id` runs while compiling: what it gave.  A
+    /// build that makes no program runs nothing, and is told what is wrong
+    /// with the call as it is written.
+    compile_time_run(mut &this, id: HirExpressionId, called: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        return match (this.ctx.const_table.given_by(this.owner.id, id)) {
+            Option::Some(constant) => { Result::Ok(this.constant(&constant, this.checked_type(id), span)) }
+            Option::None           => { this.expression(called) }
+        };
+    }
+
+    /// `constant`, of type `held`.
+    private constant(mut &this, constant: &CompileTimeConstant, held: TypeRef, span: SourceSpan) -> ExpressionId {
+        if (!this.is_valued(held)) { return this.nothing(held, span); }
+        return this.add(match (constant.value) {
+            CompileTimeValue::Integer(number) => { ThirExpressionKind::Literal(this.number_of(number, held)) }
+            CompileTimeValue::Real(number)    => { ThirExpressionKind::Literal(ThirLiteral::Float(number)) }
+            CompileTimeValue::Stored(block)   => { ThirExpressionKind::Constant(block) }
+        }, held, span);
+    }
+
+    /// What stands for a value of type `held`, which has none.
+    private nothing(mut &this, held: TypeRef, span: SourceSpan) -> ExpressionId {
+        const outer: ScopeId = this.enter(ScopeKind::Block, span);
+        const scope: ScopeId = this.temporaries;
+        this.temporaries = outer;
+        return this.add(ThirExpressionKind::Block(ThirBlock { statements: [], value: Option::None, scope: scope, kept: Option::None, is_unsafe: false }), held, span);
+    }
+
+    private number_of(&this, number: FoldedInteger, held: TypeRef) -> ThirLiteral {
+        return match (this.arena.kind_of(held)) {
+            TypeKind::Bool => { ThirLiteral::Boolean(number.bits != 0) }
+            TypeKind::Char => { ThirLiteral::Character(number.bits as u32) }
+            _              => { ThirLiteral::Integer(number.magnitude(), number.negative) }
+        };
+    }
+
+    /// The value of `local`, which code that runs while compiling reads and
+    /// the body around it declares: known where nothing writes the local and
+    /// what it is given is a constant.
+    known_local(mut &this, local: HirLocalId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const held: TypeRef = this.decided_type(this.results.local_type(local));
+        match (this.known_value(local, held)) {
+            Option::Some(value) => { return Result::Ok(this.add(value, held, span)); }
+            Option::None        => { }
+        }
+        const declared: &HirLocal = this.owner.local(local);
+        const name: string = this.ctx.resolve_str(declared.name);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"this code runs while the program is compiled, and `{name}` is not known until it runs");
+        refusal = refusal.at_with_label(span, "read here");
+        // What a macro is given is the call's to say.
+        refusal = match (HirConstants::initializer_of(this.owner, local)) {
+            Option::Some(given) if (declared.kind == HirLocalKind::Parameter) => {
+                refusal.with_note_at(f"the macro is given this for `{name}`", this.owner.expression(given.value).span)
+            }
+            _ => { refusal.with_note_at(f"`{name}` is declared here", declared.span) }
+        };
+        refusal = refusal.help("give it a number, a string literal or a constant, or a `const` that holds one");
+        this.ctx.emit_diagnostic(refusal);
+        return Result::Err(LoweringFailure { reason: "local not known while compiling", span: span, is_refused: true });
+    }
+
+    private known_value(&this, local: HirLocalId, held: TypeRef) -> Option<ThirExpressionKind> {
+        const constants: HirConstants = HirConstants::new(this.program, this.ctx.const_table, this.ctx.intern_table);
+        const given: LocalInitializer = HirConstants::initializer_of(this.owner, local)?;
+        const kind: TypeKind = this.arena.kind_of(held);
+        if (kind == TypeKind::Int || kind == TypeKind::Bool || kind == TypeKind::Char) {
+            return Option::Some(ThirExpressionKind::Literal(this.number_of(constants.local_constant(this.owner, local)?.value, held)));
+        }
+        if (kind == TypeKind::Float) { return Option::Some(ThirExpressionKind::Literal(ThirLiteral::Float(constants.real(this.owner, given.value)?))); }
+        // A step the check recorded makes another value of it.
+        if (this.results.adjustments.contains_key(&given.value.index)) { return Option::None; }
+        return match (&this.owner.expression(given.value).kind) {
+            HirExpressionKind::Literal(literal) => { Option::Some(ThirExpressionKind::Literal(this.literal_of(&literal, false, held))) }
+            HirExpressionKind::Local(other)     => { this.known_value(other, held) }
+            HirExpressionKind::Run(_)           => {
+                match (this.ctx.const_table.given_by(this.owner.id, given.value)?.value) {
+                    CompileTimeValue::Stored(block) => { Option::Some(ThirExpressionKind::Constant(block)) }
+                    _                               => { Option::None }
+                }
+            }
+            _ => { Option::None }
+        };
+    }
+}

@@ -76,6 +76,8 @@ type struct MirBuilding {
     instances: mut MirInstances*;
     /// Whether the text of what is built is written.
     writes_text: boolean;
+    /// Whether what is built is read after it.
+    keeps:       boolean;
     /// The text of each module's bodies, by its position in the program,
     /// and that of the instances emitted in it.
     texts:     [String];
@@ -84,10 +86,10 @@ type struct MirBuilding {
     position:  i64;
 
     /// To build what `program` asks for; `writes_text` where it is also
-    /// written.
-    private static of(ctx: mut CompilationContext*, program: mut MirProgram*, writes_text: boolean) -> MirBuilding {
+    /// written, and `keeps` where it is read after.
+    private static of(ctx: mut CompilationContext*, program: mut MirProgram*, writes_text: boolean, keeps: boolean) -> MirBuilding {
         return MirBuilding {
-            ctx: ctx, thir: program.thir, written: &program.shared.written, bodies: program.bodies, instances: &program.instances, writes_text: writes_text,
+            ctx: ctx, thir: program.thir, written: &program.shared.written, bodies: program.bodies, instances: &program.instances, writes_text: writes_text, keeps: keeps,
             texts: [], instanced: [], position: 0,
         };
     }
@@ -97,24 +99,54 @@ type struct MirBuilding {
     /// what it is asked for: the entry to run it by, or none where something
     /// it comes to is refused.
     static function(ctx: mut CompilationContext*, program: mut MirProgram*, asked: &ThirFunctionUse) -> Option<OverloadId> {
-        mut building: MirBuilding = MirBuilding::of(ctx, program, false);
+        mut building: MirBuilding = MirBuilding::of(ctx, program, false, true);
         // The passes grow a body on whatever thread runs them, and the arena
         // is one thread's.
         const routed: boolean = cryo_alloc_arena_is_active();
         cryo_alloc_arena_set_active(false);
         building.instances.depth = 0;
         const entry: OverloadId = building.instances.entry_at(asked);
-        building.instances.ask_for_startup();
-        loop {
-            match (building.instances.next()) {
-                Option::Some(instance) => { building.instance(instance, ctx.program.modules()); }
-                Option::None           => { break; }
-            }
-        }
-        program.bodies.link();
+        building.what_is_used();
         cryo_alloc_arena_set_active(routed);
         // Where nothing is refused nothing is missing.
         return if (!ctx.diagnostics.has_errors() || WholeRun::of(ctx, program, entry)) { Option::Some(entry) } else { Option::None };
+    }
+
+    /// Build `source`, code that runs while compiling, and everything it uses,
+    /// as `function` does: the instance to run; none where it is refused, or
+    /// where something it comes to has no body.
+    static alone(ctx: mut CompilationContext*, program: mut MirProgram*, source: ThirBody*) -> Option<MirInstance*> {
+        mut building: MirBuilding = MirBuilding::of(ctx, program, false, true);
+        const routed: boolean = cryo_alloc_arena_is_active();
+        cryo_alloc_arena_set_active(false);
+        building.instances.depth = 0;
+        building.share(source);
+        const body: MirBody* = building.written.body(source, MirPart::Own);
+        mut made: MirInstance* = null;
+        if (body != null) {
+            mut instance: MirInstance = MirInstance::as_written(ctx, body);
+            building.instances.find_uses(&instance, source, &NotedUses::of(&instance));
+            if (building.instances.judge_types(&instance)) {
+                building.instances.ask_for_uses(&instance);
+                made = program.bodies.keep(instance);
+                building.what_is_used();
+            }
+        }
+        cryo_alloc_arena_set_active(routed);
+        return if (made != null && WholeRun::from(ctx, program, made)) { Option::Some(made) } else { Option::None };
+    }
+
+    /// Build what was asked for and not built, with what the code around
+    /// `main` calls, and all of it uses.
+    private what_is_used(mut &this) -> void {
+        this.instances.ask_for_startup();
+        loop {
+            match (this.instances.next()) {
+                Option::Some(instance) => { this.instance(instance, this.ctx.program.modules()); }
+                Option::None           => { break; }
+            }
+        }
+        this.bodies.link();
     }
 
     /// Build the MIR of every body of `program`, and the instances they ask
@@ -125,7 +157,7 @@ type struct MirBuilding {
             EmittedForm::Mir => { true }
             _                => { false }
         };
-        mut building: MirBuilding = MirBuilding::of(ctx, program, writes_text);
+        mut building: MirBuilding = MirBuilding::of(ctx, program, writes_text, ctx.options.keeps_mir());
         const modules: &[HirModule] = ctx.program.modules();
         const count: i64 = program.thir.count();
         // A body is let go as soon as it is written, which the arena would
@@ -427,7 +459,7 @@ type struct MirBuilding {
     /// Keep `instance`, where it is read after this.
     private keep(mut &this, instance: MirInstance) -> void {
         this.trace_placed(instance.owner);
-        if (this.ctx.options.keeps_mir()) { this.bodies.keep(instance); }
+        if (this.keeps) { this.bodies.keep(instance); }
     }
 
     private trace_placed(&this, owner: BodyOwner) -> void {

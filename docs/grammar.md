@@ -546,8 +546,9 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    a call of a macro with type parameters, a macro or another item declared in
    a macro or in a function, a parameter with `...`, a `#block` that is given
    values, an insertion longer than a name, one that stands for a name, and
-   what `#` begins except the types `#block`, `#expression` and `#type` of a
-   macro's parameters.  *)
+   what `#` begins except a call of the program's own function where a value
+   is, and the types `#block`, `#expression` and `#type` of a macro's
+   parameters.  *)
 
 MacroDecl          ::= Visibility? "macro" MemberName Generics?
                        "(" MacroParams? ")" ("where" WhereClause)? CodeBlock
