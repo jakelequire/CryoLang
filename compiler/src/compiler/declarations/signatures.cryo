@@ -28,8 +28,8 @@ import compiler::declarations::{ ImplementationHead, InstanceTypes, OpaqueResult
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirAlias, HirBound, HirImplementation, HirItem, HirItemKind, HirLocalKind, HirModule, HirOwner, HirParameter, HirProgram, HirSignature, HirStruct, HirTrait,
-    HirTypeId, HirTypeKind, OwnerId,
+    HirAlias, HirBound, HirImplementation, HirItem, HirItemGroup, HirItemKind, HirItemList, HirLocalKind, HirModule, HirOwner, HirParameter, HirProgram,
+    HirSignature, HirStruct, HirTrait, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::types::{
     AssociatedType, AsyncFuture, GenericRegistry, HeadTerms, MethodInfo, MethodRegistration, MethodSubject, ObjectBlocker, OverloadId, ReceiverKind,
@@ -73,34 +73,22 @@ type struct MethodOwner {
 }
 
 type struct SignatureDeclarations {
-    /// Resolve the target of every alias of `program`, in the order the
-    /// declaration stages walk its modules; whether none was refused.
-    /// `waiting` counts those left for a later stage.
-    static aliases(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+    /// Resolve the target of every alias of `items`; whether none was
+    /// refused.  `waiting` counts those left for a later stage.
+    static aliases(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         ctx.type_resolver.note_written_dynamic_array_shape(program);
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { SignatureDeclarations::alias_targets(ctx, program, module_, waiting); }
-                Option::None          => { }
-            }
-        }
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { SignatureDeclarations::parameter_defaults(ctx, program, module_); }
-                Option::None          => { }
-            }
-        }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { SignatureDeclarations::alias_targets(ctx, program, &items.groups[i], waiting); }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { SignatureDeclarations::parameter_defaults(ctx, program, &items.groups[i]); }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
     /// Record the defaults of the type parameters of every struct, union and
-    /// enum of `module_`.  One may name an alias, so the aliases have their
+    /// enum of `group`.  One may name an alias, so the aliases have their
     /// targets first.
-    private static parameter_defaults(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+    private static parameter_defaults(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup) -> void {
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_) => {
                     ctx.type_resolver.record_written_defaults(program, owner);
@@ -110,20 +98,13 @@ type struct SignatureDeclarations {
         }
     }
 
-    /// Resolve the function and method signatures of every module of
-    /// `program`; whether none was refused.  `waiting` counts the
-    /// signatures left for a later stage.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+    /// Resolve the function and method signatures of `items`; whether none was
+    /// refused.  `waiting` counts the signatures left for a later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => {
-                    SignatureDeclarations::functions(ctx, program, module_, waiting);
-                    SignatureDeclarations::methods(ctx, program, module_, waiting);
-                }
-                Option::None => { }
-            }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) {
+            SignatureDeclarations::functions(ctx, program, &items.groups[i], waiting);
+            SignatureDeclarations::methods(ctx, program, &items.groups[i], waiting);
         }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
@@ -207,10 +188,10 @@ type struct SignatureDeclarations {
     }
 
     /// A generic alias is resolved where it is instantiated.
-    private static alias_targets(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+    private static alias_targets(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup,
                                  waiting: mut i64*) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::TypeAlias(declared) => {
                     if (declared.generics.is_empty()) {
@@ -242,15 +223,28 @@ type struct SignatureDeclarations {
             target, name, owner.item.span);
     }
 
-    /// The module's functions, extern ones and intrinsics among them; two
+    /// The functions of `group`, extern ones and intrinsics among them; two
     /// functions of one name and one signature in the module are refused
     /// (E0206).  A function of an `extern` block is not compared.
-    private static functions(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+    private static functions(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup,
                              waiting: mut i64*) -> void {
         mut seen_names: [u32] = [];
         mut seen_types: [u64] = [];
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+        // Those an earlier list declared count.
+        const written: &[OwnerId] = &group.module_.items;
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const item: &HirItem = &program.owner(written[i]).item;
+            match (&item.kind) {
+                HirItemKind::Function(signature) if (!signature.is_extern) => {
+                    const entry: OverloadId = ctx.decl_index.entry_of_def(item.definition);
+                    if (!entry.is_valid()) { continue; }
+                    SignatureDeclarations::signature_repeats(&seen_names, &seen_types, item.name, ctx.decl_index.entry_signature(entry).key());
+                }
+                _ => { }
+            }
+        }
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Function(signature) => {
                     const entry: OverloadId = SignatureDeclarations::function(ctx, program, owner, &signature, waiting);
@@ -361,10 +355,10 @@ type struct SignatureDeclarations {
 
     /// The methods of each struct, union and implementation of the module,
     /// and what each of its traits records.
-    private static methods(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+    private static methods(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup,
                            waiting: mut i64*) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Struct(declared) => {
                     SignatureDeclarations::body_methods(ctx, program, &owner.item, &declared, waiting);

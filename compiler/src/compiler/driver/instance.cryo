@@ -26,7 +26,7 @@ import compiler::host_llvm::{ HostLlvm };
 import compiler::types::{ ExternDeclaration, mangled_name, set_lsp_safe };
 import compiler::names::res;
 import compiler::resolver::{ NameResolutionPass, StampCheck };
-import compiler::hir::{ HirLowering, HirModule, HirPrinter, HirProgram };
+import compiler::hir::{ HirItemList, HirLowering, HirModule, HirPrinter, HirProgram };
 import compiler::deps::{ DepResolver, LockedVendor, Lockfile, NativeCopy, NativeLibraries, NativeRequest, ResolveMode, ResolveOutcome };
 import compiler::vendor::{ VendorRegistry };
 import compiler::diag::{ Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, SourceSpan };
@@ -2403,34 +2403,49 @@ type struct CompilerInstance {
         }
     }
 
+    /// Declare what a signature may name of `items`: their types, templates,
+    /// aliases, traits and futures, and the heads of their implementations;
+    /// whether none was refused.  `waiting` counts the written types left for a later stage,
+    /// and `heads` takes where the head of each implementation of a trait is
+    /// recorded.
+    private static declare_names(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*,
+                                 heads: mut &[RecordedHead]) -> boolean {
+        mut stage_start: i64 = TimeTrace::now();
+        const declared: boolean = TypeDeclarations::run(ctx, program, items);
+        TimeTrace::span("stage", Str::new("declare types from HIR"), Str::new(""), stage_start);
+        if (!declared) { return false; }
+        stage_start = TimeTrace::now();
+        const registered: boolean = TemplateDeclarations::run(ctx, program, items);
+        TimeTrace::span("stage", Str::new("register templates from HIR"), Str::new(""), stage_start);
+        if (!registered) { return false; }
+        stage_start = TimeTrace::now();
+        const named: boolean = SignatureDeclarations::aliases(ctx, program, items, waiting) && TraitDeclarations::run(ctx, program, items);
+        TimeTrace::span("stage", Str::new("resolve aliases and traits from HIR"), Str::new(""), stage_start);
+        if (!named) { return false; }
+        stage_start = TimeTrace::now();
+        const given: boolean = FutureDeclarations::run(ctx, program, items);
+        TimeTrace::span("stage", Str::new("declare futures from HIR"), Str::new(""), stage_start);
+        if (!given) { return false; }
+        stage_start = TimeTrace::now();
+        const headed: boolean = HeadDeclarations::run(ctx, program, items, waiting, heads);
+        TimeTrace::span("stage", Str::new("record implementation heads from HIR"), Str::new(""), stage_start);
+        return headed;
+    }
+
     /// The declaration stages that read HIR, then the declarations written
     /// if asked; whether the declarations say enough for the bodies to be
     /// checked against them.  `heads` takes where the head of each
     /// implementation of a trait is recorded.
+    ///
+    /// A stage that records something is given the items it records it of;
+    /// what is judged of the program together is judged once every item is
+    /// declared.
     static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram, heads: mut &[RecordedHead]) -> boolean {
-        mut stage_start: i64 = TimeTrace::now();
-        const declared: boolean = TypeDeclarations::run(ctx, program);
-        TimeTrace::span("stage", Str::new("declare types from HIR"), Str::new(""), stage_start);
-        if (!declared) { return false; }
-        stage_start = TimeTrace::now();
-        const registered: boolean = TemplateDeclarations::run(ctx, program);
-        TimeTrace::span("stage", Str::new("register templates from HIR"), Str::new(""), stage_start);
-        if (!registered) { return false; }
-        stage_start = TimeTrace::now();
+        const items: HirItemList = program.every_item(&ctx.module_graph.topo_order);
         mut waiting: i64 = 0;
-        const named: boolean = SignatureDeclarations::aliases(ctx, program, &waiting) && TraitDeclarations::run(ctx, program);
-        TimeTrace::span("stage", Str::new("resolve aliases and traits from HIR"), Str::new(""), stage_start);
-        if (!named) { return false; }
-        stage_start = TimeTrace::now();
-        const given: boolean = FutureDeclarations::run(ctx, program);
-        TimeTrace::span("stage", Str::new("declare futures from HIR"), Str::new(""), stage_start);
-        if (!given) { return false; }
-        stage_start = TimeTrace::now();
-        const headed: boolean = HeadDeclarations::run(ctx, program, &waiting, heads);
-        TimeTrace::span("stage", Str::new("record implementation heads from HIR"), Str::new(""), stage_start);
-        if (!headed) { return false; }
-        stage_start = TimeTrace::now();
-        const signed: boolean = SignatureDeclarations::run(ctx, program, &waiting);
+        if (!CompilerInstance::declare_names(ctx, program, &items, &waiting, heads)) { return false; }
+        mut stage_start: i64 = TimeTrace::now();
+        const signed: boolean = SignatureDeclarations::run(ctx, program, &items, &waiting);
         TimeTrace::span("stage", Str::new("resolve signatures from HIR"), Str::new(""), stage_start);
         const granted: boolean = CompilerInstance::check_export_grants(ctx);
         if (!signed || !granted) { return false; }
@@ -2438,15 +2453,15 @@ type struct CompilerInstance {
         stage_start = TimeTrace::now();
         // A length or a discriminant refused still leaves its type with
         // contents, and what else is wrong with the program is said too.
-        ContentDeclarations::run(ctx, program, &waiting);
+        ContentDeclarations::run(ctx, program, &items, &waiting);
         TimeTrace::span("stage", Str::new("record types' contents from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
-        const written: boolean = DeclarationChecks::run(ctx, program);
-        const agreed: boolean = CoherenceChecks::run(ctx, program, heads) && written;
+        const written: boolean = DeclarationChecks::run(ctx, program, &items);
+        const agreed: boolean = CoherenceChecks::run(ctx, program, &items, heads) && written;
         TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
         if (!agreed) { return false; }
         stage_start = TimeTrace::now();
-        const directed: boolean = DirectiveDeclarations::run(ctx, program) && DerivationChecks::run(ctx, program)
+        const directed: boolean = DirectiveDeclarations::run(ctx, program, &items) && DerivationChecks::run(ctx, program, &items)
             && LinkNames::settle_written(ctx, program);
         TimeTrace::span("stage", Str::new("apply directives from HIR"), Str::new(""), stage_start);
         if (!directed) { return false; }
