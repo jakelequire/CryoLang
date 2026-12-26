@@ -19,12 +19,14 @@ import compiler::codegen::{
     AbiClassifier, FunctionForm, LBasicBlock, LBuilder, LContext, LLinkage, llvm, LModule, LType, LTypeKind, LValue, ModuleContents, ModuleDeclaration,
     ModuleFunction, ModuleGlobal, SignaturePlan, StartingValue, TypeMapper,
 };
+import std::fmt;
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{
-    DeclarationIndex, FunctionType, GlobalEntry, MangledName, MethodInfo, ObjectType, StaticData, StaticForm, Type, TypeArena, TypeKind, TypeRef,
+    DeclarationIndex, FunctionType, GlobalEntry, MangledName, MethodInfo, ObjectType, StaticBlock, StaticBlockId, StaticBytes, StaticData, StaticForm, StaticRun, Type, TypeArena, TypeKind, TypeRef,
 };
 import compiler::modules::{ ModulePath };
 import compiler::project::{ PrebuiltStdlib };
+import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
 import compiler::names::{ DefId, InternTable, LangItem, QualifiedName, SymbolStr };
 import std::ffi::libc;
@@ -88,6 +90,9 @@ type struct DeclarationEmitter {
     startup:     Option<u32>;
     /// In the order they are declared.
     started:     [StartedGlobal];
+    /// This module's own copy of each block its constants lead to, by the
+    /// block's position in the constant table.
+    blocks:      HashMap<i64, LValue>;
 
     /// While a `![caller_location]` function's body is emitted, the trailing
     /// parameter its callers pass the address of their `Location` in; null
@@ -105,6 +110,7 @@ type struct DeclarationEmitter {
     static null() -> DeclarationEmitter {
         return DeclarationEmitter {
             started:     [],
+            blocks:      HashMap::<i64, LValue>::new(),
             caller_location: LValue::null(),
             llvm_module: null,
             builder:     null,
@@ -353,7 +359,11 @@ type struct DeclarationEmitter {
         const entry: GlobalEntry = this.ctx.global_entry_of_def(global.definition);
         const held: LType = this.type_mapper.map_type(entry.type_ref);
         if (!held.is_valid()) { return; }
-        const storage: LValue = this.llvm_module.add_global(held, this.resolver.global_symbol(&entry));
+        const stored: LType = match (&global.start) {
+            StartingValue::Data(StaticData::Bytes(contents)) => { this.bytes_type(&contents) }
+            _                                                => { held }
+        };
+        const storage: LValue = this.llvm_module.add_global(stored, this.resolver.global_symbol(&entry));
         storage.raise_alignment(this.ctx.global_alignment(global.definition));
         this.globals.register(entry.slot, storage);
         const initial: LValue = match (&global.start) {
@@ -655,7 +665,7 @@ type struct DeclarationEmitter {
 
     /// The constant `data` is as a value of the Cryo type `held`, whose LLVM
     /// type is `ty`.
-    static_data(&this, data: &StaticData, held: TypeRef, ty: LType) -> LValue {
+    static_data(mut &this, data: &StaticData, held: TypeRef, ty: LType) -> LValue {
         return match (data) {
             StaticData::Integer(value)     => { LType::const_int_folded(ty, value) }
             StaticData::Real(value)        => { LType::const_real(ty, value) }
@@ -664,12 +674,19 @@ type struct DeclarationEmitter {
             StaticData::Function(named)    => { this.resolver.resolve_decl(named) }
             StaticData::Array(elements)    => { this.static_array(&elements, held, ty) }
             StaticData::Record(fields)     => { this.static_record(&fields, held, ty) }
+            StaticData::Bytes(contents)    => { this.static_bytes(&contents) }
+            StaticData::Block(id, into)    => { LType::const_address_within(this.static_block(id), into) }
+            StaticData::Global(named, into) => { LType::const_address_within(this.resolver.resolve_global_of_def(named), into) }
+            StaticData::Address(number)    => { LValue { raw: llvm::LLVMConstIntToPtr(LType::const_int(LType::i64(), number, false).raw, LType::pointer_to(LType::i8()).raw) } }
+            StaticData::Table(object, value) => {
+                this.object_table_global(this.ctx.object_table_symbol(object, value), this.ctx.type_arena.lookup(object).as_object().trait_def)
+            }
         };
     }
 
     /// The constant array of `elements`, or of the one that each is.  The type
     /// says how many there are.
-    static_array(&this, elements: &[StaticData], held: TypeRef, ty: LType) -> LValue {
+    static_array(mut &this, elements: &[StaticData], held: TypeRef, ty: LType) -> LValue {
         const element: TypeRef = StaticForm::stored_type(held, this.ctx.type_arena).as_array().element;
         const element_type: LType = LType { raw: llvm::LLVMGetElementType(ty.raw) };
         const count: i64 = llvm::LLVMGetArrayLength(ty.raw) as i64;
@@ -684,7 +701,7 @@ type struct DeclarationEmitter {
     /// The constant struct of `fields`.  Each stands at the element that holds
     /// it: a body may have elements of padding, which are zero, and none for a
     /// field that takes no storage.
-    static_record(&this, fields: &[StaticData], held: TypeRef, ty: LType) -> LValue {
+    static_record(mut &this, fields: &[StaticData], held: TypeRef, ty: LType) -> LValue {
         const record: Type* = StaticForm::stored_type(held, this.ctx.type_arena);
         const count: u32 = llvm::LLVMCountStructElementTypes(ty.raw);
         if (count == 0) { return LType::const_null(ty); }
@@ -697,5 +714,50 @@ type struct DeclarationEmitter {
                 LType { raw: llvm::LLVMStructGetTypeAtIndex(ty.raw, element as u32) }).raw;
         }
         return LType::const_named_struct(ty, values.as_pointer() as mut void*, count);
+    }
+    /// The constant whose bytes are `contents`, with each address where it
+    /// lies.  No type of the program is made of these parts, so what holds it
+    /// is of `bytes_type` and not of the value's own.
+    static_bytes(mut &this, contents: &StaticBytes) -> LValue {
+        const runs: [StaticRun] = contents.runs();
+        const word: LType = LType::pointer_to(LType::i8());
+        mut parts: [mut void*] = [];
+        for (mut i: i64 = 0; i < runs.length(); i++) {
+            parts.push(match (runs[i]) {
+                StaticRun::Bytes(from, count) => { LType::const_bytes(contents.bytes.as_pointer() + from, count).raw }
+                StaticRun::Address(index)     => { this.static_data(&contents.addresses[index].data, TypeRef::invalid(), word).raw }
+            });
+        }
+        return LType::const_struct(parts.as_mutable_pointer() as mut void*, parts.length() as u32, true);
+    }
+
+    /// The type of the constant `static_bytes` makes of `contents`.
+    bytes_type(&this, contents: &StaticBytes) -> LType {
+        const runs: [StaticRun] = contents.runs();
+        mut parts: [mut void*] = [];
+        for (mut i: i64 = 0; i < runs.length(); i++) {
+            parts.push(match (runs[i]) {
+                StaticRun::Bytes(_, count) => { LType::array_of(LType::i8(), count as u32).raw }
+                StaticRun::Address(_)      => { LType::pointer_to(LType::i8()).raw }
+            });
+        }
+        return LType::literal_struct(parts.as_mutable_pointer() as mut void*, parts.length() as u32, true);
+    }
+
+    /// This module's copy of the block `id`.  It is known before what it
+    /// holds is made, which may lead back to it.
+    private static_block(mut &this, id: StaticBlockId) -> LValue {
+        match (this.blocks.get(&id.index)) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const block: &StaticBlock = &this.ctx.const_table.blocks[id.index];
+        const made: LValue = this.llvm_module.add_global(this.bytes_type(&block.contents), MangledName::new(fmt::format(".constant.%d", this.blocks.length()).into_raw()));
+        this.blocks.insert(id.index, made);
+        made.set_linkage(LLinkage::Private);
+        made.set_global_constant(true);
+        made.set_alignment(block.alignment as u32);
+        made.set_initializer(this.static_bytes(&block.contents));
+        return made;
     }
 }

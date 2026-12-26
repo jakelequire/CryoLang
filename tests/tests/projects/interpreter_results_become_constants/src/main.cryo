@@ -1,0 +1,103 @@
+///! What functions of a program give when the interpreter runs them, read
+///! into constants: numbers, the bytes of a value, and the storage its
+///! addresses lead to.  One that cannot be a constant says which part of it
+///! cannot, and why.
+
+namespace Main;
+
+import compiler::compile_time::{ ResultReader, UnfitResult };
+import compiler::diag::{ SourceSpan };
+import compiler::driver::{ CompilerConfig, CompilerInstance, InterpretedProgram, ProjectBuild };
+import compiler::hir::{ HirOwner, OwnerId };
+import compiler::interpret::{ Machine, MirInterpreter, Scalar, Stop };
+import compiler::types::{ OverloadId, StaticBlock, StaticBytes, StaticData, StaticRun, TypeRef };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt;
+
+type struct Results {
+    build: ProjectBuild;
+
+    /// Run every function of the program but `main`, in the order they are
+    /// written, and print what each gives.
+    print_all(&this) -> void {
+        for (mut i: i64 = 0; i < this.build.ctx.program.owner_count(); i++) {
+            const owner: &HirOwner = this.build.ctx.program.owner(OwnerId { index: i as u32 });
+            if (!owner.item.definition.is_valid()) { continue; }
+            const path: Str = Str::new(this.build.ctx.names.shown_path(owner.item.definition));
+            const entry: OverloadId = this.build.ctx.decl_index.entry_of_def(owner.item.definition);
+            match (path.split_once("::")) {
+                Option::Some(halves) if (halves.first == "Main" && !halves.second.contains("::") && halves.second != "main" && entry.is_valid()) => {
+                    this.print(halves.second, entry);
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private print(&this, name: Str, entry: OverloadId) -> void {
+        mut program: InterpretedProgram = InterpretedProgram::new(this.build.ctx, this.build.program, Machine::NO_STEP_LIMIT);
+        const interpreter: mut MirInterpreter* = program.interpreter();
+        const given: Option<Scalar> = match (interpreter.run_function(entry, &[])) {
+            Result::Ok(value) => { value }
+            Result::Err(stop) => { fmt::println(f"{name}: stopped: {stop.message}"); return; }
+        };
+        const held: TypeRef = this.build.ctx.type_arena.lookup(this.build.ctx.decl_index.entry_signature(entry)).as_function().return_type;
+        const first: i64 = this.build.ctx.const_table.blocks.length();
+        match (ResultReader::read(this.build.ctx, &interpreter.machine, &given, held, SourceSpan::none())) {
+            Result::Ok(constant) => {
+                fmt::println(f"{name}: {this.shown(&constant, first)}");
+                const blocks: &[StaticBlock] = &this.build.ctx.const_table.blocks;
+                for (mut i: i64 = first; i < blocks.length(); i++) { fmt::println(f"{name}: #{i - first} by {blocks[i].alignment}: {this.contents(&blocks[i].contents, first)}"); }
+            }
+            Result::Err(unfit)   => {
+                fmt::println(f"{name}: '{unfit.part}' {unfit.reason}, {this.build.ctx.const_table.blocks.length() - first} blocks kept");
+            }
+        }
+    }
+
+    /// `data` as text, the blocks counted from `first`.
+    private shown(&this, data: &StaticData, first: i64) -> String {
+        return match (data) {
+            StaticData::Integer(number) if (number.negative) => { f"{number.bits as i128}" }
+            StaticData::Integer(number)     => { f"{number.bits}" }
+            StaticData::Real(number)        => { f"{number}" }
+            StaticData::Null                => { String::from("null") }
+            StaticData::Bytes(contents)     => { this.contents(&contents, first) }
+            StaticData::Block(id, into)     => { f"&#{id.index - first}+{into}" }
+            StaticData::Global(named, into) => { f"&{this.build.ctx.names.shown_path(named)}+{into}" }
+            StaticData::Address(number)     => { f"&{number}" }
+            StaticData::Function(entry)     => { f"&{this.build.ctx.names.shown_path(this.build.ctx.decl_index.entry_definition(entry))}" }
+            StaticData::Table(object, held) => {
+                f"table of {this.build.ctx.type_arena.resolve_display_name(held)} as {this.build.ctx.type_arena.resolve_display_name(object)}"
+            }
+            StaticData::Text(_, _) | StaticData::Array(_) | StaticData::Record(_) => { String::from("a written constant") }
+        };
+    }
+
+    private contents(&this, contents: &StaticBytes, first: i64) -> String {
+        mut text: String = String::from("[");
+        const runs: [StaticRun] = contents.runs();
+        for (mut i: i64 = 0; i < runs.length(); i++) {
+            match (runs[i]) {
+                StaticRun::Bytes(from, count) => {
+                    for (mut b: i64 = from; b < from + count; b++) { text.append(f" {contents.bytes[b]}"); }
+                }
+                StaticRun::Address(index)     => { text.append(f" {this.shown(&contents.addresses[index].data, first)}"); }
+            }
+        }
+        text.append(" ]");
+        return text;
+    }
+}
+
+function main() -> i32 {
+    mut options: CompilerConfig = CompilerConfig::default();
+    options.stdlib_path_override = "../../../../stdlib";
+    const compiler: CompilerInstance = CompilerInstance::new(options);
+    const build: ProjectBuild = compiler.compile_for_interpret("program/main.cryo");
+    if (!build.result.success) { return 2; }
+    const results: Results = Results { build: build };
+    results.print_all();
+    return 0;
+}

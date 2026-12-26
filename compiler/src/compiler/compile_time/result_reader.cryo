@@ -1,0 +1,627 @@
+/// A value a run of the interpreter gave, read by its type into a constant:
+/// a number, or the bytes of the value with everything its addresses lead to.
+///
+/// The interpreter lays memory out as the compiled program does, so the bytes
+/// are the program's.  Each piece of storage an address leads to is copied
+/// once, whole, as a block of the program image: two addresses into one piece
+/// lead into one block, and storage may lead back to itself.  What of a piece
+/// has a type is read by it, which leaves out what a type says is no value
+/// (padding, what an enum's other variants left); the rest is taken by what
+/// the interpreter knows of each byte.
+
+namespace compiler::compile_time::result_reader;
+
+import compiler::diag::{ SourceSpan };
+import compiler::ast::{ ObjectForm };
+import compiler::interpret::{ AccessFault, Address, Allocation, ByteRun, FloatValue, Layout, Located, Machine, Meaning, Memory, Scalar, ScalarForm };
+import compiler::names::{ DefId };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{
+    FoldedInteger, GlobalEntry, StaticAddress, StaticBlock, StaticBlockId, StaticBytes, StaticData, Type, TypeArena, TypeKind, TypeRef,
+};
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+import std::core::hash::{ Hash };
+import std::core::mem;
+import std::ffi::libc;
+
+/// Why a value cannot be a constant.
+type struct UnfitResult {
+    /// The part of the value that cannot be, as the program would name it
+    /// from the value itself (`.items[2].next`); empty for the whole value.
+    part:   String;
+    /// What is wrong with it, to be read after what names it.
+    reason: String;
+}
+
+/// Storage being copied into the program image.
+type struct CopiedStorage {
+    start:     Address;
+    contents:  StaticBytes;
+    alignment: i64;
+    /// Whether each byte was read by a type.
+    is_read:   [boolean];
+    /// Where the addresses recorded in `contents` start.
+    placed:    HashSet<i64>;
+    /// The value whose address led to the storage first, and where in it.
+    led_from:  i64;
+    led_by:    i64;
+
+    static of(start: Address, bytes: i64, led_from: i64, led_by: i64) -> CopiedStorage {
+        mut is_read: [boolean] = [];
+        is_read.resize(bytes, false);
+        return CopiedStorage {
+            start: start, contents: StaticBytes::zeroed(bytes), alignment: CopiedStorage::LEAST_ALIGNMENT, is_read: is_read, placed: HashSet::<i64>::new(),
+            led_from: led_from, led_by: led_by,
+        };
+    }
+
+    /// How aligned the allocator gives every block, which code that reaches
+    /// one through an address of no type may count on.
+    const LEAST_ALIGNMENT: i64 = 16;
+
+    put_bits(mut &this, offset: i64, bits: u128, count: i64) -> void {
+        libc::memcpy(this.contents.bytes.as_mutable_pointer() + offset, &bits, count as u64);
+    }
+
+    put_address(mut &this, offset: i64, data: StaticData) -> void {
+        if (this.placed.insert(offset)) { this.contents.addresses.push(StaticAddress { offset: offset, data: data }); }
+    }
+
+    /// Say whether the `count` bytes at `offset` are read by a type.
+    mark(mut &this, offset: i64, count: i64, is_read: boolean) -> void {
+        for (mut i: i64 = offset; i < offset + count; i++) { this.is_read[i] = is_read; }
+    }
+}
+
+/// One value, or several in a row, found in storage that is copied.
+type struct FoundValue {
+    /// The storage, by its position among what is copied.
+    storage:  i64;
+    place:    Address;
+    held:     TypeRef;
+    /// How many there are where they are the elements of a slice or of a text;
+    /// none for one value.
+    elements: Option<i64>;
+    /// Whether each part has to hold something: what a reference leads to
+    /// does, and what a pointer leads to need not.
+    is_whole: boolean;
+    /// The value holding the address that leads here, and where in it; a
+    /// negative one for the result itself.
+    led_from: i64;
+    led_by:   i64;
+}
+
+/// What tells a value found from every other.
+type struct FoundKey with [Eq, Hash] {
+    at:       u64;
+    held:     u64;
+    elements: i64;
+    is_whole: boolean;
+}
+
+type struct ResultReader {
+    private ctx:     mut CompilationContext*;
+    private machine: Machine*;
+    /// Where the value was asked for.
+    private span:    SourceSpan;
+    /// What is copied: the result's own storage, then the blocks.
+    private copied:  [CopiedStorage];
+    /// The blocks by the number of the allocation each copies.
+    private blocks:  HashMap<i64, i64>;
+    /// The values found, those before `next` read.
+    private found:   [FoundValue];
+    private met:     HashSet<FoundKey>;
+    /// How many blocks there were before.
+    private before:  i64;
+
+    /// The constant that `value`, of type `held`, is, given by a run on
+    /// `machine` asked for at `span`: a scalar, or the address of an
+    /// aggregate in the run's memory, or none for a value with no bytes.
+    static read(ctx: mut CompilationContext*, machine: Machine*, value: &Option<Scalar>, held: TypeRef, span: SourceSpan) -> Result<StaticData, UnfitResult> {
+        mut reader: ResultReader = ResultReader {
+            ctx: ctx, machine: machine, span: span, copied: [], blocks: HashMap::<i64, i64>::new(), found: [], met: HashSet::<FoundKey>::new(),
+            before: ctx.const_table.blocks.length(),
+        };
+        const read: StaticData = reader.result(value, held)?;
+        reader.keep_blocks();
+        return Result::Ok(read);
+    }
+
+    private result(mut &this, value: &Option<Scalar>, held: TypeRef) -> Result<StaticData, UnfitResult> {
+        if (this.ctx.needs_release(held)) {
+            return Result::Err(UnfitResult { part: String::new(), reason: f"is of type `{this.ctx.type_arena.resolve_display_name(held)}`, which has something to release" });
+        }
+        const form: Option<ScalarForm> = this.machine.layout.form(held);
+        const place: Address = match (value) {
+            Option::Some(Scalar::Pointer(address)) if (form.is_none()) => { address }
+            _                                                         => { Address::null() }
+        };
+        this.copied.push(CopiedStorage::of(place, this.machine.layout.bytes(held), -1, 0));
+        this.found.push(FoundValue { storage: 0, place: place, held: held, elements: Option::None, is_whole: true, led_from: -1, led_by: 0 });
+        if (form.is_none()) {
+            this.read_found(0)?;
+            return Result::Ok(StaticData::Bytes(this.taken_contents(0)));
+        }
+        const scalar: Scalar = match (value) {
+            Option::Some(given) => { given }
+            Option::None        => { return Result::Err(this.unfit(0, 0, String::from("was never given a value"))); }
+        };
+        match (scalar) {
+            Scalar::Integer(bits, kind) => { return Result::Ok(StaticData::Integer(FoldedInteger { bits: bits, negative: kind.is_negative(bits) })); }
+            Scalar::Boolean(truth)      => { return Result::Ok(StaticData::Integer(FoldedInteger::truth(truth))); }
+            Scalar::Float(number, _)    => { return Result::Ok(StaticData::Real(number)); }
+            _                           => { }
+        }
+        this.copied[0].mark(0, this.machine.layout.bytes(held), true);
+        this.scalar(0, 0, held, &scalar)?;
+        this.read_found(1)?;
+        mut contents: StaticBytes = this.taken_contents(0);
+        return Result::Ok(match (scalar) {
+            Scalar::Object(_, _) => { StaticData::Bytes(contents) }
+            _                    => {
+                match (contents.addresses.pop()) {
+                    Option::Some(only) => {
+                        const { offset: _, data }: StaticAddress = only;
+                        data
+                    }
+                    Option::None       => { StaticData::Null }
+                }
+            }
+        });
+    }
+
+    /// Read each value found from the one at `first` on, and those they lead
+    /// to; then what no type read.
+    private read_found(mut &this, first: i64) -> Result<(), UnfitResult> {
+        for (mut next: i64 = first; next < this.found.length(); next++) { this.elements(next)?; }
+        for (mut i: i64 = 0; i < this.copied.length(); i++) { this.untyped(i)?; }
+        return Result::Ok(());
+    }
+
+    /// The contents of the storage at `index`, its addresses in order, and
+    /// nothing left there.
+    private taken_contents(mut &this, index: i64) -> StaticBytes {
+        mut contents: StaticBytes = StaticBytes::zeroed(0);
+        mem::swap(&contents, &this.copied[index].contents);
+        contents.addresses.sort_by_key((address: &StaticAddress) -> i64 { return address.offset; });
+        return contents;
+    }
+
+    /// Keep the blocks copied, under the numbers the constants name them by.
+    private keep_blocks(mut &this) -> void {
+        for (mut i: i64 = 1; i < this.copied.length(); i++) {
+            this.ctx.const_table.blocks.push(StaticBlock { contents: this.taken_contents(i), alignment: this.copied[i].alignment });
+        }
+    }
+
+    // ---- Values ----
+
+    /// Read the value, or each of the values, found at `index`.
+    private elements(mut &this, index: i64) -> Result<(), UnfitResult> {
+        const found: FoundValue = this.found[index];
+        const start: i64 = found.place.at.wrapping_subtract(this.copied[found.storage].start.at) as i64;
+        match (found.elements) {
+            Option::Some(count) => { this.row(index, start, found.held, count)?; }
+            Option::None        => { this.value(index, start, found.held)?; }
+        }
+        return Result::Ok(());
+    }
+
+    /// Read the `count` values of type `held` in a row at `offset` of the
+    /// storage the value found at `index` lies in.  Numbers are taken at once.
+    private row(mut &this, index: i64, offset: i64, held: TypeRef, count: i64) -> Result<(), UnfitResult> {
+        const each: i64 = this.machine.layout.bytes(held);
+        const run: ByteRun = this.bytes_at(index, offset);
+        const is_of_numbers: boolean = match (this.machine.layout.form(held)) {
+            Option::Some(ScalarForm::Integer(_)) | Option::Some(ScalarForm::Float(_)) => { true }
+            _                                                                        => { false }
+        };
+        if (is_of_numbers && run.unreadable(count * each).is_none() && run.first_of_address(count * each).is_none()) {
+            const storage: mut &CopiedStorage = &this.copied[this.found[index].storage];
+            libc::memcpy(storage.contents.bytes.as_mutable_pointer() + offset, run.data, (count * each) as u64);
+            storage.mark(offset, count * each, true);
+            return Result::Ok(());
+        }
+        for (mut i: i64 = 0; i < count; i++) { this.value(index, offset + i * each, held)?; }
+        return Result::Ok(());
+    }
+
+    /// Read the value of type `held` at `offset` of the storage the value
+    /// found at `index` lies in, one of its parts.
+    private value(mut &this, index: i64, offset: i64, held: TypeRef) -> Result<(), UnfitResult> {
+        const layout: &Layout = &this.machine.layout;
+        const bytes: i64 = layout.bytes(held);
+        if (bytes == 0) { return Result::Ok(()); }
+        const storage: i64 = this.found[index].storage;
+        this.copied[storage].mark(offset, bytes, true);
+        match (layout.form(held)) {
+            Option::Some(form) => {
+                match (this.scalar_at(index, offset, form)?) {
+                    Option::Some(scalar) => { this.scalar(index, offset, held, &scalar)?; }
+                    Option::None         => { }
+                }
+                return Result::Ok(());
+            }
+            Option::None       => { }
+        }
+        if (layout.is_slice_reference(held)) { return this.slice(index, offset, held); }
+        const shape: Type* = layout.type_of(held);
+        match (shape.kind) {
+            TypeKind::Array  => { return this.row(index, offset, shape.as_array().element, shape.as_array().size); }
+            TypeKind::Enum   => {
+                const tag: TypeRef = layout.arena.enum_tag_type(shape.as_enum());
+                match (this.scalar_at(index, offset, layout.form(tag).unwrap())?) {
+                    Option::Some(scalar) => { this.scalar(index, offset, tag, &scalar)?; }
+                    Option::None         => { return Result::Ok(()); }
+                }
+            }
+            // Nothing says which of its members a union holds.
+            TypeKind::Struct if (shape.as_struct().is_union) => { this.copied[storage].mark(offset, bytes, false); }
+            TypeKind::Struct | TypeKind::Tuple               => { }
+            _ => { return Result::Err(this.unfit(index, offset, String::from("is of a type no constant can be of"))); }
+        }
+        const place: Address = this.copied[storage].start.advanced(offset);
+        const parts: [Located] = match (this.machine.parts(place, held, this.span)) {
+            Result::Ok(found) => { found }
+            Result::Err(stop) => { return Result::Err(this.unfit(index, offset, f"is {stop.message}")); }
+        };
+        for (mut i: i64 = 0; i < parts.length(); i++) { this.value(index, offset + (parts[i].address.at - place.at) as i64, parts[i].held)?; }
+        return Result::Ok(());
+    }
+
+    /// The scalar of `form` there; none where nothing is and nothing has to
+    /// be.
+    private scalar_at(&this, index: i64, offset: i64, form: ScalarForm) -> Result<Option<Scalar>, UnfitResult> {
+        return match (this.bytes_at(index, offset).read(form)) {
+            Result::Ok(scalar)                               => { Result::Ok(Option::Some(scalar)) }
+            Result::Err(_) if (!this.found[index].is_whole) => { Result::Ok(Option::None) }
+            Result::Err(AccessFault::Moved)                  => { Result::Err(this.unfit(index, offset, String::from("was moved out"))) }
+            Result::Err(_)                                   => { Result::Err(this.unfit(index, offset, String::from("was never given a value"))) }
+        };
+    }
+
+    private bytes_at(&this, index: i64, offset: i64) -> ByteRun {
+        return this.machine.memory.run(this.copied[this.found[index].storage].start.advanced(offset));
+    }
+
+    /// Put `scalar`, of type `held`, at `offset` of the storage the value
+    /// found at `index` lies in.
+    private scalar(mut &this, index: i64, offset: i64, held: TypeRef, scalar: &Scalar) -> Result<(), UnfitResult> {
+        const storage: i64 = this.found[index].storage;
+        match (scalar) {
+            Scalar::Integer(bits, kind) => { this.integer(index, offset, bits, (kind.width / 8) as i64)?; }
+            Scalar::Boolean(truth)      => { this.copied[storage].put_bits(offset, truth as u128, 1); }
+            Scalar::Float(number, kind) => { this.copied[storage].put_bits(offset, FloatValue::to_bits(number, kind), ScalarForm::Float(kind).bytes()); }
+            Scalar::Pointer(address)    => {
+                const data: StaticData = match (this.machine.layout.kind_of(held)) {
+                    TypeKind::Function => { this.led_to(index, offset, address)? }
+                    TypeKind::String   => { this.text(index, offset, address)? }
+                    TypeKind::VaList   => { return Result::Err(this.unfit(index, offset, String::from("is of a type no constant can be of"))); }
+                    _                  => { this.address(index, offset, address, this.machine.layout.pointee(held), Option::None, this.machine.layout.kind_of(held) == TypeKind::Reference)? }
+                };
+                this.refuse_writable(index, offset, held, address)?;
+                this.put(storage, offset, data);
+            }
+            Scalar::Object(address, table) => {
+                if (address.is_null() && table.is_null()) { return Result::Ok(()); }
+                const behind: TypeRef = match (this.machine.memory.meaning(table)) {
+                    Meaning::Table(known) => { known }
+                    _                     => { return Result::Err(this.unfit(index, offset, String::from("is no trait object"))); }
+                };
+                const data: StaticData = this.address(index, offset, address, behind, Option::None, true)?;
+                this.refuse_writable(index, offset, held, address)?;
+                this.put(storage, offset, data);
+                this.put(storage, offset + 8, StaticData::Table(held, behind));
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Put an integer of `count` bytes at `offset`.  One that is the bytes
+    /// of an address stays that address, which the program image has another
+    /// number for.
+    private integer(mut &this, index: i64, offset: i64, bits: u128, count: i64) -> Result<(), UnfitResult> {
+        const run: ByteRun = this.bytes_at(index, offset);
+        const storage: i64 = this.found[index].storage;
+        if (run.first_of_address(count).is_none()) {
+            this.copied[storage].put_bits(offset, bits, count);
+            return Result::Ok(());
+        }
+        const address: Address = match (run.read(ScalarForm::Pointer)) {
+            Result::Ok(Scalar::Pointer(whole)) if (count == 8 && run.holds_address()) => { whole }
+            _ => { return Result::Err(this.unfit(index, offset, String::from("holds a part of an address as a number"))); }
+        };
+        const data: StaticData = this.led_to(index, offset, address)?;
+        this.put(storage, offset, data);
+        return Result::Ok(());
+    }
+
+    private put(mut &this, storage: i64, offset: i64, data: StaticData) -> void {
+        match (data) {
+            StaticData::Null => { }
+            _                => { this.copied[storage].put_address(offset, data); }
+        }
+    }
+
+    /// A slice's address and length, which its elements are read by.
+    private slice(mut &this, index: i64, offset: i64, held: TypeRef) -> Result<(), UnfitResult> {
+        const layout: &Layout = &this.machine.layout;
+        const length_at: i64 = offset + layout.field_offset(held, 1);
+        const length: i64 = match (this.scalar_at(index, length_at, layout.form(layout.field_type(held, 1)).unwrap())?) {
+            Option::Some(Scalar::Integer(bits, _)) => { bits as i64 }
+            _                                      => { return Result::Ok(()); }
+        };
+        const start: Address = match (this.scalar_at(index, offset, ScalarForm::Pointer)?) {
+            Option::Some(Scalar::Pointer(address)) => { address }
+            _                                      => { return Result::Ok(()); }
+        };
+        const data: StaticData = this.address(index, offset, start, layout.pointee(layout.field_type(held, 0)), Option::Some(length), true)?;
+        if (length > 0) { this.refuse_writable(index, offset, held, start)?; }
+        const storage: i64 = this.found[index].storage;
+        this.put(storage, offset, data);
+        this.copied[storage].put_bits(length_at, length as u128, 8);
+        return Result::Ok(());
+    }
+
+    // ---- What an address leads to ----
+
+    /// The address `to` of a value of type `held`, or of `elements` of them,
+    /// which is found with it.  A reference `has_value`; a pointer may lead to
+    /// nothing, or to storage that holds nothing yet.
+    private address(mut &this, index: i64, offset: i64, to: Address, held: TypeRef, elements: Option<i64>, has_value: boolean) -> Result<StaticData, UnfitResult> {
+        const layout: &Layout = &this.machine.layout;
+        const bytes: i64 = layout.bytes(held) * elements.unwrap_or(1);
+        // Where nothing is behind an address it may be of storage that has
+        // ended: only that it is one says anything.
+        if (has_value && bytes == 0) { return Result::Ok(StaticData::Address(layout.alignment(held) as u64)); }
+        this.refuse_owning(index, offset, held)?;
+        const data: StaticData = this.led_to(index, offset, to)?;
+        const block: i64 = match (data) {
+            StaticData::Block(id, _)                            => { id.index - this.before + 1 }
+            StaticData::Null | StaticData::Address(_) if (has_value) => { return Result::Err(this.unfit(index, offset, String::from("leads to no value"))); }
+            _                                                  => { return Result::Ok(data); }
+        };
+        if (bytes == 0) { return Result::Ok(data); }
+        if (!this.machine.memory.check(to, bytes).is_none()) {
+            if (has_value) { return Result::Err(this.unfit(index, offset, String::from("leads past the end of what it is the address of"))); }
+            return Result::Ok(data);
+        }
+        if (layout.alignment(held) > this.copied[block].alignment) { this.copied[block].alignment = layout.alignment(held); }
+        this.find(FoundValue { storage: block, place: to, held: held, elements: elements, is_whole: has_value, led_from: index, led_by: offset });
+        return Result::Ok(data);
+    }
+
+    /// The address `to` of a text, which is found with it up to the zero byte
+    /// that ends it.
+    private text(mut &this, index: i64, offset: i64, to: Address) -> Result<StaticData, UnfitResult> {
+        const data: StaticData = this.led_to(index, offset, to)?;
+        const block: i64 = match (data) {
+            StaticData::Block(id, _) => { id.index - this.before + 1 }
+            _                        => { return Result::Ok(data); }
+        };
+        mut length: i64 = 1;
+        loop {
+            match (this.machine.memory.text(to, length)) {
+                Result::Ok(held) if (held.byte_at(length - 1).unwrap() == 0) => { break; }
+                Result::Ok(_)                                              => { length += 1; }
+                Result::Err(_) => { return Result::Err(this.unfit(index, offset, String::from("is a text with no zero byte at its end"))); }
+            }
+        }
+        this.find(FoundValue {
+            storage: block, place: to, held: this.ctx.type_arena.get_u8(), elements: Option::Some(length), is_whole: true, led_from: index, led_by: offset,
+        });
+        return Result::Ok(data);
+    }
+
+    private find(mut &this, value: FoundValue) -> void {
+        const key: FoundKey = FoundKey {
+            at: value.place.at, held: this.ctx.type_arena.concrete(value.held).key(), elements: value.elements.unwrap_or(-1), is_whole: value.is_whole,
+        };
+        if (this.met.insert(key)) { this.found.push(value); }
+    }
+
+    /// What the address `to`, held at `offset` of the storage the value found
+    /// at `index` lies in, is the address of in the program image.
+    private led_to(mut &this, index: i64, offset: i64, to: Address) -> Result<StaticData, UnfitResult> {
+        return match (this.target(to, index, offset)) {
+            Result::Ok(data)    => { Result::Ok(data) }
+            Result::Err(reason) => { Result::Err(this.unfit(index, offset, reason)) }
+        };
+    }
+
+    private target(mut &this, to: Address, index: i64, offset: i64) -> Result<StaticData, String> {
+        const memory: &Memory = &this.machine.memory;
+        if (to.is_null()) { return Result::Ok(StaticData::Null); }
+        const address: Address = memory.settled(to);
+        if (address.allocation == Address::NO_ALLOCATION) {
+            return match (memory.check(address, 1)) {
+                AccessFault::Unallocated => { Result::Ok(StaticData::Address(address.at)) }
+                AccessFault::None        => { Result::Err(String::from("holds an address of memory a C library owns")) }
+                _                        => { Result::Err(String::from("holds an address of storage that has ended")) }
+            };
+        }
+        const storage: &Allocation = match (memory.allocation_at(address)) {
+            Option::Some(live)                                        => { live }
+            Option::None if (memory.is_live(address.allocation)) => { return Result::Err(String::from("holds an address outside the storage it was made from")); }
+            Option::None                                              => { return Result::Err(String::from("holds an address of storage that has ended")); }
+        };
+        const into: i64 = (address.at - storage.start) as i64;
+        return match (storage.meaning) {
+            Meaning::Function(entry)    => { Result::Ok(StaticData::Function(entry)) }
+            Meaning::Global(definition) => { this.global(definition, into) }
+            Meaning::Storage            => { Result::Ok(this.block(storage, into, index, offset)) }
+            Meaning::Lambda(_)          => { Result::Err(String::from("holds a closure")) }
+            Meaning::Table(_)           => { Result::Err(String::from("holds the method table of a trait object by itself")) }
+            Meaning::Arguments(_)       => { Result::Err(String::from("holds the arguments of a variadic call")) }
+        };
+    }
+
+    /// The address of the byte `into` the module-level variable
+    /// `definition`: the program's own.  One the program may give another value
+    /// holds there what this run did not.
+    private global(&this, definition: DefId, into: i64) -> Result<StaticData, String> {
+        const variable: GlobalEntry = this.ctx.global_entry_of_def(definition);
+        const name: string = this.ctx.names.shown_path(definition);
+        if (variable.thread_local) { return Result::Err(f"holds an address in `{name}`, which each thread has its own of"); }
+        if (variable.mutable) { return Result::Err(f"holds an address in `{name}`, which is not a constant"); }
+        return Result::Ok(StaticData::Global(definition, into));
+    }
+
+    /// The address of the byte `into` the block that copies `storage`, which
+    /// an address at `offset` of the storage the value found at `index` lies
+    /// in leads to.
+    private block(mut &this, storage: &Allocation, into: i64, index: i64, offset: i64) -> StaticData {
+        const position: i64 = match (this.blocks.get(&storage.number)) {
+            Option::Some(known) => { known }
+            Option::None        => {
+                const added: i64 = this.copied.length();
+                this.copied.push(CopiedStorage::of(Address { allocation: storage.number, at: storage.start }, storage.bytes, index, offset));
+                this.blocks.insert(storage.number, added);
+                added
+            }
+        };
+        return StaticData::Block(StaticBlockId { index: this.before + position - 1 }, into);
+    }
+
+    /// Take what no type read of the storage at `index` as the bytes and the
+    /// addresses it holds; what holds nothing is zero.
+    private untyped(mut &this, index: i64) -> Result<(), UnfitResult> {
+        const count: i64 = this.copied[index].is_read.length();
+        // One without bytes has no place either.
+        if (count == 0) { return Result::Ok(()); }
+        const run: ByteRun = this.machine.memory.run(this.copied[index].start);
+        mut i: i64 = 0;
+        while (i < count) {
+            const here: ByteRun = run.from(i);
+            if (this.copied[index].is_read[i] || !here.holds_any(1)) {
+                i += 1;
+                continue;
+            }
+            if (here.first_of_address(1).is_none()) {
+                this.copied[index].contents.bytes[i] = here.data[0];
+                i += 1;
+                continue;
+            }
+            const address: Address = match (here.read(ScalarForm::Pointer)) {
+                Result::Ok(Scalar::Pointer(whole)) if (here.holds_address()) => { whole }
+                _ => { return Result::Err(this.unfit_storage(index, i, String::from("holds a part of an address"))); }
+            };
+            const data: StaticData = match (this.target(address, this.copied[index].led_from, this.copied[index].led_by)) {
+                Result::Ok(found)   => { found }
+                Result::Err(reason) => { return Result::Err(this.unfit_storage(index, i, reason)); }
+            };
+            this.put(index, i, data);
+            i += 8;
+        }
+        return Result::Ok(());
+    }
+
+    // ---- What cannot be ----
+
+    /// Refuse the address there of a value of type `held`, where that owns
+    /// something: nothing would release it, or give it memory of its own.
+    private refuse_owning(mut &this, index: i64, offset: i64, held: TypeRef) -> Result<(), UnfitResult> {
+        if (!this.ctx.needs_release(held)) { return Result::Ok(()); }
+        const shown: string = this.ctx.type_arena.resolve_display_name(held);
+        return Result::Err(this.unfit(index, offset, f"leads to a value of type `{shown}`, which has something to release"));
+    }
+
+    /// Refuse the address `to`, of type `held`, where the program could write
+    /// through it: the image of a constant is never written.
+    private refuse_writable(&this, index: i64, offset: i64, held: TypeRef, to: Address) -> Result<(), UnfitResult> {
+        const arena: TypeArena* = this.machine.layout.arena;
+        const shape: Type* = arena.lookup(arena.concrete(held));
+        const is_writable: boolean = match (shape.kind) {
+            TypeKind::Pointer   => { !shape.as_pointer().const_pointee }
+            TypeKind::Reference => { shape.as_reference().is_mutable() }
+            TypeKind::Object    => { shape.as_object().form == ObjectForm::MutableBorrowed }
+            _                   => { false }
+        };
+        if (!is_writable || to.is_null()) { return Result::Ok(()); }
+        return Result::Err(this.unfit(index, offset, String::from("is an address the program could write through, and a constant is never written")));
+    }
+
+    /// That the byte at `offset` of the storage the value found at `index`
+    /// lies in `reason`.
+    private unfit(&this, index: i64, offset: i64, reason: String) -> UnfitResult {
+        return UnfitResult { part: this.part(index, offset), reason: reason };
+    }
+
+    /// The same of the byte at `offset` of the storage at `index`, which no
+    /// type read.
+    private unfit_storage(&this, index: i64, offset: i64, reason: String) -> UnfitResult {
+        const storage: &CopiedStorage = &this.copied[index];
+        if (storage.led_from < 0) { return this.unfit(0, offset, reason); }
+        return UnfitResult { part: this.part(storage.led_from, storage.led_by), reason: f"leads to storage that, at byte {offset}, {reason}" };
+    }
+
+    /// How the program names the part at `offset` of the storage the value
+    /// found at `index` lies in, from the result: the fields, elements and
+    /// payloads on the way, an address followed as a field's use follows it.
+    private part(&this, index: i64, offset: i64) -> String {
+        mut named: String = String::new();
+        mut at: i64 = index;
+        mut within: i64 = offset;
+        while (at >= 0) {
+            const found: &FoundValue = &this.found[at];
+            const start: i64 = found.place.at.wrapping_subtract(this.copied[found.storage].start.at) as i64;
+            named = f"{this.steps_to(found, within - start)}{named}";
+            within = found.led_by;
+            at = found.led_from;
+        }
+        return named;
+    }
+
+    /// How the part `offset` bytes into `found` is named from it.
+    private steps_to(&this, found: &FoundValue, offset: i64) -> String {
+        const layout: &Layout = &this.machine.layout;
+        mut named: String = String::new();
+        mut left: i64 = offset;
+        mut held: TypeRef = found.held;
+        mut place: Address = found.place;
+        match (found.elements) {
+            Option::Some(_) => {
+                const each: i64 = layout.bytes(held);
+                named.append(f"[{left / each}]");
+                place = place.advanced(left / each * each);
+                left = left % each;
+            }
+            Option::None    => { }
+        }
+        loop {
+            if (layout.form(held).is_some() || layout.is_slice_reference(held)) { return named; }
+            const parts: [Located] = match (this.machine.parts(place, held, this.span)) {
+                Result::Ok(known) => { known }
+                Result::Err(_)    => { return named; }
+            };
+            mut inside: i64 = -1;
+            for (mut i: i64 = 0; i < parts.length(); i++) {
+                const start: i64 = (parts[i].address.at - place.at) as i64;
+                if (left >= start && left < start + layout.bytes(parts[i].held)) { inside = i; }
+            }
+            if (inside < 0) { return named; }
+            named.append(this.step(place, held, inside));
+            left -= (parts[inside].address.at - place.at) as i64;
+            place = parts[inside].address;
+            held = parts[inside].held;
+        }
+        return named;
+    }
+
+    /// How the part at `index` of the value of type `held` at `place` is
+    /// named from it.
+    private step(&this, place: Address, held: TypeRef, index: i64) -> String {
+        const shape: Type* = this.machine.layout.type_of(held);
+        return match (shape.kind) {
+            TypeKind::Struct => { f".{this.ctx.intern_table.shown(shape.as_struct().fields[index].decl_name())}" }
+            TypeKind::Enum   => {
+                const variant: i64 = this.machine.variant_of(place, held, this.span).unwrap_or(0);
+                f".{shape.as_enum().variants[variant].display_name(this.ctx.intern_table)}.{index}"
+            }
+            TypeKind::Array  => { f"[{index}]" }
+            _                => { f".{index}" }
+        };
+    }
+}
