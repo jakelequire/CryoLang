@@ -53,6 +53,34 @@ A test is a `![test]` function returning `Result<(), TestError>`:
 - return `Result::Ok(())` to pass;
 - return `Result::Err(e)` (or panic) to fail.
 
+It takes no parameters and no type parameters. The runner could not call a
+function of another shape, or could not tell whether it passed, so one is
+refused where it is written (`E0151`).
+
+A test may be `async` (with `import std::future;`). The runner waits for it to
+finish, on an `Executor` of its own with timers and I/O, and the test passes or
+fails by what it returns:
+
+```cryo
+![config(testing)]
+namespace MyApp::Tests::Waiting;
+
+import std::future;
+import std::future::timer::{ Sleep };
+import std::test::*;
+import std::time::{ Duration };
+
+async function doubled(value: i32) -> i32 {
+    await Sleep::new(Duration::from_milliseconds(1));
+    return value * 2;
+}
+
+![test]
+async function doubles_after_a_wait() -> Result<(), TestError> {
+    return expect_equal(await doubled(21), 42);
+}
+```
+
 ### Assertions (`std::test::assert`)
 
 | Helper | Checks |
@@ -96,7 +124,7 @@ function rejects_out_of_range() -> Result<(), TestError> {
 Some tests need a real child process: one in its own process group that
 receives an interrupt, or one whose exit status or output is the thing under
 test. Mark a function in the test file `![test_child]` instead of `![test]`.
-It has a test's shape, `() -> Result<(), TestError>`, but the runner never
+It has a test's shape, `() -> Result<(), TestError>`, `async` or not, but the runner never
 runs it as a test and `--list` does not show it. A test starts it by its
 fully-qualified name with `TestChild::command` (`std::test::test_child`),
 which returns a `Command` that runs this test binary as that test child

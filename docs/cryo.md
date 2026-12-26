@@ -6014,7 +6014,7 @@ The test framework introduces a small set of directives recognised by the compil
 | Directive            | Description                                                        |
 | -------------------- | ------------------------------------------------------------------ |
 | `![config(testing)]` | Marks a file as a test source. May appear next to its `namespace`. |
-| `![test]`            | Marks a function as a discoverable test.                           |
+| `![test]`            | Marks a function, `async` or not, as a discoverable test. One that takes parameters or returns anything but `Result<(), TestError>` is refused (`E0151`). |
 | `![ignore]`          | Skips the test unless `cryo test --ignored` is passed.             |
 | `![should_panic]`    | Asserts the test panics; passing the test means observing a panic. |
 | `![test_child]`      | Not a test: a function a test starts as a child process by name, through `std::test::test_child::TestChild::command`. The runner neither runs nor lists it. |
@@ -7026,7 +7026,7 @@ function unwrap_none_panics() -> Result<(), TestError> {
 }
 ```
 
-A test function returns `Result<(), TestError>`. `Ok(())` is success; `Err(...)` is failure with a message. The `assert` module provides:
+A test function takes no parameters and returns `Result<(), TestError>`; one of another shape is refused (`E0151`). `Ok(())` is success; `Err(...)` is failure with a message. An `async` one is driven to its end on an `Executor` of its own, as an [`async function main`](#188-async-function-main) is, and what it returns decides. The `assert` module provides:
 
 - `expect(condition, message)`: fails if the condition is false.
 - `expect_equal(a, b)`: fails if `a != b` (requires `T: Eq + Display`).
