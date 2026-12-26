@@ -12,7 +12,9 @@ Where the code breaks one, the code is the defect.
    onto the HIR node it makes, and from there it travels with the node. No
    later pass looks a name up again from its text. A consumer
    that finds an unanswered node treats it as a hard error, never as a cue to
-   try another lookup.  A stage that writes a name-bearing node of
+   try another lookup.  A name put together with `$` is resolved once too,
+   when it is put together, in the scope the `$` is written in. A name an
+   earlier answer covers is never looked up again.  A stage that writes a name-bearing node of
    its own - a derived implementation, a C import - knows what it refers
    to, so it creates the node already answered.
 2. **Stores are keyed by identity.** Every write into a declaration store

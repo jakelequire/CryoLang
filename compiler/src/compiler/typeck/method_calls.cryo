@@ -12,7 +12,7 @@
 
 namespace compiler::typeck::method_calls;
 
-import compiler::ast::{ ReceiverForm };
+import compiler::ast::{ AskedOfCode, ReceiverForm };
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ Applicability, Diagnostic, DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{
@@ -99,6 +99,28 @@ type struct NamedMethods {
 
     static none() -> NamedMethods {
         return NamedMethods { own: [], given: [], has_static: false, withheld: [], is_partial: false };
+    }
+
+    /// Leave only the method `meant`, where one is meant by itself.
+    only(mut &this, meant: Option<OverloadId>) -> void {
+        match (meant) {
+            Option::Some(entry) => {
+                this.own = NamedMethods::being(&this.own, entry);
+                this.given = NamedMethods::being(&this.given, entry);
+            }
+            Option::None        => { }
+        }
+    }
+
+    private static being(offered: &[MethodCandidate], entry: OverloadId) -> [MethodCandidate] {
+        mut being: [MethodCandidate] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            match (offered[i].called) {
+                CalledFunction::Declared(declared) if (declared == entry) => { being.push(offered[i]); }
+                _                                                         => { }
+            }
+        }
+        return being;
     }
 
     /// The candidates of `offered` that take `count` arguments.
@@ -242,6 +264,7 @@ implement struct BodyChecker {
             TypeKind::GenericParam | TypeKind::AssocProjection => { return this.call_through_bounds(id, call, &receiver, expected); }
             TypeKind::Object                                   => { return this.call_through_object(id, call, &receiver); }
             TypeKind::Array                                    => { return this.call_on_array(id, call, &receiver, expected); }
+            TypeKind::Code                                     => { return this.question_of_code(id, call, &receiver); }
             _                                                  => { }
         }
         if (!this.has_known_methods(&receiver, call.method.name)) { return this.wait(id, "method call"); }
@@ -259,6 +282,7 @@ implement struct BodyChecker {
     /// type's declarations give it.
     call_on_value(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, expected: TypeRef) -> TypeRef {
         const name: SymbolStr = call.method.name;
+        if (this.refuse_piece_of_value(&call.method, receiver.value)) { return TypeRef::invalid(); }
         const owner: TypeRef = this.method_owner(receiver.value);
         const everywhere: NamedMethods = BodyChecker::given_alone(this.methods_for_every_type(receiver.value, name, call.required_trait, &[], false));
         if (!owner.is_valid()) {
@@ -268,7 +292,8 @@ implement struct BodyChecker {
         if (!this.has_declared_methods(receiver.value)) { return this.wait(id, "method call"); }
         if (this.refuse_undecided_method(owner, name, this.method_name_span(id, call))) { return TypeRef::invalid(); }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
-        const named: NamedMethods = this.methods_named(receiver.value, owner, name, call.required_trait, &[], false);
+        mut named: NamedMethods = this.methods_named(receiver.value, owner, name, call.required_trait, &[], false);
+        named.only(this.method_named(&call.method));
         // A where-clause that asks for itself without end is refused where it
         // is asked, and says nothing of the method.
         if (this.ctx.diagnostics.errors_since(before) > 0) { return TypeRef::invalid(); }
@@ -1267,8 +1292,10 @@ implement struct BodyChecker {
         } else {
             const declaring: [DefId] = this.traits_declaring(name);
             const as_macro: Option<MissingMethod> = this.missing_macro(name);
+            const of_code: string = AskedOfCode::of_pasted(this.ctx.diagnostics.inserted_as(&this.owner.expression(receiver.expression).span, &span), this.ctx.resolve_str(name));
             const known: MissingMethod = match (named.of_other_instances()) {
                 Option::Some(head)                                          => { MissingMethod::OfOtherInstances(head) }
+                Option::None if (of_code != "")                             => { MissingMethod::OfCode(of_code) }
                 Option::None if (this.is_of_text(receiver.value, name))     => {
                     MissingMethod::OfText(this.place_text(receiver.expression), this.is_local(receiver.expression))
                 }

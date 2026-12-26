@@ -7,6 +7,10 @@
 /// the function's body holds where it is left to be polled again.  They are
 /// known once that body is built, and until then the future waits: it has no
 /// layout, and no instance of it is made.
+///
+/// A generic function whose body is one of its own for each set of types has a
+/// future that holds something else for each: those fields are an instance's,
+/// and each instance waits for its own.
 
 namespace compiler::types::futures;
 
@@ -80,19 +84,25 @@ type struct AsyncFutures {
     private futures: [AsyncFuture];
     /// Those whose fields are not known.
     private waiting: HashSet<u64, GlobalAllocator, FnvHasher>;
+    /// Those of which each instance has fields of its own, and the instances
+    /// whose fields are known.
+    private apart:   HashSet<u64, GlobalAllocator, FnvHasher>;
+    private settled: HashSet<u64, GlobalAllocator, FnvHasher>;
 
     static new() -> AsyncFutures {
         return AsyncFutures {
             given: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(), made: HashMap::<u64, i64, GlobalAllocator, FnvHasher>::new(), futures: [],
-            waiting: HashSet::<u64, GlobalAllocator, FnvHasher>::new(),
+            waiting: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), apart: HashSet::<u64, GlobalAllocator, FnvHasher>::new(),
+            settled: HashSet::<u64, GlobalAllocator, FnvHasher>::new(),
         };
     }
 
-    /// `made` is the future of `function_`, and its fields are not known.
-    record(mut &this, function_: DefKey, made: AsyncFuture) -> void {
+    /// `made` is the future of `function_`, and its fields are not known;
+    /// `is_apart` where each of its instances has fields of its own.
+    record(mut &this, function_: DefKey, made: AsyncFuture, is_apart: boolean) -> void {
         this.given.insert(function_, this.futures.length());
         this.made.insert(made.declared.key(), this.futures.length());
-        this.waiting.insert(made.declared.key());
+        if (is_apart) { this.apart.insert(made.declared.key()); } else { this.waiting.insert(made.declared.key()); }
         this.futures.push(made);
     }
 
@@ -109,19 +119,28 @@ type struct AsyncFutures {
     /// Whether `t` is the future of an `async` function, at any types.
     is_future(&this, arena: TypeArena*, t: TypeRef) -> boolean { return this.declaring(arena, t).is_some(); }
 
-    /// Whether the fields of some future are not known.
-    has_waiting(&this) -> boolean { return !this.waiting.is_empty(); }
+    /// Whether the fields of some future may not be known.
+    has_waiting(&this) -> boolean { return !this.waiting.is_empty() || !this.apart.is_empty(); }
+
+    /// Whether `t` is a future of which each instance has fields of its own.
+    is_apart(&this, arena: TypeArena*, t: TypeRef) -> boolean {
+        return !this.apart.is_empty() && this.apart.contains(&AsyncFutures::declared_by(arena, t).key());
+    }
 
     /// Whether `t` is a future whose fields are not known.
     is_waiting(&this, arena: TypeArena*, t: TypeRef) -> boolean {
-        return !this.waiting.is_empty() && this.is_waiting_struct(AsyncFutures::declared_by(arena, t).key());
+        if (this.is_apart(arena, t)) { return !this.settled.contains(&t.key()); }
+        return !this.waiting.is_empty() && this.waiting.contains(&AsyncFutures::declared_by(arena, t).key());
     }
 
     /// Whether the type numbered `key` is the struct of such a future.
-    is_waiting_struct(&this, key: u64) -> boolean { return this.waiting.contains(&key); }
+    is_waiting_struct(&this, key: u64) -> boolean { return this.waiting.contains(&key) || this.apart.contains(&key); }
 
     /// The fields of the future the struct `declared` is are known.
     settle(mut &this, declared: TypeRef) -> void { this.waiting.remove(&declared.key()); }
+
+    /// The fields of `instance`, whose future has others for others, are known.
+    settle_instance(mut &this, instance: TypeRef) -> void { this.settled.insert(instance.key()); }
 
     /// The future `t` is, at any types; none for a type that is none.
     declaring(&this, arena: TypeArena*, t: TypeRef) -> Option<&AsyncFuture> {

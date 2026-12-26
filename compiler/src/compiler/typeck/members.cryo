@@ -8,9 +8,10 @@
 
 namespace compiler::typeck::members;
 
-import compiler::ast::{ Visibility };
+import compiler::ast::{ AskedOfCode, Visibility };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::typeck::{ AggregateRefusals, CompilationContext };
+import std::collections::string::{ String };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::types::{ Type, TypeArena, TypeKind, TypeRef };
@@ -122,6 +123,9 @@ type struct MemberRefusals {
             diag = diag.help(fmt::format(
                 "`%s` is a method; parentheses around the access ask for a field's value, so call the method without them: `.%s(...)`",
                 name, name));
+        } else if (this.ctx.source_text(span) != name) {
+            // `$` put the name there: in another pass it may be another method.
+            diag = diag.help(f"`{name}` is a method; call it: `.{this.ctx.source_text(span)}(...)`");
         } else if (method.without_arguments) {
             diag = diag.suggest(Suggestion::machine_applicable(span, fmt::format("%s()", name).into_raw(),
                 fmt::format("`%s` is a method that takes no arguments; call it", name)));
@@ -138,6 +142,15 @@ type struct MemberRefusals {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
             fmt::format("no field or method `%s` on type `%s`", written, type_name));
         diag = diag.at_with_label(span, "unknown field or method").also_given(object, f"this is `{type_name}`");
+        if (span.is_named_by_a_pass(written)) {
+            this.ctx.emit_diagnostic(diag.help(f"for what the `#for` names `{written}`, write `${written}`"));
+            return;
+        }
+        const of_code: string = AskedOfCode::of_pasted(this.ctx.diagnostics.inserted_as(&object, &span), written);
+        if (of_code != "") {
+            this.ctx.emit_diagnostic(diag.help(of_code));
+            return;
+        }
         match (missing) {
             MissingMember::Constant => {
                 diag = diag.help(fmt::format("`%s` is a constant of `%s`, reached through the type", written, type_name));
@@ -162,6 +175,27 @@ type struct MemberRefusals {
                     diag = diag.help(fmt::format("`%s` has %s", type_name, listed));
                 }
             }
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0204) `name`, written at `span`, which asks nothing of a piece
+    /// of code of the kind `kind`, written at `object`, that answers `answered`.
+    unknown_question(&this, name: SymbolStr, kind: string, answered: &[AskedOfCode], span: SourceSpan, object: SourceSpan) -> void {
+        const written: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD, f"a `{kind}` has no `{written}`");
+        diag = diag.at_with_label(span, "nothing is known by this name").also_given(object, f"this is a `{kind}`");
+        mut leaves: [string] = [];
+        for (mut i: i64 = 0; i < answered.length(); i++) { leaves.push(answered[i].name); }
+        const helped: i64 = diag.children.length();
+        diag = diag.did_you_mean(written, leaves, "name", span, true);
+        if (diag.children.length() == helped) {
+            mut listed: String = String::new();
+            for (mut i: i64 = 0; i < answered.length(); i++) {
+                if (i > 0) { listed.append(if (i == answered.length() - 1) { " and " } else { ", " }); }
+                listed.append(f"`{answered[i].name}{if (answered[i].form.is_fact()) { "" } else { "()" }}`");
+            }
+            diag = diag.help(f"a `{kind}` has {listed}");
         }
         this.ctx.emit_diagnostic(diag);
     }

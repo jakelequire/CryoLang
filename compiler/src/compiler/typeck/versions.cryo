@@ -1,0 +1,223 @@
+/// The versions of functions whose code depends on types nobody knows where it
+/// is written.
+///
+/// Code that runs while compiling asks about real types, so a generic function
+/// that holds some is no one body: which of its code is there, and what a name in it
+/// is, may differ from one type to another.  Such a function is lowered and
+/// checked once for each set of types it is used with, when it is first used
+/// with them, and each of those is a version: a body of its own, with no type
+/// parameter left in it.  A version is read as if the types were written where
+/// the parameters are.
+///
+/// The check of the function as it is written says what is known of it for every
+/// type, and refuses nothing: what is wrong in it is said of the versions.
+
+namespace compiler::typeck::versions;
+
+import compiler::declarations::{ ItemScope };
+import compiler::diag::{ SourceSpan, UsedVersion };
+import compiler::hir::{ HirGenericParameter, HirOwner, HirProgram, OwnerId };
+import compiler::typeck::{ BodyChecker, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
+import compiler::types::{ ResolutionContext, TypeArena, TypeRef, TypeSubstitution };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+import std::core::hash::{ FnvHasher };
+
+/// A function for one set of types.
+type struct FunctionVersion {
+    /// The owner it is lowered to.
+    id:       OwnerId;
+    written:  OwnerId;
+    /// The form of the function it is a version of, one that takes closures;
+    /// none for the function as it is written.
+    form:     Option<u32>;
+    /// What each type parameter that may be named in the function is.
+    bindings: TypeSubstitution;
+}
+
+type struct FunctionVersions {
+private:
+    /// In the order they were asked for.  Whoever is given one keeps it, so none
+    /// moves when another is added.
+    versions:   [Box<FunctionVersion>];
+    /// The positions of those of each function.
+    by_written: HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
+    /// Those being checked, each asked for by code of the one before that runs
+    /// while compiling.
+    open:       [OwnerId];
+    /// Whether a chain of them was refused for having no end.  What needs the
+    /// one it stopped at says nothing more.
+    ends:       boolean;
+    /// The position of each, by its own number.
+    by_id:      HashMap<u32, i64, GlobalAllocator, FnvHasher>;
+
+public:
+    static new() -> FunctionVersions {
+        return FunctionVersions {
+            versions: [], open: [], ends: false, by_written: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(), by_id: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
+        };
+    }
+
+    count(&this) -> i64 { return this.versions.length(); }
+
+    /// `id` is being checked until `end`, where it is a version.
+    begin(mut &this, id: OwnerId) -> void { if (this.of(id).is_some()) { this.open.push(id); } }
+
+    end(mut &this, id: OwnerId) -> void { if (this.of(id).is_some()) { this.open.pop(); } }
+
+    /// Whether a chain of them was refused for having no end.
+    is_endless(&this) -> boolean { return this.ends; }
+
+    /// The one being checked where as many are as there may be.
+    at_limit(&this) -> Option<OwnerId> {
+        return if (this.open.length() < INSTANTIATION_DEPTH_LIMIT) { Option::None } else { Option::Some(this.open[this.open.length() - 1]) };
+    }
+
+    at(&this, position: i64) -> &FunctionVersion { return this.versions[position].get_reference(); }
+
+    /// The version that `id` is; none for what the program writes.
+    of(&this, id: OwnerId) -> Option<&FunctionVersion> {
+        return match (this.by_id.get(&id.index)) {
+            Option::Some(position) => { Option::Some(this.at(position)) }
+            Option::None           => { Option::None }
+        };
+    }
+
+    /// The versions of the function `written`.
+    versions_of(&this, written: OwnerId) -> [OwnerId] {
+        mut found: [OwnerId] = [];
+        match (this.by_written.get_reference(&written.index)) {
+            Option::Some(positions) => { for (mut i: i64 = 0; i < positions.length(); i++) { found.push(this.at((*positions)[i]).id); } }
+            Option::None            => { }
+        }
+        return found;
+    }
+
+    /// The version of the function `written`, or of the `form` of it, for what
+    /// `bindings` says; none before one is asked for.  What asks may give a type
+    /// parameter the function cannot name, which makes no other version.
+    find(&this, written: OwnerId, form: Option<u32>, bindings: &TypeSubstitution) -> Option<OwnerId> {
+        const asked: [OwnerId] = this.versions_of(written);
+        for (mut i: i64 = 0; i < asked.length(); i++) {
+            const known: &FunctionVersion = this.of(asked[i]).unwrap();
+            if (known.form == form && FunctionVersions::agree(&known.bindings, bindings)) { return Option::Some(known.id); }
+        }
+        return Option::None;
+    }
+
+    /// Whether `these` and `those` give each parameter both have the same type.
+    private static agree(these: &TypeSubstitution, those: &TypeSubstitution) -> boolean {
+        for (mut i: i64 = 0; i < these.params.length(); i++) {
+            for (mut k: i64 = 0; k < those.params.length(); k++) {
+                if (these.params[i] == those.params[k] && these.replacements[i] != those.replacements[k]) { return false; }
+            }
+        }
+        return true;
+    }
+
+    add(mut &this, version: FunctionVersion) -> void {
+        const position: i64 = this.versions.length();
+        const positions: mut [i64]* = this.by_written.get_or_insert(version.written.index, []);
+        (*positions).push(position);
+        this.by_id.insert(version.id.index, position);
+        this.versions.push(Box::new(version));
+    }
+}
+
+implement struct BodyChecker {
+    /// Whether the function `owner`, or the `form` of it that takes closures, is
+    /// checked once for each set of types it is used with.
+    static has_versions(program: &HirProgram, owner: &HirOwner, form: Option<u32>) -> boolean {
+        return owner.runs_code && owner.version_of.is_none() && (form.is_some() || program.has_type_parameters(owner.id));
+    }
+
+    /// The version of the function `written`, or of the `form` of it, for the
+    /// types `bindings` gives, which is made now where nothing asked for it
+    /// before: at `asked`, for a message to show.  None where a type is not
+    /// known, and at the end of a chain of versions that has none.
+    static version(ctx: mut CompilationContext*, program: &HirProgram, written: OwnerId, form: Option<u32>, bindings: &TypeSubstitution,
+                   asked: SourceSpan) -> Option<OwnerId> {
+        mut types: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < bindings.params.length(); i++) {
+            const given: TypeRef = ctx.type_arena.concrete(bindings.replacements[i]);
+            if (ctx.type_arena.contains_generic_param(given)) { return Option::None; }
+            types.add(bindings.params[i], given);
+        }
+        const known: Option<OwnerId> = ctx.versions.find(written, form, &types);
+        if (known.is_some()) { return known; }
+        match (ctx.versions.at_limit()) {
+            Option::Some(asking) => {
+                if (ctx.versions.is_endless()) { return Option::None; }
+                ctx.versions.ends = true;
+                ctx.diagnostics.emit(InstantiationDepth::past_limit(ctx.intern_table.shown(ctx.defs.path_of(program.owner(asking).item.definition)),
+                    ctx.intern_table.shown(ctx.defs.path_of(program.owner(written).item.definition)), asked));
+                return Option::None;
+            }
+            Option::None         => { }
+        }
+        const used: UsedVersion* = new UsedVersion { said: f"this is in {BodyChecker::version_shown(ctx, program, written, &types)}".into_raw(), asked: asked };
+        const id: OwnerId = ctx.pasting.version(written, used);
+        ctx.versions.add(FunctionVersion { id: id, written: written, form: form, bindings: types });
+        return Option::Some(id);
+    }
+
+    /// How a message names the function `written` for the types `types`: with
+    /// what its own type parameters are, a method after the type it is of.
+    private static version_shown(ctx: mut CompilationContext*, program: &HirProgram, written: OwnerId, types: &TypeSubstitution) -> string {
+        const owner: &HirOwner = program.owner(written);
+        mut scope: ResolutionContext = BodyChecker::written_scope(ctx, program, owner);
+        BodyChecker::give_types(ctx, &scope, types);
+        mut own: [string] = [];
+        const generics: &Slice<HirGenericParameter> = owner.item.generics();
+        for (mut i: i64 = 0; i < generics.length(); i++) {
+            const generic: &HirGenericParameter = &generics[i];
+            const given: TypeRef = scope.lookup_binding(generic.symbol);
+            own.push(f"{ctx.resolve_str(generic.name)} = {BodyChecker::type_shown(ctx, given)}".into_raw());
+        }
+        const name: string = ctx.resolve_str(owner.item.name);
+        const shown: string = if (scope.this_type.is_valid()) { f"{BodyChecker::type_shown(ctx, scope.this_type)}::{name}".into_raw() } else { name };
+        return if (own.is_empty()) { f"`{shown}`".into_raw() } else { f"`{shown}` with `{own.join(", ")}`".into_raw() };
+    }
+
+    /// `t` as a message names it, a long one cut short.
+    private static type_shown(ctx: CompilationContext*, t: TypeRef) -> string {
+        const shown_most: i64 = 60;
+        const whole: string = ctx.type_resolver.message_display(t);
+        return if (whole.length() <= shown_most) { whole } else { f"{Str::new(whole).byte_substring(0, shown_most)}...".into_raw() };
+    }
+
+    /// What the types in the body of the function `owner` are read in, its own
+    /// type parameters standing for themselves.
+    private static written_scope(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner) -> ResolutionContext {
+        mut scope: ResolutionContext = ItemScope::within(ctx, program, program.holder_of(owner.id).unwrap_or(owner.id));
+        ctx.type_resolver.bind_written_generics(owner.item.generics(), &scope);
+        return scope;
+    }
+
+    /// Have what `scope` binds be what `types` gives it.
+    private static give_types(ctx: mut CompilationContext*, scope: mut &ResolutionContext, types: &TypeSubstitution) -> void {
+        const arena: mut TypeArena* = ctx.type_arena;
+        for (mut i: i64 = 0; i < scope.generic_bindings.length(); i++) { scope.generic_bindings[i].ty = arena.concrete(types.apply(scope.generic_bindings[i].ty, arena)); }
+        for (mut i: i64 = 0; i < scope.assoc_bindings.length(); i++) { scope.assoc_bindings[i].ty = arena.concrete(types.apply(scope.assoc_bindings[i].ty, arena)); }
+        if (scope.this_type.is_valid()) { scope.this_type = arena.concrete(types.apply(scope.this_type, arena)); }
+    }
+
+    /// `t`, a type that may name the type parameters of the function being
+    /// checked, as it is there.
+    in_version(&this, t: TypeRef) -> TypeRef {
+        return match (this.version) {
+            Option::Some(version) if (t.is_valid()) => { this.ctx.type_arena.concrete(this.ctx.type_resolver.apply_reduced(&version.bindings, t)) }
+            _                                       => { t }
+        };
+    }
+
+    /// What the body of `version` is read in: every type parameter that may be
+    /// named there is the type it stands for.
+    static version_scope(ctx: mut CompilationContext*, program: &HirProgram, version: &FunctionVersion) -> ResolutionContext {
+        mut scope: ResolutionContext = BodyChecker::written_scope(ctx, program, program.owner(version.id));
+        BodyChecker::give_types(ctx, &scope, &version.bindings);
+        return scope;
+    }
+}

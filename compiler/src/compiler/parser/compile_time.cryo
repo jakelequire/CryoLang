@@ -141,6 +141,32 @@ implement struct Parser {
         return declaration;
     }
 
+    /// Refuse the `...` after the type of `parameter`, which a function takes: only
+    /// a macro takes any number of values of a type.
+    refuse_several_of_a_type(mut &this, parameter: VarDecl*) -> void {
+        if (!this.check(TokenType::Ellipsis) || parameter.type_annotation == null) { return; }
+        const written: SourceSpan = this.span_from_token(this.advance());
+        const each: string = this.written_text_of(annotation_span(parameter.type_annotation));
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro takes any number of values of a type");
+        diag = diag.at_with_label(written, "this declares no macro");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.help(f"take `&Slice<{each}>`, which a call gives as `&[..]`, or write a macro"));
+    }
+
+    /// Refuse the macro written here among the members of a type, a trait or an
+    /// implementation; whether there is one.
+    refuse_macro_member(mut &this) -> boolean {
+        if (!this.check(TokenType::KwMacro) || this.name_length(1) == 0) { return false; }
+        const declared: DeclarationNode* = this.parse_macro_declaration(Visibility::Private);
+        const name: string = DeclarationNode::macro_of(declared).name.text(this.ctx.intern_table);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"the macro `{name}` is declared among the members of a type");
+        diag = diag.at_with_label(declared.name_span, "a macro is declared on its own");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.help_with_example("declare it outside, and name its first parameter `this` to call it on a value, as `value.name!()`",
+            f"macro {name}(this: &Type) {{ ... }}".into_raw()));
+        return true;
+    }
+
     /// Parse what follows the name of the attribute begun at `start` into
     /// `declared`: `(parameters)];` of a tag, or
     /// `(parameters)] on target: #struct { body }`.  Gives the part through
@@ -199,6 +225,7 @@ implement struct Parser {
             const parameter: DeclarationNode* = this.parse_macro_parameter();
             if (parameter != null) {
                 this.check_macro_receiver(start, parameter, declared);
+                this.check_after_several(parameter, declared);
                 declared.parameters.push(parameter);
             }
             if (!this.match_tok(TokenType::Comma)) { break; }
@@ -237,7 +264,6 @@ implement struct Parser {
             const span: SourceSpan = SourceSpan::covering(annotation_span(each), this.end_of_last_consumed());
             parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
             declaration.span = this.span_from(start);
-            this.note_unavailable("a parameter that takes any number of arguments", declaration.span, span);
         }
         if (parameter.is_mutable && parameter.code_kind().is_some()) {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
@@ -259,6 +285,18 @@ implement struct Parser {
         }
     }
 
+    /// Refuse `parameter`, written after the parameters `declared` has, where
+    /// the last of those takes every argument that is left.
+    private check_after_several(mut &this, parameter: DeclarationNode*, declared: MacroDecl*) -> void {
+        if (!declared.takes_any_number()) { return; }
+        const several: DeclarationNode* = declared.parameters[declared.parameters.length() - 1];
+        const name: string = DeclarationNode::var_of(several).name.text(this.ctx.intern_table);
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"a parameter follows `{name}`, which takes every argument that is left");
+        diag = diag.at_with_label(parameter.span, "given nothing").also_at(several.span, "takes any number of arguments");
+        this.ctx.diagnostics.emit(diag.help(f"write `{name}` last"));
+    }
+
     /// What is wrong with `parameter`, the `this` written at `written`.
     private wrong_macro_receiver(&this, written: SourceSpan, parameter: DeclarationNode*, declared: MacroDecl*) -> Option<Diagnostic> {
         const receiver: VarDecl* = DeclarationNode::var_of(parameter);
@@ -278,6 +316,11 @@ implement struct Parser {
             return Option::Some(diag.at_with_label(written, "says nothing of what the macro is called on")
                 .suggest(Suggestion::single(written, f"this: {borrows}<type>".into_raw(),
                     "a macro belongs to no type, so write the type of the value it is called on", Applicability::HasPlaceholders)));
+        }
+        if (receiver.is_several()) {
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a macro is one value");
+            return Option::Some(diag.at_with_label(annotation_span(receiver.type_annotation), "takes any number of values")
+                .help("write the type of the value the macro is called on without `...`, or give the parameter another name and call the macro by its name alone"));
         }
         if (receiver.code_kind().is_some()) {
             const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a macro is a value, and takes no code");
@@ -431,16 +474,6 @@ implement struct Parser {
         return ExpressionNode::of(ExprKind::Insertion(new InsertionExpr {
             value: value, parenthesized: parenthesized, generic_args: [],
         }), this.span_from(start));
-    }
-
-    /// Whether `name`, the last thing read, pastes code that a macro is given
-    /// where it stands: a `$` before a name alone, in a macro.
-    pastes_code(&this, name: &ReadName) -> boolean {
-        if (!this.in_macro) { return false; }
-        return match (name.name) {
-            WrittenName::Insertion(inserted) => { ExpressionNode::identifier_of(ExpressionNode::insertion_of(inserted).value) != null }
-            WrittenName::Spelling(_)         => { false }
-        };
     }
 
     /// Keep `name`, the last thing read, for `refuse_unavailable_forms` when
@@ -1051,7 +1084,8 @@ implement struct Parser {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX,
                 f"`#{kind.word()}` is given no values where it is pasted, so it lists no types", span);
         }
-        if (!is_parameter || !kind.is_written()) { this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span); }
+        const is_available: boolean = if (is_parameter) { kind.is_written() } else { kind.is_type_of_values() };
+        if (!is_available) { this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span); }
         return new TypeAnnotation::Code(new CodeAnnotation {
             kind: kind, parameters: parameters, lists_parameters: lists_parameters, span: span,
         });
@@ -1107,7 +1141,7 @@ implement struct Parser {
         }
         if (braced) { this.consume(TokenType::RBrace, "`}`"); }
         const span: SourceSpan = this.span_from(start);
-        this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span);
+        if (kind != CodeKind::Type) { this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span); }
         return ExpressionNode::of(ExprKind::Code(new CodeExpr {
             code: code, names_kind: true, parameters: [], lists_parameters: false,
         }), span);
@@ -1166,6 +1200,7 @@ implement struct Parser {
         const message: String = f"expected {expected}, found `{this.current().lexeme}`";
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message);
         refusal = refusal.help_with_example("`#` runs the call of a function, `#name(...)`; to work out anything else while compiling, name its value", "#const value = 2 * 1024;");
+        if (this.check(TokenType::Period)) { refusal = refusal.help("what is asked of a piece of the program is answered while compiling without a `#`"); }
         this.ctx.diagnostics.emit(refusal);
     }
 
@@ -1186,15 +1221,42 @@ implement struct Parser {
     }
 
     /// Refuse the call `call` of `#error` or `#warning`, at `span`, where it is
-    /// not given its one message.
+    /// not given its one message, and after it at most where and what helps.
     private require_message(mut &this, call: CallExpr*, reported: ReportedAs, span: SourceSpan) -> void {
-        const count: i64 = call.arguments.length();
         const word: string = reported.word();
+        mut count: i64 = 0;
+        mut extra: SourceSpan = SourceSpan::none();
+        mut given: [string] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            const named: NamedArgumentExpr* = match (call.arguments[i].kind) {
+                ExprKind::NamedArgument(found) => { found }
+                _                              => {
+                    count++;
+                    if (count > 1) { extra = SourceSpan::covering(extra, call.arguments[i].span); }
+                    continue;
+                }
+            };
+            const name: string = named.name.text(this.ctx.intern_table);
+            const is_known: boolean = name == RunExpr::PLACE || name == RunExpr::HELP;
+            if (is_known && !given.contains(&name) && count > 0) {
+                given.push(name);
+                continue;
+            }
+            mut refused: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
+                if (!is_known) { f"`{word}` takes no argument `{name}`" } else {
+                    if (count == 0) { f"`{word}` takes its message before `{name}`" } else { f"`{word}` is given `{name}` twice" }
+                });
+            refused = refused.at_with_label(named.name_span, if (is_known) { "given here" } else { "no argument of this name" });
+            if (!is_known) { refused = refused.did_you_mean(name, [RunExpr::PLACE, RunExpr::HELP], "argument", named.name_span, true); }
+            this.error_count += 1;
+            this.ctx.diagnostics.emit(refused.help(f"write `{word}(\"what is wrong\", {RunExpr::PLACE}: code, {RunExpr::HELP}: \"what to write instead\")`; both names may be left out"));
+            return;
+        }
         mut refusal: Diagnostic = Diagnostic::error(if (count == 0) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS }, f"`{word}` takes one message");
         if (count == 0) {
             refusal = refusal.at_with_label(span, "no message is given").help_with_example("write what the reader has to know", f"{word}(\"what is wrong\");".into_raw());
         } else if (count > 1) {
-            refusal = refusal.at_with_label(SourceSpan::covering(call.arguments[1].span, call.arguments[count - 1].span), "given after the message");
+            refusal = refusal.at_with_label(extra, "given after the message");
             refusal = refusal.help_with_example("put values into the text of the message", f"{word}(f\"... {{value}}\");".into_raw());
         } else if (CompileTimeForm::in_place_of(Node::Expr(call.arguments[0])) != null) {
             refusal = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"the message of `{word}` is one value");
@@ -1314,7 +1376,7 @@ implement struct Parser {
             _                   => { this.parse_replacement(list, start) }
         };
         const is_expanded: boolean = match (word.kind) {
-            TokenType::KwIf | TokenType::KwElse => { list.takes_choices() }
+            TokenType::KwIf | TokenType::KwElse | TokenType::KwFor => { list.takes_choices() }
             TokenType::KwConst                  => { match (list) { ListKind::Statements(_) => { true } _ => { false } } }
             TokenType::KwReturn                 => { true }
             _                                   => { false }
@@ -1393,9 +1455,11 @@ implement struct Parser {
         const has_paren: boolean = !this.paren_group_then_in() && this.match_tok(TokenType::LParen);
         mut binding: DeclarationNode* = null;
         mut collection: ExpressionNode* = null;
+        mut repeated: Stmt* = null;
         if (this.at_for_in_binding()) {
             const header: ForInHeader = this.parse_for_in_header(has_paren);
             collection = header.collection;
+            if (collection != null) { repeated = this.build_for_in(&header, null, this.span_from(start)); }
             if (header.pattern != null) {
                 binding = DeclarationNode::of(DeclKind::Destructure(header.pattern), header.pattern.tuples[0].span);
             } else {
@@ -1413,7 +1477,7 @@ implement struct Parser {
             while (!this.check(TokenType::LBrace) && !this.check(TokenType::RBrace) && !this.is_at_end()) { this.advance(); }
         }
         return new CompileTimeForm::For(new CompileTimeFor {
-            binding: binding, collection: collection, body: this.parse_form_entries(list, start),
+            binding: binding, collection: collection, header: repeated, body: this.parse_form_entries(list, start),
         });
     }
 

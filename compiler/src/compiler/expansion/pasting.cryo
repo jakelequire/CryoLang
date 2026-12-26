@@ -4,12 +4,12 @@
 namespace compiler::expansion::pasting;
 
 import compiler::ast::{ NodeId };
-import compiler::diag::{ Diagnostic, ErrorCode };
+import compiler::diag::{ Diagnostic, ErrorCode, UsedVersion };
 import compiler::hir::{
-    HirChoiceId, HirCode, HirExpressionId, HirLocalId, HirLowering, HirOwner, HirPlace, HirProgram, HirSite, HirSiteId, HirWrittenSite, LoweredPiece, OwnerId,
-    PastedMacro,
+    CodeLooking, HirChoiceId, HirCode, HirExpressionId, HirGivenCode, HirHeldParameter, HirLowering, HirOwner, HirPlace, HirProgram, HirSite, HirSiteId, HirStanding, HirUnsettled,
+    HirWrittenSite, LoweredPiece, LoweredStep, OwnerId, PastedMacro,
 };
-import compiler::names::{ SymbolID };
+import compiler::names::{ SymbolID, SymbolStr };
 import compiler::resolver::{ NameContext };
 
 /// The most macros whose code may be inside each other's.
@@ -20,16 +20,22 @@ type struct PastedSite {
     root:            HirExpressionId;
     /// What each type parameter of the macro is in the code, in order.
     type_parameters: [SymbolID];
-    /// The local that holds each value the call gives, in the order it
-    /// gives them.
-    parameters:      [HirLocalId];
+    /// What holds the values the call gives.
+    parameters:      [HirHeldParameter];
 }
 
-/// What comes next where code depends on `#if`.
+/// What comes next where code depends on `#if`, `#for` or an inserted name.
 type enum ChoiceStep {
     /// A condition, which has to run and be answered (`Pasting::decide`).
     Condition(HirExpressionId);
-    /// The code, every condition answered.
+    /// What goes through the items of a `#for`, which has to run
+    /// (`Pasting::repeat`), and what it keeps for each of its names.
+    Items(HirExpressionId, [HirExpressionId]);
+    /// What gives a name that `$` inserts, which has to run and be read
+    /// (`Pasting::name`), and whether it stands alone there, as the name of no
+    /// member.
+    Name(HirExpressionId, boolean);
+    /// The code, all that says what it is decided.
     Code(HirExpressionId);
 }
 
@@ -49,6 +55,12 @@ type struct Pasting {
     /// Paste `code` at `site` in the body of `owner`: what it is there.
     paste(mut &this, owner: OwnerId, code: &HirCode, site: &HirPlace) -> HirExpressionId {
         return this.add(owner, this.lowering.lower_piece(this.program.owner(owner), code, site));
+    }
+
+    /// Add a version of the function `written`: its source lowered once more, for
+    /// what stands in it to be decided for one set of types, which `used` says.
+    version(mut &this, written: OwnerId, used: UsedVersion*) -> OwnerId {
+        return this.program.add_version(this.lowering.lower_version(written, used), written);
     }
 
     /// Add `piece` to the body of `owner`: what it is there.
@@ -72,16 +84,43 @@ type struct Pasting {
     /// Paste what comes next at the choice `choice` in the body of `owner`.
     choose(mut &this, owner: OwnerId, choice: HirChoiceId) -> ChoiceStep {
         const written: &HirOwner = this.program.owner(owner);
-        return match (this.lowering.lower_condition(written, choice)) {
-            Option::Some(condition) => {
-                ChoiceStep::Condition(this.add(owner, condition))
-            }
-            Option::None            => { ChoiceStep::Code(this.add(owner, this.lowering.lower_chosen(written, choice))) }
+        return match (this.lowering.lower_step(written, choice)) {
+            Option::Some(LoweredStep::Condition(condition)) => { ChoiceStep::Condition(this.add(owner, condition)) }
+            Option::Some(LoweredStep::Items(items, kept))   => { ChoiceStep::Items(this.add(owner, items), kept) }
+            Option::Some(LoweredStep::Name(given, is_alone)) => { ChoiceStep::Name(this.add(owner, given), is_alone) }
+            Option::None                                    => { ChoiceStep::Code(this.add(owner, this.lowering.lower_chosen(written, choice))) }
         };
     }
 
     /// Say whether the condition pasted last at the choice `choice` is met.
     decide(mut &this, choice: HirChoiceId, is_met: boolean) -> void { this.lowering.decide(choice, is_met); }
+
+    /// Say what was `kept` for the names of the `#for` pasted last at the choice
+    /// `choice` in each of its passes, and how a message writes it: a row of
+    /// texts for each pass.
+    repeat(mut &this, choice: HirChoiceId, kept: &[HirExpressionId], shown: &[[string]]) -> void { this.lowering.repeat(choice, kept, shown); }
+
+    /// Say that what was pasted last at the choice `choice`, now `given`, gives
+    /// `name`; refused where it names nothing there.
+    name(mut &this, choice: HirChoiceId, given: HirExpressionId, name: SymbolStr) -> void { this.lowering.name(choice, given, name); }
+
+    /// Say that what was pasted last at the choice `choice` is `code`, which is
+    /// pasted there.
+    insert(mut &this, choice: HirChoiceId, code: HirGivenCode) -> void { this.lowering.insert(choice, code); }
+
+    /// Paste what gives what the insertion `unsettled` stands for, in code the
+    /// body of `owner` looks at.
+    inserted(mut &this, owner: OwnerId, unsettled: &HirUnsettled) -> HirExpressionId {
+        return this.add(owner, this.lowering.lower_inserted(this.program.owner(owner), unsettled));
+    }
+
+    /// Say that the insertion `unsettled` stands for `stands`.
+    settle(mut &this, unsettled: &HirUnsettled, stands: HirStanding) -> void {
+        this.lowering.environments.stand(unsettled.place.environment, unsettled.insertion, stands);
+    }
+
+    /// What looks at the code its macros are given.
+    looking(&this) -> CodeLooking { return CodeLooking { lowering: &this.lowering }; }
 
     /// Whether the macros around `site` are few enough for one more; where
     /// they are not they are refused (E0323), and so, without a word, is

@@ -1,0 +1,385 @@
+/// Which functions of the program run only while it is compiled, and are no
+/// part of what it is compiled to: one that holds a piece of the program,
+/// which nothing running has, and one that calls such a function and is
+/// itself called only by code that runs while compiling.
+///
+/// Every other function that comes to one of them would call what is not
+/// there, and is refused where it does.
+
+namespace compiler::thir::while_compiling;
+
+import compiler::ast::{ CallExpr, ExpressionNode, IdentifierExpr, MemberAccessExpr, NodeId, ScopeResolutionExpr, Walk, WrittenName };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirItem, HirItemKind, HirOwner, HirProgram, OwnerId };
+import compiler::names::{ DefId, DefKey, Res, ResSlot, SymbolStr };
+import compiler::thir::{ ItemBody, ThirBody, ThirCallee, ThirExpressionKind, ThirFunctionUse, ThirProgram };
+import compiler::typeck::{ BodyChecker, CompilationContext, HeldPiece, TypeckResults };
+import compiler::types::{ OverloadId, TypeRef };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::core::hash::{ FnvHasher };
+
+/// A function of the program named in a body, and where.
+type struct NamedFunction {
+    function_: OwnerId;
+    span:      SourceSpan;
+    /// Whether it is called there, and no value.
+    is_call:   boolean;
+}
+
+/// What the code of functions and of the macros they call names: the functions,
+/// and the members, whichever type they are of.
+type struct WrittenNames {
+    ctx:       CompilationContext*;
+    functions: HashSet<DefKey, GlobalAllocator, FnvHasher>;
+    members:   [SymbolStr];
+    /// The macros read so far.
+    macros:    [DefId];
+
+    /// Read the function or the macro `definition`.
+    read(mut &this, definition: DefId) -> void { this.walk_decl(this.ctx.declared.declaration_of(definition)); }
+
+    private name(mut &this, node: NodeId) -> void {
+        match (this.ctx.resolutions.name(node)) {
+            ResSlot::Answered(Res::Def(definition)) => { this.functions.insert(this.ctx.defs.table_key(definition)); }
+            _                                       => { }
+        }
+    }
+
+    private member(mut &this, written: &WrittenName) -> void {
+        match (written) {
+            WrittenName::Spelling(name) => { this.members.push(name); }
+            WrittenName::Insertion(_)   => { }
+        }
+    }
+}
+
+implement trait Walk for struct WrittenNames {
+    walk_call(mut &this, e: ExpressionNode*, n: CallExpr*) -> void {
+        match (this.ctx.resolutions.macro_call(e.id)) {
+            Option::Some(call) => {
+                for (called in call.macros.iterate_references()) {
+                    if (this.macros.contains(&called.definition)) { continue; }
+                    this.macros.push(called.definition);
+                    this.read(called.definition);
+                }
+            }
+            Option::None       => { }
+        }
+        CallExpr::walk_children(n, this);
+    }
+
+    walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void { this.name(e.id); }
+
+    walk_member_access(mut &this, e: ExpressionNode*, n: MemberAccessExpr*) -> void {
+        this.member(&n.member);
+        MemberAccessExpr::walk_children(n, this);
+    }
+
+    walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
+        this.name(e.id);
+        this.member(&n.member_name);
+        ScopeResolutionExpr::walk_children(n, this);
+    }
+}
+
+type struct WhileCompiling {
+    ctx:    mut CompilationContext*;
+    thir:   mut ThirProgram*;
+    /// Where each function that holds a piece of the program first does, by
+    /// its owner.
+    holding: HashMap<u32, HeldPiece, GlobalAllocator, FnvHasher>;
+
+    /// Refuse `body`, which the running program uses at `asked`, where it is of a
+    /// function made for some types and holds a piece of the program, or comes
+    /// to what runs only while compiling.  What such a function is made of is
+    /// not known when `settle` judges the rest.
+    static judge_version(ctx: mut CompilationContext*, thir: mut ThirProgram*, body: ThirBody*, asked: SourceSpan) -> void {
+        const item: ItemBody* = thir.item_of(body);
+        if (!ctx.type_arena.has_code || ctx.versions.of(item.owner).is_none()) { return; }
+        const judged: WhileCompiling = WhileCompiling { ctx: ctx, thir: thir, holding: HashMap::<u32, HeldPiece, GlobalAllocator, FnvHasher>::new() };
+        match (judged.held_by(item)) {
+            Option::Some(cause) => {
+                if (judged.meant_by(&cause) != "" || !asked.has_location()) { judged.refuse_holding_of(item.owner, &cause); return; }
+                judged.refuse_call(&NamedFunction { function_: item.owner, span: asked, is_call: true }, Option::Some(cause));
+                return;
+            }
+            Option::None        => { }
+        }
+        mut named: [NamedFunction] = [];
+        judged.named_in(body, &named);
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (!thir.left_out.contains(&named[i].function_.index)) { continue; }
+            const called: ItemBody* = thir.built(named[i].function_, Option::None);
+            judged.refuse_call(&named[i], if (called == null) { Option::None } else { judged.held_by(called) });
+        }
+    }
+
+    /// Leave out of `thir`, whose bodies are all built, those that run only
+    /// while compiling, and refuse what the running program would have of
+    /// them.
+    static settle(ctx: mut CompilationContext*, thir: mut ThirProgram*) -> void {
+        // A program that names no piece of itself has nothing of the kind.
+        if (!ctx.type_arena.has_code) { return; }
+        mut settled: WhileCompiling = WhileCompiling { ctx: ctx, thir: thir, holding: HashMap::<u32, HeldPiece, GlobalAllocator, FnvHasher>::new() };
+        for (mut i: i64 = 0; i < thir.count(); i++) { settled.note(thir.item(i)); }
+        mut templates: [OwnerId] = [];
+        for (mut i: i64 = 0; i < ctx.program.owner_count(); i++) {
+            const id: OwnerId = OwnerId { index: i as u32 };
+            if (!BodyChecker::has_versions(&ctx.program, ctx.program.owner(id), Option::None)) { continue; }
+            templates.push(id);
+            match (settled.held_as_written(id)) {
+                Option::Some(cause) => { settled.holding.insert(id.index, cause); }
+                Option::None        => { }
+            }
+        }
+        if (settled.holding.is_empty()) { return; }
+        settled.leave_out(&templates);
+    }
+
+    private note(mut &this, item: ItemBody*) -> void {
+        match (this.held_by(item)) {
+            Option::Some(cause) => { this.holding.insert(item.owner.index, cause); }
+            Option::None        => { }
+        }
+    }
+
+    /// Where the body `item` first holds a piece of the program; none where
+    /// it holds none.
+    private held_by(&this, item: ItemBody*) -> Option<HeldPiece> {
+        const checked: Option<&TypeckResults> = match (item.form) {
+            Option::Some(form) => { this.ctx.closure_forms.results_of(form) }
+            Option::None       => { this.ctx.checked_bodies.of(item.owner) }
+        };
+        return this.held_in(checked?);
+    }
+
+    /// Where the function `id`, made once for each set of types, first holds a
+    /// piece of the program for every type; none where it does not.
+    private held_as_written(&this, id: OwnerId) -> Option<HeldPiece> { return this.held_in(this.ctx.checked_bodies.of(id)?); }
+
+    private held_in(&this, results: &TypeckResults) -> Option<HeldPiece> {
+        const owner: &HirOwner = this.ctx.program.owner(results.owner);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+                    const held: TypeRef = results.local_type(signature.parameters[i].local);
+                    if (this.ctx.type_arena.holds_code(held)) { return Option::Some(HeldPiece { span: owner.local(signature.parameters[i].local).span, held: held }); }
+                }
+            }
+            _ => { }
+        }
+        return results.only_compiles;
+    }
+
+    /// `templates` are the functions made once for each set of types.
+    private leave_out(mut &this, templates: &[OwnerId]) -> void {
+        const count: i64 = this.thir.count();
+        mut names: [[NamedFunction]] = [];
+        for (mut i: i64 = 0; i < count; i++) {
+            mut named: [NamedFunction] = [];
+            this.named_in(&this.thir.item(i).body, &named);
+            names.push(named);
+        }
+        // One that looks at the program and is a part of it is refused, and
+        // what it calls runs where it would.
+        mut refused: HashSet<u32, GlobalAllocator, FnvHasher> = HashSet::<u32, GlobalAllocator, FnvHasher>::new();
+        for (mut i: i64 = 0; i < count; i++) {
+            const owner: OwnerId = this.thir.item(i).owner;
+            if (this.is_holding(owner) && this.is_called_from_outside(owner)) { refused.insert(owner.index); }
+        }
+        // What code that runs while compiling comes to.
+        mut run: HashSet<u32, GlobalAllocator, FnvHasher> = HashSet::<u32, GlobalAllocator, FnvHasher>::new();
+        mut started: [NamedFunction] = [];
+        const runs: [ThirBody*] = this.thir.every_run();
+        for (mut i: i64 = 0; i < runs.length(); i++) { this.named_in(runs[i], &started); }
+        for (mut i: i64 = 0; i < started.length(); i++) { run.insert(started[i].function_.index); }
+        for (mut i: i64 = 0; i < count; i++) { if (this.is_holding(this.thir.item(i).owner) && !refused.contains(&this.thir.item(i).owner.index)) { run.insert(this.thir.item(i).owner.index); } }
+        // Which code of such a function runs while compiling is not known
+        // before it is made, so all it names may.
+        mut written: WrittenNames = WrittenNames { ctx: this.ctx, functions: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(), members: [], macros: [] };
+        for (mut i: i64 = 0; i < templates.length(); i++) { written.read(this.ctx.program.owner(templates[i]).item.definition); }
+        for (mut i: i64 = 0; i < count; i++) {
+            const item: &HirItem = &this.ctx.program.owner(this.thir.item(i).owner).item;
+            const is_named: boolean = written.functions.contains(&this.ctx.defs.table_key(item.definition))
+                || (this.ctx.program.holder_of(this.thir.item(i).owner).is_some() && written.members.contains(&item.name));
+            if (is_named && !refused.contains(&this.thir.item(i).owner.index)) { run.insert(this.thir.item(i).owner.index); }
+        }
+        this.follow(&names, &run);
+        // What comes to a function that holds a piece of the program.
+        mut leading: HashSet<u32, GlobalAllocator, FnvHasher> = HashSet::<u32, GlobalAllocator, FnvHasher>::new();
+        mut grew: boolean = true;
+        while (grew) {
+            grew = false;
+            for (mut i: i64 = 0; i < count; i++) {
+                for (mut k: i64 = 0; k < names[i].length(); k++) {
+                    const called: OwnerId = names[i][k].function_;
+                    if ((this.is_holding(called) || leading.contains(&called.index)) && leading.insert(this.thir.item(i).owner.index)) { grew = true; }
+                }
+            }
+        }
+        // Of those, what the running program comes to.
+        mut running: HashSet<u32, GlobalAllocator, FnvHasher> = HashSet::<u32, GlobalAllocator, FnvHasher>::new();
+        for (mut i: i64 = 0; i < count; i++) {
+            const owner: OwnerId = this.thir.item(i).owner;
+            if (!this.is_holding(owner) && leading.contains(&owner.index) && (!run.contains(&owner.index) || this.is_called_from_outside(owner))) { running.insert(owner.index); }
+        }
+        for (index in refused.iter()) { running.insert(index); }
+        this.follow(&names, &running);
+        for (mut i: i64 = 0; i < count; i++) {
+            const owner: OwnerId = this.thir.item(i).owner;
+            if (!running.contains(&owner.index)) {
+                if (this.is_holding(owner) || leading.contains(&owner.index)) { this.thir.left_out.insert(owner.index); }
+                continue;
+            }
+            // Where a call is refused, so is what it is given.
+            mut is_said: boolean = !refused.contains(&owner.index);
+            for (mut k: i64 = 0; k < names[i].length(); k++) {
+                const called: OwnerId = names[i][k].function_;
+                if (!this.is_holding(called)) { continue; }
+                // The mistake is in the macro the function calls, and is said
+                // once of it.
+                if (this.meant_by(this.holding.get_reference(&called.index).unwrap()) != "") {
+                    if (refused.insert(called.index)) { this.refuse_holding(called); }
+                    continue;
+                }
+                this.refuse_call(&names[i][k], this.holding.get(&called.index));
+                if (!is_said && this.holding.get(&owner.index).unwrap().span.within(&names[i][k].span)) { is_said = true; }
+            }
+            if (!is_said) { this.refuse_holding(owner); }
+        }
+        for (mut i: i64 = 0; i < templates.length(); i++) { if (this.is_holding(templates[i])) { this.thir.left_out.insert(templates[i].index); } }
+        this.thir.leave_out();
+    }
+
+    private is_holding(&this, function_: OwnerId) -> boolean { return this.holding.contains_key(&function_.index); }
+
+    /// Add to `reached` every function that one in it comes to; one that holds
+    /// a piece of the program is followed only where it is in it already.
+    private follow(&this, names: &[[NamedFunction]], reached: mut &HashSet<u32, GlobalAllocator, FnvHasher>) -> void {
+        mut grew: boolean = true;
+        while (grew) {
+            grew = false;
+            for (mut i: i64 = 0; i < names.length(); i++) {
+                if (!reached.contains(&this.thir.item(i).owner.index)) { continue; }
+                for (mut k: i64 = 0; k < names[i].length(); k++) {
+                    if (!this.is_holding(names[i][k].function_) && reached.insert(names[i][k].function_.index)) { grew = true; }
+                }
+            }
+        }
+    }
+
+    /// Add to `named` the functions of the program that `body` and the lambdas
+    /// written in it name.
+    private named_in(&this, body: ThirBody*, named: mut &[NamedFunction]) -> void {
+        for (mut i: i64 = 0; i < body.expressions.length(); i++) {
+            mut is_call: boolean = false;
+            const used: &ThirFunctionUse = match (&body.expressions[i].kind) {
+                ThirExpressionKind::Function(named_) => { &named_ }
+                ThirExpressionKind::Call(call)       => {
+                    match (&call.callee) {
+                        ThirCallee::Function(called) => {
+                            is_call = true;
+                            &called
+                        }
+                        _                            => { continue; }
+                    }
+                }
+                _ => { continue; }
+            };
+            match (this.ctx.program.owner_of(this.ctx.defs.table_key(used.called.definition(this.ctx)))) {
+                Option::Some(function_) => { named.push(NamedFunction { function_: function_, span: body.expressions[i].span, is_call: is_call }); }
+                Option::None            => { }
+            }
+        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.named_in(&body.nested[i], named); }
+        for (mut i: i64 = 0; i < body.closures.length(); i++) { this.named_in(&body.closures[i], named); }
+    }
+
+    /// Whether what this compiler does not see calls `function_` by itself: the
+    /// system, a test runner, a library's user, or code that knows no more of
+    /// it than its trait.
+    private is_called_from_outside(&this, id: OwnerId) -> boolean {
+        const owner: &HirOwner = this.ctx.program.owner(id);
+        const definition: DefId = owner.item.definition;
+        match (&owner.item.kind) {
+            HirItemKind::Function(_) => { }
+            _                        => { return true; }
+        }
+        if (definition == this.ctx.names.entry_fn) { return true; }
+        match (this.ctx.decl_index.function_effects(definition)) {
+            Option::Some(asked) if (asked.test || asked.test_child || asked.link_name.is_some()) => { return true; }
+            _                                                                                    => { }
+        }
+        return this.is_of_plain_trait(id);
+    }
+
+    /// Whether `id` is a trait's method that code with no piece of the program
+    /// can call.
+    private is_of_plain_trait(&this, id: OwnerId) -> boolean {
+        const program: &HirProgram = &this.ctx.program;
+        const is_of_trait: boolean = match (program.holder_of(id)) {
+            Option::Some(holder) => {
+                match (&program.owner(holder).item.kind) {
+                    HirItemKind::Trait(_)                => { true }
+                    HirItemKind::Implementation(written) => { written.implemented.is_some() }
+                    _                                    => { false }
+                }
+            }
+            Option::None         => { false }
+        };
+        if (!is_of_trait) { return false; }
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(program.owner(id).item.definition);
+        return !entry.is_valid() || !this.ctx.type_arena.holds_code(this.ctx.decl_index.entry_signature(entry));
+    }
+
+    private name_of(&this, id: OwnerId) -> string { return this.ctx.resolve_str(this.ctx.program.owner(id).item.name); }
+
+    /// What the code named at `cause` in a macro is meant for, which is given
+    /// it to be pasted; "" where something else is held.
+    private meant_by(&this, cause: &HeldPiece) -> string {
+        if (cause.span.in_macro() == null) { return ""; }
+        return match (this.ctx.type_arena.lookup(cause.held).code_kind()) {
+            Option::Some(kind) => { kind.meant_as_value(this.ctx.source_text(cause.span)) }
+            Option::None       => { "" }
+        };
+    }
+
+    /// Refuse `id`, which runs in the program and holds a piece of it.
+    private refuse_holding(&this, id: OwnerId) -> void {
+        this.refuse_holding_of(id, &this.holding.get(&id.index).unwrap());
+    }
+
+    private refuse_holding_of(&this, id: OwnerId, cause: &HeldPiece) -> void {
+        const meant: string = this.meant_by(cause);
+        if (meant != "") {
+            const code: Diagnostic = Diagnostic::error(ErrorCode::E0653_ONLY_WHILE_COMPILING, "the code a macro is given is not there when the program runs");
+            this.ctx.emit_diagnostic(code.at_with_label(cause.span, "the code, and not what it gives").help(meant));
+            return;
+        }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0653_ONLY_WHILE_COMPILING, "a program can look at itself only while it is compiled");
+        refusal = refusal.at_with_label(cause.span, "this is not there when the program runs");
+        const moved: string = "move what looks at the program into a function of its own, and call that with `#`";
+        // `#const` stands among statements.
+        this.ctx.emit_diagnostic(match (&this.ctx.program.owner(id).item.kind) {
+            HirItemKind::Global(_) => { refusal.help(moved) }
+            _                      => {
+                refusal.help("work the answer out while compiling, and give it a name: `#const count = fields_of(Player).length();`").help(f"or {moved}")
+            }
+        });
+    }
+
+    /// Refuse `call`, by a function of the running program, of one that holds a
+    /// piece of the program, at `cause`, or that comes to one that does.
+    private refuse_call(&this, call: &NamedFunction, cause: Option<HeldPiece>) -> void {
+        const name: string = this.name_of(call.function_);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0653_ONLY_WHILE_COMPILING, f"`{name}` runs only while the program is compiled");
+        refusal = refusal.at_with_label(call.span, "used here by code that runs in the program");
+        match (cause) {
+            Option::Some(held) => { refusal = refusal.with_note_at("it looks at the program itself here", held.span); }
+            Option::None       => { }
+        }
+        this.ctx.emit_diagnostic(if (call.is_call) { refusal.help(f"write `#` before the call to have it run while compiling: `#{this.ctx.source_text(call.span)}`") } else { refusal });
+    }
+}

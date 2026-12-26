@@ -23,22 +23,23 @@
 
 namespace compiler::hir::lowering;
 
-import compiler::resolver::{ AnswersRead, CalledMacro, Declared, MacroCall, NameContext };
+import compiler::resolver::{ AnswersRead, CalledMacro, Declared, MacroCall, NameContext, NameMeant, NameOwner, NameResolver };
 import compiler::ast::{
-    CallExpr, CodeAnnotation, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode,
-    ExternBlock, FormEntries, MacroDecl, MemberAccessExpr, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
+    CallExpr, CodeAnnotation, CompileTimeFor, CompileTimeForm, CompileTimeIf, DecidesCode, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode,
+    ExternBlock, ForInStmt, FormEntries, InsertionExpr, MacroDecl, MemberAccessExpr, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
     ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
-    Visibility,
+    Visibility, WrittenName,
 };
-import compiler::diag::{ ErrorCode, PastedFrom, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan, UsedVersion };
 import compiler::hir::{
-    HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirDerivation, HirDirectivePlace, HirEnum,
-    HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGlobal,
-    HirImplementation, HirImport, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
-    HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirCalledOnValue, HirSegment, HirSignature, HirSite,
-    HirSiteId, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
+    HirAlias, HirArray, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
+    HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenPieces, HirGlobal,
+    HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
+    HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite,
+    HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirUnsettled, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
+import std::collections::hashset::{ HashSet };
 import std::core::pointer;
 
 /// Syntax lowering has no form for, and where it is.
@@ -56,16 +57,40 @@ type struct HirWrittenSite {
     /// The site whose macro is being pasted where the call is; none for one
     /// the program writes outside every macro's code.
     within: Option<HirSiteId>;
+    /// What says of the macro's code where it is pasted; null until it is.
+    pasted: PastedFrom*;
 }
 
-/// Code that is lowered once the `#if`s in its list are decided.
+/// A place where what decides code was decided.
+type struct HirDecidedPlace {
+    environment: HirEnvironmentId;
+    /// The site whose macro is being pasted there, as for a site.
+    within:      Option<HirSiteId>;
+    /// The pass of a `#for` it is in; null outside every one.
+    pass:        PastedFrom*;
+}
+
+/// Code that is lowered once what decides what it is is known.
 type enum HirChosenCode {
-    /// An `#if` among statements, or a `match` with one among its arms.
+    /// An `#if` or a `#for` among statements, or a `match` with one among its
+    /// arms, or with a name that `$` inserts in one of their patterns.
     Statement(Stmt*);
     Expression(ExpressionNode*);
 }
 
-/// A place whose code `#if` decides about.
+/// What is not decided, and the environment it is written in.
+type struct HirUndecided {
+    code:        DecidesCode;
+    environment: HirEnvironmentId;
+}
+
+/// Entries that stand in a list, and the environment they are written in.
+type struct HirPlacedEntries {
+    entries:     FormEntries*;
+    environment: HirEnvironmentId;
+}
+
+/// A place whose code `#if`, `#for` or an inserted name decides about.
 type struct HirWrittenChoice {
     code:   HirChosenCode;
     place:  HirPlace;
@@ -80,15 +105,48 @@ type struct LoweredPiece {
     root:  HirExpressionId;
 }
 
+/// A function whose nodes were lowered last.
+type struct LoweredFunction {
+    item:   HirItem;
+    origin: HirOrigin;
+    body:   Option<HirExpressionId>;
+}
+
+/// What decides about a choice, as code that runs while compiling.
+type enum LoweredStep {
+    /// The condition of an `#if`.
+    Condition(LoweredPiece);
+    /// What goes through the items of a `#for`, and what it keeps for each
+    /// of its names.
+    Items(LoweredPiece, [HirExpressionId]);
+    /// What gives a name that `$` inserts, and whether it stands alone there,
+    /// as the name of no member.
+    Name(LoweredPiece, boolean);
+}
+
 /// A macro's code lowered to be added to a body.
 type struct PastedMacro {
     nodes:           HirNodes;
     root:            HirExpressionId;
     /// What each of its type parameters is in it, in order.
     type_parameters: [SymbolID];
-    /// The local that holds each value the call gives, in the order it
-    /// gives them.
-    parameters:      [HirLocalId];
+    /// What holds the values the call gives.
+    parameters:      [HirHeldParameter];
+}
+
+/// The local that a parameter of a macro is, which holds what it is given as a
+/// value.
+type struct HirHeldParameter {
+    local: HirLocalId;
+    given: HirHeldValues;
+}
+
+type enum HirHeldValues {
+    /// The value at the position among those of the call.
+    One(i64);
+    /// The array the expression is, of every value given to the macro's last
+    /// parameter, which takes any number.
+    Several(HirExpressionId);
 }
 
 type struct HirLowering {
@@ -115,6 +173,11 @@ type struct HirLowering {
     choices_before: i64;
     /// The site whose code is being lowered.
     pasted_at: Option<HirSiteId>;
+    /// The code named as a value so far.
+    codes:    [HirGivenCode];
+    /// The locals that a part of some code uses and another declares, each
+    /// refused once.
+    parted:   [SymbolID];
     /// How many lambdas of each module were met so far.
     lambdas:  [u32];
     failures: [HirLoweringFailure];
@@ -123,16 +186,13 @@ type struct HirLowering {
     /// whose trees nothing has rewritten yet, into `program`.
     static into(ctx: mut NameContext*, program: mut HirProgram*) -> HirLowering {
         mut environments: HirEnvironments = HirEnvironments::new();
-        const place: HirPlace = HirPlace {
-            environment: environments.open(Option::None), loops: HirLoopsAround::none(), lambda_depth: 0, return_depth: 0,
-            runs: 0, return_runs: 0, is_guarded: false, pasted: null,
-        };
+        const place: HirPlace = HirPlace::outside(environments.open(Option::None));
         mut lambdas: [u32] = [];
         lambdas.resize(ctx.module_graph.module_count() as i64, 0);
         return HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
-            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, lambdas: lambdas, failures: [],
+            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], parted: [], lambdas: lambdas, failures: [],
         };
     }
 
@@ -175,14 +235,26 @@ type struct HirLowering {
             return_depth: site.place.return_depth, runs: site.place.runs, return_runs: site.place.return_runs,
             is_guarded: false, pasted: new PastedFrom { name: called.name.text(this.intern), call: site.span,
                 declared: this.declared.declaration_of(call.macros[chosen].definition).span },
+            is_part: false,
         };
+        this.sites[written.id.index as i64].pasted = inside.pasted;
+        mut pieces: [HirGivenCode] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[call.macros[chosen].parameters[i]];
-            const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
+            const declared: VarDecl* = DeclarationNode::var_of(parameter);
+            const taken: CodeAnnotation* = declared.code_taken();
             if (taken == null) { continue; }
-            this.environments.give(inside.environment, HirGivenCode {
+            const given: HirGivenCode = HirGivenCode {
                 name: this.answers.binding(parameter.id), taken: taken, code: HirCode { piece: call.arguments[i].given, place: site.place },
                 block: call.arguments[i].block,
+            };
+            if (declared.is_several()) { pieces.push(given); } else { this.environments.give(inside.environment, given); }
+        }
+        const last: i64 = called.parameters.length() - 1;
+        const several: DeclarationNode* = if (called.takes_any_number()) { called.parameters[last] } else { null };
+        if (several != null && DeclarationNode::var_of(several).code_taken() != null) {
+            this.environments.give_several(inside.environment, HirGivenPieces {
+                name: this.answers.binding(several.id), kind: DeclarationNode::var_of(several).code_taken().kind, pieces: pieces,
             });
         }
         mut type_parameters: [SymbolID] = [];
@@ -192,22 +264,53 @@ type struct HirLowering {
             type_parameters.push(pasted);
         }
         this.place = inside;
-        mut parameters: [HirLocalId] = [];
+        mut parameters: [HirHeldParameter] = [];
         mut statements: [HirStatementId] = [];
+        const values: [HirExpressionId] = this.values_for(written, chosen, last);
+        mut is_gathered: boolean = several == null || DeclarationNode::var_of(several).code_taken() != null;
         for (mut i: i64 = 0; i < written.values.length(); i++) {
-            const parameter: DeclarationNode* = called.parameters[written.macros[chosen].parameters[i]];
-            const declared: VarDecl* = DeclarationNode::var_of(parameter);
-            const local: HirLocalId = this.declare(this.answers.binding(parameter.id), declared.name.spelling(), HirLocalKind::Parameter,
-                declared.is_mutable, parameter.span, declared.kw_span);
-            const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
-            parameters.push(local);
-            statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(written.values[i])), parameter.span,
-                HirOrigin::Written));
+            const position: i64 = written.macros[chosen].parameters[i];
+            if (several == null || position != last) {
+                parameters.push(this.hold(called.parameters[position], written.values[i], HirHeldValues::One(i), &statements));
+                continue;
+            }
+            if (is_gathered) { continue; }
+            is_gathered = true;
+            parameters.push(this.hold_several(several, &values, site.span, &statements));
         }
+        if (!is_gathered) { parameters.push(this.hold_several(several, &values, site.span, &statements)); }
         this.lower_statements(called.body.as_block(), &statements);
         this.place = site.place;
         const code: LoweredPiece = this.piece(this.pasted_block(statements, called.body.as_block(), site.span));
         return PastedMacro { nodes: code.nodes, root: code.root, type_parameters: type_parameters, parameters: parameters };
+    }
+
+    /// The values the call `written` gives the parameter at `position` of the
+    /// macro at `chosen` of those it may mean.
+    private values_for(&this, written: &HirSite, chosen: i64, position: i64) -> [HirExpressionId] {
+        mut values: [HirExpressionId] = [];
+        for (mut i: i64 = 0; i < written.values.length(); i++) {
+            if (written.macros[chosen].parameters[i] == position) { values.push(written.values[i]); }
+        }
+        return values;
+    }
+
+    /// Have a local hold `value`, which is `given` for `parameter` of a macro, by
+    /// a statement added to `statements`.
+    private hold(mut &this, parameter: DeclarationNode*, value: HirExpressionId, given: HirHeldValues, statements: mut &[HirStatementId]) -> HirHeldParameter {
+        const declared: VarDecl* = DeclarationNode::var_of(parameter);
+        const local: HirLocalId = this.declare(this.answers.binding(parameter.id), declared.name.spelling(), HirLocalKind::Parameter,
+            declared.is_mutable, parameter.span, declared.kw_span);
+        const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
+        statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(value)), parameter.span, HirOrigin::Written));
+        return HirHeldParameter { local: local, given: given };
+    }
+
+    /// Have a local hold the array of `values`, all that a call at `call` gives
+    /// for `parameter`, which takes any number.
+    private hold_several(mut &this, parameter: DeclarationNode*, values: &[HirExpressionId], call: SourceSpan, statements: mut &[HirStatementId]) -> HirHeldParameter {
+        const array: HirExpressionId = this.add_expression(HirExpressionKind::Array(HirArray::Elements(values.clone())), call, HirOrigin::Generated);
+        return this.hold(parameter, array, HirHeldValues::Several(array), statements);
     }
 
     private macro_declared(&this, called: &CalledMacro) -> MacroDecl* {
@@ -231,74 +334,307 @@ type struct HirLowering {
 
     // ---- Choices ----
 
-    /// What stands for `code`, written at `span`, until its `#if`s are
-    /// decided.
+    /// What stands for `code`, written at `span`, until what decides it is
+    /// known.
     choice(mut &this, code: HirChosenCode, gives_value: boolean, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
         const id: HirChoiceId = HirChoiceId { index: this.choices.length() as u32 };
         this.choices.push(HirWrittenChoice { code: code, place: this.place, within: this.pasted_at });
         return this.add_expression(HirExpressionKind::Choice(HirChoice { id: id, gives_value: gives_value }), span, origin);
     }
 
-    /// The first `#if` that says what the choice `id` is and is not decided;
-    /// none once all are.  One that stands where the condition of another is
-    /// not met says nothing.
-    private undecided_at(&this, id: HirChoiceId) -> Option<CompileTimeIf*> {
+    /// The first form or name that says what the choice `id` is and is not
+    /// decided; none once all are.  One that stands where the condition of
+    /// another is not met says nothing.
+    private undecided_at(&this, id: HirChoiceId) -> Option<HirUndecided> {
         const choice: HirWrittenChoice = this.choices[id.index as i64];
         return match (choice.code) {
-            HirChosenCode::Statement(statement) => { this.undecided_among(&CompileTimeForm::deciding(statement), choice.place.environment) }
-            HirChosenCode::Expression(value)    => { this.undecided_among(&CompileTimeForm::written_in(value), choice.place.environment) }
+            HirChosenCode::Statement(statement) => { this.undecided_among(&DecidesCode::deciding(statement), choice.place.environment) }
+            HirChosenCode::Expression(value)    => { this.undecided_among(&DecidesCode::written_in(value), choice.place.environment) }
         };
     }
 
-    /// The first `#if` among `forms`, and among what those before it leave in
+    /// The first among `deciding`, and among what each form before it leaves in
     /// the list, that is not decided in `environment`.
-    undecided_among(&this, forms: &[CompileTimeForm*], environment: HirEnvironmentId) -> Option<CompileTimeIf*> {
-        for (mut i: i64 = 0; i < forms.length(); i++) {
-            match (*forms[i]) {
-                CompileTimeForm::If(choice) => {
-                    match (this.environments.decided(environment, choice)) {
-                        Option::Some(is_met) => {
-                            const within: [CompileTimeForm*] = choice.entries(is_met).deciding();
-                            const inner: Option<CompileTimeIf*> = this.undecided_among(&within, environment);
-                            if (inner.is_some()) { return inner; }
-                        }
-                        Option::None         => { return Option::Some(choice); }
-                    }
-                }
-                _ => { }
+    undecided_among(&this, deciding: &[DecidesCode], environment: HirEnvironmentId) -> Option<HirUndecided> {
+        for (mut i: i64 = 0; i < deciding.length(); i++) {
+            const found: Option<[HirPlacedEntries]> = match (deciding[i]) {
+                DecidesCode::Form(form)                                        => { this.placed_by(form, environment) }
+                DecidesCode::Name(inserted) if (this.is_unknown(inserted, environment)) => { Option::None }
+                DecidesCode::Name(_)                                           => { Option::Some([]) }
+            };
+            const placed: [HirPlacedEntries] = match (found) {
+                Option::Some(entries) => { entries }
+                Option::None          => { return Option::Some(HirUndecided { code: deciding[i], environment: environment }); }
+            };
+            for (mut k: i64 = 0; k < placed.length(); k++) {
+                const within: [DecidesCode] = placed[k].entries.deciding();
+                const inner: Option<HirUndecided> = this.undecided_among(&within, placed[k].environment);
+                if (inner.is_some()) { return inner; }
             }
         }
         return Option::None;
     }
 
-    /// Whether the condition of `form` is met where the macro called at `site`
-    /// is pasted, or where the code is a body's own; none where it never ran.
-    came_to(&this, form: CompileTimeIf*, site: Option<HirSiteId>) -> Option<boolean> {
-        for (choice in this.choices.iterate_references()) {
-            if (choice.within != site) { continue; }
-            const is_met: Option<boolean> = this.environments.decided(choice.place.environment, form);
-            if (is_met.is_some()) { return is_met; }
+    /// Whether `inserted`, written in `environment`, inserts a name that is not
+    /// known.
+    private is_unknown(&this, inserted: ExpressionNode*, environment: HirEnvironmentId) -> boolean {
+        return this.answers.table().name_sought(inserted.id).is_some() && this.environments.name_of(environment, inserted).is_none()
+            && this.environments.standing(environment, inserted).is_none();
+    }
+
+    /// Whether what `inserted`, written in `environment` and no code there,
+    /// stands for is known, or was refused.
+    is_settled(&this, inserted: ExpressionNode*, environment: HirEnvironmentId) -> boolean {
+        return this.answers.table().refused(inserted.id) || this.environments.standing(environment, inserted).is_some();
+    }
+
+    /// The code that `e`, written in `environment`, pastes there; none where
+    /// `e` is no insertion, or inserts anything else.  Nothing counts as read.
+    code_standing_at(&this, e: ExpressionNode*, environment: HirEnvironmentId) -> Option<HirGivenCode> {
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
+        if (insertion == null || this.answers.table().refused(e.id)) { return Option::None; }
+        match (this.environments.standing(environment, e)) {
+            Option::Some(HirStanding::Code(given)) => { return Option::Some(given); }
+            Option::Some(HirStanding::Text(_))     => { return Option::None; }
+            Option::None                           => { }
         }
-        return Option::None;
+        return match (this.answers.table().name(insertion.value.id)) {
+            ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(environment, name) }
+            _                                   => { Option::None }
+        };
     }
 
-    /// The condition that says what the choice `id` in the body of `owner` is,
-    /// as code that runs while compiling, in nodes that follow those `owner`
-    /// has; none once each has run.
-    lower_condition(mut &this, owner: &HirOwner, id: HirChoiceId) -> Option<LoweredPiece> {
-        const form: CompileTimeIf* = this.undecided_at(id)?;
+    /// Whether one of the names among `deciding` was refused where it is
+    /// written: nothing around it is lowered, and no answer in it is read.
+    has_refused_name(&this, deciding: &[DecidesCode]) -> boolean {
+        for (mut i: i64 = 0; i < deciding.length(); i++) {
+            match (deciding[i]) {
+                DecidesCode::Name(inserted) if (this.answers.table().refused(inserted.id)) => { return true; }
+                _                                                                          => { }
+            }
+        }
+        return false;
+    }
+
+    /// What `form`, written in `environment`, puts in its place in a list: what
+    /// an `#if` chose, or what a `#for` repeats, once for each pass.  Nothing
+    /// for any other form, and none for one that is not decided.
+    placed_by(&this, form: CompileTimeForm*, environment: HirEnvironmentId) -> Option<[HirPlacedEntries]> {
+        mut placed: [HirPlacedEntries] = [];
+        match (*form) {
+            CompileTimeForm::If(choice)    => {
+                placed.push(HirPlacedEntries { entries: choice.entries(this.environments.decided(environment, choice)?), environment: environment });
+            }
+            CompileTimeForm::For(repeated) => {
+                const passes: &[HirEnvironmentId] = this.environments.passes_of(environment, repeated)?;
+                for (mut i: i64 = 0; i < passes.length(); i++) { placed.push(HirPlacedEntries { entries: &repeated.body, environment: passes[i] }); }
+            }
+            _ => { }
+        }
+        return Option::Some(placed);
+    }
+
+    /// What `form`, which stands where lowering does and is decided, puts in
+    /// its place.
+    entries_of(&this, form: CompileTimeForm*) -> [HirPlacedEntries] { return this.placed_by(form, this.place.environment).unwrap(); }
+
+    /// Every place where something that decides code may have been decided, but
+    /// for those in a function made for some types.
+    decided_places(&this) -> [HirDecidedPlace] {
+        mut places: [HirDecidedPlace] = [];
+        mut met: HashSet<u32> = HashSet::<u32>::new();
+        for (choice in this.choices.iterate_references()) {
+            if (!PastedFrom::is_in_version(choice.place.pasted)) { this.add_decided(choice.place.environment, choice.within, &met, &places); }
+        }
+        return places;
+    }
+
+    /// Add the environment `id` and those of the passes in it to `places`, each
+    /// once.
+    private add_decided(&this, id: HirEnvironmentId, within: Option<HirSiteId>, met: mut &HashSet<u32>, places: mut &[HirDecidedPlace]) -> void {
+        if (!met.insert(id.index)) { return; }
+        places.push(HirDecidedPlace { environment: id, within: within, pass: this.environments.pass_around(id) });
+        for (repeated in this.environments.repeated_in(id).iterate_references()) {
+            for (pass in repeated.passes.iter()) { this.add_decided(pass, within, met, places); }
+        }
+    }
+
+    /// What decides next what the choice `id` in the body of `owner` is, as
+    /// code that runs while compiling, in nodes that follow those `owner` has;
+    /// none once all of it is decided.
+    lower_step(mut &this, owner: &HirOwner, id: HirChoiceId) -> Option<LoweredStep> {
+        const undecided: HirUndecided = this.undecided_at(id)?;
         this.stand_at(owner, id);
-        return Option::Some(this.piece(this.run_of(form.condition, form.condition.span, HirOrigin::Written)));
+        this.stand_in(undecided.environment);
+        const form: CompileTimeForm* = match (undecided.code) {
+            DecidesCode::Form(found)    => { found }
+            DecidesCode::Name(inserted) => {
+                const stands_alone: boolean = match (this.answers.table().name_sought(inserted.id).unwrap().owner) {
+                    NameOwner::AroundIt(_) => { true }
+                    _                      => { false }
+                };
+                const run: HirExpressionId = this.run_of(ExpressionNode::insertion_of(inserted).value, inserted.span, HirOrigin::Written);
+                return Option::Some(LoweredStep::Name(this.piece(run), stands_alone));
+            }
+        };
+        return match (*form) {
+            CompileTimeForm::If(choice)    => {
+                Option::Some(LoweredStep::Condition(this.piece(this.run_of(choice.condition, choice.condition.span, HirOrigin::Written))))
+            }
+            CompileTimeForm::For(repeated) => {
+                mut kept: [HirExpressionId] = [];
+                const run: HirExpressionId = this.lower_items(repeated, &kept);
+                Option::Some(LoweredStep::Items(this.piece(run), kept))
+            }
+            _                              => { Option::None }
+        };
     }
 
-    /// Say whether the condition `lower_condition` gave for the choice `id` is
-    /// met.
+    /// Say whether the condition `lower_step` gave for the choice `id` is met.
     decide(mut &this, id: HirChoiceId, is_met: boolean) -> void {
-        this.environments.decide(this.choices[id.index as i64].place.environment, this.undecided_at(id).unwrap(), is_met);
+        const undecided: HirUndecided = this.undecided_at(id).unwrap();
+        match (undecided.code) {
+            DecidesCode::Form(form) => {
+                match (*form) {
+                    CompileTimeForm::If(choice) => { this.environments.decide(undecided.environment, choice, is_met); }
+                    _                           => { }
+                }
+            }
+            DecidesCode::Name(_)    => { }
+        }
     }
 
-    /// Lower what the choice `id` in the body of `owner` is, each of its
-    /// conditions decided, into nodes that follow those `owner` has.
+    /// Say that what `lower_step` gave last for the choice `id`, now `given`,
+    /// is `name`, and look up what that names; refused where it names nothing.
+    name(mut &this, id: HirChoiceId, given: HirExpressionId, name: SymbolStr) -> void {
+        const undecided: HirUndecided = this.undecided_at(id).unwrap();
+        const inserted: ExpressionNode* = match (undecided.code) {
+            DecidesCode::Name(found) => { found }
+            DecidesCode::Form(_)     => { return; }
+        };
+        const place: SourceSpan = this.written_in(id, undecided.environment, inserted.span);
+        mut names: NameResolver = NameResolver::new(this.ctx.resolver, this.ctx);
+        mut meant: NameMeant = names.meaning_of(this.answers.table().name_sought(inserted.id).unwrap(), name, place);
+        match (meant.answer) {
+            Option::Some(Res::Local(local)) if (this.environments.code_of(undecided.environment, local).is_some()) => {
+                const written: string = this.intern.resolve(name);
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{written}` is code the macro is given, not a value");
+                refusal = refusal.at_with_label(place, f"`$` makes the name `{written}` here");
+                this.ctx.diagnostics.emit(refusal.help(f"paste the code with `${written}`"));
+                meant.answer = Option::Some(Res::Err);
+            }
+            _ => { }
+        }
+        this.environments.name(undecided.environment, HirInsertedName { insertion: inserted, name: name, given: given, meant: meant });
+    }
+
+    /// Say that what `lower_step` gave last for the choice `id` is `code`, which
+    /// is pasted there.
+    insert(mut &this, id: HirChoiceId, code: HirGivenCode) -> void {
+        const undecided: HirUndecided = this.undecided_at(id).unwrap();
+        match (undecided.code) {
+            DecidesCode::Name(inserted) => { this.environments.stand(undecided.environment, inserted, HirStanding::Code(code)); }
+            DecidesCode::Form(_)        => { }
+        }
+    }
+
+    /// Lower what gives what the insertion `unsettled` stands for, in code the
+    /// body of `owner` looks at, as code that runs while compiling.
+    lower_inserted(mut &this, owner: &HirOwner, unsettled: &HirUnsettled) -> LoweredPiece {
+        this.follow(owner, &unsettled.place);
+        const inserted: ExpressionNode* = unsettled.insertion;
+        return this.piece(this.run_of(ExpressionNode::insertion_of(inserted).value, inserted.span, HirOrigin::Written));
+    }
+
+    /// The code named as a value at `id`.
+    code_at(&this, id: HirCodeId) -> &HirGivenCode { return &this.codes[id.index as i64]; }
+
+    /// `name`, written at `span` with `arguments` where lowering stands, as a
+    /// segment.
+    segment_of(mut &this, name: &WrittenName, arguments: [HirTypeId], span: SourceSpan) -> HirSegment {
+        const inserted: ExpressionNode* = name.inserted();
+        if (inserted == null) { return HirSegment::written(name.spelling(), arguments, this.here(span)); }
+        match (this.environments.name_of(this.place.environment, inserted)) {
+            Option::Some(named) => { return HirSegment { name: named.name, arguments: arguments, span: this.here(span), inserted: Option::Some(named.given) }; }
+            Option::None        => { }
+        }
+        this.fail("a name nothing put together", span);
+        return HirSegment::written(SymbolStr::empty(), arguments, this.here(span));
+    }
+
+    /// Say that the `#for` whose items `lower_step` gave for the choice `id`
+    /// has the `passes`, in each of which its names are what was `kept`, which
+    /// a message writes as the pass says.
+    repeat(mut &this, id: HirChoiceId, kept: &[HirExpressionId], shown: &[[string]]) -> void {
+        const undecided: HirUndecided = this.undecided_at(id).unwrap();
+        const form: CompileTimeForm* = match (undecided.code) {
+            DecidesCode::Form(found) => { found }
+            DecidesCode::Name(_)     => { return; }
+        };
+        match (*form) {
+            CompileTimeForm::For(repeated) => {
+                const names: [SymbolID] = this.names_of(repeated.header.as_for_in());
+                mut passes: [HirEnvironmentId] = [];
+                const written: SourceSpan = this.written_in(id, undecided.environment, repeated.header.span);
+                for (mut i: i64 = 0; i < shown.length(); i++) {
+                    const from: PastedFrom* = new PastedFrom {
+                        name: "", declared: SourceSpan::none(), call: written, pass: this.pass_of(repeated.header.as_for_in(), i, &shown[i]),
+                    };
+                    passes.push(this.environments.open_pass(undecided.environment, &names, kept, i as u32, from));
+                }
+                this.environments.repeat(undecided.environment, repeated, passes);
+            }
+            _                              => { }
+        }
+    }
+
+    /// What a message says of the pass `at` of the `#for` `header`, whose names a
+    /// message writes there as `shown`.
+    private pass_of(&this, header: ForInStmt*, at: i64, shown: &[string]) -> ForPass* {
+        mut names: [string] = [];
+        if (header.pattern == null) { names.push(header.binding_name.text(this.intern)); } else {
+            for (part in DeclarationNode::destructure_of(header.pattern).bindings.iterate_references()) {
+                if (!part.discards) { names.push(part.local_name.text(this.intern)); }
+            }
+        }
+        mut text: String = f"this is in pass {at + 1} of the `#for`";
+        mut before: string = ", where ";
+        for (mut i: i64 = 0; i < names.length(); i++) {
+            if (shown[i] == "") { continue; }
+            text.append(f"{before}`{names[i]}` is {shown[i]}");
+            before = " and ";
+        }
+        return new ForPass { names: names, said: text.into_raw() };
+    }
+
+    /// `span`, of code of the environment `environment` within the choice `id`,
+    /// with the call and the passes it is written in.
+    private written_in(&this, id: HirChoiceId, environment: HirEnvironmentId, span: SourceSpan) -> SourceSpan {
+        const pass: PastedFrom* = this.environments.pass_around(environment);
+        return span.pasted_by(if (pass == null) { this.choices[id.index as i64].place.pasted } else { pass });
+    }
+
+    /// Stand in the environment `id`, that of the code lowering stands in or of
+    /// a pass within it.
+    stand_in(mut &this, id: HirEnvironmentId) -> void {
+        this.place.environment = id;
+        const pass: PastedFrom* = this.environments.pass_around(id);
+        if (pass != null) { this.place.pasted = pass; }
+    }
+
+    /// The bindings of the loop `header` that its code may read, in the order
+    /// they are written.
+    names_of(mut &this, header: ForInStmt*) -> [SymbolID] {
+        if (header.pattern == null) { return [this.answers.binding(header.binding)]; }
+        mut names: [SymbolID] = [];
+        for (part in DeclarationNode::destructure_of(header.pattern).bindings.iterate_references()) {
+            if (!part.discards) { names.push(this.answers.binding(part.id)); }
+        }
+        return names;
+    }
+
+    /// Lower what the choice `id` in the body of `owner` is, all that says so
+    /// decided, into nodes that follow those `owner` has.
     lower_chosen(mut &this, owner: &HirOwner, id: HirChoiceId) -> LoweredPiece {
         this.stand_at(owner, id);
         return this.piece(match (this.choices[id.index as i64].code) {
@@ -311,11 +647,6 @@ type struct HirLowering {
     private stand_at(mut &this, owner: &HirOwner, id: HirChoiceId) -> void {
         this.pasted_at = this.choices[id.index as i64].within;
         this.follow(owner, &this.choices[id.index as i64].place);
-    }
-
-    /// What the list around `choice`, which is decided, has in its place.
-    entries_of(&this, choice: CompileTimeIf*) -> &FormEntries {
-        return choice.entries(this.environments.decided(this.place.environment, choice).unwrap());
     }
 
     /// Start a piece of code that follows the nodes of `owner`, at `place`.
@@ -349,11 +680,10 @@ type struct HirLowering {
             for (mut k: i64 = 0; k < macros.length(); k++) { macros[k].parameters.push(call.macros[k].parameters[i]); }
         }
         const member: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);
-        const on_value: Option<HirCalledOnValue> =
-            if (member == null) { Option::None } else { Option::Some(HirCalledOnValue { name: member.member.spelling(), mark: this.here(n.macro_mark) }) };
+        const on_value: Option<SymbolStr> = if (member == null) { Option::None } else { Option::Some(member.member.spelling()) };
         return HirSite {
             id: this.written_site(e), macros: macros, on_value: on_value, callee: this.here(if (member == null) { n.callee.span } else { member.member_span }),
-            type_arguments: type_arguments, values: values,
+            mark: this.here(n.macro_mark), type_arguments: type_arguments, values: values,
         };
     }
 
@@ -367,7 +697,7 @@ type struct HirLowering {
     /// The site of the call `e`, written where lowering stands.
     private written_site(mut &this, e: ExpressionNode*) -> HirSiteId {
         const id: HirSiteId = HirSiteId { index: this.sites.length() as u32 };
-        this.sites.push(HirWrittenSite { call: e.id, span: this.here(e.span), place: this.place, within: this.pasted_at });
+        this.sites.push(HirWrittenSite { call: e.id, span: this.here(e.span), place: this.place, within: this.pasted_at, pasted: null });
         return id;
     }
 
@@ -403,6 +733,22 @@ type struct HirLowering {
         return this.program.add(HirOwner::new(item, origin, body, nodes), this.module_index, key);
     }
 
+    /// The number of the lambda met now, among those of its module; in a version
+    /// of a function among those of the version, which is the same whichever
+    /// others there are.
+    next_lambda(mut &this) -> u32 {
+        match (this.nodes.version_lambdas) {
+            Option::Some(number) => {
+                this.nodes.version_lambdas = Option::Some(number + 1);
+                return number;
+            }
+            Option::None         => { }
+        }
+        const number: u32 = this.lambdas[this.module_index as i64];
+        this.lambdas[this.module_index as i64] += 1;
+        return number;
+    }
+
     /// Record that lowering has no form for `reason` at `span`.
     fail(mut &this, reason: string, span: SourceSpan) -> void {
         this.failures.push(HirLoweringFailure { reason: reason, span: span });
@@ -419,7 +765,7 @@ type struct HirLowering {
     /// with.
     private static item_of(d: DeclarationNode*, definition: DefId, name: SymbolStr, kind: HirItemKind) -> HirItem {
         return HirItem {
-            definition: definition, name: name, kind: kind, directives: Directive::all_of(&d.attached_directives),
+            definition: definition, name: name, kind: kind, directives: Directive::all_of(&d.attached_directives), documentation: d.documentation,
             span: d.span, name_span: d.name_span,
         };
     }
@@ -632,7 +978,7 @@ type struct HirLowering {
         };
         return HirItem {
             definition: this.ctx.register_in_module(this.ctx.declaring_module(driven), name, DefKind::Function, span), name: name,
-            kind: HirItemKind::Function(signature), directives: [], span: span, name_span: SourceSpan::none(),
+            kind: HirItemKind::Function(signature), directives: [], documentation: "", span: span, name_span: SourceSpan::none(),
         };
     }
 
@@ -645,13 +991,13 @@ type struct HirLowering {
             _                                => { true }
         };
         const held: HirLocalId = this.declare(SymbolID::invalid(), this.intern.intern("executor"), HirLocalKind::Generated, true, span, SourceSpan::none());
-        const constructor: HirExpressionId = this.unwritten_path(executor, [HirSegment { name: this.intern.intern("new"), arguments: [], span: span }], span, origin);
+        const constructor: HirExpressionId = this.unwritten_path(executor, [HirSegment::written(this.intern.intern("new"), [], span)], span, origin);
         const made: HirExpressionId = this.add_expression(HirExpressionKind::Call(constructor, []), span, origin);
         const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(held), span, origin);
         const root: HirExpressionId = this.add_expression(HirExpressionKind::Call(this.unwritten_path(driven, [], span, origin), []), span, origin);
         const outcome: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
             receiver: this.add_expression(HirExpressionKind::Local(held), span, origin),
-            method: HirSegment { name: this.intern.intern("block_on"), arguments: [], span: span }, arguments: [root], required_trait: DefId::invalid(),
+            method: HirSegment::written(this.intern.intern("block_on"), [], span), arguments: [root], required_trait: DefId::invalid(),
         }), span, origin);
         const last: HirExpressionId = if (gives_nothing) { outcome } else { this.add_expression(HirExpressionKind::Return(Option::Some(outcome)), span, origin) };
         const body: HirExpressionId = this.block_of([
@@ -669,10 +1015,9 @@ type struct HirLowering {
     /// holds (a module declaration).
     lower_item(mut &this, d: DeclarationNode*) -> Option<OwnerId> {
         return match (d.kind) {
-            DeclKind::Function(f)   => { Option::Some(this.lower_function(d, f, d.span, f.visibility, f.is_static, false, &d.attached_directives)) }
-            DeclKind::Method(m)     => {
-                Option::Some(this.lower_function(m.func, DeclarationNode::fn_of(m.func), m.func.span, m.visibility, m.is_static, false,
-                    &d.attached_directives))
+            DeclKind::Function(_) | DeclKind::Method(_) => {
+                const lowered: LoweredFunction = this.lower_declared_function(d);
+                Option::Some(this.finish(lowered.item, lowered.origin, lowered.body))
             }
             DeclKind::Intrinsic(f)  => { Option::Some(this.lower_intrinsic(d, f)) }
             DeclKind::Struct(s)     => { Option::Some(this.lower_struct(d, s)) }
@@ -703,7 +1048,8 @@ type struct HirLowering {
             const declared: FunctionDecl* = DeclarationNode::fn_of(f);
             const visibility: Visibility = if (block.is_c_import()) { Visibility::Public } else { declared.visibility };
             const span: SourceSpan = if (block.is_c_import()) { d.span } else { f.span };
-            items.push(this.lower_function(f, declared, span, visibility, declared.is_static, true, &f.attached_directives));
+            const lowered: LoweredFunction = this.lower_function(f, declared, span, visibility, declared.is_static, true, &f.attached_directives, f.documentation);
+            items.push(this.finish(lowered.item, lowered.origin, lowered.body));
         }
     }
 
@@ -723,24 +1069,76 @@ type struct HirLowering {
         return members;
     }
 
+    /// The function or the method `d` declares.
+    private lower_declared_function(mut &this, d: DeclarationNode*) -> LoweredFunction {
+        return match (d.kind) {
+            DeclKind::Method(m) => {
+                this.lower_function(m.func, DeclarationNode::fn_of(m.func), m.func.span, m.visibility, m.is_static, false, &d.attached_directives, d.documentation)
+            }
+            _                   => {
+                const f: FunctionDecl* = DeclarationNode::fn_of(d);
+                this.lower_function(d, f, d.span, f.visibility, f.is_static, false, &d.attached_directives, d.documentation)
+            }
+        };
+    }
+
+    /// Lower the function `written` once more, for the version of it that `used`
+    /// is.
+    lower_version(mut &this, written: OwnerId, used: UsedVersion*) -> HirOwner {
+        const owner: &HirOwner = this.program.owner(written);
+        this.module_index = owner.module_index;
+        this.nodes = HirNodes::new();
+        this.nodes.version_lambdas = Option::Some(0);
+        this.place = HirPlace::outside(this.environments.open(Option::None));
+        this.place.pasted = new PastedFrom::of_version(used);
+        this.pasted_at = Option::None;
+        const lowered: LoweredFunction = this.lower_declared_function(this.declared.declaration_of(owner.item.definition));
+        this.report_failures();
+        const nodes: HirNodes = pointer::read(&this.nodes);
+        pointer::write(&this.nodes, HirNodes::new());
+        return HirOwner::new(lowered.item, lowered.origin, lowered.body, nodes);
+    }
+
     /// A function written at `span`, or a method's function with the
-    /// visibility, the `static` and the `directives` the method is written
+    /// visibility, the `static`, the `directives` and the comment the method is written
     /// with, which the method holds and not its function.  A function written
     /// `intrinsic function` with type parameters is an intrinsic: the
     /// operation its name lowers as.
     lower_function(mut &this, d: DeclarationNode*, f: FunctionDecl*, span: SourceSpan, visibility: Visibility,
-                   is_static: boolean, is_extern: boolean, directives: &[DirectiveNode*]) -> OwnerId {
+                   is_static: boolean, is_extern: boolean, directives: &[DirectiveNode*], documentation: string) -> LoweredFunction {
         const definition: DefId = this.answers.definition(d.id);
         const signature: HirSignature = this.lower_signature(&f.generic_params, &f.parameters, f.return_type_annotation,
-            &f.trait_bounds, f.bounds_anchor, visibility, is_static, f.is_async, f.is_variadic, is_extern);
+            &f.trait_bounds, f.bounds_anchor, visibility, is_static, f.is_async, f.is_variadic, is_extern, false);
         mut body: Option<HirExpressionId> = Option::None;
-        if (f.body != null) { body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written)); }
+        if (f.body != null) {
+            body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written));
+            this.nodes.runs_code = this.runs_code(d.id);
+        }
         const kind: HirItemKind = if (f.is_intrinsic) { HirItemKind::Intrinsic(signature) } else { HirItemKind::Function(signature) };
-        return this.finish(HirItem {
-            definition: definition, name: f.name.spelling(), kind: kind, directives: Directive::all_of(directives), span: span,
+        const item: HirItem = HirItem {
+            definition: definition, name: f.name.spelling(), kind: kind, directives: Directive::all_of(directives), documentation: documentation, span: span,
             name_span: d.name_span,
-        },
-            HirLowering::origin_of(d), body);
+        };
+        return LoweredFunction { item: item, origin: HirLowering::origin_of(d), body: body };
+    }
+
+    /// Whether the body of the function `declaration` holds code that runs while
+    /// compiling, or calls a macro whose code does.
+    private runs_code(&this, declaration: NodeId) -> boolean {
+        mut bodies: [NodeId] = [declaration];
+        for (mut i: i64 = 0; i < bodies.length(); i++) {
+            match (this.answers.table().runs_of(bodies[i])) {
+                Option::Some(written) => {
+                    if (written.holds_one) { return true; }
+                    for (called in written.macros.iterate_references()) {
+                        const pasted: NodeId = this.declared.declaration_of(*called).id;
+                        if (!bodies.contains(&pasted)) { bodies.push(pasted); }
+                    }
+                }
+                Option::None          => { }
+            }
+        }
+        return false;
     }
 
     lower_intrinsic(mut &this, d: DeclarationNode*, f: IntrinsicDecl*) -> OwnerId {
@@ -749,7 +1147,7 @@ type struct HirLowering {
         const no_bounds: [TraitBound] = [];
         // An intrinsic is exported from the module that declares it.
         const signature: HirSignature = this.lower_signature(&no_generics, &f.parameters, f.return_type_annotation,
-            &no_bounds, SourceSpan::none(), Visibility::Public, true, false, f.is_variadic, false);
+            &no_bounds, SourceSpan::none(), Visibility::Public, true, false, f.is_variadic, false, false);
         mut body: Option<HirExpressionId> = Option::None;
         if (f.body != null) { body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written)); }
         return this.finish(HirLowering::item_of(d, definition, f.name, HirItemKind::Intrinsic(signature)),
@@ -759,15 +1157,16 @@ type struct HirLowering {
     lower_macro(mut &this, d: DeclarationNode*, m: MacroDecl*) -> OwnerId {
         const definition: DefId = this.answers.definition(d.id);
         const signature: HirSignature = this.lower_signature(&m.generic_params, &m.parameters, null, &m.trait_bounds, SourceSpan::none(),
-            m.visibility, false, false, false, false);
+            m.visibility, false, false, false, false, true);
         return this.finish(HirLowering::item_of(d, definition, m.name.spelling(), HirItemKind::Macro(signature)), HirLowering::origin_of(d), Option::None);
     }
 
     /// A signature's generic parameters, parameters, result and bounds,
-    /// each parameter a local of the owner being lowered.
+    /// each parameter a local of the owner being lowered; `takes_code` for a
+    /// macro's.
     lower_signature(mut &this, generics: &[DeclarationNode*], parameters: &[DeclarationNode*], result: TypeAnnotation*,
                     bounds: &[TraitBound], bounds_anchor: SourceSpan, visibility: Visibility, is_static: boolean,
-                    is_async: boolean, is_variadic: boolean, is_extern: boolean) -> HirSignature {
+                    is_async: boolean, is_variadic: boolean, is_extern: boolean, takes_code: boolean) -> HirSignature {
         const lowered_generics: [HirGenericParameter] = this.lower_generics(generics);
         mut lowered: [HirParameter] = [];
         mut receiver: ReceiverForm = ReceiverForm::NotReceiver;
@@ -778,7 +1177,7 @@ type struct HirLowering {
                 continue;
             }
             if (p.is_receiver()) { receiver = p.receiver; }
-            lowered.push(this.lower_parameter(parameters[i], p));
+            lowered.push(this.lower_parameter(parameters[i], p, takes_code));
         }
         mut result_type: Option<HirTypeId> = Option::None;
         if (result != null) { result_type = Option::Some(this.lower_type(result)); }
@@ -791,16 +1190,17 @@ type struct HirLowering {
     }
 
     /// A parameter of a function, a lambda or a macro: its local and its
-    /// written type, or the types of what the code it takes is given.
-    lower_parameter(mut &this, d: DeclarationNode*, p: VarDecl*) -> HirParameter {
+    /// written type, or for a macro's, which `takes_code`, the types of what the
+    /// code it takes is given.
+    lower_parameter(mut &this, d: DeclarationNode*, p: VarDecl*, takes_code: boolean) -> HirParameter {
         const kind: HirLocalKind = if (p.is_receiver()) { HirLocalKind::Receiver } else { HirLocalKind::Parameter };
         const local: HirLocalId = this.declare(this.answers.binding(d.id), p.name.spelling(), kind, p.is_mutable, d.span,
             p.kw_span);
-        const taken: CodeAnnotation* = p.code_taken();
-        if (taken != null) { return HirParameter { local: local, parameter_type: Option::None, given_types: this.lower_types(&taken.parameters) }; }
+        const taken: CodeAnnotation* = if (takes_code) { p.code_taken() } else { null };
+        if (taken != null) { return HirParameter { local: local, parameter_type: Option::None, given_types: this.lower_types(&taken.parameters), is_several: p.is_several() }; }
         mut parameter_type: Option<HirTypeId> = Option::None;
-        if (p.type_annotation != null) { parameter_type = Option::Some(this.lower_type(p.type_annotation)); }
-        return HirParameter { local: local, parameter_type: parameter_type, given_types: [] };
+        if (p.type_annotation != null) { parameter_type = Option::Some(this.lower_type(p.each_annotation())); }
+        return HirParameter { local: local, parameter_type: parameter_type, given_types: [], is_several: p.is_several() };
     }
 
     lower_generics(mut &this, generics: &[DeclarationNode*]) -> [HirGenericParameter] {
@@ -885,7 +1285,8 @@ type struct HirLowering {
             if (f.default_value != null) { default_value = Option::Some(this.lower_expression(f.default_value)); }
             lowered.push(HirField {
                 name: f.name.spelling(), field_type: this.lower_type(f.type_annotation), default_value: default_value,
-                visibility: f.visibility, directives: Directive::all_of(&fields[i].attached_directives), span: fields[i].span,
+                default_code: f.default_value, visibility: f.visibility, directives: Directive::all_of(&fields[i].attached_directives),
+                documentation: fields[i].documentation, span: fields[i].span,
             });
         }
         return lowered;
@@ -903,7 +1304,8 @@ type struct HirLowering {
             variants.push(HirVariant {
                 name: v.name.spelling(), definition: this.answers.definition(e.variants[i].id),
                 payload: this.lower_types(&v.associated_types), discriminant: discriminant,
-                directives: Directive::all_of(&e.variants[i].attached_directives), span: e.variants[i].span,
+                directives: Directive::all_of(&e.variants[i].attached_directives), documentation: e.variants[i].documentation,
+                span: e.variants[i].span,
             });
         }
         mut discriminant_type: Option<HirTypeId> = Option::None;
@@ -1019,7 +1421,7 @@ type struct HirLowering {
                 const lowered: HirAssembly = this.lower_assembly(a);
                 items.push(this.finish(HirItem {
                     definition: DefId::invalid(), name: SymbolStr::empty(), kind: HirItemKind::Assembly(lowered),
-                    directives: [], span: s.span, name_span: SourceSpan::none(),
+                    directives: [], documentation: "", span: s.span, name_span: SourceSpan::none(),
                 }, HirOrigin::Written, Option::None));
             }
             _ => { this.fail("a statement among a module's items", s.span); }
@@ -1030,7 +1432,7 @@ type struct HirLowering {
         const condition: HirExpressionId = this.lower_expression(assertion.cond);
         return this.finish(HirItem {
             definition: DefId::invalid(), name: SymbolStr::empty(),
-            kind: HirItemKind::StaticAssertion(condition, assertion.message), directives: [],
+            kind: HirItemKind::StaticAssertion(condition, assertion.message), directives: [], documentation: "",
             span: assertion.span, name_span: SourceSpan::none(),
         }, HirOrigin::Written, Option::None);
     }

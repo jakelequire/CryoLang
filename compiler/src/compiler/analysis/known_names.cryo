@@ -1,0 +1,135 @@
+///! What names in code that is filled in stand for where they are gone from the
+///! text: the code a macro is given, the items of a `#for`, and a constant that
+///! holds code.  What each expression that reads one gave while compiling is
+///! looked up by where it was pasted.
+
+namespace compiler::analysis::known_names;
+
+import compiler::ast::{ ExpressionNode, ExprKind, IdentifierExpr, Walk };
+import compiler::diag::{ PastedFrom, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirOwner, OwnerId };
+import compiler::names::{ Res, ResSlot, SymbolID, SymbolKey };
+import compiler::resolver::{ Resolutions };
+import compiler::typeck::{ CompilationContext, TypeckResults };
+import compiler::types::{ CompileTimeConstant, TypeRef };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher, Hash };
+
+/// A name that the text does not declare.
+type struct KnownName {
+    /// What its declaration gives it, and what pasted that; null for one whose
+    /// every use says what it is.
+    value:  ExpressionNode*;
+    pasted: PastedFrom*;
+    /// Where in that value it lies: the position in the outermost tuple or
+    /// struct, then in the one there.
+    path:   [i64];
+}
+
+/// The names that code read together has lost, by their bindings.
+type struct KnownNames {
+    private names: HashMap<SymbolKey, KnownName, GlobalAllocator, FnvHasher>;
+
+    static new() -> KnownNames { return KnownNames { names: HashMap::<SymbolKey, KnownName, GlobalAllocator, FnvHasher>::new() }; }
+
+    is_empty(&this) -> boolean { return this.names.is_empty(); }
+
+    add(mut &this, name: SymbolID, known: KnownName) -> void { this.names.insert(name.table_key(), known); }
+
+    of(&this, name: SymbolID) -> Option<&KnownName> { return this.names.get_reference(&name.table_key()); }
+}
+
+/// A value that was worked out while compiling, or the part of one that `path`
+/// leads to.
+type struct KnownValue {
+    constant: CompileTimeConstant;
+    /// The type of the whole.
+    held:     TypeRef;
+    path:     [i64];
+}
+
+/// Where an expression is, and what pasted it there.
+type struct PastedPlace with [Eq, Hash] {
+    pasted:     u64;
+    file:       string;
+    start_line: u32;
+    start_col:  u32;
+    end_line:   u32;
+    end_col:    u32;
+
+    static of(span: &SourceSpan, pasted: PastedFrom*) -> PastedPlace {
+        return PastedPlace {
+            pasted: pasted as u64, file: span.file, start_line: span.start_line, start_col: span.start_col, end_line: span.end_line, end_col: span.end_col,
+        };
+    }
+}
+
+/// Every value that was worked out while compiling, by the expression it is of.
+type struct KnownValues {
+    private values: HashMap<PastedPlace, KnownValue, GlobalAllocator, FnvHasher>;
+
+    static of(ctx: CompilationContext*) -> KnownValues {
+        mut values: HashMap<PastedPlace, KnownValue, GlobalAllocator, FnvHasher> = HashMap::<PastedPlace, KnownValue, GlobalAllocator, FnvHasher>::new();
+        for (mut i: i64 = 0; i < ctx.program.owner_count(); i++) {
+            const owner: &HirOwner = ctx.program.owner(OwnerId { index: i as u32 });
+            const results: &TypeckResults = match (ctx.checked_bodies.of(owner.id)) {
+                Option::Some(checked) => { checked }
+                Option::None          => { continue; }
+            };
+            for (mut k: i64 = 0; k < owner.expressions.length(); k++) {
+                const id: HirExpressionId = HirExpressionId { index: k as u32 };
+                if (!ctx.const_table.is_decided(owner.id, id)) { continue; }
+                match (ctx.const_table.given_by(owner.id, id)) {
+                    Option::Some(constant) => {
+                        const span: SourceSpan = owner.expression(id).span;
+                        values.insert(PastedPlace::of(&span, span.pasted), KnownValue { constant: constant, held: results.type_of(id), path: [] });
+                    }
+                    Option::None           => { }
+                }
+            }
+        }
+        return KnownValues { values: values };
+    }
+
+    /// What the expression at `span` gave where `pasted` pasted it.
+    at(&this, span: &SourceSpan, pasted: PastedFrom*) -> Option<&KnownValue> { return this.values.get_reference(&PastedPlace::of(span, pasted)); }
+}
+
+/// Whether an expression reads one of the names `known`.
+type struct ReadsKnown {
+    resolutions: Resolutions*;
+    known:       &KnownNames;
+    found:       boolean;
+
+    static in_expression(e: ExpressionNode*, known: &KnownNames, resolutions: Resolutions*) -> boolean {
+        if (known.is_empty()) { return false; }
+        mut reader: ReadsKnown = ReadsKnown { resolutions: resolutions, known: known, found: false };
+        reader.walk_expr(e);
+        return reader.found;
+    }
+
+    /// The binding that `e` names; none for any other expression.
+    static binding_named(e: ExpressionNode*, resolutions: Resolutions*) -> Option<SymbolID> {
+        return match (e.kind) {
+            ExprKind::Identifier(_) => {
+                match (resolutions.name(e.id)) {
+                    ResSlot::Answered(Res::Local(symbol)) => { Option::Some(symbol) }
+                    _                                     => { Option::None }
+                }
+            }
+            _                       => { Option::None }
+        };
+    }
+}
+
+implement trait Walk for struct ReadsKnown {
+    visits(mut &this, e: ExpressionNode*) -> boolean { return !this.found; }
+
+    walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
+        match (ReadsKnown::binding_named(e, this.resolutions)) {
+            Option::Some(symbol) => { this.found = this.found || this.known.of(symbol).is_some(); }
+            Option::None         => { }
+        }
+    }
+}

@@ -15,6 +15,7 @@ import compiler::hir::{
 };
 import compiler::names::{ DefId, DefKey, ResBase, SymbolID, SymbolKey, SymbolStr };
 import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
@@ -30,8 +31,12 @@ type struct HirExtent {
 }
 
 type struct HirOwner {
-    /// Its position among the program's owners, given as it is added.
+    /// Its position among the program's owners, given as it is added; that of
+    /// a version comes after those of what the program writes.
     id:          OwnerId;
+    /// The function it is a version of, the same source lowered once more for
+    /// one set of types; none for what the program writes.
+    version_of:  Option<OwnerId>;
     /// The position in the module graph of the module it is written in, given
     /// with it: a file with no namespace has no name to find it by.
     module_index: u32;
@@ -43,9 +48,14 @@ type struct HirOwner {
     statements:  HirNodeList<HirStatement>;
     locals:      HirNodeList<HirLocal>;
     loop_count:  u32;
+    /// How many lambdas it has, where it is a version; none for any other.
+    version_lambdas: Option<u32>;
     unmarked:    [UnmarkedArguments];
     /// The expressions that run while compiling, each after those it holds.
     runs:        [HirExpressionId];
+    /// Whether its body holds code that runs while compiling, or calls a macro
+    /// whose code does.
+    runs_code:   boolean;
     /// What was written as each expression and each pattern, for a tool that
     /// asks about the program as written.
     written_expressions: [WrittenExpression];
@@ -60,8 +70,8 @@ type struct HirOwner {
     /// The owner `item` is, holding `nodes`, before a program has it.
     static new(item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>, nodes: HirNodes) -> HirOwner {
         mut owner: HirOwner = HirOwner {
-            id: OwnerId { index: 0 }, module_index: 0, item: item, origin: origin, types: HirNodeList::new(), expressions: HirNodeList::new(),
-            patterns: HirNodeList::new(), statements: HirNodeList::new(), locals: HirNodeList::new(), loop_count: 0, unmarked: [], runs: [],
+            id: OwnerId { index: 0 }, version_of: Option::None, module_index: 0, item: item, origin: origin, types: HirNodeList::new(), expressions: HirNodeList::new(),
+            patterns: HirNodeList::new(), statements: HirNodeList::new(), locals: HirNodeList::new(), loop_count: 0, version_lambdas: Option::None, unmarked: [], runs: [], runs_code: false,
             written_expressions: [], written_patterns: [], body: body, pasted: [],
         };
         owner.append(nodes);
@@ -76,8 +86,10 @@ type struct HirOwner {
         this.statements.append(nodes.statements);
         this.locals.append(nodes.locals);
         this.loop_count = nodes.loop_count;
+        this.version_lambdas = nodes.version_lambdas;
         for (unmarked in nodes.unmarked) { this.unmarked.push(unmarked); }
         this.runs.append(&nodes.runs);
+        this.runs_code = this.runs_code || nodes.runs_code;
         for (written in nodes.written_expressions) { this.written_expressions.push(written); }
         for (written in nodes.written_patterns) { this.written_patterns.push(written); }
     }
@@ -128,6 +140,14 @@ type struct HirOwner {
     statement(&this, id: HirStatementId) -> &HirStatement { return &this.statements[id.index as i64]; }
 
     local(&this, id: HirLocalId) -> &HirLocal { return &this.locals[id.index as i64]; }
+
+    /// Whether `id` is what code gave while the program was compiled.
+    is_run(&this, id: HirExpressionId) -> boolean {
+        return match (&this.expression(id).kind) {
+            HirExpressionKind::Run(_) => { true }
+            _                         => { false }
+        };
+    }
 
     /// Whether `id` is a block that is a statement: it gives no value, and
     /// none is wanted of it.
@@ -242,6 +262,9 @@ type struct HirItemList {
 type struct HirProgram {
 private:
     owners:        [HirOwner];
+    /// The versions of its functions, in the order they were made.  Whoever
+    /// reads one keeps it, so none moves when another is added.
+    versions:      [Box<HirOwner>];
     modules:       [HirModule];
     /// The owner each definition is, by the definition.
     by_definition: HashMap<DefKey, OwnerId, GlobalAllocator, FnvHasher>;
@@ -254,21 +277,48 @@ private:
 public:
     static new() -> HirProgram {
         return HirProgram {
-            owners: [], modules: [], by_definition: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
+            owners: [], versions: [], modules: [], by_definition: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
             by_parameter: HashMap::<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>::new(),
             holders: HashMap::<u32, OwnerId, GlobalAllocator, FnvHasher>::new(),
         };
     }
 
-    owner(&this, id: OwnerId) -> &HirOwner { return &this.owners[id.index as i64]; }
+    owner(&this, id: OwnerId) -> &HirOwner {
+        const at: i64 = id.index as i64;
+        const written: i64 = this.owners.length();
+        return if (at < written) { &this.owners[at] } else { this.versions[at - written].get_reference() };
+    }
 
+    /// How many owners the program writes, whose ids are the first ones.
     owner_count(&this) -> i64 { return this.owners.length(); }
 
     /// Give the body of `id` the nodes `nodes`, numbered from where its own
     /// end: the code pasted as `root`.
     grow(mut &this, id: OwnerId, nodes: HirNodes, root: HirExpressionId) -> void {
-        this.owners[id.index as i64].append(nodes);
-        this.owners[id.index as i64].pasted.push(root);
+        const owner: mut HirOwner* = this.grown(id);
+        owner.append(nodes);
+        owner.pasted.push(root);
+    }
+
+    private grown(mut &this, id: OwnerId) -> mut HirOwner* {
+        const at: i64 = id.index as i64;
+        const written: i64 = this.owners.length();
+        return if (at < written) { &this.owners[at] } else { this.versions[at - written].as_pointer() };
+    }
+
+    /// Add `version`, the function `written` lowered once more.  Every owner the
+    /// program writes is there before the first version is.
+    add_version(mut &this, mut version: HirOwner, written: OwnerId) -> OwnerId {
+        const id: OwnerId = OwnerId { index: (this.owners.length() + this.versions.length()) as u32 };
+        version.id = id;
+        version.version_of = Option::Some(written);
+        version.module_index = this.owner(written).module_index;
+        match (this.holder_of(written)) {
+            Option::Some(holder) => { this.holders.insert(id.index, holder); }
+            Option::None         => { }
+        }
+        this.versions.push(Box::new(version));
+        return id;
     }
 
     /// The owner named `name` among `owners`; none when none is.
@@ -290,6 +340,20 @@ public:
     /// The type, trait or implementation whose body holds `member`; none for
     /// an item of a module.
     holder_of(&this, member: OwnerId) -> Option<OwnerId> { return this.holders.get(&member.index); }
+
+    /// Whether the types in `id` may name a type parameter, of its own or of what
+    /// holds it, or `This` of a trait.
+    has_type_parameters(&this, id: OwnerId) -> boolean {
+        if (!this.owner(id).item.generics().is_empty()) { return true; }
+        const holder: &HirItem = &this.owner(match (this.holder_of(id)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        }).item;
+        return match (&holder.kind) {
+            HirItemKind::Trait(_) => { true }
+            _                     => { !holder.generics().is_empty() }
+        };
+    }
 
     /// The traits the where-clauses in its scope bound `parameter` by, in
     /// the order they are written.
@@ -349,6 +413,7 @@ public:
     /// graph, the definition `key` names where it names one.  A second owner
     /// for one definition is lowering's defect: one declaration lowered twice.
     add(mut &this, mut owner: HirOwner, module_index: u32, key: Option<DefKey>) -> OwnerId {
+        if (!this.versions.is_empty()) { panic("an item was lowered to HIR after a version of a function", intrinsics::location()); }
         const id: OwnerId = OwnerId { index: this.owners.length() as u32 };
         owner.id = id;
         owner.module_index = module_index;

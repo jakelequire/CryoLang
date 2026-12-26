@@ -11,15 +11,23 @@
 
 namespace compiler::typeck::results;
 
+import compiler::ast::{ CodeQuestion };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext, Conversion };
-import compiler::hir::{ HirExpressionId, HirLocalId, HirOwner, OwnerId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocalId, HirOwner, OwnerId };
 import compiler::names::{ DefId, LangItem };
-import compiler::types::{ HeadBound, OverloadId, TraitChecker, TypeRef };
+import compiler::types::{ HeadBound, HirConstants, OverloadId, TraitChecker, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
+
+/// A piece of the program that a body holds where it would run.
+type struct HeldPiece {
+    span: SourceSpan;
+    /// The type of what holds it.
+    held: TypeRef;
+}
 
 /// Why a borrow was made.
 type enum BorrowOrigin {
@@ -223,6 +231,15 @@ type struct TypeckResults {
     /// is used at, in order, by the same number: of a form of a function that
     /// takes closures, their types.
     arguments:   HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher>;
+    /// What each `.`, method call or `[]` asks of a piece of the program,
+    /// by its number.
+    asked:       HashMap<u32, CodeQuestion, GlobalAllocator, FnvHasher>;
+    /// Those asked of what is known where the program would ask, and so
+    /// answered while compiling, by their numbers.
+    answered:    HashSet<u32, GlobalAllocator, FnvHasher>;
+    /// The first expression that holds a piece of the program, outside what
+    /// `#` runs: the body is then run only while compiling.
+    only_compiles: Option<HeldPiece>;
     /// The fields each struct literal leaves to their defaults, by its
     /// number; nothing for one that sets them all.
     defaulted:   HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
@@ -250,6 +267,8 @@ type struct TypeckResults {
             early_returns: HashMap::<u32, EarlyReturn, GlobalAllocator, FnvHasher>::new(),
             owners: HashMap::<u32, TypeRef, GlobalAllocator, FnvHasher>::new(),
             arguments: HashMap::<u32, [TypeRef], GlobalAllocator, FnvHasher>::new(),
+            asked: HashMap::<u32, CodeQuestion, GlobalAllocator, FnvHasher>::new(),
+            answered: HashSet::<u32, GlobalAllocator, FnvHasher>::new(), only_compiles: Option::None,
             defaulted: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
             captures: HashMap::<u32, [Capture], GlobalAllocator, FnvHasher>::new(),
             pasted: HashMap::<u32, PastedPiece, GlobalAllocator, FnvHasher>::new(), narrowed: [],
@@ -276,6 +295,40 @@ type struct TypeckResults {
             if (this.narrowed[i].body == body && this.narrowed[i].listed == listed) { return Option::Some(&this.narrowed[i]); }
         }
         return Option::None;
+    }
+
+    /// What the expression `kind`, a question, is asked of, and after it what
+    /// the question is about.
+    static asked_in(kind: &HirExpressionKind) -> [HirExpressionId] {
+        return match (kind) {
+            HirExpressionKind::Member(object, _) => { [object] }
+            HirExpressionKind::Index(row, at)    => { [row, at] }
+            HirExpressionKind::MethodCall(call)  => {
+                mut subjects: [HirExpressionId] = [call.receiver];
+                subjects.append(&call.arguments);
+                subjects
+            }
+            _                                    => { [] }
+        };
+    }
+
+    /// Whether `id` of `owner`, in code the program runs, is known while
+    /// compiling: what was worked out then, or a question asked of that.
+    is_known(&this, owner: &HirOwner, id: HirExpressionId) -> boolean {
+        return match (&owner.expression(id).kind) {
+            HirExpressionKind::Run(_) | HirExpressionKind::TypeValue(_) | HirExpressionKind::Code(_) | HirExpressionKind::Pieces(_, _)
+            | HirExpressionKind::Literal(_) => { true }
+            HirExpressionKind::Local(local) => { this.is_known_local(owner, local) }
+            _                               => { this.answered.contains(&id.index) }
+        };
+    }
+
+    /// Whether what `local` of `owner` always holds is known while compiling.
+    is_known_local(&this, owner: &HirOwner, local: HirLocalId) -> boolean {
+        return match (HirConstants::initializer_of(owner, local)) {
+            Option::Some(given) => { this.is_known(owner, given.value) }
+            Option::None        => { false }
+        };
     }
 
     /// Whether some bound on `subject` gives it `asked`, by itself or as a

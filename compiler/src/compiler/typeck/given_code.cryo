@@ -1,0 +1,266 @@
+/// The code a macro is given as a value: naming it, and what is known of it.
+///
+/// What it is and how it is written is read from the code itself.  Of what
+/// type it is only the check of the body it is written in can say, which is
+/// waiting for the run that asks: the code is checked there as it would be
+/// where it is written, apart from everything else that check found.
+
+namespace compiler::typeck::given_code;
+
+import compiler::ast::{ CodeKind, CodeQuestion, ExpressionNode };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
+import compiler::hir::{ CodeLooking, HirCodeId, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirStanding, HirTextPart, HirTypeId, HirUnsettled, OwnerId };
+import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, GivenCode };
+import compiler::types::{ CompileTimeValue, FoldedInteger, StaticData, TypeRef, TypeSubstitution };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+implement struct BodyChecker {
+    /// Check `id`, which names the code `code` that a macro is given.
+    code_value(mut &this, id: HirExpressionId, code: HirCodeId) -> TypeRef {
+        const given: &HirGivenCode = this.ctx.pasting.lowering.code_at(code);
+        const number: u64 = CodeQuestions::asked_in(this.ctx).values().held(CodeValue::Code(GivenCode { ctx: this.ctx, owner: this.owner.id, given: *given }));
+        const held: TypeRef = this.ctx.type_arena.get_code(given.taken.kind, false);
+        this.record_run(id, held, StaticData::Integer(FoldedInteger::unsigned(number as u128)));
+        return held;
+    }
+
+    /// Check `id`, which names `pieces`, all the code of `kind` that a parameter of
+    /// a macro is given.
+    pieces_value(mut &this, id: HirExpressionId, kind: CodeKind, pieces: &[HirExpressionId]) -> TypeRef {
+        const asked: CodeQuestions = CodeQuestions::asked_in(this.ctx);
+        mut numbers: [u64] = [];
+        for (mut i: i64 = 0; i < pieces.length(); i++) {
+            const held: TypeRef = this.expression(pieces[i], TypeRef::invalid());
+            this.release_code(pieces[i]);
+            if (!held.is_valid()) { return TypeRef::invalid(); }
+            match (this.number_of(pieces[i])) {
+                Option::Some(number) => { numbers.push(number); }
+                Option::None         => { return TypeRef::invalid(); }
+            }
+        }
+        this.record_run(id, this.ctx.type_arena.get_code(kind, false), StaticData::Integer(FoldedInteger::unsigned(asked.row(numbers) as u128)));
+        return this.row_of(kind);
+    }
+
+    /// The number of the piece `id`, checked already, among those of the program
+    /// the code that runs while compiling asks; none for a type that program
+    /// does not have, which is refused.
+    private number_of(&this, id: HirExpressionId) -> Option<u64> {
+        const written: HirTypeId = match (&this.owner.expression(id).kind) {
+            HirExpressionKind::TypeValue(value) => { value.written }
+            _                                   => {
+                return match (this.ctx.const_table.given_by(this.owner.id, id)?.value) {
+                    CompileTimeValue::Integer(held) => { Option::Some(held.bits as u64) }
+                    _                               => { Option::None }
+                };
+            }
+        };
+        return match (CodeQuestions::type_asked(this.ctx, this.results.written.get(&written.index)?)) {
+            CodeAnswer::One(number)         => { Option::Some(number) }
+            CodeAnswer::None(message, help) => {
+                const span: SourceSpan = this.owner.type_at(written).span;
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message).at_with_label(span, "this type").help(help));
+                Option::None
+            }
+            _                               => { Option::None }
+        };
+    }
+
+    /// Run what says what `$` inserts in `given`, so that all of it is known;
+    /// whether none of it was refused.
+    settle(mut &this, given: &HirGivenCode) -> boolean {
+        loop {
+            const unsettled: HirUnsettled = match (this.ctx.pasting.looking().unsettled(given)) {
+                Option::Some(found) => { found }
+                Option::None        => { return true; }
+            };
+            const before: HirExtent = this.owner.extent();
+            const run: HirExpressionId = this.ctx.pasting.inserted(this.owner.id, &unsettled);
+            this.make_room(&before);
+            match (this.settled(run)) {
+                Option::Some(stands) => { this.ctx.pasting.settle(&unsettled, stands); }
+                Option::None         => { return false; }
+            }
+        }
+    }
+
+    /// The type of the expression `given` where it is written.
+    type_of_code(mut &this, given: &HirGivenCode) -> CodeAnswer {
+        const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const before: HirExtent = this.owner.extent();
+        const root: HirExpressionId = this.ctx.pasting.paste(this.owner.id, &given.code, &given.code.place);
+        this.make_room(&before);
+        mut within: BodyChecker = this.narrowed(&TypeSubstitution::from_params(&[], &[]));
+        // What a `#for` around it kept is of the types this check gave.
+        for (mut i: i64 = 0; i < this.results.expressions.length(); i++) { within.results.expressions[i] = this.results.expressions[i]; }
+        const found: TypeRef = within.expression(root, TypeRef::invalid());
+        within.refuse_undecided();
+        // What its own macros pasted.
+        this.make_room(&before);
+        if (this.ctx.diagnostics.errors_since(said) > 0 || within.has_refused_run) { return CodeAnswer::Refused; }
+        if (!found.is_valid() || !within.results.waiting.is_empty()) {
+            return CodeAnswer::None(f"the type of `{CodeQuestions::shown(this.ctx.pasting.looking(), given, this.ctx)}` is not known here", String::new());
+        }
+        return CodeAnswer::One(CodeQuestions { ctx: this.ctx }.values().held(CodeValue::Type(found)));
+    }
+}
+
+implement struct CodeQuestions {
+    /// What `question` comes to of `code`.
+    of_code(&this, question: CodeQuestion, code: &GivenCode) -> CodeAnswer {
+        const checker: mut BodyChecker* = CodeQuestions::checker_of(code);
+        if (checker != null && !checker.settle(&code.given)) { return CodeAnswer::Refused; }
+        const looking: CodeLooking = code.ctx.pasting.looking();
+        return match (question) {
+            CodeQuestion::Text        => { CodeAnswer::Text(CodeQuestions::text_of(code).into_raw()) }
+            CodeQuestion::Statements  => { this.several(code, &looking.statements(&code.given)) }
+            CodeQuestion::Expressions => { this.several(code, &looking.expressions(&code.given)) }
+            CodeQuestion::Type        => { this.type_of(code, checker) }
+            _                         => { this.of_expression(question, code, &looking.look(&code.given)) }
+        };
+    }
+
+    /// The check of the body `code` is written in, where that is what runs the
+    /// code that asks; null for any other.
+    private static checker_of(code: &GivenCode) -> mut BodyChecker* {
+        const running: mut BodyChecker* = code.ctx.running_in;
+        return if (running != null && running.owner.id == code.owner) { running } else { null };
+    }
+
+    /// The code `written` of the declaration `declared`, which reads nothing
+    /// of the body that asks.
+    on_its_own(&this, written: ExpressionNode*, declared: OwnerId) -> GivenCode {
+        const running: mut BodyChecker* = this.ctx.running_in;
+        return GivenCode {
+            ctx: this.ctx, owner: if (running != null) { running.owner.id } else { declared },
+            given: this.ctx.pasting.looking().on_its_own(written),
+        };
+    }
+
+    private part(&this, code: &GivenCode, part: HirGivenCode) -> u64 {
+        return this.values().held(CodeValue::Code(GivenCode { ctx: code.ctx, owner: code.owner, given: part }));
+    }
+
+    private several(&this, code: &GivenCode, parts: &[HirGivenCode]) -> CodeAnswer {
+        mut numbers: [u64] = [];
+        for (mut i: i64 = 0; i < parts.length(); i++) { numbers.push(this.part(code, parts[i])); }
+        return CodeAnswer::Several(numbers);
+    }
+
+    private type_of(&this, code: &GivenCode, checker: mut BodyChecker*) -> CodeAnswer {
+        if (checker == null) {
+            return CodeAnswer::None(f"`{CodeQuestions::shown(code.ctx.pasting.looking(), &code.given, code.ctx)}` has no type here: it is asked outside the code it is written in",
+                String::new());
+        }
+        const given: CodeAnswer = checker.type_of_code(&code.given);
+        return match (given) {
+            // Another program's, for this one to have.
+            CodeAnswer::One(number) if (code.ctx != this.ctx) => {
+                match (code.ctx.asked_program) {
+                    Option::Some(asked) => { asked.type_named(code.ctx.code_values.type_at(number)) }
+                    Option::None        => { given }
+                }
+            }
+            _                                                 => { given }
+        };
+    }
+
+    private of_expression(&this, question: CodeQuestion, code: &GivenCode, look: &HirLook) -> CodeAnswer {
+        match (question) {
+            CodeQuestion::IsComparison => { return CodeAnswer::Truth(match (look) { HirLook::Operation(found) => { found.is_comparison } _ => { false } }); }
+            CodeQuestion::IsCall       => { return CodeAnswer::Truth(match (look) { HirLook::Call(_, _) => { true } _ => { false } }); }
+            CodeQuestion::IsName       => { return CodeAnswer::Truth(match (look) { HirLook::Name => { true } _ => { false } }); }
+            CodeQuestion::IsLiteral    => { return CodeAnswer::Truth(match (look) { HirLook::Literal => { true } _ => { false } }); }
+            _                          => { }
+        }
+        match (look) {
+            HirLook::Operation(found)        => {
+                match (question) {
+                    CodeQuestion::Left     => { return CodeAnswer::One(this.part(code, found.left)); }
+                    CodeQuestion::Right    => { return CodeAnswer::One(this.part(code, found.right)); }
+                    CodeQuestion::Operator => { return CodeAnswer::Text(found.operator); }
+                    _                      => { }
+                }
+            }
+            HirLook::Call(called, arguments) => {
+                match (question) {
+                    CodeQuestion::Called    => { return CodeAnswer::One(this.part(code, called)); }
+                    CodeQuestion::Arguments => {
+                        match (arguments) {
+                            Option::Some(given) => { return this.several(code, &given); }
+                            Option::None        => { }
+                        }
+                        const shown: String = CodeQuestions::shown(code.ctx.pasting.looking(), &code.given, code.ctx);
+                        return CodeAnswer::None(f"what `{shown}` is given is not known yet: an `#if` or a `#for` in it says so once it is pasted", String::new());
+                    }
+                    _                       => { }
+                }
+            }
+            _                                => { }
+        }
+        return CodeQuestions::lacking(question, code, look);
+    }
+
+    /// What is said where the expression `code`, which `look` is, has nothing
+    /// for `question`.
+    private static lacking(question: CodeQuestion, code: &GivenCode, look: &HirLook) -> CodeAnswer {
+        const what: string = match (look) {
+            HirLook::Operation(found) if (found.is_comparison) => { "a comparison" }
+            HirLook::Operation(_)     => { "an operation on two values" }
+            HirLook::Call(_, _)       => { "a call" }
+            HirLook::Name             => { "a name" }
+            HirLook::Literal          => { "a value written out" }
+            HirLook::Other(named)     => { named }
+        };
+        const lacks: string = match (question) {
+            CodeQuestion::Left      => { "has no left side" }
+            CodeQuestion::Right     => { "has no right side" }
+            CodeQuestion::Operator  => { "has no operator between two values" }
+            CodeQuestion::Called    => { "calls nothing" }
+            CodeQuestion::Arguments => { "is given no arguments" }
+            _                       => { return CodeQuestions::unasked(); }
+        };
+        const first: CodeQuestion = match (question) {
+            CodeQuestion::Called | CodeQuestion::Arguments => { CodeQuestion::IsCall }
+            _                                              => { CodeQuestion::IsComparison }
+        };
+        const shown: String = CodeQuestions::shown(code.ctx.pasting.looking(), &code.given, code.ctx);
+        return CodeAnswer::None(f"`{shown}` {lacks}: it is {what}", f"check `{first.name()}()` first");
+    }
+
+    // ---- How it is written ----
+
+    /// The text of `code`, what `$` inserts in it written out.
+    static text_of(code: &GivenCode) -> String { return CodeQuestions::text(code.ctx.pasting.looking(), &code.given, code.ctx); }
+
+    private static text(looking: CodeLooking, given: &HirGivenCode, ctx: mut CompilationContext*) -> String {
+        mut written: String = String::new();
+        for (part in looking.text(given)) {
+            match (part) {
+                HirTextPart::Written(span)          => { written.append(ctx.written_text(span)); }
+                HirTextPart::Made(made)             => { written.append(made); }
+                HirTextPart::Code(inserted, is_open) => {
+                    const inner: String = CodeQuestions::text(looking, &inserted, ctx);
+                    written.append(if (is_open) { f"({inner})" } else { inner });
+                }
+            }
+        }
+        return written;
+    }
+
+    /// The text of `given` as a headline has it: its first line, cut where it is
+    /// long.
+    static shown(looking: CodeLooking, given: &HirGivenCode, ctx: mut CompilationContext*) -> String {
+        const longest: i64 = 60;
+        const all: String = CodeQuestions::text(looking, given, ctx);
+        const text: Str = all.as_str();
+        const line: i64 = match (text.find("\n")) {
+            Option::Some(at) => { at }
+            Option::None     => { text.length() }
+        };
+        mut kept: i64 = if (line > longest) { longest } else { line };
+        while (!text.is_char_boundary(kept)) { kept--; }
+        return if (kept == text.length()) { String::from(text) } else { f"{text.byte_substring(0, kept)}..." };
+    }
+}

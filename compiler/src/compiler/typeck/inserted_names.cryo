@@ -1,0 +1,298 @@
+/// The names and types that `$` inserts from values known while compiling:
+/// `value.$field`, `Color::$variant`, `($field.name + "_count")` and `($field.type)`.
+///
+/// A piece of the program names itself, and not whatever is called the same:
+/// a field of one struct is never read from another that has a field of its
+/// name.  A text names what the name would where the `$` is written.
+
+namespace compiler::typeck::inserted_names;
+
+import compiler::ast::{ CodeKind, CodeQuestion };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirSegment, HirStanding };
+import compiler::lex::{ Lexer, TokenType };
+import compiler::names::{ SymbolStr };
+import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedInPlace, InsertedRun };
+import compiler::types::{ CompileTimeValue, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
+import compiler::utils::{ Keyword };
+import std::collections::string::{ String };
+
+implement struct BodyChecker {
+    // ---- What is inserted ----
+
+    /// The code that `run` runs, which gives what `$` inserts.
+    private run_by(&this, run: HirExpressionId) -> HirExpressionId {
+        return match (&this.owner.expression(run).kind) {
+            HirExpressionKind::Run(found) => { found.called }
+            _                             => { run }
+        };
+    }
+
+    /// Run `run`, which gives what `$` inserts: code, a piece of the program,
+    /// whose name stands there, or a text that is a name.  `stands_alone` is
+    /// whether nothing before it says what it is a member of.  None where it is
+    /// refused, or nothing runs in this build.
+    inserted_in_place(mut &this, run: HirExpressionId, stands_alone: boolean) -> Option<InsertedInPlace> {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const called: HirExpressionId = this.run_by(run);
+        match (this.inserted_run(run, called, span)?) {
+            InsertedRun::Piece         => {
+                match (this.piece_given(run)?) {
+                    CodeValue::Code(code) if (stands_alone) => { return Option::Some(InsertedInPlace::Code(code.given)); }
+                    _                                       => { return Option::Some(InsertedInPlace::Name(this.name_of_piece(run, called, stands_alone, span)?)); }
+                }
+            }
+            InsertedRun::Text(written) => {
+                if (!this.is_name(&written, stands_alone, span)) { return Option::None; }
+                return Option::Some(InsertedInPlace::Name(this.ctx.intern_table.intern(written.as_str())));
+            }
+        }
+    }
+
+
+    /// What `run` gives, as the code around it that is looked at has it: the
+    /// code, or what is written there.  None where it is refused.
+    settled(mut &this, run: HirExpressionId) -> Option<HirStanding> {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const called: HirExpressionId = this.run_by(run);
+        match (this.inserted_run(run, called, span)?) {
+            InsertedRun::Piece         => {
+                const number: u64 = this.piece_number(run)?;
+                return Option::Some(match (this.ctx.code_values.at(number)?) {
+                    CodeValue::Code(code)  => { HirStanding::Code(code.given) }
+                    CodeValue::Type(named) => { HirStanding::Text(this.short_name(named)) }
+                    _                      => { HirStanding::Text(this.named_by(CodeQuestions { ctx: this.ctx }, number)) }
+                });
+            }
+            InsertedRun::Text(written) => { return Option::Some(HirStanding::Text(written.into_raw())); }
+        }
+    }
+
+    /// The type that `run` gives, inserted where a type stands; invalid where
+    /// it is refused, or nothing runs in this build.
+    inserted_type(mut &this, run: HirExpressionId) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const called: HirExpressionId = this.run_by(run);
+        const inserted: InsertedRun = match (this.inserted_run(run, called, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        const what: string = match (inserted) {
+            InsertedRun::Text(_) => { "a text" }
+            InsertedRun::Piece   => {
+                match (this.piece_given(run)) {
+                    Option::Some(CodeValue::Type(named)) => { return named; }
+                    Option::Some(piece)                  => { BodyChecker::what_it_is(piece) }
+                    Option::None                         => { return TypeRef::invalid(); }
+                }
+            }
+        };
+        const written: string = this.ctx.source_text(this.owner.expression(called).span);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"a type stands here, and `{written}` is {what}");
+        refusal = refusal.at_with_label(span, f"{what}, not a type");
+        this.ctx.emit_diagnostic(match (this.piece_given(run)) {
+            Option::Some(CodeValue::Field(_, _)) | Option::Some(CodeValue::Parameter(_, _, _)) => { refusal.help(f"its type is `(${written}.type)`") }
+            Option::Some(CodeValue::Code(code)) if (code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"the type of the value it gives is `(${written}.type)`") }
+            _                                                                                  => { refusal }
+        });
+        return TypeRef::invalid();
+    }
+
+    /// The piece of the program that `run` gave; none where it gave none.
+    private piece_given(&this, run: HirExpressionId) -> Option<&CodeValue> { return this.ctx.code_values.at(this.piece_number(run)?); }
+
+    /// The number of that piece among those of this program, whichever program
+    /// the run asked about.
+    private piece_number(&this, run: HirExpressionId) -> Option<u64> {
+        const number: u64 = match (this.ctx.const_table.given_by(this.owner.id, run)?.value) {
+            CompileTimeValue::Integer(held) => { held.bits as u64 }
+            _                               => { return Option::None; }
+        };
+        return match (this.ctx.asked_program) {
+            Option::Some(other) => { other.piece_here(number, this.owner.expression(run).span) }
+            Option::None        => { Option::Some(number) }
+        };
+    }
+
+    /// The name of the piece of the program that `called` is, which `run`
+    /// gives.
+    private name_of_piece(mut &this, run: HirExpressionId, called: HirExpressionId, stands_alone: boolean, span: SourceSpan) -> Option<SymbolStr> {
+        const piece: &CodeValue = this.piece_given(run)?;
+        const written: string = this.ctx.source_text(this.owner.expression(called).span);
+        const inserted: string = this.ctx.source_text(span);
+        const help: string = match (piece) {
+            CodeValue::Type(_) | CodeValue::Row(_)     => { "" }
+            CodeValue::Code(_)                         => { f"the name that code is, is its text: `(${written}.text())`".into_raw() }
+            CodeValue::Field(_, _) if (stands_alone)    => { f"a field is read from a value: `value.{inserted}`".into_raw() }
+            CodeValue::Function(_, _) if (stands_alone) => { f"a method is called on a value: `value.{inserted}()`".into_raw() }
+            CodeValue::Variant(owner, _) if (stands_alone) => { f"a variant is written after its enum: `{this.short_name(owner)}::{inserted}`".into_raw() }
+            _                                          => {
+                const name: string = this.named_by(CodeQuestions { ctx: this.ctx }, this.piece_number(run)?);
+                return if (name == "") { Option::None } else { Option::Some(this.ctx.intern_table.intern(name)) };
+            }
+        };
+        const place: string = if (stands_alone) { "a value" } else { "a name" };
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{place} stands here, and `{written}` is {BodyChecker::what_it_is(piece)}");
+        refusal = refusal.at_with_label(span, f"{BodyChecker::what_it_is(piece)}, not {place}");
+        this.ctx.emit_diagnostic(if (help == "") { refusal } else { refusal.help(help) });
+        return Option::None;
+    }
+
+    private static what_it_is(piece: &CodeValue) -> string {
+        return match (piece) {
+            CodeValue::Type(_)            => { "a type" }
+            CodeValue::Field(_, _)        => { "a field" }
+            CodeValue::Variant(_, _)      => { "a variant" }
+            CodeValue::Function(_, _)     => { "a method" }
+            CodeValue::Parameter(_, _, _) => { "a parameter" }
+            CodeValue::Code(code)         => { code.given.taken.kind.named_as_one() }
+            CodeValue::Row(_)             => { "a list" }
+        };
+    }
+
+    /// The name of the piece `number` of the program `asked` is about; "" for one
+    /// with none.
+    private named_by(&this, asked: CodeQuestions, number: u64) -> string {
+        return match (asked.answer(CodeQuestion::Name, number, 0)) {
+            CodeAnswer::Text(name) => { name }
+            _                      => { "" }
+        };
+    }
+
+    /// `value`, of type `held`, as a message writes it; "" where it is no name,
+    /// text or number, or too long a text.
+    shown_value(&this, value: &StaticData, held: TypeRef) -> string {
+        const longest: u64 = 40;
+        const arena: TypeArena* = this.ctx.type_arena;
+        match (value) {
+            StaticData::Integer(number) if (arena.holds_code(held)) => {
+                const piece: u64 = number.bits as u64;
+                const asked: CodeQuestions = CodeQuestions::asked_in(this.ctx);
+                const written: string = match (asked.ctx.code_values.at(piece)) {
+                    Option::Some(CodeValue::Type(named)) => { asked.ctx.type_resolver.message_display(named) }
+                    Option::Some(CodeValue::Row(_))      => { "" }
+                    Option::Some(CodeValue::Code(code))  => {
+                        const text: String = CodeQuestions::text_of(&code);
+                        const is_short: boolean = text.length() as u64 <= longest && !text.contains("\n");
+                        return if (is_short) { f"`{text}`".into_raw() } else { "" };
+                    }
+                    Option::Some(_)                      => { this.named_by(asked, piece) }
+                    Option::None                         => { "" }
+                };
+                return if (written == "") { "" } else { f"`{written}`".into_raw() };
+            }
+            StaticData::Integer(number) => {
+                return match (arena.kind_of(held)) {
+                    TypeKind::Int if (number.negative) => { f"{number.bits as i64}".into_raw() }
+                    TypeKind::Int                      => { f"{number.bits as u64}".into_raw() }
+                    TypeKind::Bool if (number.bits != 0) => { "true" }
+                    TypeKind::Bool                     => { "false" }
+                    _                                  => { "" }
+                };
+            }
+            _ if (arena.kind_of(held) == TypeKind::String) => {
+                return match (this.ctx.const_table.text_of(value)) {
+                    Option::Some(text) if (text.length() <= longest) => { f"\"{text}\"".into_raw() }
+                    _                                                => { "" }
+                };
+            }
+            _ => { return ""; }
+        }
+    }
+
+    private short_name(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Whether `written`, a text that `$` at `span` inserts, can be a name
+    /// there; refused where it cannot.
+    private is_name(&this, text: &String, stands_alone: boolean, span: SourceSpan) -> boolean {
+        const written: string = text.as_c_string();
+        mut fits: boolean = written.length() as i64 == text.length() as i64 && written.length() > 0 && Lexer::is_identifier_start(written[0]);
+        for (mut i: i64 = 1; i < written.length() as i64; i++) { fits = fits && Lexer::is_identifier_continue(written[i]); }
+        // A member may be called by a word of the language.
+        const is_word: boolean = fits && stands_alone && TokenType::from_keyword(Keyword::new(written)) != TokenType::Unknown;
+        if (fits && !is_word) { return true; }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
+            if (written.length() == 0) { String::from("`$` makes a name here, and the text is empty") }
+            else { if (is_word) { f"`$` makes a name here, and `{written}` is a word of the language" } else { f"`$` makes a name here, and `{written}` is not one" } });
+        refusal = refusal.at_with_label(span, "the text is put together here");
+        this.ctx.emit_diagnostic(if (is_word) { refusal } else { refusal.help("a name is made of letters, digits and `_`, and does not start with a digit") });
+        return false;
+    }
+
+    // ---- What it names ----
+
+    /// The piece of the program that `name` names; none for a name that is
+    /// spelled, or made from a text.
+    private piece_named(&this, name: &HirSegment) -> Option<&CodeValue> { return this.piece_given(name.inserted?); }
+
+    /// The method that `name` names by itself; none where the methods of the
+    /// name are all meant.
+    method_named(&this, name: &HirSegment) -> Option<OverloadId> {
+        return match (this.piece_named(name)?) {
+            CodeValue::Function(_, entry) => { Option::Some(entry) }
+            _                             => { Option::None }
+        };
+    }
+
+    /// Whether `name` names a field by itself, which is then read wherever it
+    /// is known.
+    names_field(&this, name: &HirSegment) -> boolean {
+        return match (this.piece_named(name)) {
+            Option::Some(CodeValue::Field(_, _)) => { true }
+            _                                    => { false }
+        };
+    }
+
+    /// Refuse `path` where the last name in it is a piece of the program that is
+    /// none of the type before it; whether it was refused.
+    refuse_piece_in_path(&this, path: &HirPath) -> boolean {
+        if (path.relative.length() != 1 || path.relative[0].inserted.is_none()) { return false; }
+        return this.refuse_piece(&path.relative[0], this.declared_by(path), this.ctx.resolve_str(path.name), true);
+    }
+
+    /// Refuse `name`, written after a value of type `owner`, where it is a piece
+    /// of the program that is none of that type; whether it was refused.
+    refuse_piece_of_value(&this, name: &HirSegment, owner: TypeRef) -> boolean {
+        return name.inserted.is_some() && this.refuse_piece(name, owner, this.short_name(owner), false);
+    }
+
+    private refuse_piece(&this, name: &HirSegment, owner: TypeRef, owner_shown: string, by_path: boolean) -> boolean {
+        const piece: &CodeValue = match (this.piece_named(name)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const written: string = this.ctx.resolve_str(name.name);
+        const inserted: string = this.ctx.source_text(name.span);
+        const what: string = BodyChecker::what_it_is(piece);
+        mut code: ErrorCode = ErrorCode::E0204_UNDEFINED_FIELD;
+        mut declared_in: TypeRef = TypeRef::invalid();
+        mut help: string = "";
+        match (piece) {
+            CodeValue::Field(declaring, _)    => {
+                declared_in = declaring;
+                if (by_path) { help = f"a field is read from a value: `value.{inserted}`".into_raw(); }
+            }
+            CodeValue::Variant(declaring, _)  => {
+                code = ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS;
+                declared_in = declaring;
+                if (!by_path) { help = f"a variant is written after its enum: `{this.short_name(declaring)}::{inserted}`".into_raw(); }
+            }
+            CodeValue::Function(declaring, _) => {
+                code = ErrorCode::E0358_UNDEFINED_METHOD_IMPL;
+                declared_in = declaring;
+            }
+            _                                 => { help = "a member is named by a field, a method or a variant"; }
+        }
+        const is_of_owner: boolean = declared_in.is_valid() && owner.is_valid()
+            && (this.checker.is_same_type(declared_in, owner) || by_path && this.template_or_own(declared_in) == this.template_or_own(owner));
+        if (is_of_owner && help == "") { return false; }
+        const headline: String = if (!declared_in.is_valid()) { f"`{written}` is {what}, not a member of `{owner_shown}`" } else {
+            if (is_of_owner) { f"`{written}` is {what} of `{owner_shown}`, and is not named this way" }
+            else { f"`{written}` is {what} of `{this.short_name(declared_in)}`, not of `{owner_shown}`" }
+        };
+        mut refusal: Diagnostic = Diagnostic::error(code, headline);
+        refusal = refusal.at_with_label(name.span, if (declared_in.is_valid()) { f"{what} of `{this.short_name(declared_in)}`" } else { String::from(what) });
+        this.ctx.emit_diagnostic(if (help == "") { refusal } else { refusal.help(help) });
+        return true;
+    }
+}

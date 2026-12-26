@@ -5,7 +5,7 @@
 
 namespace compiler::diag::diagnostic;
 
-import compiler::diag::{ ErrorCode, find_best_candidate, PastedCode, PastedFrom, Severity, SourceSpan, SpanLabel, Suggestion };
+import compiler::diag::{ ErrorCode, find_best_candidate, PastedCode, PastedFrom, Severity, SourceSpan, SpanLabel, Suggestion, UsedVersion };
 import std::fmt;
 import std::core::hash::{ FnvHasher, Hasher };
 import std::collections::string::{ String };
@@ -141,16 +141,21 @@ type struct Diagnostic {
     /// macro's own, whatever calls paste it, unless it says it is of the call.
     /// A fix that edits pasted code is
     /// dropped: what suits this call may not suit another.  `pasted_code` is
-    /// what macros were given and where they paste it.
+    /// what macros were given and where they paste it.  An error in what a
+    /// `#for` repeats says in which of its passes it is.
     in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic {
         mut r: Diagnostic = this.clone();
         r.suggestions.clear();
         for (suggestion in this.suggestions.iterate_references()) {
             if (!suggestion.edits_pasted_code()) { r.suggestions.push(suggestion.clone()); }
         }
-        const pasted: PastedFrom* = this.span.pasted;
+        const pasted: PastedFrom* = this.span.in_macro();
         if (pasted == null) {
-            if (this.severity.is_error()) { r.note_uses(&this.span, pasted_code); }
+            if (this.severity.is_error()) {
+                r.note_passes(&this.span);
+                if (!this.is_of_call) { r.note_uses(&this.span, pasted_code); }
+                r.note_versions(&this.span);
+            }
             return r;
         }
         const call: SourceSpan = this.span.outermost();
@@ -166,18 +171,47 @@ type struct Diagnostic {
         mut code: Diagnostic = Diagnostic::new(Severity::Note, ErrorCode::E0000_UNKNOWN, f"the code is in macro `{pasted.name}`");
         code.span = this.span;
         for (label in this.labels.iterate_references()) {
-            if (label.span.pasted == null) { r.labels.push(label.clone()); } else { code.labels.push(label.clone()); }
+            if (label.span.in_macro() == null) { r.labels.push(label.clone()); } else { code.labels.push(label.clone()); }
         }
         r.children.push(code);
+        r.note_passes(&this.span);
         mut inner: PastedFrom* = pasted;
-        while (inner.call.pasted != null) {
-            r = r.with_note_at(f"`{inner.call.pasted.name}` calls `{inner.name}`", inner.call);
-            inner = inner.call.pasted;
+        while (inner.call.in_macro() != null) {
+            r = r.with_note_at(f"`{inner.call.in_macro().name}` calls `{inner.name}`", inner.call);
+            r.note_passes(&inner.call);
+            inner = inner.call.in_macro();
         }
+        r.note_passes(&inner.call);
+        r.note_versions(&inner.call);
         r.labels.insert(0, SpanLabel::primary(call, f"in this call of `{inner.name}`"));
         for (label in this.labels.iterate_references()) { r.mark_given(&label.span, pasted_code); }
         for (child in this.children.iterate_references()) { r.children.push(child.clone()); }
         return r;
+    }
+
+    /// Note which pass of each `#for` around it, in the same code, `span` is in.
+    private note_passes(mut &this, span: &SourceSpan) -> void {
+        mut pass: PastedFrom* = span.in_pass();
+        while (pass != null) {
+            *this = this.with_note_at(pass.pass.said, pass.call);
+            pass = pass.call.in_pass();
+        }
+    }
+
+    /// Note for which types the function `span` is in was made, and where it is
+    /// first used with them; the same of the function that use is in, and so on
+    /// for the first few that are not at one place.
+    private note_versions(mut &this, span: &SourceSpan) -> void {
+        const shown_most: i64 = 4;
+        mut version: UsedVersion* = span.in_version();
+        mut last: SourceSpan = SourceSpan::none();
+        for (mut i: i64 = 0; i < shown_most && version != null; i++) {
+            while (version != null && last.has_location() && version.asked.outermost().is_at(&last)) { version = version.asked.in_version(); }
+            if (version == null) { return; }
+            last = version.asked.outermost();
+            *this = if (version.asked.has_location()) { this.with_note_at(f"{version.said}, first used here", version.asked.outermost()) } else { this.with_note(version.said) };
+            version = version.asked.in_version();
+        }
     }
 
     /// Mark what the program gives the macros' code at `span`, by the name
@@ -186,7 +220,7 @@ type struct Diagnostic {
     private mark_given(mut &this, span: &SourceSpan, pasted_code: &[PastedCode]) -> void {
         for (code in pasted_code.iterate_references()) {
             if (!code.at.within(span)) { continue; }
-            if (code.given.pasted != null) {
+            if (code.given.in_macro() != null) {
                 this.mark_given(&code.given, pasted_code);
                 continue;
             }
@@ -209,11 +243,11 @@ type struct Diagnostic {
             mut noted: i64 = 0;
             mut is_noted: boolean = false;
             for (child in this.children.iterate_references()) {
-                if (child.span.pasted != null) { noted += 1; }
+                if (child.span.in_macro() != null) { noted += 1; }
                 is_noted = is_noted || child.span.is_at(&code.at);
             }
             if (is_noted || noted >= shown_most) { continue; }
-            *this = this.with_note_at(f"macro `{code.at.pasted.name}` uses it here, as `{code.name}`", code.at);
+            *this = this.with_note_at(f"macro `{code.at.in_macro().name}` uses it here, as `{code.name}`", code.at);
         }
     }
 
@@ -419,8 +453,10 @@ type struct Diagnostic {
     /// `best` there.  A caller passes `applicable` only when the edit is
     /// certain to be accepted where it lands.
     similar_name(&this, best: string, kind: string, span: SourceSpan, applicable: boolean) -> Diagnostic {
+        const starts_open: boolean = Str::new("aeiou").contains(Str::new(kind).byte_substring(0, 1));
+        const article: string = if (starts_open) { "an" } else { "a" };
         mut r: Diagnostic = this.help(
-            fmt::format("a %s with a similar name exists: `%s`", kind, best));
+            f"{article} {kind} with a similar name exists: `{best}`");
         if (!applicable) { return r; }
         r = r.suggest(Suggestion::machine_applicable(span, best,
             fmt::format("did you mean `%s`?", best)));

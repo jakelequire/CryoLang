@@ -9,10 +9,10 @@ import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::driver::{ HostProgram, HostReader, InterpretedProgram };
 import compiler::hir::{ HirExpressionId, OwnerId };
 import compiler::interpret::{ KeptTypes, Machine, MirInterpreter };
-import compiler::mir::{ MirBuilding, MirInstance, MirLocalId, MirProgram, MissingPart };
+import compiler::mir::{ MirBuilding, MirInstance, MirProgram, MissingPart };
 import compiler::thir::{ ThirBody, ThirBuilder };
 import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, TypeckResults };
-import compiler::types::{ StaticData };
+import compiler::types::{ StaticData, TypeRef };
 import std::collections::string::{ String };
 
 /// Code to run, and the program it is a part of: the one being built, or the
@@ -35,8 +35,9 @@ type struct CompileTimeRuns {
 
     /// What `given` reads from the run of `called`, written at `span` in the
     /// body `results` is the check of; none where it is refused, which is
-    /// reported.  What the run gives `is_kept` where it is to be a constant.
-    private answer<T>(mut &this, results: &TypeckResults, called: HirExpressionId, is_kept: boolean, span: SourceSpan,
+    /// reported.  Of the run, values of the types `keeps` says are to be
+    /// constants.
+    private answer<T>(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan, keeps: (MirInstance*) -> [TypeRef],
                       given: (mut CompilationContext*, mut MirInterpreter*, MirInstance*, KeptTypes*, SourceSpan) -> Result<T, FailedRun>) -> Option<T> {
         const ctx: mut CompilationContext* = this.ctx;
         const source: ThirBody* = match (ThirBuilder::run(ctx, &ctx.program, results, called)) {
@@ -55,7 +56,7 @@ type struct CompileTimeRuns {
                 return Option::None;
             }
         };
-        const keeping: Result<KeptTypes, MissingPart> = if (is_kept) { KeptTypes::of(code.ctx, &asked, body.local_type(MirLocalId { index: 0 })) } else { Result::Ok(KeptTypes::none()) };
+        const keeping: Result<KeptTypes, MissingPart> = KeptTypes::of(code.ctx, &asked, &keeps(body));
         const kept: KeptTypes = match (keeping) {
             Result::Ok(found) => { found }
             Result::Err(part) => {
@@ -72,7 +73,7 @@ type struct CompileTimeRuns {
         return match (ended) {
             Result::Ok(read)    => { Option::Some(read) }
             Result::Err(failed) => {
-                ctx.emit_diagnostic(failed.report(code.ctx, span));
+                if (!failed.is_reported) { ctx.emit_diagnostic(failed.report(code.ctx, span)); }
                 Option::None
             }
         };
@@ -104,20 +105,37 @@ type struct CompileTimeRuns {
         };
     }
 
-    /// The constant `data` the run of `called` gave, as the program being
-    /// built has it.
-    private carried_back(&this, data: StaticData, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<StaticData> {
+    /// The constant `data` a run gave for `given`, as the program being built
+    /// has it.
+    private carried_back(&this, data: StaticData, results: &TypeckResults, given: HirExpressionId, span: SourceSpan) -> Option<StaticData> {
         const host: mut HostProgram* = match (this.host_program()) {
             Option::Some(found) => { found }
             Option::None        => { return Option::Some(data); }
         };
-        return match (host.given(&data, results.type_of(called), span)) {
+        return match (host.given(&data, results.type_of(given), span)) {
             Result::Ok(carried)  => { Option::Some(carried) }
             Result::Err(refusal) => {
                 this.report(refusal);
                 Option::None
             }
         };
+    }
+
+    /// `passes`, what each of `kept` was in each pass of a `#for`, as by
+    /// `carried_back`.
+    private passes_carried_back(&this, passes: [[StaticData]], results: &TypeckResults, kept: &[HirExpressionId], span: SourceSpan) -> Option<[[StaticData]]> {
+        if (this.host_program().is_none()) { return Option::Some(passes); }
+        mut carried: [[StaticData]] = [];
+        for (given in passes) {
+            mut values: [StaticData] = [];
+            mut at: i64 = 0;
+            for (value in given) {
+                values.push(this.carried_back(value, results, kept[at], span)?);
+                at += 1;
+            }
+            carried.push(values);
+        }
+        return Option::Some(carried);
     }
 
     private report(&this, refusal: Option<Diagnostic>) -> void {
@@ -133,6 +151,7 @@ type struct CompileTimeRuns {
     /// Refuse the run of the code at `span`, which comes to `part`, that the
     /// program of `ran_in` lacks.
     private refuse_missing(&this, ran_in: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> void {
+        if (ran_in.versions.is_endless()) { return; }
         if (part.is_being_checked(ran_in)) {
             this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span));
             return;
@@ -157,25 +176,39 @@ type struct CompileTimeRuns {
 }
 
 implement trait CompileTimeRunner for struct CompileTimeRuns {
-    run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer {
+    run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer<StaticData> {
         if (!this.runs()) { return CompileTimeAnswer::NotRun; }
         // A generic body is built with the parts its types have.
         const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
-        const constant: Option<StaticData> = match (this.answer(results, called, true, span, FunctionRun::of)) {
+        const constant: Option<StaticData> = match (this.answer(results, called, span, FunctionRun::type_given, FunctionRun::of)) {
             Option::Some(data) => { this.carried_back(data, results, called, span) }
             Option::None       => { Option::None }
         };
         this.ctx.type_arena.put_aside_again(put_aside);
         return match (constant) {
-            Option::Some(data) => { CompileTimeAnswer::Constant(data) }
+            Option::Some(data) => { CompileTimeAnswer::Given(data) }
             Option::None       => { CompileTimeAnswer::Refused }
+        };
+    }
+
+    passes(mut &this, results: &TypeckResults, called: HirExpressionId, kept: &[HirExpressionId], span: SourceSpan) -> CompileTimeAnswer<[[StaticData]]> {
+        if (!this.runs()) { return CompileTimeAnswer::NotRun; }
+        const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
+        const passes: Option<[[StaticData]]> = match (this.answer(results, called, span, FunctionRun::types_passed, FunctionRun::passes)) {
+            Option::Some(given) => { this.passes_carried_back(given, results, kept, span) }
+            Option::None        => { Option::None }
+        };
+        this.ctx.type_arena.put_aside_again(put_aside);
+        return match (passes) {
+            Option::Some(given) => { CompileTimeAnswer::Given(given) }
+            Option::None        => { CompileTimeAnswer::Refused }
         };
     }
 
     text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<String> {
         if (!this.runs()) { return Option::None; }
         const put_aside: i64 = this.ctx.type_arena.take_open_parts_back();
-        const text: Option<String> = this.answer(results, called, false, span, FunctionRun::text);
+        const text: Option<String> = this.answer(results, called, span, FunctionRun::no_types, FunctionRun::text);
         this.ctx.type_arena.put_aside_again(put_aside);
         return text;
     }
