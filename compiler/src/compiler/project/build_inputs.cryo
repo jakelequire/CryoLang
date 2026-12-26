@@ -1,0 +1,233 @@
+/// What a build depends on besides its modules and options: the files its C
+/// imports read, and what the program's own code read of the outside while
+/// it ran in the compiler.  Which those are is known only once the build has
+/// run, so each build records them by name, and the next asks how they are
+/// before it finds itself up to date.
+
+namespace compiler::project::build_inputs;
+
+import compiler::project::{ ContentHasher, Manifest };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::{ Pair };
+import std::core::hash::{ Hasher };
+import std::env;
+import std::fs::directory::{ Directory };
+import std::fs::metadata::{ FileType, Metadata };
+import std::fs::path::{ Path };
+
+/// What of the outside a build read.
+type enum InputKind with [Eq, Clone] {
+    /// The bytes of the file at a path.
+    File;
+    /// Whether a path leads to something, and to what kind of thing.
+    Presence;
+    /// Presence, and how long, how old and how protected a file is.  A
+    /// folder has no length or age here: a build writes into folders.
+    Status;
+    /// The names in the folder at a path, each with what it names.
+    Listing;
+    /// One variable of the environment.
+    Variable;
+    /// Every variable of the environment.
+    Environment;
+    /// The folder that relative paths start from.
+    CurrentDirectory;
+}
+
+implement enum InputKind {
+    label(&this) -> string {
+        return match (this) {
+            InputKind::File             => { "file" }
+            InputKind::Presence         => { "presence" }
+            InputKind::Status           => { "status" }
+            InputKind::Listing          => { "listing" }
+            InputKind::Variable         => { "variable" }
+            InputKind::Environment      => { "environment" }
+            InputKind::CurrentDirectory => { "current-directory" }
+        };
+    }
+
+    static labelled(label: Str) -> Option<InputKind> {
+        const kinds: [InputKind] = [
+            InputKind::File, InputKind::Presence, InputKind::Status, InputKind::Listing, InputKind::Variable, InputKind::Environment,
+            InputKind::CurrentDirectory,
+        ];
+        for (mut i: i64 = 0; i < kinds.length(); i++) {
+            if (Str::new(kinds[i].label()) == label) { return Option::Some(kinds[i].clone()); }
+        }
+        return Option::None;
+    }
+}
+
+type struct BuildInput with [Clone] {
+    kind:  InputKind;
+    /// The path or the variable; empty for a kind there is one of.
+    name:  String;
+    /// The digest of how it was when it was read.
+    state: u128;
+
+    /// The input as it is now.
+    static now(kind: InputKind, name: Str) -> BuildInput {
+        const state: u128 = BuildInput::state_of(&kind, name);
+        return BuildInput { kind: kind, name: String::from_str(name), state: state };
+    }
+
+    /// Take the state again: the build itself has changed the input.
+    retake(mut &this) -> void { this.state = BuildInput::state_of(&this.kind, this.name.as_str()); }
+
+    is(&this, kind: &InputKind, name: Str) -> boolean { return this.kind == *kind && this.name.as_str() == name; }
+
+    fold_into(&this, hasher: mut &ContentHasher) -> void {
+        hasher.fold(this.kind.label());
+        hasher.fold_text(this.name.as_str());
+        hasher.fold(this.state);
+    }
+
+    /// The input as a line of the record a build leaves, or none for a name
+    /// no line can hold.
+    line(&this) -> Option<String> {
+        if (this.name.as_str().contains("\n") || this.name.as_str().contains("\r")) { return Option::None; }
+        return Option::Some(f"{this.kind.label()}\t{this.name}");
+    }
+
+    /// The input `line` names, as it is now.
+    static of_line(line: Str) -> Option<BuildInput> {
+        return match (line.split_once("\t")) {
+            Option::Some(halves) => {
+                match (InputKind::labelled(halves.first)) {
+                    Option::Some(kind) => { Option::Some(BuildInput::now(kind, halves.second)) }
+                    Option::None       => { Option::None }
+                }
+            }
+            Option::None         => { Option::None }
+        };
+    }
+
+    private static state_of(kind: &InputKind, name: Str) -> u128 {
+        mut hasher: ContentHasher = ContentHasher::new();
+        match (kind) {
+            InputKind::File             => { return Manifest::file_digest(Path::from(name)); }
+            InputKind::Presence         => { BuildInput::fold_status(&hasher, name, false); }
+            InputKind::Status           => { BuildInput::fold_status(&hasher, name, true); }
+            InputKind::Listing          => { BuildInput::fold_listing(&hasher, name); }
+            InputKind::Variable         => {
+                match (env::var(name)) {
+                    Option::Some(value) => {
+                        hasher.fold("set");
+                        hasher.fold_text(value.as_str());
+                    }
+                    Option::None        => { hasher.fold("unset"); }
+                }
+            }
+            InputKind::Environment      => {
+                const variables: Array<Pair<String, String>> = env::vars();
+                mut lines: [String] = [];
+                for (mut i: i64 = 0; i < variables.length(); i++) { lines.push(f"{variables[i].first}={variables[i].second}"); }
+                BuildInput::fold_sorted(&hasher, &lines);
+            }
+            InputKind::CurrentDirectory => { hasher.fold_text(env::current_directory().unwrap_or(String::new()).as_str()); }
+        }
+        return hasher.finish128();
+    }
+
+    /// Fold how the path `name` is, a link at its end both as itself and as
+    /// what it leads to.
+    private static fold_status(hasher: mut &ContentHasher, name: Str, whole: boolean) -> void {
+        const path: Path = Path::from(name);
+        BuildInput::fold_metadata(hasher, path.symlink_metadata().ok(), whole);
+        BuildInput::fold_metadata(hasher, path.metadata().ok(), whole);
+    }
+
+    private static fold_metadata(hasher: mut &ContentHasher, read: Option<Metadata>, whole: boolean) -> void {
+        match (read) {
+            Option::Some(found) => {
+                hasher.fold(BuildInput::type_label(found.file_type()));
+                hasher.fold(found.permissions());
+                if (whole && !found.is_directory()) {
+                    hasher.fold(found.length());
+                    hasher.fold(found.modified_seconds());
+                }
+            }
+            Option::None        => { hasher.fold("<missing>"); }
+        }
+    }
+
+    private static fold_listing(hasher: mut &ContentHasher, name: Str) -> void {
+        mut lines: [String] = [];
+        match (Directory::entries(Path::from(name))) {
+            Result::Ok(entries) => {
+                for (entry in entries) { lines.push(f"{BuildInput::type_label(entry.file_type())} {entry.name()}"); }
+            }
+            Result::Err(_)      => {
+                hasher.fold("<unreadable>");
+                return;
+            }
+        }
+        BuildInput::fold_sorted(hasher, &lines);
+    }
+
+    /// Fold `lines` in an order of their own, since the system gives them in
+    /// any.
+    private static fold_sorted(hasher: mut &ContentHasher, lines: mut &[String]) -> void {
+        lines.sort();
+        for (mut i: i64 = 0; i < lines.length(); i++) { hasher.fold_text(lines[i].as_str()); }
+        hasher.fold(lines.length());
+    }
+
+    private static type_label(type_: FileType) -> string {
+        return match (type_) {
+            FileType::File      => { "file" }
+            FileType::Directory => { "folder" }
+            FileType::Symlink   => { "link" }
+            FileType::Other     => { "other" }
+        };
+    }
+}
+
+/// What the program's own code read of the outside while the build ran it.
+type struct OutsideReads {
+    inputs:     [BuildInput];
+    /// What it reached that no record can say is as it was, where it reached
+    /// such a thing: the next build then runs the code again.
+    unrecorded: Option<String>;
+    /// The paths the code itself changed.
+    private changed: [String];
+
+    static none() -> OutsideReads { return OutsideReads { inputs: [], unrecorded: Option::None, changed: [] }; }
+
+    /// The code reads the input.  What was read first is what counts, before
+    /// anything the code does to it.
+    read(mut &this, kind: InputKind, name: Str) -> void {
+        for (mut i: i64 = 0; i < this.inputs.length(); i++) {
+            if (this.inputs[i].is(&kind, name)) { return; }
+        }
+        this.inputs.push(BuildInput::now(kind, name));
+    }
+
+    /// The code changes what is at `path`, which the build then leaves as it
+    /// is once the code has run.
+    change(mut &this, path: Str) -> void {
+        this.read(InputKind::Presence, path);
+        this.changed.push(String::from_str(path));
+    }
+
+    /// The code has reached `what`, which cannot be recorded.
+    cannot_record(mut &this, what: Str) -> void {
+        if (this.unrecorded.is_none()) { this.unrecorded = Option::Some(String::from_str(what)); }
+    }
+
+    /// The code has run: what it changed is an input as it left it.
+    settle(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.inputs.length(); i++) {
+            for (mut c: i64 = 0; c < this.changed.length(); c++) {
+                if (this.inputs[i].name.as_str() == this.changed[c].as_str()) {
+                    this.inputs[i].retake();
+                    break;
+                }
+            }
+        }
+        this.changed.clear();
+    }
+}

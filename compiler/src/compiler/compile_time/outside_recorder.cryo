@@ -1,0 +1,285 @@
+/// What the program's code reads of the outside while it runs in the
+/// compiler, recorded as inputs of the build.  All of it is read through C,
+/// so each C function the code calls is asked here what it reads.  One that
+/// is not known may read anything: the build then runs the code again every
+/// time, which costs time and is never wrong.
+
+namespace compiler::compile_time::outside_recorder;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ Address, ForeignWitness, Machine, MachineArgument, Stop };
+import compiler::project::{ InputKind, OutsideReads };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::utf16::{ Utf16 };
+import std::env;
+import std::fs::path::{ Path };
+
+/// What a C function reads or changes of the outside.
+private type enum Reach {
+    /// Nothing, or only what an earlier call has opened or the program's own
+    /// output.
+    Inside;
+    /// This of the path the first argument names.
+    Path(InputKind);
+    /// The file the first argument names, for reading, writing or both, as
+    /// the other arguments say.
+    Open(OpenForm);
+    /// It changes what is at the path of the first argument.
+    Changes;
+    /// It changes what is at the paths of the first two arguments.
+    ChangesBoth;
+    /// How the files opened so far are.
+    OpenedStatus;
+    /// The variable the first argument names.
+    Variable;
+    Environment;
+    CurrentDirectory;
+    /// The file or stream the first argument is the number of, which is the
+    /// program's input where it is 0.
+    Descriptor;
+    /// The standard stream the first argument is the number of.
+    StandardHandle;
+    /// What cannot be recorded, or is not known.
+    Unrecorded;
+}
+
+/// How a function that opens a file is told what for.
+private type enum OpenForm {
+    /// The flags of `open`.
+    Flags;
+    /// The text of `fopen`.
+    Mode;
+    /// The access and the disposition of `CreateFile`.
+    Access;
+}
+
+/// Whether a function's texts are of bytes or of 16-bit units.
+private type enum TextForm {
+    Bytes;
+    Wide;
+}
+
+type struct OutsideRecorder {
+    private reads: mut OutsideReads*;
+
+    static into(reads: mut OutsideReads*) -> OutsideRecorder { return OutsideRecorder { reads: reads }; }
+
+    private static reach(symbol: string) -> Reach {
+        return match (symbol) {
+            // Memory, texts and numbers.
+            "malloc" | "calloc" | "realloc" | "reallocarray" | "free" | "aligned_alloc" | "aligned_free" | "posix_memalign" | "malloc_usable_size"
+            | "_aligned_malloc" | "_aligned_free" | "VirtualAlloc" | "VirtualFree" | "VirtualProtect" | "mmap" | "munmap" | "mprotect" | "madvise"
+            | "GetProcessHeap" | "HeapAlloc" | "HeapReAlloc" | "HeapFree" | "HeapSize" | "LocalFree"
+            | "memcpy" | "memmove" | "memset" | "memcmp" | "memchr" | "memrchr" | "memmem" | "mempcpy" | "memccpy" | "bcopy" | "bzero" | "explicit_bzero"
+            | "strlen" | "strnlen" | "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strcpy" | "strncpy" | "stpcpy" | "stpncpy" | "strlcpy"
+            | "strcat" | "strncat" | "strlcat" | "strchr" | "strrchr" | "strchrnul" | "strstr" | "strcasestr" | "strspn" | "strcspn" | "strpbrk"
+            | "strtok" | "strtok_r" | "strsep" | "strdup" | "strndup" | "strerror" | "strerror_r" | "wcslen"
+            | "strtol" | "strtoll" | "strtoul" | "strtoull" | "strtod" | "strtof" | "atoi" | "atol" | "atoll" | "atof"
+            | "abs" | "labs" | "llabs" | "qsort" | "qsort_r" | "bsearch"
+            | "snprintf" | "sprintf" | "vsnprintf" | "asprintf" | "vasprintf" | "sscanf"
+            | "MultiByteToWideChar" | "WideCharToMultiByte" | "htonl" | "htons" | "ntohl" | "ntohs"
+            | "acos" | "acosf" | "acosh" | "asin" | "asinf" | "asinh" | "atan" | "atanf" | "atan2" | "atan2f" | "atanh" | "cbrt" | "cbrtf" | "cos" | "cosf" | "cosh"
+            | "erf" | "erfc" | "exp" | "expf" | "exp2" | "exp2f" | "exp10" | "expm1" | "fdim" | "fmax" | "fmin" | "fmod" | "fmodf" | "frexp" | "hypot" | "hypotf"
+            | "ilogb" | "ldexp" | "lgamma" | "log" | "logf" | "log10" | "log10f" | "log1p" | "log2" | "log2f" | "logb" | "lrint" | "lround" | "llround" | "modf"
+            | "nearbyint" | "pow" | "powf" | "remainder" | "rint" | "scalbn" | "scalbln" | "sin" | "sinf" | "sincos" | "sinh" | "tan" | "tanf" | "tanh" | "tgamma"
+            // The calls the machine answers for the library's own running:
+            // errors, panics, and the random numbers a run is given, which
+            // are the same in every build.
+            | "__errno_location" | "_errno" | "GetLastError" | "SetLastError" | "__cryo_panic_taken_message" | "__cryo_panic_taken_file"
+            | "__cryo_panic_taken_line" | "__cryo_panic_write_report" | "__cryo_out_of_memory" | "__cryo_thread_start" | "SystemFunction036" | "getrandom"
+            // Threads, their locks, and waiting.
+            | "CreateThread" | "GetExitCodeThread" | "WaitForSingleObject" | "WaitForMultipleObjects" | "GetCurrentThreadId" | "SwitchToThread"
+            | "SetThreadDescription" | "Sleep" | "nanosleep" | "sched_yield"
+            | "InitializeSRWLock" | "AcquireSRWLockExclusive" | "AcquireSRWLockShared" | "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared"
+            | "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" | "InitializeConditionVariable" | "SleepConditionVariableSRW" | "WakeConditionVariable"
+            | "WakeAllConditionVariable" | "InitializeSynchronizationBarrier" | "EnterSynchronizationBarrier" | "DeleteSynchronizationBarrier"
+            | "TlsAlloc" | "TlsFree" | "TlsGetValue" | "TlsSetValue"
+            | "pthread_create" | "pthread_join" | "pthread_detach" | "pthread_setname_np" | "pthread_self" | "pthread_equal" | "pthread_attr_init"
+            | "pthread_attr_destroy" | "pthread_attr_setstacksize" | "pthread_mutex_init" | "pthread_mutex_destroy" | "pthread_mutex_lock"
+            | "pthread_mutex_trylock" | "pthread_mutex_unlock" | "pthread_cond_init" | "pthread_cond_destroy" | "pthread_cond_wait"
+            | "pthread_cond_timedwait" | "pthread_cond_signal" | "pthread_cond_broadcast" | "pthread_rwlock_init" | "pthread_rwlock_destroy"
+            | "pthread_rwlock_rdlock" | "pthread_rwlock_tryrdlock" | "pthread_rwlock_wrlock" | "pthread_rwlock_trywrlock" | "pthread_rwlock_unlock"
+            | "pthread_barrier_init" | "pthread_barrier_wait" | "pthread_barrier_destroy" | "pthread_key_create" | "pthread_key_delete"
+            | "pthread_getspecific" | "pthread_setspecific"
+            // What is written, and where: the program's output is no input,
+            // nor is whether a console shows it.
+            | "printf" | "vprintf" | "putchar" | "puts" | "fprintf" | "vfprintf" | "fputs" | "fputc" | "putc" | "fwrite" | "fflush" | "perror" | "setvbuf"
+            | "write" | "_write" | "WriteFile" | "WriteConsoleW" | "WriteConsoleA" | "isatty" | "_isatty" | "GetConsoleMode" | "SetConsoleMode" | "_setmode"
+            | "_get_osfhandle" | "fileno"
+            // What an earlier call opened.
+            | "fread" | "fgets" | "fgetc" | "getc" | "ungetc" | "getline" | "getdelim" | "fseek" | "fseeko" | "ftell" | "ftello" | "rewind" | "feof" | "ferror"
+            | "clearerr" | "fclose" | "lseek" | "_lseeki64" | "close" | "fsync" | "fdatasync" | "ftruncate" | "SetFilePointer" | "SetFilePointerEx"
+            | "GetFileSize" | "GetFileSizeEx" | "GetFileType" | "SetEndOfFile" | "FlushFileBuffers" | "CloseHandle" | "_open_osfhandle"
+            | "readdir" | "readdir_r" | "rewinddir" | "closedir" | "FindNextFileA" | "FindNextFileW" | "FindClose"
+            | "FreeEnvironmentStringsW" | "exit" | "_exit" | "abort" | "ExitProcess" | "atexit" => { Reach::Inside }
+
+            "read" | "_read" | "pread" | "readv" | "ReadFile"                        => { Reach::Descriptor }
+            "GetStdHandle"                                                           => { Reach::StandardHandle }
+            "open"                                                                   => { Reach::Open(OpenForm::Flags) }
+            "fopen"                                                                  => { Reach::Open(OpenForm::Mode) }
+            "CreateFileA" | "CreateFileW"                                            => { Reach::Open(OpenForm::Access) }
+            "access" | "GetFileAttributesA" | "GetFileAttributesW"                   => { Reach::Path(InputKind::Presence) }
+            "stat" | "lstat" | "readlink" | "realpath" | "GetFileAttributesExA" | "GetFileAttributesExW" => { Reach::Path(InputKind::Status) }
+            "opendir" | "FindFirstFileA" | "FindFirstFileW"                          => { Reach::Path(InputKind::Listing) }
+            "fstat" | "GetFileInformationByHandle" | "GetFileTime"                   => { Reach::OpenedStatus }
+            "creat" | "truncate" | "mkdir" | "rmdir" | "unlink" | "remove" | "chmod" | "CreateDirectoryA" | "CreateDirectoryW" | "RemoveDirectoryA"
+            | "RemoveDirectoryW" | "DeleteFileA" | "DeleteFileW" | "SetFileAttributesA" | "SetFileAttributesW" => { Reach::Changes }
+            "rename" | "link" | "MoveFileA" | "MoveFileW" | "MoveFileExA" | "MoveFileExW" | "CreateHardLinkW" => { Reach::ChangesBoth }
+            // A variable is read before the code changes it, so that what
+            // the code then reads of its own is not taken for the outside's.
+            "getenv" | "secure_getenv" | "setenv" | "unsetenv" | "GetEnvironmentVariableA" | "GetEnvironmentVariableW" | "SetEnvironmentVariableA"
+            | "SetEnvironmentVariableW" => { Reach::Variable }
+            "GetEnvironmentStringsW" | "environ" | "clearenv" | "putenv"             => { Reach::Environment }
+            "getcwd" | "get_current_dir_name" | "chdir" | "GetCurrentDirectoryA" | "GetCurrentDirectoryW" | "SetCurrentDirectoryA"
+            | "SetCurrentDirectoryW" | "GetFullPathNameA" | "GetFullPathNameW" => { Reach::CurrentDirectory }
+            "stdout" | "stderr"                                                      => { Reach::Inside }
+            _                                                                        => { Reach::Unrecorded }
+        };
+    }
+
+    /// Whether the texts `symbol` takes are of 16-bit units, as those of
+    /// each Windows function whose name ends in `W` are.
+    private static text_form(symbol: string) -> TextForm {
+        return if (Str::new(symbol).ends_with("W")) { TextForm::Wide } else { TextForm::Bytes };
+    }
+
+    /// Record what the call reads; an error is an argument that is not what
+    /// the function takes.
+    private record(mut &this, machine: &Machine, symbol: string, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+        match (OutsideRecorder::reach(symbol)) {
+            Reach::Inside           => { }
+            Reach::Path(kind)       => {
+                const named: String = OutsideRecorder::text(machine, symbol, values, 0, span)?;
+                const folder: Str = OutsideRecorder::folder_of(symbol, named.as_str());
+                const path: String = this.whole(folder);
+                this.reads.read(kind, path.as_str());
+            }
+            Reach::Open(form)       => {
+                const path: String = this.path(machine, symbol, values, 0, span)?;
+                const (reads, writes): (boolean, boolean) = OutsideRecorder::opened_for(form, machine, values, span)?;
+                if (writes) { this.reads.change(path.as_str()); }
+                this.reads.read(if (reads) { InputKind::File } else { InputKind::Presence }, path.as_str());
+            }
+            Reach::Changes          => { this.reads.change(this.path(machine, symbol, values, 0, span)?.as_str()); }
+            Reach::ChangesBoth      => {
+                this.reads.change(this.path(machine, symbol, values, 0, span)?.as_str());
+                this.reads.change(this.path(machine, symbol, values, 1, span)?.as_str());
+            }
+            Reach::OpenedStatus     => {
+                for (mut i: i64 = this.reads.inputs.length() - 1; i >= 0; i--) {
+                    match (&this.reads.inputs[i].kind) {
+                        InputKind::File | InputKind::Presence => {
+                            const path: String = this.reads.inputs[i].name.clone();
+                            this.reads.read(InputKind::Status, path.as_str());
+                        }
+                        _                                     => { }
+                    }
+                }
+            }
+            Reach::Variable         => {
+                const name: String = OutsideRecorder::text(machine, symbol, values, 0, span)?;
+                this.reads.read(InputKind::Variable, name.as_str());
+            }
+            Reach::Environment      => { this.reads.read(InputKind::Environment, ""); }
+            Reach::CurrentDirectory => { this.reads.read(InputKind::CurrentDirectory, ""); }
+            Reach::Descriptor       => {
+                if (machine.count_argument(values, 0, span)? == 0) { this.reads.cannot_record("the program's input"); }
+            }
+            Reach::StandardHandle   => {
+                if (machine.count_argument(values, 0, span)? as i32 == OutsideRecorder::INPUT_HANDLE) { this.reads.cannot_record("the program's input"); }
+            }
+            Reach::Unrecorded       => { this.reads.cannot_record(f"C's `{symbol}`".as_str()); }
+        }
+        return Result::Ok(());
+    }
+
+    /// Whether the file is opened to be read, and whether to be changed.
+    private static opened_for(form: OpenForm, machine: &Machine, values: &[MachineArgument], span: SourceSpan) -> Result<(boolean, boolean), Stop> {
+        return match (form) {
+            OpenForm::Flags  => {
+                const flags: i64 = machine.count_argument(values, 1, span)?;
+                Result::Ok(((flags & 3) != 1, (flags & (3 | OutsideRecorder::CREATE | OutsideRecorder::TRUNCATE)) != 0))
+            }
+            OpenForm::Mode   => {
+                const mode: String = machine.c_string(machine.address_argument(values, 1, span)?, span)?;
+                const updates: boolean = mode.as_str().contains("+");
+                const reads: boolean = mode.as_str().starts_with("r");
+                Result::Ok((reads || updates, !reads || updates))
+            }
+            OpenForm::Access => {
+                const access: i64 = machine.count_argument(values, 1, span)?;
+                Result::Ok(((access & OutsideRecorder::GENERIC_READ) != 0,
+                    (access & OutsideRecorder::GENERIC_WRITE) != 0 || machine.count_argument(values, 4, span)? != OutsideRecorder::OPEN_EXISTING))
+            }
+        };
+    }
+
+    private const CREATE:        i64 = 0x40;
+    private const TRUNCATE:      i64 = 0x200;
+    private const GENERIC_READ:  i64 = 0x80000000;
+    private const GENERIC_WRITE: i64 = 0x40000000;
+    private const OPEN_EXISTING: i64 = 3;
+    private const INPUT_HANDLE:  i32 = -10;
+
+    /// The folder a listing by `symbol` is of: Windows takes a pattern, whose
+    /// last part says which names of the folder are given.
+    private static folder_of(symbol: string, named: Str) -> Str {
+        if (!Str::new(symbol).starts_with("FindFirst")) { return named; }
+        return match (Path::from(named).parent()) {
+            Option::Some(folder) if (!folder.as_str().is_empty()) => { folder.as_str() }
+            _                                                     => { Str::new(".") }
+        };
+    }
+
+    /// The path that is the argument at `index`.
+    private path(mut &this, machine: &Machine, symbol: string, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<String, Stop> {
+        const named: String = OutsideRecorder::text(machine, symbol, values, index, span)?;
+        return Result::Ok(this.whole(named.as_str()));
+    }
+
+    /// `path` from the root, so that it names the same in another build.
+    /// One that starts from the current folder makes that an input.
+    private whole(mut &this, path: Str) -> String {
+        if (Path::from(path).is_absolute()) { return String::from_str(path); }
+        this.reads.read(InputKind::CurrentDirectory, "");
+        const current: String = env::current_directory().unwrap_or(String::new());
+        return String::from_str(Path::from(current.as_str()).join(path).as_str());
+    }
+
+    /// The text that is the argument at `index`.
+    private static text(machine: &Machine, symbol: string, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<String, Stop> {
+        const at: Address = machine.address_argument(values, index, span)?;
+        return match (OutsideRecorder::text_form(symbol)) {
+            TextForm::Bytes => { machine.c_string(at, span) }
+            TextForm::Wide  => {
+                mut units: [u16] = [];
+                loop {
+                    const unit: u16 = machine.load_number(at.advanced(units.length() * 2), 16, span)? as u16;
+                    if (unit == 0) { break; }
+                    units.push(unit);
+                }
+                Result::Ok(Utf16::decode_lossy(&units))
+            }
+        };
+    }
+}
+
+implement trait ForeignWitness for struct OutsideRecorder {
+    calls(mut &this, machine: &Machine, symbol: string, values: &[MachineArgument], span: SourceSpan) -> void {
+        match (this.record(machine, symbol, values, span)) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => { this.reads.cannot_record(f"C's `{symbol}`, called with what it does not take".as_str()); }
+        }
+    }
+
+    reaches(mut &this, variable: string) -> void {
+        match (OutsideRecorder::reach(variable)) {
+            Reach::Inside      => { }
+            Reach::Environment => { this.reads.read(InputKind::Environment, ""); }
+            _                  => { this.reads.cannot_record(f"C's `{variable}`".as_str()); }
+        }
+    }
+
+    calls_unnamed(mut &this) -> void { this.reads.cannot_record("a C function known by its address alone"); }
+}

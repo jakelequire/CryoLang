@@ -1,0 +1,114 @@
+///! What functions of a program read of the outside when the interpreter
+///! runs them, recorded as inputs of a build: each by name, and as it was
+///! then, so that a change is seen and no change is not.
+
+namespace Main;
+
+import compiler::compile_time::{ OutsideRecorder };
+import compiler::driver::{ CompilerConfig, CompilerInstance, InterpretedProgram, ProjectBuild };
+import compiler::hir::{ HirOwner, OwnerId };
+import compiler::interpret::{ Machine, MirInterpreter };
+import compiler::project::{ BuildInput, InputKind, OutsideReads };
+import compiler::types::{ OverloadId };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::mem;
+import std::env;
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+
+type struct Runs {
+    build: ProjectBuild;
+
+    /// What the program's function `name` reads.
+    of(&this, name: Str) -> OutsideReads {
+        mut reads: OutsideReads = OutsideReads::none();
+        mut recorder: OutsideRecorder = OutsideRecorder::into(&reads);
+        mut program: InterpretedProgram = InterpretedProgram::new(this.build.ctx, this.build.program, Machine::NO_STEP_LIMIT);
+        const interpreter: mut MirInterpreter* = program.interpreter();
+        interpreter.machine.fixed_random = true;
+        interpreter.machine.c.witness = Option::Some(&recorder);
+        match (interpreter.run_function(this.named(name), &[])) {
+            Result::Ok(_)     => { }
+            Result::Err(stop) => { fmt::println(f"{name} stopped: {stop.message}"); }
+        }
+        reads.settle();
+        return reads;
+    }
+
+    private named(&this, name: Str) -> OverloadId {
+        for (mut i: i64 = 0; i < this.build.ctx.program.owner_count(); i++) {
+            const owner: &HirOwner = this.build.ctx.program.owner(OwnerId { index: i as u32 });
+            if (!owner.item.definition.is_valid()) { continue; }
+            if (Str::new(this.build.ctx.names.shown_path(owner.item.definition)) == f"Main::{name}".as_str()) {
+                return this.build.ctx.decl_index.entry_of_def(owner.item.definition);
+            }
+        }
+        return OverloadId::invalid();
+    }
+
+    print(&this, name: Str) -> void {
+        const reads: OutsideReads = this.of(name);
+        const here: String = env::current_directory().unwrap();
+        fmt::println(f"{name}:");
+        // The two systems' libraries ask different things of one path, and
+        // on Unix every program is given the whole environment.
+        mut printed: [String] = [];
+        for (mut i: i64 = 0; i < reads.inputs.length(); i++) {
+            const input: &BuildInput = &reads.inputs[i];
+            if (input.kind == InputKind::Environment) { continue; }
+            const read: Str = if (input.name.is_empty()) { Str::new(input.kind.label()) } else { input.name.as_str() };
+            const shown: Str = if (read.starts_with(here.as_str())) { read.byte_substring(here.length() + 1, read.length()) } else { read };
+            const again: Option<BuildInput> = BuildInput::of_line(input.line().unwrap().as_str());
+            const line: String = f"  {shown}, {if (again.unwrap().state == input.state) { "the same" } else { "changed" }} now";
+            if (printed.contains(&line)) { continue; }
+            fmt::println(line.as_str());
+            printed.push(line);
+        }
+        match (&reads.unrecorded) {
+            Option::Some(_)    => { fmt::println("  something that cannot be recorded"); }
+            Option::None       => { }
+        }
+    }
+
+    /// Whether what `name` reads is seen to change when `path` holds
+    /// `text`.
+    sees(&this, name: Str, path: string, text: string) -> boolean {
+        const reads: OutsideReads = this.of(name);
+        const before: Option<String> = File::read_text(Path::from(path)).ok();
+        File::write_text(Path::from(path), text).unwrap();
+        mut is_seen: boolean = false;
+        for (mut i: i64 = 0; i < reads.inputs.length(); i++) {
+            if (BuildInput::of_line(reads.inputs[i].line().unwrap().as_str()).unwrap().state != reads.inputs[i].state) { is_seen = true; }
+        }
+        match (&before) {
+            Option::Some(held) => { File::write_text(Path::from(path), held.as_str()).unwrap(); }
+            Option::None       => { File::remove(Path::from(path)).unwrap(); }
+        }
+        return is_seen;
+    }
+}
+
+function main() -> i32 {
+    mut options: CompilerConfig = CompilerConfig::default();
+    options.stdlib_path_override = "../../../../stdlib";
+    const compiler: CompilerInstance = CompilerInstance::new(options);
+    const build: ProjectBuild = compiler.compile_for_interpret("program/main.cryo");
+    if (!build.result.success) { return 2; }
+    const runs: Runs = Runs { build: build };
+    // So that writing it changes something.
+    mem::drop(File::remove(Path::from("build/written.data")));
+    const names: [string] = [
+        "reads_nothing", "reads_a_file", "reads_it_twice", "finds_no_file", "asks_whether_there_is_one", "asks_how_long_it_is", "lists_a_folder",
+        "reads_a_variable", "sets_a_variable", "writes_a_file", "reads_the_clock",
+    ];
+    for (mut i: i64 = 0; i < names.length(); i++) { runs.print(names[i]); }
+
+    fmt::println(f"another text is seen: {runs.sees("reads_a_file", "program/given/one.data", "GIVEN")}");
+    fmt::println(f"a new file is seen: {runs.sees("finds_no_file", "program/given/none.data", "made")}");
+    fmt::println(f"another length is seen: {runs.sees("asks_how_long_it_is", "program/given/two.data", "short")}");
+    fmt::println(f"a new name is seen: {runs.sees("lists_a_folder", "program/given/three.data", "made")}");
+    fmt::println(f"another file is not: {runs.sees("reads_a_file", "program/given/two.data", "short")}");
+    return 0;
+}
