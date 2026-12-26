@@ -1,0 +1,106 @@
+/// One run of a function of the program while the program is compiled: the
+/// constant it gives, or why it gave none.
+///
+/// Each run is an interpreter's own, so the program's globals are as they
+/// are at its start.  It is given the same random numbers in every build,
+/// and what it reads of the outside is recorded.
+
+namespace compiler::compile_time::function_run;
+
+import compiler::compile_time::{ OutsideRecorder, ResultReader };
+import compiler::diag::{ Diagnostic, SourceSpan };
+import compiler::interpret::{ MirInterpreter, ProcessEnding, Scalar, Stop, StopKind, StoppedCall };
+import compiler::names::{ DefId };
+import compiler::thir::{ BodyOwner };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OverloadId, StaticData, TypeRef };
+import std::collections::string::{ String };
+
+/// A run that gave no constant.
+type struct FailedRun {
+    /// Why, as the headline of what is reported at the call.
+    message: String;
+    /// Where it stopped, and the calls that led there, the last one made
+    /// first; none where it ended and gave what cannot be a constant.
+    calls:   [StoppedCall];
+
+    /// How many of the calls are shown from each end, where there are more.
+    private const SHOWN_FIRST: i64 = 6;
+    private const SHOWN_LAST:  i64 = 2;
+
+    private static stopped(stop: Stop) -> FailedRun {
+        const { kind, message, span: _, calls }: Stop = stop;
+        const headline: String = match (kind) {
+            StopKind::Panic | StopKind::Abort => { f"this code panicked while it ran in the compiler: {message}" }
+            StopKind::Violation               => { f"this code went wrong while it ran in the compiler: {message}" }
+            StopKind::NotCovered              => { f"the compiler cannot run this code: {message}" }
+            StopKind::StepLimit               => { String::from("this code took more steps than it is given") }
+            StopKind::Process(ending)         => { f"this code ended its process while it ran in the compiler, {FailedRun::ended_by(ending)}" }
+            StopKind::Ended                   => { String::from("this code ended on another thread before it gave a value") }
+        };
+        return FailedRun { message: headline, calls: calls };
+    }
+
+    private static ended_by(ending: ProcessEnding) -> String {
+        return match (ending) {
+            ProcessEnding::Exit(code) | ProcessEnding::AtOnce(code) => { f"with the exit code {code}" }
+            ProcessEnding::Abort                                    => { String::from("by `abort`") }
+            ProcessEnding::Signal(number)                           => { f"by the signal {number}" }
+        };
+    }
+
+    /// `report`, with where the run stopped and how it came there.
+    explaining(&this, ctx: CompilationContext*, report: Diagnostic) -> Diagnostic {
+        mut explained: Diagnostic = report;
+        const count: i64 = this.calls.length();
+        const left_out: i64 = count - FailedRun::SHOWN_FIRST - FailedRun::SHOWN_LAST;
+        for (mut i: i64 = 0; i < count; i++) {
+            if (left_out > 1 && i == FailedRun::SHOWN_FIRST) {
+                explained = explained.with_note(f"{left_out} more calls are not shown");
+                i += left_out;
+            }
+            const name: String = FailedRun::name_of(ctx, &this.calls[i]);
+            explained = explained.with_note_at(if (i == 0) { f"it stopped here, in {name}" } else { f"called here, in {name}" }, this.calls[i].span);
+        }
+        return explained;
+    }
+
+    private static name_of(ctx: CompilationContext*, call: &StoppedCall) -> String {
+        return match (call.body.owner) {
+            BodyOwner::Function(entry)                  => { FailedRun::path_of(ctx, ctx.decl_index.entry_definition(entry)) }
+            BodyOwner::TraitDefault(method)             => { FailedRun::path_of(ctx, method) }
+            BodyOwner::Global(variable)                 => { f"the value of {FailedRun::path_of(ctx, variable)}" }
+            BodyOwner::Lambda | BodyOwner::Closure(_)   => { String::from("a closure") }
+            BodyOwner::Release(released)                => { f"the release of a `{ctx.type_arena.resolve_display_name(released)}`" }
+            BodyOwner::Poll(future)                     => { f"the body of a `{ctx.type_arena.resolve_display_name(future)}`" }
+        };
+    }
+
+    private static path_of(ctx: CompilationContext*, named: DefId) -> String { return f"`{ctx.names.shown_path(named)}`"; }
+}
+
+type struct FunctionRun {
+    /// What `entry`, a function that takes nothing, gives when `interpreter`
+    /// runs it for the code at `span`.
+    static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, entry: OverloadId, span: SourceSpan) -> Result<StaticData, FailedRun> {
+        mut recorder: OutsideRecorder = OutsideRecorder::into(&ctx.source.outside_reads);
+        interpreter.machine.fixed_random = true;
+        interpreter.machine.c.witness = Option::Some(&recorder);
+        const ended: Result<Option<Scalar>, Stop> = interpreter.run_function(entry, &[]);
+        interpreter.machine.c.witness = Option::None;
+        ctx.source.outside_reads.settle();
+
+        const given: Option<Scalar> = match (ended) {
+            Result::Ok(value) => { value }
+            Result::Err(stop) => { return Result::Err(FailedRun::stopped(stop)); }
+        };
+        const held: TypeRef = ctx.type_arena.lookup(ctx.decl_index.entry_signature(entry)).as_function().return_type;
+        return match (ResultReader::read(ctx, &interpreter.machine, &given, held, span)) {
+            Result::Ok(constant) => { Result::Ok(constant) }
+            Result::Err(unfit)   => {
+                const part: String = if (unfit.part.is_empty()) { String::from("it") } else { f"`{unfit.part}`" };
+                Result::Err(FailedRun { message: f"what this code gives cannot be a constant: {part} {unfit.reason}", calls: [] })
+            }
+        };
+    }
+}
