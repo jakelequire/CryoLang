@@ -21,11 +21,11 @@ import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_ca
 import compiler::ast::{
     AlignofExpr, annotation_span, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeExpr, CodeKind, DeclarationNode, DeclKind,
     DestructureBinding, DestructureDecl, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr,
-    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, LambdaExpr,
-    MacroDecl, MatchArmNode, MemberAccessExpr, MethodDecl, NamedAnnotation, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode,
-    ProgramNode, ProjectionAnnotation, RangeExpr, ScopeResolutionExpr,
-    SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt, StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr,
-    TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk, WrittenName, WrittenPath,
+    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, LambdaExpr, MacroDecl,
+    MatchArmNode, MemberAccessExpr, MethodDecl, NamedAnnotation, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr,
+    ProgramNode, ProjectionAnnotation, RangeExpr, ReturnStmt, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr,
+    StaticMatchStmt, Stmt, StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl,
+    TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk, WrittenName, WrittenPath,
 };
 import compiler::modules::{ CRecordRef, ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch };
 import compiler::utils::{ Log, LogArea, LogLevel };
@@ -87,6 +87,9 @@ type struct NameResolver {
     /// The parameters of the macro being walked that take code, and of what
     /// kind.
     code_parameters: [Pair<SymbolID, CodeKind>];
+    /// Whether a `return` where the walk is would be a macro's own: it is
+    /// written in one, and in no lambda there.
+    returns_from_macro: boolean;
     /// The name a type alias binds, while its target annotation is stamped:
     /// barred from the did-you-mean, since rewriting the target to it would
     /// make the alias its own meaning.  Empty elsewhere.
@@ -117,6 +120,7 @@ type struct NameResolver {
             callee:            null,
             inserted:          null,
             code_parameters:   [],
+            returns_from_macro: false,
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
             this_sym:          resolver.intern_table.intern("this"),
@@ -4411,34 +4415,16 @@ implement trait Walk for struct NameResolver {
         }
     }
 
-    walk_call(mut &this, e: ExpressionNode*, node: CallExpr*) -> void {
-        // The callee is visited as the callee it is, so one that binds to
-        // nothing is refused as a function rather than as a value.  Set for
-        // the callee's own visit only: an argument is not a callee.
-        const outer_callee: ExpressionNode* = this.callee;
-        this.callee = node.callee;
-        this.walk_expr(node.callee);
-        this.callee = outer_callee;
+    walk_call(mut &this, e: ExpressionNode*, node: CallExpr*) -> void { this.walk_called(e, node, &node.arguments); }
 
-        const called: DefId = this.macro_called(node.callee);
-        if (called.is_valid()) {
-            this.walk_macro_call(e, node, called);
+    /// A pipe into a call is that call, its value one more argument.
+    walk_pipe(mut &this, e: ExpressionNode*, node: PipeExpr*) -> void {
+        const call: CallExpr* = ExpressionNode::call_of(node.callable);
+        if (call == null) {
+            PipeExpr::walk_children(node, this);
             return;
         }
-
-        this.stamp_type_argument_list(&node.generic_args);
-        // A callee refused where it is written may be a macro's name mistyped,
-        // so only its own report is made.
-        const reported: boolean = match (this.ctx.resolutions.name(node.callee.id)) {
-            ResSlot::Answered(Res::Err) => { true }
-            _                           => { false }
-        };
-        for (mut i: i64 = 0; i < node.arguments.length(); i++) { this.walk_function_argument(node.arguments[i], reported); }
-        if (node.trailing_comma.has_location() && !reported) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro's call may end its arguments with a comma");
-            d = d.at_with_label(node.trailing_comma, "no argument after it");
-            this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(node.trailing_comma, "", "remove it")));
-        }
+        this.walk_called(node.callable, call, &node.arguments_of(call));
     }
 
     /// A piece of code: a block's names are its own, those of the values it
@@ -4470,7 +4456,9 @@ implement trait Walk for struct NameResolver {
             }
         }
         this.stamp_trait_bounds(&node.trait_bounds);
+        this.returns_from_macro = true;
         this.visit_block_contents(node.body);
+        this.returns_from_macro = false;
         this.code_parameters.clear();
         this.resolver.exit_scope();
         this.ctx.resolutions.enter_macro(outside);
@@ -4644,11 +4632,24 @@ implement trait Walk for struct NameResolver {
         this.stamp_annotation(node.return_type_ann);
 
         // Visit body
+        const outside: boolean = this.returns_from_macro;
+        this.returns_from_macro = false;
         if (node.body != null) {
             this.walk_stmt(node.body);
         }
+        this.returns_from_macro = outside;
 
         this.resolver.exit_scope();
+    }
+
+    /// A macro is no function to return from: its value is its last line's.
+    walk_return(mut &this, s: Stmt*, node: ReturnStmt*) -> void {
+        if (this.returns_from_macro) {
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro has no `return` of its own");
+            d = d.at_with_label(s.span, "in a macro's code");
+            this.ctx.diagnostics.emit(d.help("write the macro's value as its last line, without `;`; `#return` returns from the function the macro is called in"));
+        }
+        ReturnStmt::walk_children(node, this);
     }
 
     // Leaf expressions: no name resolution needed

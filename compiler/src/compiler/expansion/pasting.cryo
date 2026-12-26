@@ -3,22 +3,80 @@
 
 namespace compiler::expansion::pasting;
 
-import compiler::hir::{ HirCode, HirExpressionId, HirLowering, HirPlace, HirProgram, LoweredPiece, OwnerId };
+import compiler::ast::{ NodeId };
+import compiler::diag::{ Diagnostic, ErrorCode };
+import compiler::hir::{ HirCode, HirExpressionId, HirLowering, HirOwner, HirPlace, HirProgram, HirSiteId, HirWrittenSite, LoweredPiece, OwnerId };
 import compiler::resolver::{ NameContext };
+
+/// The most macros whose code may be inside each other's.
+const PASTING_DEPTH_LIMIT: i64 = 128;
 
 type struct Pasting {
     program:  mut HirProgram*;
     lowering: HirLowering;
+    /// Whether some calls went past the limit.
+    is_past_limit: boolean;
 
-    /// The pasting of the compilation `ctx`, whose HIR is `program`.
+    /// The pasting of the compilation `ctx`, whose HIR is `program`: what
+    /// lowers the program lowers the pieces, which are given what the program
+    /// writes at their sites.
     static of(ctx: mut NameContext*, program: mut HirProgram*) -> Pasting {
-        return Pasting { program: program, lowering: HirLowering::into(ctx, program) };
+        return Pasting { program: program, lowering: HirLowering::into(ctx, program), is_past_limit: false };
     }
 
     /// Paste `code` at `site` in the body of `owner`: what it is there.
     paste(mut &this, owner: OwnerId, code: &HirCode, site: &HirPlace) -> HirExpressionId {
         const piece: LoweredPiece = this.lowering.lower_piece(this.program.owner(owner), code, site);
-        this.program.grow(owner, piece.nodes);
+        this.program.grow(owner, piece.nodes, piece.root);
         return piece.root;
     }
+
+    /// Paste what the macro called at `site` in the body of `owner` is
+    /// written with: what the call is.
+    expand(mut &this, owner: OwnerId, site: HirSiteId) -> HirExpressionId {
+        const written: &HirOwner = this.program.owner(owner);
+        const piece: LoweredPiece = if (this.is_within_limit(site)) { this.lowering.lower_site(written, site) }
+            else { this.lowering.refused_site(written, site) };
+        this.program.grow(owner, piece.nodes, piece.root);
+        return piece.root;
+    }
+
+    /// Whether the macros around `site` are few enough for one more; where
+    /// they are not they are refused (E0323), and so, without a word, is
+    /// every macro's own call after that: each could be the first of as many.
+    private is_within_limit(mut &this, site: HirSiteId) -> boolean {
+        mut around: [HirSiteId] = [site];
+        loop {
+            match (this.lowering.sites[around[around.length() - 1].index as i64].within) {
+                Option::Some(outer) => { around.push(outer); }
+                Option::None        => { break; }
+            }
+        }
+        if (around.length() == 1) { return true; }
+        if (this.is_past_limit) { return false; }
+        if (around.length() <= PASTING_DEPTH_LIMIT) { return true; }
+        this.is_past_limit = true;
+        this.lowering.ctx.diagnostics.emit(this.past_limit(&around));
+        return false;
+    }
+
+    /// The refusal of the calls `around`, each in the macro the one after it
+    /// calls: at the one the program writes, with each step from there until
+    /// one is taken again.
+    private past_limit(&this, around: &[HirSiteId]) -> Diagnostic {
+        const outermost: i64 = around.length() - 1;
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0323_INSTANTIATION_TOO_DEEP,
+            f"macro `{this.name_at(around[outermost])}` pastes calls of macros without end: {PASTING_DEPTH_LIMIT} are inside each other");
+        d = d.at_with_label(this.lowering.sites[around[outermost].index as i64].span, "called here");
+        mut taken: [NodeId] = [];
+        for (mut i: i64 = outermost - 1; i >= 0; i--) {
+            const step: &HirWrittenSite = &this.lowering.sites[around[i].index as i64];
+            if (taken.contains(&step.call)) { break; }
+            taken.push(step.call);
+            d = d.with_note_at(f"`{this.name_at(around[i + 1])}` calls `{this.name_at(around[i])}`", step.span);
+        }
+        return d.help("a macro's code is pasted before the program runs, so a condition in it does not end the calls: write a function, which may call itself");
+    }
+
+    private name_at(&this, site: HirSiteId) -> string { return this.lowering.macro_at(site).name.text(this.lowering.intern); }
 }

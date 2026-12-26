@@ -11,8 +11,8 @@ import compiler::declarations::{ DeclarationRefusals, EntryPoint, HeadSpelling, 
 import compiler::diag::{ DiagnosticSnapshot };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirBound, HirExpressionKind, HirGenericParameter, HirImplementation, HirItem, HirItemGroup, HirItemKind, HirItemList, HirLocalKind, HirOwner, HirParameter,
-    HirProgram, HirSignature, HirStatementKind, HirStruct, HirTraitReference, HirTypeId, HirTypeKind, OwnerId,
+    HirBound, HirExpressionKind, HirExtent, HirGenericParameter, HirImplementation, HirItem, HirItemGroup, HirItemKind, HirItemList, HirLocalKind, HirOwner,
+    HirParameter, HirProgram, HirSignature, HirStatementKind, HirStruct, HirTraitReference, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::names::{ DefId, LangItem, ResBase, SymbolID };
 import compiler::types::{ ResolutionContext, TemplateEntry, TypeRef };
@@ -28,12 +28,24 @@ type struct DeclarationChecks {
     /// Check every declaration of `items`; whether none was refused.
     static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        const checks: DeclarationChecks = DeclarationChecks {
+        const checks: DeclarationChecks = DeclarationChecks::of(ctx, program);
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { checks.group_items(&items.groups[i]); }
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    /// Check the types written in the nodes the body of `owner` was given
+    /// after `since`, by the rules the rest of it is held to.
+    static pasted(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, since: &HirExtent) -> void {
+        const checks: DeclarationChecks = DeclarationChecks::of(ctx, program);
+        checks.body_values(owner, since);
+        checks.bounds.body(owner.id, since);
+    }
+
+    private static of(ctx: mut CompilationContext*, program: &HirProgram) -> DeclarationChecks {
+        return DeclarationChecks {
             ctx: ctx, program: program, refusals: DeclarationRefusals { ctx: ctx },
             slice: ctx.declared.wellknown(LangItem::Slice), bounds: TypeBounds::of(ctx, program),
         };
-        for (mut i: i64 = 0; i < items.groups.length(); i++) { checks.group_items(&items.groups[i]); }
-        return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
     private group_items(&this, group: &HirItemGroup) -> void {
@@ -388,7 +400,6 @@ type struct DeclarationChecks {
     /// parameter, a field or a variant's payload, and not an element of an
     /// array or a tuple.
     private written_values(&this, owner: &HirOwner) -> void {
-        if (this.slice.is_valid()) { this.slices_held(owner); }
         match (&owner.item.kind) {
             HirItemKind::Function(signature)  => { this.parameters_taken(owner, &signature.parameters); }
             HirItemKind::Intrinsic(signature) => { this.parameters_taken(owner, &signature.parameters); }
@@ -404,19 +415,25 @@ type struct DeclarationChecks {
             }
             _ => { }
         }
-        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+        this.body_values(owner, &HirExtent::nothing());
+    }
+
+    /// Refuse them as the types written in the nodes of `owner` after `since`.
+    private body_values(&this, owner: &HirOwner, since: &HirExtent) -> void {
+        if (this.slice.is_valid()) { this.slices_held(owner, since); }
+        for (mut i: i64 = since.expressions; i < owner.expressions.length(); i++) {
             match (&owner.expressions[i].kind) {
                 HirExpressionKind::Lambda(lambda) => { this.parameters_taken(owner, &lambda.parameters); }
                 _                                 => { }
             }
         }
-        for (mut i: i64 = 0; i < owner.statements.length(); i++) {
+        for (mut i: i64 = since.statements; i < owner.statements.length(); i++) {
             match (&owner.statements[i].kind) {
                 HirStatementKind::Let(_, written, _) => { this.value_type(owner, written, "a variable or a parameter"); }
                 _                                    => { }
             }
         }
-        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+        for (mut i: i64 = since.types; i < owner.types.length(); i++) {
             match (&owner.types[i].kind) {
                 HirTypeKind::Array(element, _) => { this.value_type(owner, Option::Some(element), "an array element"); }
                 HirTypeKind::Tuple(elements) => {
@@ -467,7 +484,7 @@ type struct DeclarationChecks {
         }
     }
 
-    private slices_held(&this, owner: &HirOwner) -> void {
+    private slices_held(&this, owner: &HirOwner, since: &HirExtent) -> void {
         mut borrowed: [boolean] = [];
         for (mut i: i64 = 0; i < owner.types.length(); i++) { borrowed.push(false); }
         for (mut i: i64 = 0; i < owner.types.length(); i++) {
@@ -489,7 +506,7 @@ type struct DeclarationChecks {
                 }
             }
         }
-        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+        for (mut i: i64 = since.types; i < owner.types.length(); i++) {
             const id: HirTypeId = HirTypeId { index: i as u32 };
             if (borrowed[i] || owner.named_definition(id) != this.slice) { continue; }
             this.refusals.slice_as_value(this.slice, owner.types[i].span);

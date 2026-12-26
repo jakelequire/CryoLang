@@ -7,7 +7,7 @@
 /// where it happened.
 ///
 /// The program is lowered once, and what a macro is written with each time it
-/// is pasted, as a piece added to the body it is pasted in: by the same
+/// is called, as a piece added to the body the call is in: by the same
 /// functions, which read what a name stands for from the environment the code
 /// is lowered in.
 ///
@@ -23,19 +23,19 @@
 
 namespace compiler::hir::lowering;
 
-import compiler::resolver::{ AnswersRead, Declared, NameContext };
+import compiler::resolver::{ AnswersRead, Declared, MacroCall, NameContext };
 import compiler::ast::{
-    DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExternBlock, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl,
-    IntrinsicDecl, Node, ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl,
-    TypeAnnotation, UnionDecl, VarDecl, Visibility,
+    DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode, ExternBlock, MacroDecl, NodeId, PieceOfCode, FieldDecl,
+    FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node, ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl,
+    TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility,
 };
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::hir::{
     HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCode, HirDerivation, HirDirectivePlace, HirEnum, HirEnvironmentId,
     HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGlobal, HirImplementation, HirImport, HirItem, HirItemKind,
     HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirMethodCall, HirModule, HirNodes, HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId,
-    HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId,
-    HirTypeKind, HirVariant, OwnerId,
+    HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSiteId, HirStatementId, HirStatementKind, HirStruct, HirTrait,
+    HirTraitReference, HirTypeId, HirTypeKind, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::pointer;
@@ -44,6 +44,17 @@ import std::core::pointer;
 type struct HirLoweringFailure {
     reason: string;
     span:   SourceSpan;
+}
+
+/// A place whose code is lowered when the type check comes to it.
+type struct HirWrittenSite {
+    /// The call of a macro that is written there.
+    call:  NodeId;
+    span:  SourceSpan;
+    place: HirPlace;
+    /// The site whose macro is being pasted where the call is; none for one
+    /// the program writes outside every macro's code.
+    within: Option<HirSiteId>;
 }
 
 /// Code lowered to be added to a body.
@@ -68,6 +79,12 @@ type struct HirLowering {
     environments: HirEnvironments;
     /// Where what is being lowered is.
     place:    HirPlace;
+    /// Every site met so far, and how many of them came before the owner
+    /// being lowered.
+    sites:    [HirWrittenSite];
+    sites_before: i64;
+    /// The site whose code is being lowered.
+    pasted_at: Option<HirSiteId>;
     /// How many lambdas of each module were met so far.
     lambdas:  [u32];
     failures: [HirLoweringFailure];
@@ -82,7 +99,7 @@ type struct HirLowering {
         return HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
-            lambdas: lambdas, failures: [],
+            sites: [], sites_before: 0, pasted_at: Option::None, lambdas: lambdas, failures: [],
         };
     }
 
@@ -100,14 +117,91 @@ type struct HirLowering {
     /// Lower `code`, pasted at `site` in the body of `owner`, into nodes that
     /// follow those `owner` has.
     lower_piece(mut &this, owner: &HirOwner, code: &HirCode, site: &HirPlace) -> LoweredPiece {
+        this.follow(owner, site);
+        return this.piece(this.lower_given(code, SourceSpan::none()));
+    }
+
+    /// Lower the body of the macro called at `id` in the body of `owner`,
+    /// into nodes that follow those `owner` has.
+    ///
+    /// The macro's code is in an environment of its own, inside no other: no
+    /// name in it is the caller's.  What the call gives as code stands under
+    /// its parameter's name there and is lowered where that is pasted.  What
+    /// it gives as a value is worked out first, in the order the call is
+    /// written, and held by a local.
+    lower_site(mut &this, owner: &HirOwner, id: HirSiteId) -> LoweredPiece {
+        const site: HirWrittenSite = this.sites[id.index as i64];
+        this.pasted_at = Option::Some(id);
+        this.follow(owner, &site.place);
+        const call: &MacroCall = this.answers.table().macro_call(site.call).unwrap();
+        const written: MacroDecl* = this.macro_at(id);
+        const inside: HirPlace = HirPlace {
+            environment: this.environments.open(Option::None), around: Option::None, lambda_depth: site.place.lambda_depth,
+        };
+        mut statements: [HirStatementId] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            const parameter: DeclarationNode* = written.parameters[call.arguments[i].parameter];
+            if (DeclarationNode::var_of(parameter).code_kind().is_some()) {
+                this.environments.give(inside.environment, this.answers.binding(parameter.id), HirCode { piece: call.arguments[i].given, place: site.place });
+                continue;
+            }
+            match (call.arguments[i].given) {
+                PieceOfCode::Expression(value) => { statements.push(this.lower_macro_value(parameter, value, &inside)); }
+                _                              => { this.fail("code given to a parameter that takes a value", site.span); }
+            }
+        }
+        this.place = inside;
+        return this.piece(this.lower_pasted_block(statements, written.body.as_block(), site.span));
+    }
+
+    /// The macro the site `id` calls.
+    macro_at(&this, id: HirSiteId) -> MacroDecl* {
+        return DeclarationNode::macro_of(this.declared.declaration_of(this.answers.table().macro_call(this.sites[id.index as i64].call).unwrap().called));
+    }
+
+    /// What stands at the site `id` in the body of `owner` where its macro is
+    /// refused.
+    refused_site(mut &this, owner: &HirOwner, id: HirSiteId) -> LoweredPiece {
+        const site: HirWrittenSite = this.sites[id.index as i64];
+        this.follow(owner, &site.place);
+        return this.piece(this.add_expression(HirExpressionKind::Error([]), site.span, HirOrigin::Written));
+    }
+
+    /// The local of the macro lowered `inside` that holds `value`, worked out
+    /// where the call stands, for `parameter`.
+    private lower_macro_value(mut &this, parameter: DeclarationNode*, value: ExpressionNode*, inside: &HirPlace) -> HirStatementId {
+        const declared: VarDecl* = DeclarationNode::var_of(parameter);
+        const outside: HirPlace = this.place;
+        const given: HirExpressionId = this.lower_expression(value);
+        this.place = *inside;
+        const local: HirLocalId = this.declare(this.answers.binding(parameter.id), declared.name.spelling(), HirLocalKind::Parameter, declared.is_mutable,
+            parameter.span, declared.kw_span);
+        const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
+        const typed_as: HirTypeId = this.lower_type(declared.type_annotation);
+        this.place = outside;
+        return this.add_statement(HirStatementKind::Let(bound, Option::Some(typed_as), Option::Some(given)), value.span, HirOrigin::Written);
+    }
+
+    /// Start a piece of code that follows the nodes of `owner`, at `place`.
+    private follow(mut &this, owner: &HirOwner, place: &HirPlace) -> void {
         this.module_index = owner.module_index;
         this.nodes = HirNodes::after(owner);
-        this.place = *site;
-        const root: HirExpressionId = this.lower_given(code, SourceSpan::none());
+        this.place = *place;
+    }
+
+    /// The nodes lowered last, whose last is `root`.
+    private piece(mut &this, root: HirExpressionId) -> LoweredPiece {
         this.report_failures();
         const nodes: HirNodes = pointer::read(&this.nodes);
         pointer::write(&this.nodes, HirNodes::new());
         return LoweredPiece { nodes: nodes, root: root };
+    }
+
+    /// A site for the macro's call `call`, at `span` where lowering stands.
+    site(mut &this, call: NodeId, span: SourceSpan) -> HirSiteId {
+        const id: HirSiteId = HirSiteId { index: this.sites.length() as u32 };
+        this.sites.push(HirWrittenSite { call: call, span: span, place: this.place, within: this.pasted_at });
+        return id;
     }
 
     /// Report each thing lowering had no form for as the compiler's own
@@ -129,7 +223,10 @@ type struct HirLowering {
         // The owner takes its nodes, and the next one starts with none.
         const nodes: HirNodes = pointer::read(&this.nodes);
         pointer::write(&this.nodes, HirNodes::new());
-        this.environments.keep_first(0);
+        // What a site in it is given is lowered later, where this one's names
+        // are what they are now.
+        if (this.sites.length() == this.sites_before) { this.environments.keep_first(this.place.environment.index as i64); }
+        this.sites_before = this.sites.length();
         this.place.environment = this.environments.open(Option::None);
         mut key: Option<DefKey> = Option::None;
         if (item.definition.is_valid()) { key = Option::Some(this.defs.table_key(item.definition)); }

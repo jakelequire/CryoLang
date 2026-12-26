@@ -16,8 +16,8 @@ import compiler::typeck::{
     BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, TypeckResults, WaitingExpression,
 };
 import compiler::hir::{
-    HirAssembly, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirItemKind, HirLocalKind, HirOrigin, HirOwner, HirParameter, HirPatternId,
-    HirPatternKind, HirProgram, HirSignature, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind, OwnerId,
+    HirAssembly, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirExtent, HirField, HirItemKind, HirLocal, HirLocalKind, HirOrigin, HirOwner,
+    HirParameter, HirPatternId, HirPatternKind, HirProgram, HirSignature, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::types::{ CallableBound, MeasuredType, ResolutionContext, Type, TypeChecker, TypeKind, TypeRef };
@@ -98,18 +98,18 @@ type struct BodyChecker {
             form: Option::None, lambda_depth: 0,
             measures: false,
         };
-        made.make_room();
+        made.make_room(&HirExtent::nothing());
         return made;
     }
 
-    /// Have a place for each node the owner has, nothing known of those it
-    /// had none for.
-    private make_room(mut &this) -> void {
+    /// Have a place for each node the owner has, nothing known of those after
+    /// `since`, which it had none for.
+    make_room(mut &this, since: &HirExtent) -> void {
         this.results.make_room(this.owner);
         this.left.resize(this.owner.loop_count as i64, false);
         this.continued.resize(this.owner.loop_count as i64, false);
         this.written_through.resize(this.owner.locals.length(), false);
-        for (mut i: i64 = 0; i < this.owner.types.length(); i++) {
+        for (mut i: i64 = since.types; i < this.owner.types.length(); i++) {
             match (&this.owner.types[i].kind) {
                 HirTypeKind::TypeOf(_) => { this.measures = true; }
                 _                      => { }
@@ -137,7 +137,7 @@ type struct BodyChecker {
         const owner: &HirOwner = program.owner(id);
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         // A form writes what the function does.
-        if (form.is_none()) { TypeBounds::of(ctx, program).body(id); }
+        if (form.is_none()) { TypeBounds::of(ctx, program).body(id, &HirExtent::nothing()); }
         const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
         mut check: BodyChecker = BodyChecker::of(ctx, program, &checker, id, scope);
         match (&owner.item.kind) {
@@ -317,22 +317,27 @@ type struct BodyChecker {
     private statement(mut &this, id: HirStatementId) -> TypeRef {
         const written: &HirStatement = this.owner.statement(id);
         match (&written.kind) {
-            HirStatementKind::Expression(expression) => {
-                return match (&this.owner.expression(expression).kind) {
-                    HirExpressionKind::Match(subject, arms) => { this.match_statement(expression, subject, &arms) }
-                    HirExpressionKind::StaticMatch(choice)  => { this.static_statement(expression, &choice) }
-                    _                                       => {
-                        const dropped: TypeRef = this.expression(expression, TypeRef::invalid());
-                        this.warn_discarded(expression, dropped);
-                        dropped
-                    }
-                };
-            }
+            HirStatementKind::Expression(expression) => { return this.dropped(expression); }
             HirStatementKind::Let(pattern, annotation, initializer) => {
                 if (this.measures && annotation.is_some()) { this.measure(&[annotation.unwrap()]); }
                 return this.let_statement(written.span, written.origin, pattern, annotation, initializer);
             }
         }
+    }
+
+    /// Check `id`, an expression whose value is dropped; its type.
+    dropped(mut &this, id: HirExpressionId) -> TypeRef {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Match(subject, arms)                 => { this.match_statement(id, subject, &arms) }
+            HirExpressionKind::StaticMatch(choice)                  => { this.static_statement(id, &choice) }
+            HirExpressionKind::Site(site)                           => { this.dropped(this.paste(id, site)) }
+            HirExpressionKind::Block(block) if (block.gives_value) => { this.block(&block) }
+            _                                                       => {
+                const given: TypeRef = this.expression(id, TypeRef::invalid());
+                this.warn_discarded(id, given);
+                given
+            }
+        };
     }
 
     /// Warn of the statement `id`, which drops a value of type `dropped`,
@@ -377,8 +382,10 @@ type struct BodyChecker {
                           initializer: Option<HirExpressionId>) -> TypeRef {
         match (&this.owner.pattern(pattern).kind) {
             HirPatternKind::Binding(local) => {
-                const value: DeclaredValue = this.declared_value(this.owner.local(local).name, this.owner.local(local).span, span, origin,
-                    annotation, initializer);
+                const declared: &HirLocal = this.owner.local(local);
+                const given_to: GivenTo = if (declared.kind == HirLocalKind::Parameter) { GivenTo::MacroParameter(this.ctx.resolve_str(declared.name)) }
+                    else { GivenTo::Local(this.ctx.resolve_str(declared.name), declared.span) };
+                const value: DeclaredValue = this.declared_value(declared.name, given_to, span, origin, annotation, initializer);
                 this.results.locals[local.index as i64] = value.held;
                 return value.given;
             }
@@ -412,15 +419,15 @@ type struct BodyChecker {
         return DeclaredValue { given: given, held: declared.named };
     }
 
-    /// Check the declaration at `span` of `name`, written at `named`, a
-    /// local's, a global's or a constant's.  With no annotation its type is its initializer's, and
-    /// none where that gives no value.
-    declared_value(mut &this, name: SymbolStr, named: SourceSpan, span: SourceSpan, origin: HirOrigin, annotation: Option<HirTypeId>,
+    /// Check the declaration at `span` of `name`, a local's, a global's or a
+    /// constant's, whose value is `given_to` it.  With no annotation its type
+    /// is its initializer's, and none where that gives no value.
+    declared_value(mut &this, name: SymbolStr, given_to: GivenTo, span: SourceSpan, origin: HirOrigin, annotation: Option<HirTypeId>,
                    initializer: Option<HirExpressionId>) -> DeclaredValue {
         // One written `implement Trait` is the type of its value.
         const opaque: Option<&[HirTypeId]> = this.opaque_traits(annotation);
         const typed_as: Option<HirTypeId> = if (opaque.is_some()) { Option::None } else { annotation };
-        const value: DeclaredValue = this.initial_value(GivenTo::Local(this.ctx.resolve_str(name), named), typed_as, initializer);
+        const value: DeclaredValue = this.initial_value(given_to, typed_as, initializer);
         const given: TypeRef = value.given;
         mut held: TypeRef = if (typed_as.is_some()) { value.held } else { given };
         match (opaque) {
