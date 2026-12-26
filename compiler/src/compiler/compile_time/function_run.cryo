@@ -7,9 +7,9 @@
 
 namespace compiler::compile_time::function_run;
 
-import compiler::compile_time::{ LongRun, OutsideRecorder, ResultReader };
+import compiler::compile_time::{ LongRun, OutsideRecorder, ResultReader, UnfitResult };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::interpret::{ Address, Located, Machine, MirInterpreter, ProcessEnding, Scalar, ScalarForm, Stop, StopKind, StoppedCall };
+import compiler::interpret::{ Address, KeptTypes, Located, Machine, MirInterpreter, ProcessEnding, Scalar, ScalarForm, Stop, StopKind, StoppedCall };
 import compiler::mir::{ MirInstance, MirLocalId };
 import compiler::names::{ DefId, LangItem };
 import compiler::thir::{ BodyOwner };
@@ -25,6 +25,9 @@ type struct FailedRun {
     /// Where it stopped, and the calls that led there, the last one made
     /// first; none where it ended and gave what cannot be a constant.
     calls:   [StoppedCall];
+    /// The type that keeps what it gave from being a constant, where that is
+    /// one that owns something and does not implement `Constant`.
+    owning:  Option<TypeRef>;
 
     /// How many of the calls are shown from each end, where there are more.
     private const SHOWN_FIRST: i64 = 6;
@@ -40,7 +43,7 @@ type struct FailedRun {
             StopKind::Process(ending)         => { f"this code ended its process while it ran in the compiler, {FailedRun::ended_by(ending)}" }
             StopKind::Ended                   => { String::from("this code ended on another thread before it gave a value") }
         };
-        return FailedRun { code: ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message: headline, calls: FailedRun::from_place(calls, &span) };
+        return FailedRun { code: ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, message: headline, calls: FailedRun::from_place(calls, &span), owning: Option::None };
     }
 
     /// `calls` without those made after the one that was at `place`, where the
@@ -69,7 +72,12 @@ type struct FailedRun {
     report(&this, ctx: CompilationContext*, span: SourceSpan) -> Diagnostic {
         mut explained: Diagnostic = Diagnostic::error(this.code, this.message.clone()).at_with_label(span, "run while the program is compiled");
         if (this.code == ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT) {
-            explained = explained.help("a constant is made of numbers, `string`s, and structs, enums and arrays of a fixed length that hold only those; give one of them, or make this value when the program runs, without `#`");
+            explained = match (this.owning) {
+                Option::Some(held) => { FailedRun::with_owner(ctx, explained, held) }
+                Option::None       => {
+                    explained.help("a constant is made of numbers, texts, and structs, enums and arrays that hold only those; give one of them, or make this value when the program runs, without `#`")
+                }
+            };
         }
         const written: i64 = this.calls.length();
         // The code itself is what the report is headed at.
@@ -84,6 +92,19 @@ type struct FailedRun {
             explained = explained.with_note_at(if (i == 0) { f"it stopped here, in {name}" } else { f"called here, in {name}" }, this.calls[i].span);
         }
         return explained;
+    }
+
+    /// `report` with what may be done about `held`, a type with something to
+    /// release that does not implement `Constant`.
+    private static with_owner(ctx: CompilationContext*, report: Diagnostic, held: TypeRef) -> Diagnostic {
+        const shown: string = ctx.type_resolver.message_display(held);
+        const definition: DefId = ctx.decl_index.def_of(held, ctx.type_arena);
+        const rule: string = "a constant is never released, so a type with a destructor says by implementing `Constant` that its values may do without";
+        if (ctx.module_graph.in_standard_library(ctx.module_graph.declaring_module(definition))) {
+            return report.with_note(rule).help("`String` and `[T]` implement it: give what this holds in one of those, or make this value when the program runs, without `#`");
+        }
+        const explained: Diagnostic = report.with_note_at(f"`{shown}` is declared here", ctx.defs.span_of(definition)).with_note(rule);
+        return explained.help(f"implement `Constant` for `{shown}` where its fields say all there is to a value, as memory it allocated does and an open file does not; or make this value when the program runs, without `#`");
     }
 
     /// Whether `part` is the whole of the code at `span`, but for the `#`
@@ -110,22 +131,23 @@ type struct FailedRun {
 
 type struct FunctionRun {
     /// The constant that `body`, which takes nothing, gives when `interpreter`
-    /// runs it for the code at `span`.
-    static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<StaticData, FailedRun> {
-        const given: Option<Scalar> = FunctionRun::value(ctx, interpreter, body, span)?;
-        return match (ResultReader::read(ctx, &interpreter.machine, &given, FunctionRun::given_by(body), span)) {
+    /// runs it for the code at `span`, made ready as `kept` says.
+    static of(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<StaticData, FailedRun> {
+        const given: Option<Scalar> = FunctionRun::value(ctx, interpreter, body, kept, span)?;
+        return match (ResultReader::read(ctx, &interpreter.machine, &given, FunctionRun::given_by(body), kept, span)) {
             Result::Ok(constant) => { Result::Ok(constant) }
             Result::Err(unfit)   => {
-                const part: String = if (unfit.part.is_empty()) { String::from("it") } else { f"`{unfit.part}`" };
-                Result::Err(FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"what this code gives cannot be a constant: {part} {unfit.reason}", calls: [] })
+                const { part, reason, owning }: UnfitResult = unfit;
+                const named: String = if (part.is_empty()) { String::from("it") } else { f"`{part}`" };
+                Result::Err(FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"what this code gives cannot be a constant: {named} {reason}", calls: [], owning: owning })
             }
         };
     }
 
     /// The text that `body` gives, as by `of`: a `string`, or a value with
     /// its text in a `Str`.
-    static text(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<String, FailedRun> {
-        const place: Address = match (FunctionRun::value(ctx, interpreter, body, span)?) {
+    static text(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<String, FailedRun> {
+        const place: Address = match (FunctionRun::value(ctx, interpreter, body, kept, span)?) {
             Option::Some(Scalar::Pointer(address)) => { address }
             _                                      => { Address::null() }
         };
@@ -155,13 +177,13 @@ type struct FunctionRun {
 
     private static given_by(body: MirInstance*) -> TypeRef { return body.local_type(MirLocalId { index: 0 }); }
 
-    private static value(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, span: SourceSpan) -> Result<Option<Scalar>, FailedRun> {
+    private static value(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<Option<Scalar>, FailedRun> {
         mut long_run: LongRun = LongRun::new(ctx, span);
         mut recorder: OutsideRecorder = OutsideRecorder::into(&ctx.source.outside_reads);
         interpreter.machine.fixed_random = true;
         interpreter.machine.c.witness = Option::Some(&recorder);
         interpreter.machine.watcher = Option::Some(&long_run);
-        const ended: Result<Option<Scalar>, Stop> = interpreter.run_body(body);
+        const ended: Result<Option<Scalar>, Stop> = interpreter.run_body(body, kept);
         interpreter.machine.watcher = Option::None;
         interpreter.machine.c.witness = Option::None;
         ctx.source.outside_reads.settle();

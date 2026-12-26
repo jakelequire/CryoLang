@@ -4,10 +4,11 @@
 namespace compiler::thir::build_constants;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirPatternId, HirPatternKind, HirStatementKind };
-import compiler::thir::{ ExpressionId, LoweringFailure, ScopeId, ScopeKind, ThirBlock, ThirBuilder, ThirExpressionKind, ThirLiteral };
-import compiler::typeck::{ MemberAnswer };
-import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, TypeKind, TypeRef };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirLocalId, HirLocalKind, HirPatternId, HirPatternKind, HirStatementKind };
+import compiler::names::{ LangItem };
+import compiler::thir::{ ExpressionId, LoweringFailure, ScopeId, ScopeKind, ThirBlock, ThirBuilder, ThirExpressionKind, ThirFunctionUse, ThirLiteral };
+import compiler::typeck::{ BorrowOrigin, MemberAnswer };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, RefMutability, TypeKind, TypeRef };
 
 implement struct ThirBuilder {
     /// The call `called` that `id` runs while compiling: what it gave.  A
@@ -15,7 +16,7 @@ implement struct ThirBuilder {
     /// with the call as it is written.
     compile_time_run(mut &this, id: HirExpressionId, called: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         return match (this.ctx.const_table.given_by(this.owner.id, id)) {
-            Option::Some(constant) => { Result::Ok(this.constant(&constant, this.checked_type(id), span)) }
+            Option::Some(constant) => { this.given(this.constant(&constant, this.checked_type(id), span), this.is_kept_whole(id), span) }
             Option::None           => { this.expression(called) }
         };
     }
@@ -28,6 +29,70 @@ implement struct ThirBuilder {
             CompileTimeValue::Real(number)    => { ThirExpressionKind::Literal(ThirLiteral::Float(number)) }
             CompileTimeValue::Stored(block)   => { ThirExpressionKind::Constant(block) }
         }, held, span);
+    }
+
+    /// The value `constant`, read where it is written at `span`: itself where
+    /// it owns nothing or `is_kept` for good, else a copy of its own, which may
+    /// be changed and is released.
+    private given(mut &this, constant: ExpressionId, is_kept: boolean, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const held: TypeRef = this.type_of(constant);
+        if (is_kept || !this.ctx.needs_release(held)) { return Result::Ok(constant); }
+        match (this.copying(held)) {
+            Option::Some(copying) => { return this.copied_by(copying, constant, held, span); }
+            Option::None          => { }
+        }
+        // These copy as their parts do.
+        match (this.arena.kind_of(held)) {
+            TypeKind::Tuple => {
+                mut parts: [ExpressionId] = [];
+                for (mut i: i64 = 0; i < this.arena.lookup(held).as_tuple().elements.length(); i++) {
+                    const part: ExpressionId = this.add(ThirExpressionKind::Field(constant, i), this.arena.part_type(this.arena.lookup(held), i), span);
+                    parts.push(this.part_given(part, span)?);
+                }
+                return Result::Ok(this.add(ThirExpressionKind::Tuple(parts), held, span));
+            }
+            TypeKind::Array => {
+                mut elements: [ExpressionId] = [];
+                for (mut i: i64 = 0; i < this.arena.lookup(held).as_array().size; i++) {
+                    const at: ExpressionId = this.add(ThirExpressionKind::Literal(ThirLiteral::Integer(i as u128, false)), this.arena.get_i64(), span);
+                    elements.push(this.part_given(this.add(ThirExpressionKind::Index(constant, at), this.arena.lookup(held).as_array().element, span), span)?);
+                }
+                return Result::Ok(this.add(ThirExpressionKind::Array(elements), held, span));
+            }
+            _               => { }
+        }
+        this.refuse_copy(held, span);
+        return Result::Err(LoweringFailure { reason: "constant that cannot be copied", span: span, is_refused: true });
+    }
+
+    /// The value of `part`, a place in a constant, as a value of its own.
+    private part_given(mut &this, part: ExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const held: TypeRef = this.type_of(part);
+        return if (this.ctx.needs_release(held)) { this.given(part, false, span) } else { Result::Ok(this.add(ThirExpressionKind::Copy(part), held, span)) };
+    }
+
+    /// The method that copies a value of type `held`; none where nothing does.
+    private copying(&this, held: TypeRef) -> Option<ThirFunctionUse> { return this.ctx.method_given_to(this.ctx.declared.wellknown(LangItem::CloneClone), held); }
+
+    private copied_by(mut &this, copying: ThirFunctionUse, constant: ExpressionId, held: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const lent: ExpressionId = this.add(ThirExpressionKind::Borrow(constant, BorrowOrigin::Receiver), this.arena.get_reference_to(held, RefMutability::Immutable), span);
+        return this.call_function(copying, [lent], held, span);
+    }
+
+    private refuse_copy(&this, held: TypeRef, span: SourceSpan) -> void {
+        const shown: string = this.ctx.type_resolver.message_display(held);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, f"what this code gives has to be copied here, and `{shown}` does not implement `Clone`");
+        refusal = refusal.at_with_label(span, "run while the program is compiled");
+        refusal = refusal.with_note("it is made once and lies in the program: a `const` global is that value, and anywhere else each use is a copy, which may be changed and is released");
+        this.ctx.emit_diagnostic(refusal.help(f"implement `Clone` for `{shown}`, or keep the value in a `const` global and borrow it from there"));
+    }
+
+    /// Whether `id` is all a `const` global is given, which never releases it.
+    private is_kept_whole(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.item.kind) {
+            HirItemKind::Global(declared) => { !declared.mutable && declared.initializer == Option::Some(id) }
+            _                             => { false }
+        };
     }
 
     /// What stands for a value of type `held`, which has none.
@@ -52,11 +117,11 @@ implement struct ThirBuilder {
     known_local(mut &this, local: HirLocalId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         const held: TypeRef = this.decided_type(this.results.local_type(local));
         match (this.known_value(local, held)) {
-            Option::Some(value) => { return Result::Ok(this.add(value, held, span)); }
+            Option::Some(value) => { return this.given(this.add(value, held, span), false, span); }
             Option::None        => { }
         }
         match (this.known_part(local, span)) {
-            Option::Some(part) => { return Result::Ok(part); }
+            Option::Some(part) => { return part; }
             Option::None       => { }
         }
         const declared: &HirLocal = this.owner.local(local);
@@ -78,7 +143,7 @@ implement struct ThirBuilder {
 
     /// The part `local` names of what code gave while it was compiled, where a
     /// declaration takes that apart; none for any other local.
-    private known_part(mut &this, local: HirLocalId, span: SourceSpan) -> Option<ExpressionId> {
+    private known_part(mut &this, local: HirLocalId, span: SourceSpan) -> Option<Result<ExpressionId, LoweringFailure>> {
         if (this.owner.local(local).mutable) { return Option::None; }
         for (mut i: i64 = 0; i < this.owner.statements.length(); i++) {
             match (&this.owner.statements[i].kind) {
@@ -86,7 +151,7 @@ implement struct ThirBuilder {
                     // A step the check recorded makes another value of it.
                     if (this.results.adjustments.contains_key(&value.index)) { return Option::None; }
                     const constant: CompileTimeConstant = this.ctx.const_table.given_by(this.owner.id, value)?;
-                    return Option::Some(this.part_of(this.constant(&constant, this.checked_type(value), span), pattern, local, span));
+                    return Option::Some(this.given(this.part_of(this.constant(&constant, this.checked_type(value), span), pattern, local, span), false, span));
                 }
                 _ => { }
             }

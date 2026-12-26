@@ -1,0 +1,235 @@
+/// Making the value a run gave ready to be a constant.
+///
+/// A type with a destructor whose values may be constants implements the trait
+/// that says so, `Constant`, and the method of it is run on each such value
+/// that the result holds or leads to, a value before what it owns.  Which
+/// types those are is known before the run, so that their methods are built
+/// with it.
+
+namespace compiler::interpret::kept_values;
+
+import compiler::diag::{ SourceSpan };
+import compiler::interpret::{ AccessFault, Address, Layout, Located, MachineArgument, Meaning, MirInterpreter, Scalar, ScalarForm, Stop };
+import compiler::mir::{ MirBuilding, MirInstance, MirProgram, MissingPart, PlacedTable, WholeRun };
+import compiler::names::{ LangItem };
+import compiler::thir::{ ThirFunctionUse };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OverloadId, Type, TypeKey, TypeKind, TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::core::hash::{ Hash };
+
+/// The types a kept value may hold or lead to whose own method makes it ready.
+type struct KeptTypes {
+    /// That method, by `TypeRef::table_key`.
+    private methods: HashMap<TypeKey, OverloadId>;
+    /// The types with a value of one of those in what they hold or lead to.
+    private leading: HashSet<TypeKey>;
+
+    static none() -> KeptTypes { return KeptTypes { methods: HashMap::<TypeKey, OverloadId>::new(), leading: HashSet::<TypeKey>::new() }; }
+
+    /// Those a value of type `held` may hold or lead to, their methods built
+    /// into `program`; or what one of them comes to that has no body.
+    static of(ctx: mut CompilationContext*, program: mut MirProgram*, held: TypeRef) -> Result<KeptTypes, MissingPart> {
+        mut kept: KeptTypes = KeptTypes::none();
+        const layout: Layout = Layout::new(ctx.type_arena);
+        mut met: [TypeRef] = [ctx.type_arena.concrete(held)];
+        mut seen: HashSet<TypeKey> = HashSet::<TypeKey>::new();
+        seen.insert(met[0].table_key());
+        mut parts: [[TypeRef]] = [];
+        for (mut i: i64 = 0; i < met.length(); i++) {
+            const t: TypeRef = met[i];
+            match (KeptTypes::method_of(ctx, t)) {
+                Option::Some(method) => {
+                    const entry: OverloadId = match (MirBuilding::function(ctx, program, &method)) {
+                        Option::Some(built) => { built }
+                        Option::None        => { return Result::Err(MissingPart::Itself); }
+                    };
+                    const body: MirInstance* = program.bodies.function_body(entry);
+                    if (body == null) { return Result::Err(MissingPart::Itself); }
+                    match (WholeRun::missing_from(ctx, program, body)) {
+                        Option::Some(part) => { return Result::Err(part); }
+                        Option::None       => { }
+                    }
+                    kept.methods.insert(t.table_key(), entry);
+                    kept.leading.insert(t.table_key());
+                }
+                Option::None         => { }
+            }
+            mut inside: [TypeRef] = [];
+            for (part in KeptTypes::parts_of(&layout, program, t)) {
+                const known: TypeRef = ctx.type_arena.concrete(part);
+                if (!known.is_valid()) { continue; }
+                inside.push(known);
+                if (seen.insert(known.table_key())) { met.push(known); }
+            }
+            parts.push(inside);
+        }
+        kept.follow(&met, &parts);
+        return Result::Ok(kept);
+    }
+
+    /// The method that makes a value of type `t` ready; none where nothing of
+    /// its own releases one.
+    private static method_of(ctx: mut CompilationContext*, t: TypeRef) -> Option<ThirFunctionUse> {
+        if (ctx.destructor_of(t).is_none()) { return Option::None; }
+        return ctx.method_given_to(ctx.declared.wellknown(LangItem::ConstantPrepareConstant), t);
+    }
+
+    /// The types of what a value of type `t` holds, and of what an address
+    /// that is one leads to.
+    private static parts_of(layout: &Layout, program: MirProgram*, t: TypeRef) -> [TypeRef] {
+        mut found: [TypeRef] = [];
+        const shape: Type* = layout.type_of(t);
+        if (shape == null) { return found; }
+        match (shape.kind) {
+            TypeKind::Struct | TypeKind::Tuple      => { for (mut i: i64 = 0; i < layout.field_count(t); i++) { found.push(layout.field_type(t, i)); } }
+            TypeKind::Array                         => { found.push(shape.as_array().element); }
+            TypeKind::Pointer | TypeKind::Reference => { found.push(layout.pointee(t)); }
+            TypeKind::Enum                          => {
+                for (mut v: i64 = 0; v < shape.as_enum().variants.length(); v++) {
+                    for (mut i: i64 = 0; i < layout.payload_count(t, v); i++) { found.push(layout.payload_type(t, v, i)); }
+                }
+            }
+            // Any type the program makes an object of.
+            TypeKind::Object                        => {
+                const tables: &[PlacedTable] = &program.instances.tables;
+                for (mut i: i64 = 0; i < tables.length(); i++) { found.push(tables[i].table.owner); }
+            }
+            _                                       => { }
+        }
+        return found;
+    }
+
+    /// Find which of the types `met` lead to one with a method, `parts` being
+    /// what each holds and leads to.
+    private follow(mut &this, met: &[TypeRef], parts: &[[TypeRef]]) -> void {
+        mut is_changed: boolean = !this.methods.is_empty();
+        while (is_changed) {
+            is_changed = false;
+            for (mut i: i64 = 0; i < met.length(); i++) {
+                if (this.leads(met[i])) { continue; }
+                for (mut k: i64 = 0; k < parts[i].length(); k++) {
+                    if (!this.leads(parts[i][k])) { continue; }
+                    this.leading.insert(met[i].table_key());
+                    is_changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether a value of type `t`, a concrete one, holds or leads to one that
+    /// is made ready, or is one.
+    leads(&this, t: TypeRef) -> boolean { return this.leading.contains(&t.table_key()); }
+
+    /// The method that makes a value of type `t`, a concrete one, ready.
+    method(&this, t: TypeRef) -> Option<OverloadId> { return this.methods.get(&t.table_key()); }
+}
+
+/// A value to make ready.
+type struct UnreadyValue {
+    place: Address;
+    held:  TypeRef;
+    /// Whether it lies in a value whose type answers for what its addresses
+    /// lead to.
+    is_answered_for: boolean;
+}
+
+/// What tells a value to make ready from every other.
+type struct UnreadyKey with [Eq, Hash] {
+    at:   u64;
+    held: TypeKey;
+}
+
+implement struct MirInterpreter {
+    /// Make the value of type `held` that a run gave, `value`, ready to be a
+    /// constant, with all it holds and leads to.
+    make_ready(mut &this, value: &Option<Scalar>, held: TypeRef, kept: KeptTypes*, span: SourceSpan) -> Result<(), Stop> {
+        const whole: TypeRef = this.machine.ctx.type_arena.concrete(held);
+        if (!kept.leads(whole)) { return Result::Ok(()); }
+        mut waiting: [UnreadyValue] = [];
+        match (value) {
+            Option::Some(scalar) if (this.machine.layout.form(whole).is_some()) => { this.add_led_to(&waiting, &scalar, whole, false); }
+            Option::Some(Scalar::Pointer(place))                                => { waiting.push(UnreadyValue { place: place, held: whole, is_answered_for: false }); }
+            _                                                                   => { }
+        }
+        mut met: HashSet<UnreadyKey> = HashSet::<UnreadyKey>::new();
+        for (mut next: i64 = 0; next < waiting.length(); next++) {
+            const found: UnreadyValue = waiting[next];
+            if (!kept.leads(found.held) || !met.insert(UnreadyKey { at: found.place.at, held: found.held.table_key() })) { continue; }
+            this.make_one_ready(&found, kept, &waiting, span)?;
+        }
+        return Result::Ok(());
+    }
+
+    /// Make `found` ready, and add what it holds and leads to to `waiting`.
+    private make_one_ready(mut &this, found: &UnreadyValue, kept: KeptTypes*, waiting: mut &[UnreadyValue], span: SourceSpan) -> Result<(), Stop> {
+        const bytes: i64 = this.machine.layout.bytes(found.held);
+        // What is not there, or not whole, is no value.
+        if (!this.machine.memory.check(found.place, bytes).is_none()) { return Result::Ok(()); }
+        match (kept.method(found.held)) {
+            Option::Some(method) if (this.machine.holds_whole(found.place, found.held, span)?) => {
+                const receiver: TypeRef = this.machine.ctx.type_arena.lookup(this.machine.ctx.decl_index.entry_signature(method)).as_function().param_types[0];
+                this.call_body(this.program.bodies.function_body(method), &[MachineArgument { value: Scalar::Pointer(found.place), argument_type: receiver }], span)?;
+            }
+            _ => { }
+        }
+        const answered: boolean = found.is_answered_for || kept.method(found.held).is_some();
+        match (this.machine.layout.form(found.held)) {
+            Option::Some(form) => {
+                match (this.machine.memory.read(found.place, form)) {
+                    Result::Ok(scalar) => { this.add_led_to(waiting, &scalar, found.held, answered); }
+                    Result::Err(_)     => { }
+                }
+                return Result::Ok(());
+            }
+            Option::None       => { }
+        }
+        if (this.machine.layout.is_slice_reference(found.held)) { return this.add_slice(waiting, found); }
+        for (part in this.machine.parts(found.place, found.held, span)?) {
+            waiting.push(UnreadyValue { place: part.address, held: this.machine.ctx.type_arena.concrete(part.held), is_answered_for: answered });
+        }
+        return Result::Ok(());
+    }
+
+    /// Add the elements of the slice `found`.
+    private add_slice(&this, waiting: mut &[UnreadyValue], found: &UnreadyValue) -> Result<(), Stop> {
+        const layout: &Layout = &this.machine.layout;
+        const start: Result<Scalar, AccessFault> = this.machine.memory.read(found.place, ScalarForm::Pointer);
+        const length: Result<Scalar, AccessFault> = this.machine.memory.read(found.place.advanced(layout.field_offset(found.held, 1)), layout.form(layout.field_type(found.held, 1)).unwrap());
+        match ((start, length)) {
+            (Result::Ok(Scalar::Pointer(first)), Result::Ok(Scalar::Integer(count, _))) => {
+                this.add_row(waiting, first, layout.pointee(layout.field_type(found.held, 0)), count as i64);
+            }
+            _ => { }
+        }
+        return Result::Ok(());
+    }
+
+    /// Add what `scalar`, of type `held`, leads to where it is an address: one
+    /// value, or as many as there is room for behind an address whose holder's
+    /// type answers for it.
+    private add_led_to(&this, waiting: mut &[UnreadyValue], scalar: &Scalar, held: TypeRef, is_answered_for: boolean) -> void {
+        match (scalar) {
+            Scalar::Pointer(to)       => {
+                const behind: TypeRef = this.machine.layout.pointee(held);
+                if (!behind.is_valid()) { return; }
+                this.add_row(waiting, to, behind, if (is_answered_for) { this.machine.room_behind(to, behind) } else { 1 });
+            }
+            Scalar::Object(to, table) => {
+                match (this.machine.memory.meaning(table)) {
+                    Meaning::Table(behind) => { this.add_row(waiting, to, behind, 1); }
+                    _                      => { }
+                }
+            }
+            _                         => { }
+        }
+    }
+
+    private add_row(&this, waiting: mut &[UnreadyValue], first: Address, held: TypeRef, count: i64) -> void {
+        const known: TypeRef = this.machine.ctx.type_arena.concrete(held);
+        const each: i64 = this.machine.layout.bytes(known);
+        for (mut i: i64 = 0; i < count; i++) { waiting.push(UnreadyValue { place: first.advanced(i * each), held: known, is_answered_for: false }); }
+    }
+}
