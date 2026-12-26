@@ -35,7 +35,7 @@ import compiler::codegen::ops::{ ExprOps, IntrinsicEmitter, IRFlowEmitter, Symbo
 import compiler::codegen::state::{ FunctionRegistry, GlobalRegistry, StringCache };
 import compiler::mir::{ ObjectTable };
 import compiler::declarations::{ FunctionEffects, Inlining };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ PastedFrom, SourceSpan };
 
 
 /// A module's DWARF builder and file, both null unless `-g`.
@@ -50,6 +50,13 @@ type struct DebugInfoState {
     is_on(&this) -> boolean {
         return this.builder != null;
     }
+}
+
+/// A macro as a debugger knows it: a function whose code stands in line at
+/// each call.
+type struct DebuggedMacro {
+    declared: SourceSpan;
+    program:  mut void*;
 }
 
 /// A global of the module whose value is computed when the program starts,
@@ -93,6 +100,9 @@ type struct DeclarationEmitter {
     /// This module's own copy of each block its constants lead to, by the
     /// block's position in the constant table.
     blocks:      HashMap<i64, LValue>;
+    /// The macros whose code the module holds, once a debugger is told of
+    /// them.
+    macros:      [DebuggedMacro];
 
     /// While a `![caller_location]` function's body is emitted, the trailing
     /// parameter its callers pass the address of their `Location` in; null
@@ -111,6 +121,7 @@ type struct DeclarationEmitter {
         return DeclarationEmitter {
             started:     [],
             blocks:      HashMap::<i64, LValue>::new(),
+            macros:      [],
             caller_location: LValue::null(),
             llvm_module: null,
             builder:     null,
@@ -446,12 +457,44 @@ type struct DeclarationEmitter {
     /// it is written in, which for an instance is its template's, so that
     /// functions of one name are told apart in a backtrace.  One that is
     /// named with its path keeps that.
-    private debug_name(&this, function_: &ModuleFunction) -> String {
-        const written: string = this.resolve(function_.name);
+    private debug_name(&this, written: string, file: string) -> String {
         if (QualifiedName::segment_count(written) > 1) { return String::from_string(written); }
-        mut home: ModulePath = this.ctx.names.module_of_file(function_.span.file);
+        mut home: ModulePath = this.ctx.names.module_of_file(file);
         if (!home.is_valid()) { home = this.ctx.module_graph.modules[this.module_index].namespace_path(); }
         return if (home.is_valid()) { f"{this.ctx.intern_table.shown(home.decl_name())}::{written}" } else { String::from_string(written) };
+    }
+
+    /// What a debugger knows the code `name` as, declared at `line` of `file`
+    /// and holding the symbol `linkage`, which is empty for a macro's.
+    private debugged_program(&this, name: String, linkage: string, linkage_length: u64, file: mut void*, line: u32) -> mut void* {
+        const builder: mut void* = this.debug_info.builder;
+        return llvm::LLVMDIBuilderCreateFunction(
+            builder, file, name.as_c_string() as string, name.length() as u64, linkage, linkage_length, file, line,
+            llvm::LLVMDIBuilderCreateSubroutineType(builder, file, null, 0, 0),
+            0,        // IsLocalToUnit
+            1,        // IsDefinition
+            line,     // ScopeLine
+            0,        // Flags
+            // IsOptimized: a debugger warns of locals and lines that
+            // optimization dropped or moved.
+            this.ctx.options.opt_level > 0 ? 1 : 0);
+    }
+
+    /// What a debugger knows the macro that `pasted` calls as.
+    debugged_macro(mut &this, pasted: &PastedFrom) -> mut void* {
+        for (known in this.macros.iterate_references()) {
+            if (known.declared == pasted.declared) { return known.program; }
+        }
+        const program: mut void* = this.debugged_program(this.debug_name(pasted.name, pasted.declared.file), "", 0,
+            this.debugged_file(pasted.declared.file), pasted.declared.start_line);
+        this.macros.push(DebuggedMacro { declared: pasted.declared, program: program });
+        return program;
+    }
+
+    /// What a debugger knows the source file `file` as.
+    debugged_file(&this, file: string) -> mut void* {
+        const name: string = this.ctx.program_file_names.name_of(file);
+        return llvm::LLVMDIBuilderCreateFile(this.debug_info.builder, name, name.length() as u64, ".", 1);
     }
 
     /// Attach a DWARF DISubprogram to `fn_val` and set the builder's
@@ -462,12 +505,8 @@ type struct DeclarationEmitter {
     /// parameter list (sufficient for function-level file:line backtraces;
     /// per-argument types and per-statement line granularity are follow-ups).
     emit_debug_subprogram(mut &this, fn_val: LValue, function_: &ModuleFunction) -> void {
-        const ctx_ptr: mut CompilationContext* = this.ctx;
         if (!this.debug_info.is_on()) { return; }
         if (!fn_val.is_valid()) { return; }
-
-        const dib:  mut void* = this.debug_info.builder;
-        const file: mut void* = this.debug_info.file;
 
         mut line: u32 = function_.span.start_line;
         if (line == 0) { line = 1; }
@@ -484,12 +523,6 @@ type struct DeclarationEmitter {
         // the function scoped to one SP.
         mut sp: mut void* = llvm::LLVMGetSubprogram(fn_val.raw);
         if (sp == null) {
-            const subroutine_ty: mut void* = llvm::LLVMDIBuilderCreateSubroutineType(
-                dib, file, null, 0, 0);
-
-            const name: String = this.debug_name(function_);
-            const name_len: u64 = name.length() as u64;
-
             // DW_AT_linkage_name: the function's actual ELF symbol (the mangled
             // name LLVM emits for `fn_val`).  Setting this to exactly the ELF
             // symbol is what lets perf/gdb/lldb bridge a sampled address -> ELF
@@ -498,20 +531,8 @@ type struct DeclarationEmitter {
             // symbol, not the source name, or the bridge never matches.
             mut link_len: u64 = 0;
             const linkage: string = llvm::LLVMGetValueName2(fn_val.raw, &link_len);
-
-            // IsOptimized: reflect the build's opt level so debuggers know to
-            // warn about optimized-out locals / reordered code.
-            mut is_opt: i32 = 0;
-            if (ctx_ptr.options.opt_level > 0) { is_opt = 1; }
-
-            sp = llvm::LLVMDIBuilderCreateFunction(
-                dib, file, name.as_c_string() as string, name_len, linkage, link_len, file, line,
-                subroutine_ty,
-                0,        // IsLocalToUnit
-                1,        // IsDefinition
-                line,     // ScopeLine
-                0,        // Flags
-                is_opt);  // IsOptimized
+            sp = this.debugged_program(this.debug_name(this.resolve(function_.name), function_.span.file), linkage, link_len,
+                this.debug_info.file, line);
             llvm::LLVMSetSubprogram(fn_val.raw, sp);
         }
 

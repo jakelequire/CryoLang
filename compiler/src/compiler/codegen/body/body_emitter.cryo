@@ -5,7 +5,7 @@ namespace compiler::codegen::body::body_emitter;
 
 import compiler::codegen::{ ArgClass, CodegenContext, LBasicBlock, LContext, llvm, LType, LTypeKind, LValue, ParamPlan, SignaturePlan };
 import compiler::codegen::body::{ JoinedBlocks, PendingFunctions, ValueLocals };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::mir::{
     MirBody, MirConstant, MirConstantValue, MirInstance, MirLocalId, MirOperand, MirOrigin, MirPlace, MirProjection, MirScopeId, MirSourceScope, MirStatement,
     MirStatementKind,
@@ -577,26 +577,35 @@ type struct BodyEmitter {
     private stand_at(mut &this, origin: &MirOrigin) -> void {
         if (!this.cg.debug_info.is_on()) { return; }
         const program: mut void* = llvm::LLVMGetSubprogram(this.function_.raw);
-        const at: SourceSpan = origin.span.outermost();
-        if (program == null || !at.has_location()) { return; }
-        llvm::LLVMSetCurrentDebugLocation2(this.cg.builder.raw, llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw,
-            at.start_line, at.start_col, this.scope_of(origin.scope, program), null));
+        if (program == null || !origin.span.outermost().has_location()) { return; }
+        llvm::LLVMSetCurrentDebugLocation2(this.cg.builder.raw, this.place_of(&origin.span, origin.scope, program));
+    }
+
+    /// Where a debugger finds the code written at `span`, in the source scope
+    /// `scope` of the function `program`: a macro's own code is in the macro,
+    /// which stands in line at the call.
+    private place_of(mut &this, span: &SourceSpan, scope: MirScopeId, program: mut void*) -> mut void* {
+        const called_at: mut void* = if (span.pasted == null) { null } else { this.place_of(&span.pasted.call, scope, program) };
+        return llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw, span.start_line, span.start_col,
+            this.scope_of(scope, span.pasted, program), called_at);
     }
 
     /// What a debugger knows the source scope `scope` of the function
-    /// `program` as: the function itself for the outermost, and a block in
-    /// the one around it for any other.
-    private scope_of(mut &this, scope: MirScopeId, program: mut void*) -> mut void* {
+    /// `program` as, for code that `pasted` put there: the innermost block
+    /// around it of the same code, or that code's macro, or the function,
+    /// where no block is.
+    private scope_of(mut &this, scope: MirScopeId, pasted: PastedFrom*, program: mut void*) -> mut void* {
         const at: i64 = scope.index as i64;
         const written: &MirSourceScope = &this.body.source_scopes[at];
         const outer: MirScopeId = match (written.parent) {
             Option::Some(parent) => { parent }
-            Option::None         => { return program; }
+            Option::None         => { return if (pasted == null) { program } else { this.cg.decl.debugged_macro(pasted) }; }
         };
+        if (written.span.pasted != pasted) { return this.scope_of(outer, pasted, program); }
         if (this.scopes[at] == null) {
-            const opened: SourceSpan = written.span.outermost();
-            this.scopes[at] = llvm::LLVMDIBuilderCreateLexicalBlock(this.cg.debug_info.builder, this.scope_of(outer, program),
-                this.cg.debug_info.file, opened.start_line, opened.start_col);
+            const file: mut void* = if (pasted == null) { this.cg.debug_info.file } else { this.cg.decl.debugged_file(written.span.file) };
+            this.scopes[at] = llvm::LLVMDIBuilderCreateLexicalBlock(this.cg.debug_info.builder, this.scope_of(outer, pasted, program),
+                file, written.span.start_line, written.span.start_col);
         }
         return this.scopes[at];
     }
