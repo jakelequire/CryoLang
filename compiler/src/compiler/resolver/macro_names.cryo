@@ -72,32 +72,43 @@ implement struct NameResolver {
     /// is for.
     walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, written: &[ExpressionNode*], called: DefId) -> void {
         const taken: MacroDecl* = DeclarationNode::macro_of(this.ctx.declared.declaration_of(called));
-        mut is_refused: boolean = this.refuse_macro_call(e, node, called, taken);
-        const outside: boolean = this.ctx.resolutions.enter_macro(true);
-        this.stamp_type_argument_list(&node.generic_args);
-        mut arguments: [MacroArgument] = [];
+        mut is_refused: boolean = this.refuse_hidden_macro(called, node.callee.span);
+        // What each argument is read as; none for one that is refused.
+        mut read: [Option<MacroArgument>] = [];
         // The argument each parameter is given, by position.
         mut giving: [i64] = [];
         for (mut i: i64 = 0; i < taken.parameters.length(); i++) { giving.push(-1); }
         for (mut i: i64 = 0; i < written.length(); i++) {
-            const value: ExpressionNode* = ExpressionNode::argument_value(written[i]);
             match (this.parameter_given(written, i, taken, &giving)) {
                 Option::Some(parameter) => {
                     giving[parameter] = i;
                     this.ctx.resolutions.give(written[i].id, taken.parameters[parameter].id);
-                    match (this.given_as(value, taken, parameter)) {
-                        Option::Some(given) => { arguments.push(MacroArgument { parameter: parameter, given: given }); }
-                        Option::None        => { is_refused = true; }
-                    }
+                    read.push(this.given_as(ExpressionNode::argument_value(written[i]), taken, parameter));
                 }
-                Option::None => {
-                    is_refused = true;
-                    this.walk_unplaced_argument(value);
+                Option::None => { read.push(Option::None); }
+            }
+            if (read[i].is_none()) { is_refused = true; }
+        }
+        if (!is_refused) { is_refused = this.refuse_missing_arguments(written.length(), taken, &giving, e.span); }
+        // What a refused call is given is never read, and code is where it is
+        // pasted; the rest is read here, once.
+        const outside: boolean = this.ctx.resolutions.enter_macro(is_refused || this.ctx.resolutions.is_in_macro());
+        this.stamp_type_argument_list(&node.generic_args);
+        mut arguments: [MacroArgument] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const value: ExpressionNode* = ExpressionNode::argument_value(written[i]);
+            match (read[i]) {
+                Option::Some(argument) => {
+                    const is_code: boolean = DeclarationNode::var_of(taken.parameters[argument.parameter]).code_kind().is_some();
+                    const around: boolean = this.ctx.resolutions.enter_macro(is_code || this.ctx.resolutions.is_in_macro());
+                    this.walk_given(value, argument.given);
+                    this.ctx.resolutions.enter_macro(around);
+                    arguments.push(argument);
                 }
+                Option::None => { this.walk_unplaced_argument(value); }
             }
         }
         this.ctx.resolutions.enter_macro(outside);
-        if (!is_refused) { is_refused = this.refuse_missing_arguments(written.length(), taken, &giving, e.span); }
         if (is_refused) {
             this.ctx.resolutions.restate(node.callee.id, Res::Err);
             this.ctx.resolutions.refuse(e.id);
@@ -106,20 +117,16 @@ implement struct NameResolver {
         }
     }
 
-    /// Refuse the call `e` of the macro `called`, declared as `taken`, for
-    /// what it calls and not for what it gives; whether it was refused.
-    private refuse_macro_call(&this, e: ExpressionNode*, node: CallExpr*, called: DefId, taken: MacroDecl*) -> boolean {
-        match (this.ctx.hidden_call(called, this.resolver.current_module_path(), node.callee.span)) {
+    /// Refuse a call, at `callee`, of the macro `called` where it is not
+    /// visible; whether it was refused.
+    private refuse_hidden_macro(&this, called: DefId, callee: SourceSpan) -> boolean {
+        return match (this.ctx.hidden_call(called, this.resolver.current_module_path(), callee)) {
             Option::Some(refusal) => {
                 this.ctx.diagnostics.emit(refusal);
-                return true;
+                true
             }
-            Option::None => { }
-        }
-        if (taken.generic_params.is_empty()) { return false; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "calling a macro with type parameters is not available yet");
-        this.ctx.diagnostics.emit(d.at_with_label(e.span, "written correctly, but nothing expands it"));
-        return true;
+            Option::None => { false }
+        };
     }
 
     /// The parameter of `taken` that argument `i` of a call given `written`
@@ -196,10 +203,19 @@ implement struct NameResolver {
         }
     }
 
-    /// Resolve the names in `value`, given for the parameter of `taken` at
-    /// position `parameter`, and read it as the kind of code the parameter
-    /// takes; refused, and none, where it is not of that kind.
-    private given_as(mut &this, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<PieceOfCode> {
+    /// Resolve the names in `value`, an argument read as `given`.
+    private walk_given(mut &this, value: ExpressionNode*, given: PieceOfCode) -> void {
+        match (given) {
+            PieceOfCode::Type(annotation) => { this.stamp_annotation(annotation); }
+            PieceOfCode::Expression(held) => { this.walk_expr(held); }
+            PieceOfCode::Block(_)         => { this.walk_expr(value); }
+        }
+    }
+
+    /// `value`, given for the parameter of `taken` at position `parameter`,
+    /// as the kind of code the parameter takes; refused, and none, where it is
+    /// not of that kind.
+    private given_as(&this, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<MacroArgument> {
         const declared: VarDecl* = DeclarationNode::var_of(taken.parameters[parameter]);
         const read: Option<PieceOfCode> = match (declared.code_kind()) {
             Option::None                       => { this.read_as_value(value) }
@@ -208,16 +224,13 @@ implement struct NameResolver {
             Option::Some(CodeKind::Block)      => { this.read_as_block(value) }
             Option::Some(_)                    => { Option::None }
         };
-        match (read) {
-            Option::Some(PieceOfCode::Type(annotation)) => { this.stamp_annotation(annotation); }
-            Option::Some(PieceOfCode::Expression(held)) => { this.walk_expr(held); }
-            Option::Some(PieceOfCode::Block(_))         => { this.walk_expr(value); }
-            Option::None                                => {
+        return match (read) {
+            Option::Some(given) => { Option::Some(MacroArgument { parameter: parameter, given: given }) }
+            Option::None        => {
                 this.refuse_given(value, taken, declared);
-                this.walk_unplaced_argument(value);
+                Option::None
             }
-        }
-        return read;
+        };
     }
 
     /// `value` as what a parameter that takes a value is given: braces make
