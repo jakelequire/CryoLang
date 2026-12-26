@@ -19,13 +19,13 @@ import std::collections::string::{ String };
 import std::core::option::{ Option };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
-    AlignofExpr, annotation_span, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeExpr, CodeKind, DeclarationNode, DeclKind,
-    DestructureBinding, DestructureDecl, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr,
-    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, LambdaExpr, MacroDecl,
-    MatchArmNode, MemberAccessExpr, MethodDecl, NamedAnnotation, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr,
-    ProgramNode, ProjectionAnnotation, RangeExpr, ReturnStmt, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr,
-    StaticMatchStmt, Stmt, StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl,
-    TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk, WrittenName, WrittenPath,
+    AlignofExpr, annotation_span, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation, CodeExpr, CompileTimeForm,
+    DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock,
+    FieldDecl, ForInStmt, FormatStringExpr, ForStmt, FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle,
+    InsertionExpr, IntrinsicDecl, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MemberAccessExpr, MethodDecl, NamedAnnotation, NewExpr, Node, NodeId,
+    ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation, RangeExpr, ReturnStmt, ScopeResolutionExpr, SizeofExpr,
+    StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt, StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr, TraitBound,
+    TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, Walk, WhileStmt, WrittenName, WrittenPath,
 };
 import compiler::modules::{ CRecordRef, ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch };
 import compiler::utils::{ Log, LogArea, LogLevel };
@@ -84,9 +84,15 @@ type struct NameResolver {
     /// What `$` inserts, while it is visited: only there does a name stand
     /// for the code a macro is given.
     inserted: ExpressionNode*;
-    /// The parameters of the macro being walked that take code, and of what
-    /// kind.
-    code_parameters: [Pair<SymbolID, CodeKind>];
+    /// The parameters of the macro being walked that take code, and what code
+    /// each takes.
+    code_parameters: [Pair<SymbolID, CodeAnnotation*>];
+    /// The insertion that hands code on whole to another macro, while it is
+    /// visited: only there does `$body` stand with none of its values.
+    handed_on: ExpressionNode*;
+    /// Whether a loop the macro being walked writes, or one it hands code to
+    /// as a `#loop`, is around the walk.
+    in_loop: boolean;
     /// Whether a `return` where the walk is would be a macro's own: it is
     /// written in one, and in no lambda there.
     returns_from_macro: boolean;
@@ -120,6 +126,8 @@ type struct NameResolver {
             callee:            null,
             inserted:          null,
             code_parameters:   [],
+            handed_on:         null,
+            in_loop:           false,
             returns_from_macro: false,
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
@@ -4338,7 +4346,7 @@ implement trait Walk for struct NameResolver {
             ResSlot::Answered(r) => {
                 if (this.callee != e && this.names_macro(r.def_id())) {
                     this.refuse_macro_as_value(e, this.resolver.intern_table.resolve(node.name));
-                } else if (this.inserted != e && this.code_named(r).is_some()) {
+                } else if (this.inserted != e && this.code_named(r) != null) {
                     this.refuse_code_as_value(e, this.resolver.intern_table.resolve(node.name));
                 } else {
                     this.ctx.resolutions.answer(e.id, r);
@@ -4433,7 +4441,12 @@ implement trait Walk for struct NameResolver {
         match (node.code) {
             PieceOfCode::Block(block) => {
                 this.resolver.enter_scope(ScopeKind::Block, "<block>", e.span);
-                this.declare_parameters(&node.parameters, "block");
+                // `_` names nothing, however many values the block leaves unread.
+                mut named: [DeclarationNode*] = [];
+                for (mut i: i64 = 0; i < node.parameters.length(); i++) {
+                    if (DeclarationNode::var_of(node.parameters[i]).name.text(this.resolver.intern_table) != "_") { named.push(node.parameters[i]); }
+                }
+                this.declare_parameters(&named, "block");
                 this.visit_block_contents(block);
                 this.resolver.exit_scope();
             }
@@ -4445,23 +4458,21 @@ implement trait Walk for struct NameResolver {
     /// Resolve the names of a macro where it is declared, like a function's:
     /// whoever calls it, and whether anyone does, they mean the same.
     walk_macro(mut &this, d: DeclarationNode*, node: MacroDecl*) -> void {
-        const outside: boolean = this.ctx.resolutions.enter_macro(true);
         this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table), d.span);
         this.declare_generics(node.generic_params);
         this.declare_parameters(&node.parameters, "macro");
         for (mut i: i64 = 0; i < node.parameters.length(); i++) {
-            match (DeclarationNode::var_of(node.parameters[i]).code_kind()) {
-                Option::Some(kind) => { this.code_parameters.push(Pair::new(this.ctx.resolutions.binding(node.parameters[i].id), kind)); }
-                Option::None       => { }
-            }
+            const taken: CodeAnnotation* = DeclarationNode::var_of(node.parameters[i]).code_taken();
+            if (taken != null) { this.code_parameters.push(Pair::new(this.ctx.resolutions.binding(node.parameters[i].id), taken)); }
         }
         this.stamp_trait_bounds(&node.trait_bounds);
+        const outside: boolean = this.ctx.resolutions.enter_macro(true);
         this.returns_from_macro = true;
         this.visit_block_contents(node.body);
         this.returns_from_macro = false;
+        this.ctx.resolutions.enter_macro(outside);
         this.code_parameters.clear();
         this.resolver.exit_scope();
-        this.ctx.resolutions.enter_macro(outside);
     }
 
     walk_insertion(mut &this, e: ExpressionNode*, node: InsertionExpr*) -> void {
@@ -4633,11 +4644,14 @@ implement trait Walk for struct NameResolver {
 
         // Visit body
         const outside: boolean = this.returns_from_macro;
+        const repeated: boolean = this.in_loop;
         this.returns_from_macro = false;
+        this.in_loop = false;
         if (node.body != null) {
             this.walk_stmt(node.body);
         }
         this.returns_from_macro = outside;
+        this.in_loop = repeated;
 
         this.resolver.exit_scope();
     }
@@ -4650,6 +4664,37 @@ implement trait Walk for struct NameResolver {
             this.ctx.diagnostics.emit(d.help("write the macro's value as its last line, without `;`; `#return` returns from the function the macro is called in"));
         }
         ReturnStmt::walk_children(node, this);
+    }
+
+    /// `#return` is a macro's own way out of the function that calls it.
+    walk_form(mut &this, span: SourceSpan, node: CompileTimeForm*) -> void {
+        match (*node) {
+            CompileTimeForm::Return(_) if (!this.returns_from_macro) => {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#return` stands only in a macro's own code");
+                d = d.at_with_label(span, if (this.ctx.resolutions.is_in_macro()) { "not directly in a macro's code" } else { "in no macro's code" });
+                this.ctx.diagnostics.emit(d.help("it returns from the function the macro is called in; everywhere else, write `return`"));
+            }
+            _ => { }
+        }
+        CompileTimeForm::walk_children(node, this);
+    }
+
+    walk_loop(mut &this, s: Stmt*, node: LoopStmt*) -> void { this.walk_repeated(node.body); }
+
+    walk_while(mut &this, s: Stmt*, node: WhileStmt*) -> void {
+        this.walk_expr(node.condition);
+        this.walk_repeated(node.body);
+    }
+
+    walk_do_while(mut &this, s: Stmt*, node: DoWhileStmt*) -> void {
+        this.walk_repeated(node.body);
+        this.walk_expr(node.condition);
+    }
+
+    walk_for(mut &this, s: Stmt*, node: ForStmt*) -> void {
+        this.walk_expr(node.condition);
+        this.walk_stmt(node.update);
+        this.walk_repeated(node.body);
     }
 
     // Leaf expressions: no name resolution needed
@@ -4766,7 +4811,7 @@ implement trait Walk for struct NameResolver {
                 }
             }
         }
-        this.walk_stmt(node.body);
+        this.walk_repeated(node.body);
         this.resolver.exit_scope();
         this.resolver.exit_scope();
     }

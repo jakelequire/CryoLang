@@ -11,8 +11,8 @@ import compiler::names::{ DefId, DefKind, Res, ResSlot };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    CallExpr, CodeAnnotation, CodeKind, DeclarationNode, ExpressionNode, ExprKind, IdentifierExpr, InsertionExpr, MacroDecl, PieceOfCode, Stmt, TypeAnnotation,
-    VarDecl,
+    CallExpr, CodeAnnotation, CodeExpr, CodeKind, DeclarationNode, ExpressionNode, ExprKind, IdentifierExpr, InsertionExpr, MacroDecl, PieceOfCode, Stmt,
+    TypeAnnotation, VarDecl,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -47,6 +47,31 @@ implement struct NameResolver {
             d = d.at_with_label(node.trailing_comma, "no argument after it");
             this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(node.trailing_comma, "", "remove it")));
         }
+        const taken: CodeAnnotation* = this.code_pasted(node.callee);
+        if (taken != null && taken.kind.takes_values()) { this.refuse_values_given(node.callee, taken, arguments.length(), e.span); }
+    }
+
+    /// The code the insertion `e`, visited already, pastes; null for anything
+    /// else.
+    private code_pasted(&this, e: ExpressionNode*) -> CodeAnnotation* {
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
+        if (insertion == null) { return null; }
+        return match (this.ctx.resolutions.name(insertion.value.id)) {
+            ResSlot::Answered(answer) => { this.code_named(answer) }
+            _                         => { null }
+        };
+    }
+
+    /// Refuse `inserted`, code taken as `taken`, where it is pasted at `span`
+    /// with `count` values and is given another number of them.
+    private refuse_values_given(&this, inserted: ExpressionNode*, taken: CodeAnnotation*, count: i64, span: SourceSpan) -> void {
+        const wanted: i64 = taken.parameters.length();
+        if (count == wanted) { return; }
+        const written: string = ExpressionNode::spell(inserted, this.resolver.intern_table);
+        const code: ErrorCode = if (count < wanted) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS };
+        mut d: Diagnostic = Diagnostic::error(code, f"`{written}` pastes {taken.what()}, but {count} were supplied");
+        d = d.at_with_label(span, if (count < wanted) { "a value is missing" } else { "more values than it takes" });
+        this.ctx.diagnostics.emit(d.also_at(taken.span, "what it takes is said here"));
     }
 
     /// The macro `callee`, visited already, names; an invalid definition for
@@ -72,31 +97,43 @@ implement struct NameResolver {
     /// is for.
     walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, written: &[ExpressionNode*], called: DefId) -> void {
         const taken: MacroDecl* = DeclarationNode::macro_of(this.ctx.declared.declaration_of(called));
-        mut is_refused: boolean = this.refuse_macro_call(e, node, called, taken);
-        const outside: boolean = this.ctx.resolutions.enter_macro(true);
-        this.stamp_type_argument_list(&node.generic_args);
-        mut arguments: [MacroArgument] = [];
+        mut is_refused: boolean = this.refuse_hidden_macro(called, node.callee.span);
+        // What each argument is read as; none for one that is refused.
+        mut read: [Option<MacroArgument>] = [];
         // The argument each parameter is given, by position.
         mut giving: [i64] = [];
         for (mut i: i64 = 0; i < taken.parameters.length(); i++) { giving.push(-1); }
         for (mut i: i64 = 0; i < written.length(); i++) {
-            const value: ExpressionNode* = ExpressionNode::argument_value(written[i]);
             match (this.parameter_given(written, i, taken, &giving)) {
                 Option::Some(parameter) => {
                     giving[parameter] = i;
-                    match (this.given_as(value, taken, parameter)) {
-                        Option::Some(given) => { arguments.push(MacroArgument { parameter: parameter, given: given }); }
-                        Option::None        => { is_refused = true; }
-                    }
+                    this.ctx.resolutions.give(written[i].id, taken.parameters[parameter].id);
+                    read.push(this.given_as(ExpressionNode::argument_value(written[i]), taken, parameter));
                 }
-                Option::None => {
-                    is_refused = true;
-                    this.walk_unplaced_argument(value);
+                Option::None => { read.push(Option::None); }
+            }
+            if (read[i].is_none()) { is_refused = true; }
+        }
+        if (!is_refused) { is_refused = this.refuse_missing_arguments(written.length(), taken, &giving, e.span); }
+        // What a refused call is given is never read, and code is where it is
+        // pasted; the rest is read here, once.
+        const outside: boolean = this.ctx.resolutions.enter_macro(is_refused || this.ctx.resolutions.is_in_macro());
+        this.stamp_type_argument_list(&node.generic_args);
+        mut arguments: [MacroArgument] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const value: ExpressionNode* = ExpressionNode::argument_value(written[i]);
+            match (read[i]) {
+                Option::Some(argument) => {
+                    const code: CodeAnnotation* = DeclarationNode::var_of(taken.parameters[argument.parameter]).code_taken();
+                    const around: boolean = this.ctx.resolutions.enter_macro(code != null || this.ctx.resolutions.is_in_macro());
+                    this.walk_given(value, argument.given, code);
+                    this.ctx.resolutions.enter_macro(around);
+                    arguments.push(argument);
                 }
+                Option::None => { this.walk_unplaced_argument(value); }
             }
         }
         this.ctx.resolutions.enter_macro(outside);
-        if (!is_refused) { is_refused = this.refuse_missing_arguments(written.length(), taken, &giving, e.span); }
         if (is_refused) {
             this.ctx.resolutions.restate(node.callee.id, Res::Err);
             this.ctx.resolutions.refuse(e.id);
@@ -105,20 +142,16 @@ implement struct NameResolver {
         }
     }
 
-    /// Refuse the call `e` of the macro `called`, declared as `taken`, for
-    /// what it calls and not for what it gives; whether it was refused.
-    private refuse_macro_call(&this, e: ExpressionNode*, node: CallExpr*, called: DefId, taken: MacroDecl*) -> boolean {
-        match (this.ctx.hidden_call(called, this.resolver.current_module_path(), node.callee.span)) {
+    /// Refuse a call, at `callee`, of the macro `called` where it is not
+    /// visible; whether it was refused.
+    private refuse_hidden_macro(&this, called: DefId, callee: SourceSpan) -> boolean {
+        return match (this.ctx.hidden_call(called, this.resolver.current_module_path(), callee)) {
             Option::Some(refusal) => {
                 this.ctx.diagnostics.emit(refusal);
-                return true;
+                true
             }
-            Option::None => { }
-        }
-        if (taken.generic_params.is_empty()) { return false; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "calling a macro with type parameters is not available yet");
-        this.ctx.diagnostics.emit(d.at_with_label(e.span, "written correctly, but nothing expands it"));
-        return true;
+            Option::None => { false }
+        };
     }
 
     /// The parameter of `taken` that argument `i` of a call given `written`
@@ -191,32 +224,61 @@ implement struct NameResolver {
     private walk_unplaced_argument(mut &this, value: ExpressionNode*) -> void {
         match (this.type_and_no_value(value)) {
             Option::Some(named) => { this.ctx.resolutions.answer(value.id, named); }
-            Option::None        => { this.walk_expr(value); }
+            Option::None        => {
+                // The call is refused: the values code here is pasted without
+                // are not missed too.
+                const outer: ExpressionNode* = this.handed_on;
+                this.handed_on = value;
+                this.walk_expr(value);
+                this.handed_on = outer;
+            }
         }
     }
 
-    /// Resolve the names in `value`, given for the parameter of `taken` at
-    /// position `parameter`, and read it as the kind of code the parameter
-    /// takes; refused, and none, where it is not of that kind.
-    private given_as(mut &this, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<PieceOfCode> {
+    /// Resolve the names in `value`, an argument read as `given` for a
+    /// parameter that takes `code`, null where it takes a value.
+    private walk_given(mut &this, value: ExpressionNode*, given: PieceOfCode, code: CodeAnnotation*) -> void {
+        match (given) {
+            PieceOfCode::Type(annotation) => { this.stamp_annotation(annotation); }
+            PieceOfCode::Expression(held) => {
+                const outer: ExpressionNode* = this.handed_on;
+                if (code != null && code.kind.takes_values()) { this.handed_on = held; }
+                this.walk_expr(held);
+                this.handed_on = outer;
+            }
+            PieceOfCode::Block(_)         => {
+                const outside: boolean = this.in_loop;
+                this.in_loop = outside || code.kind == CodeKind::Loop;
+                this.walk_expr(value);
+                this.in_loop = outside;
+            }
+        }
+    }
+
+    /// `value`, given for the parameter of `taken` at position `parameter`,
+    /// as the kind of code the parameter takes; refused, and none, where it is
+    /// not of that kind.
+    private given_as(&this, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<MacroArgument> {
         const declared: VarDecl* = DeclarationNode::var_of(taken.parameters[parameter]);
         const read: Option<PieceOfCode> = match (declared.code_kind()) {
             Option::None                       => { this.read_as_value(value) }
             Option::Some(CodeKind::Expression) => { NameResolver::read_as_expression(value) }
             Option::Some(CodeKind::Type)       => { NameResolver::read_as_type(value) }
-            Option::Some(CodeKind::Block)      => { this.read_as_block(value) }
-            Option::Some(_)                    => { Option::None }
+            Option::Some(_)                    => { this.read_as_block(value, declared.code_taken()) }
         };
-        match (read) {
-            Option::Some(PieceOfCode::Type(annotation)) => { this.stamp_annotation(annotation); }
-            Option::Some(PieceOfCode::Expression(held)) => { this.walk_expr(held); }
-            Option::Some(PieceOfCode::Block(_))         => { this.walk_expr(value); }
-            Option::None                                => {
-                this.refuse_given(value, taken, declared);
-                this.walk_unplaced_argument(value);
+        return match (read) {
+            Option::Some(given) => {
+                const block: CodeExpr* = match (value.kind) {
+                    ExprKind::Code(code) => { code }
+                    _                    => { null }
+                };
+                Option::Some(MacroArgument { parameter: parameter, given: given, block: block })
             }
-        }
-        return read;
+            Option::None        => {
+                this.refuse_given(value, taken, declared);
+                Option::None
+            }
+        };
     }
 
     /// `value` as what a parameter that takes a value is given: braces make
@@ -268,61 +330,75 @@ implement struct NameResolver {
         return if (annotation == null) { Option::None } else { Option::Some(PieceOfCode::Type(annotation)) };
     }
 
-    /// `value` as a `#block`: one in braces, or one the macro around the call
-    /// is given, passed on with `$`.
-    private read_as_block(&this, value: ExpressionNode*) -> Option<PieceOfCode> {
+    /// `value` as the block that `taken` takes: one in braces that names as
+    /// many values, or one of the same kind the macro around the call is
+    /// given, handed on with `$`.
+    private read_as_block(&this, value: ExpressionNode*, taken: CodeAnnotation*) -> Option<PieceOfCode> {
         match (value.kind) {
-            ExprKind::Code(code) if (!code.lists_parameters) => {
+            ExprKind::Code(code) if (code.parameters.length() == taken.parameters.length()) => {
                 match (code.code) {
                     PieceOfCode::Block(block) => { return Option::Some(PieceOfCode::Block(block)); }
                     _                         => { }
                 }
             }
             ExprKind::Insertion(insertion) => {
-                match (this.code_inserted(insertion)) {
-                    Option::Some(CodeKind::Block) => { return Option::Some(PieceOfCode::Expression(value)); }
-                    _                             => { }
-                }
+                const inserted: CodeAnnotation* = this.code_inserted(insertion);
+                if (inserted != null && inserted.is_like(taken)) { return Option::Some(PieceOfCode::Expression(value)); }
             }
             _ => { }
         }
         return Option::None;
     }
 
-    /// The kind of the code `insertion` pastes, before its name is resolved;
-    /// none where it names no parameter that takes code.
-    private code_inserted(&this, insertion: InsertionExpr*) -> Option<CodeKind> {
+    /// The code `insertion` pastes, before its name is resolved; null where
+    /// it names no parameter that takes code.
+    private code_inserted(&this, insertion: InsertionExpr*) -> CodeAnnotation* {
         const name: IdentifierExpr* = ExpressionNode::identifier_of(insertion.value);
-        if (name == null) { return Option::None; }
+        if (name == null) { return null; }
         return this.code_named(Res::Local(this.resolver.lookup_value(name.name, this.resolver.current_scope)));
     }
 
     /// Refuse `value`, which is not what `parameter` of `taken` takes.
     private refuse_given(&this, value: ExpressionNode*, taken: MacroDecl*, parameter: VarDecl*) -> void {
-        const wanted: string = match (parameter.code_kind()) {
-            Option::Some(kind) => { kind.named_as_one() }
-            Option::None       => { "a value" }
-        };
+        const taken_as: CodeAnnotation* = parameter.code_taken();
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(value);
+        const inserted: CodeAnnotation* = if (insertion == null) { null } else { this.code_inserted(insertion) };
+        const takes_values: boolean = taken_as != null && taken_as.kind.takes_values();
+        // A loop's code is written as a block is, and differs from one only
+        // where it is handed on.
+        mut wanted: string = "a value";
+        if (takes_values && inserted == null) {
+            wanted = CodeAnnotation::given_values("a block", taken_as.parameters.length());
+        } else if (taken_as != null) {
+            wanted = taken_as.what();
+        }
         const found: string = match (value.kind) {
-            ExprKind::Code(code)           => { code.what() }
-            ExprKind::Insertion(insertion) => {
-                match (this.code_inserted(insertion)) {
-                    Option::Some(kind) => { kind.named_as_one() }
-                    Option::None       => { "a value" }
-                }
+            ExprKind::Code(code)                           => {
+                CodeAnnotation::given_values(code.what(), if (takes_values) { code.parameters.length() } else { 0 })
             }
+            ExprKind::Insertion(_) if (inserted != null)   => { inserted.what() }
             _ if (this.type_and_no_value(value).is_some()) => { "a type" }
-            _ => { "a value" }
+            _                                              => { "a value" }
         };
         const help: string = match (parameter.code_kind()) {
-            Option::None                  => { "write a value alone, without braces" }
-            Option::Some(CodeKind::Block) => { "write a block in braces, `{ ... }`" }
-            Option::Some(CodeKind::Type)  => { "write a type alone, or in braces" }
-            Option::Some(_)               => { "write one expression, alone or in braces" }
+            Option::None                       => { "write a value alone, without braces" }
+            Option::Some(CodeKind::Type)       => { "write a type alone, or in braces" }
+            Option::Some(CodeKind::Expression) => { "write one expression, alone or in braces" }
+            Option::Some(_)                    => { NameResolver::block_as_taken(taken_as) }
         };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
             f"`{parameter.name.text(this.resolver.intern_table)}` of macro `{taken.name.text(this.resolver.intern_table)}` takes {wanted}, found {found}");
         this.ctx.diagnostics.emit(d.at_with_label(value.span, f"not {wanted}").help(help));
+    }
+
+    /// How to write the block `taken` takes.
+    private static block_as_taken(taken: CodeAnnotation*) -> string {
+        const count: i64 = taken.parameters.length();
+        if (count == 0) { return "write a block in braces, `{ ... }`"; }
+        if (count == 1) { return "name the value the block is given before it, `(value) { ... }`"; }
+        mut names: [string] = [];
+        for (mut i: i64 = 1; i <= count; i++) { names.push(f"value_{i}".into_raw()); }
+        return f"name the values the block is given before it, `({names.join(", ")}) {{ ... }}`".into_raw();
     }
 
     /// Resolve the names in `argument` of a call that names no macro, and
@@ -353,18 +429,26 @@ implement struct NameResolver {
         }
     }
 
-    /// The kind of the code `answer` names, a parameter of the macro being
-    /// walked; none when it names anything else.
-    code_named(&this, answer: Res) -> Option<CodeKind> {
+    /// Resolve the names in `body`, a loop's.
+    walk_repeated(mut &this, body: Stmt*) -> void {
+        const outside: boolean = this.in_loop;
+        this.in_loop = true;
+        this.walk_stmt(body);
+        this.in_loop = outside;
+    }
+
+    /// The code `answer` names, taken by a parameter of the macro being
+    /// walked; null when it names anything else.
+    code_named(&this, answer: Res) -> CodeAnnotation* {
         match (answer) {
             Res::Local(named) => {
                 for (mut i: i64 = 0; i < this.code_parameters.length(); i++) {
-                    if (this.code_parameters[i].first == named) { return Option::Some(this.code_parameters[i].second); }
+                    if (this.code_parameters[i].first == named) { return this.code_parameters[i].second; }
                 }
             }
             _ => { }
         }
-        return Option::None;
+        return null;
     }
 
     /// Resolve what the insertion `e` pastes, where a type stands when
@@ -389,24 +473,37 @@ implement struct NameResolver {
             _        => { }
         }
         const written: string = ExpressionNode::spell(insertion.value, this.resolver.intern_table);
-        match (this.code_named(answer)) {
-            Option::Some(kind) => {
-                if ((kind == CodeKind::Type) == is_type) { return; }
-                mut d: Diagnostic = if (is_type) {
-                    Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, f"expected a type, found the {kind.word()} `{written}`")
-                } else {
-                    Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found the type `{written}`")
-                };
-                this.ctx.diagnostics.emit(d.at_with_label(e.span, if (is_type) { "not a type" } else { "a type, not a value" }));
-            }
-            Option::None => {
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{written}` is a value");
-                d = d.at_with_label(e.span, "a value, not code");
-                if (!is_type) { d = d.suggest(Suggestion::machine_applicable(e.span, written, f"write it without `$`")); }
-                this.ctx.diagnostics.emit(d);
-            }
+        const taken: CodeAnnotation* = this.code_named(answer);
+        if (taken == null) {
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{written}` is a value");
+            d = d.at_with_label(e.span, "a value, not code");
+            if (!is_type) { d = d.suggest(Suggestion::machine_applicable(e.span, written, f"write it without `$`")); }
+            this.ctx.diagnostics.emit(d);
+        } else if ((taken.kind == CodeKind::Type) == is_type) {
+            if (taken.kind.takes_values() && this.handed_on != e) { this.check_pasted_block(e, taken); }
+            return;
+        } else {
+            mut d: Diagnostic = if (is_type) {
+                Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, f"expected a type, found the {taken.kind.word()} `{written}`")
+            } else {
+                Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found the type `{written}`")
+            };
+            this.ctx.diagnostics.emit(d.at_with_label(e.span, if (is_type) { "not a type" } else { "a type, not a value" }));
         }
         this.ctx.resolutions.refuse(e.id);
+    }
+
+    /// Hold `e`, which pastes a block taken as `taken`, to where it stands: a
+    /// loop's code in a loop, and no block without the values it is given,
+    /// which only a call gives.
+    private check_pasted_block(&this, e: ExpressionNode*, taken: CodeAnnotation*) -> void {
+        if (this.callee != e) { this.refuse_values_given(e, taken, 0, e.span); }
+        if (taken.kind != CodeKind::Loop || this.in_loop) { return; }
+        const written: string = ExpressionNode::spell(e, this.resolver.intern_table);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0400_INVALID_BREAK, f"`{written}` is a loop's code, pasted outside of a loop");
+        d = d.at_with_label(e.span, "no loop of the macro is around it");
+        d = d.also_at(taken.span, "a `break` in this code stops the macro's loop");
+        this.ctx.diagnostics.emit(d.help("paste it in a loop, or take a `#block`, whose `break` is of the loop around the call"));
     }
 
     /// Refuse the macro `written` names at `e`, where a value stands and no

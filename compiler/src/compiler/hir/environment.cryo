@@ -3,14 +3,15 @@
 /// A function's body is lowered once, and each binding in it is one local.  A
 /// macro's body is lowered each time it is pasted, and what it is given is
 /// lowered wherever it says `$name`; each time, a binding is a local of its
-/// own.  So each piece of code pasted has an environment, inside the one of
-/// the code it was written in and never inside the one of the code it is
-/// pasted into: neither side sees what the other declares, whatever the names
-/// are.
+/// own, and a type parameter of the macro is one of its own.  So each piece of
+/// code pasted has an environment, inside the one of the code it was written in
+/// and never inside the one of the code it is pasted into: neither side sees
+/// what the other declares, whatever the names are.
 
 namespace compiler::hir::environment;
 
-import compiler::ast::{ PieceOfCode };
+import compiler::ast::{ CodeAnnotation, CodeExpr, PieceOfCode };
+import compiler::diag::{ PastedFrom };
 import compiler::hir::{ HirLocalId, HirLoopId };
 import compiler::names::{ SymbolID, SymbolKey };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -20,14 +21,38 @@ import std::core::hash::{ FnvHasher };
 /// The position of an environment in `HirEnvironments`.
 type struct HirEnvironmentId with [Eq, Clone] { index: u32; }
 
+/// The loops around a place; none of each outside any loop.
+type struct HirLoopsAround {
+    /// The one a `break` leaves.
+    left:      Option<HirLoopId>;
+    /// The one a `continue` goes on with.
+    continued: Option<HirLoopId>;
+    /// The one around every other.
+    outermost: Option<HirLoopId>;
+
+    static none() -> HirLoopsAround { return HirLoopsAround { left: Option::None, continued: Option::None, outermost: Option::None }; }
+
+    /// The loops around the body of the loop `id`, which is in these.
+    and(&this, id: HirLoopId) -> HirLoopsAround {
+        return HirLoopsAround {
+            left: Option::Some(id), continued: Option::Some(id), outermost: if (this.outermost.is_some()) { this.outermost } else { Option::Some(id) },
+        };
+    }
+}
+
 /// A place code is written at: what says which local, and which loop, it
 /// means there.
 type struct HirPlace {
     environment:  HirEnvironmentId;
-    /// The loop a `break` or a `continue` is of; none outside any loop.
-    around:       Option<HirLoopId>;
+    loops:        HirLoopsAround;
     /// How many lambdas are around it.
     lambda_depth: u32;
+    /// How many lambdas are around what a `return` returns from, which is
+    /// itself the innermost of them, or the function.
+    return_depth: u32;
+    /// What pastes the code written there; null for code the program writes
+    /// outside every macro.
+    pasted:       PastedFrom*;
 }
 
 /// A piece of code and the place it was written at, which it means the same
@@ -39,8 +64,19 @@ type struct HirCode {
 
 /// The code a name stands for after `$`.
 type struct HirGivenCode {
-    name: SymbolID;
-    code: HirCode;
+    name:  SymbolID;
+    /// What the macro takes it as.
+    taken: CodeAnnotation*;
+    code:  HirCode;
+    /// The code as it is written where it is one in braces, which names the
+    /// values it is pasted with; null for any other.
+    block: CodeExpr*;
+}
+
+/// What a macro's type parameter is where its code is pasted once.
+type struct HirPastedParameter {
+    declared: SymbolID;
+    pasted:   SymbolID;
 }
 
 type struct HirEnvironment {
@@ -49,6 +85,7 @@ type struct HirEnvironment {
     /// The local each binding became.
     locals: HashMap<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>;
     given:  [HirGivenCode];
+    types:  [HirPastedParameter];
 }
 
 type struct HirEnvironments {
@@ -62,7 +99,7 @@ type struct HirEnvironments {
     open(mut &this, inside: Option<HirEnvironmentId>) -> HirEnvironmentId {
         const id: HirEnvironmentId = HirEnvironmentId { index: this.held.length() as u32 };
         this.held.push(HirEnvironment {
-            inside: inside, locals: HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new(), given: [],
+            inside: inside, locals: HashMap::<SymbolKey, HirLocalId, GlobalAllocator, FnvHasher>::new(), given: [], types: [],
         });
         return id;
     }
@@ -76,9 +113,26 @@ type struct HirEnvironments {
         this.held[id.index as i64].locals.insert(name.table_key(), local);
     }
 
-    /// Say that `$name` pastes `code` in the environment `id`.
-    give(mut &this, id: HirEnvironmentId, name: SymbolID, code: HirCode) -> void {
-        this.held[id.index as i64].given.push(HirGivenCode { name: name, code: code });
+    /// Say what a name pastes in the environment `id`.
+    give(mut &this, id: HirEnvironmentId, given: HirGivenCode) -> void { this.held[id.index as i64].given.push(given); }
+
+    /// Say that the type parameter `declared` is `pasted` in the environment
+    /// `id`.
+    paste_parameter(mut &this, id: HirEnvironmentId, declared: SymbolID, pasted: SymbolID) -> void {
+        this.held[id.index as i64].types.push(HirPastedParameter { declared: declared, pasted: pasted });
+    }
+
+    /// The type parameter `declared` is, seen from the environment `id`:
+    /// itself but in the code of a macro that declares it.
+    parameter_of(&this, id: HirEnvironmentId, declared: SymbolID) -> SymbolID {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        for (mut i: i64 = 0; i < environment.types.length(); i++) {
+            if (environment.types[i].declared == declared) { return environment.types[i].pasted; }
+        }
+        return match (environment.inside) {
+            Option::Some(around) => { this.parameter_of(around, declared) }
+            Option::None         => { declared }
+        };
     }
 
     /// The local `name` is, seen from the environment `id`.
@@ -90,10 +144,10 @@ type struct HirEnvironments {
     }
 
     /// The code `$name` pastes, seen from the environment `id`.
-    code_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirCode> {
+    code_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirGivenCode> {
         const environment: &HirEnvironment = &this.held[id.index as i64];
         for (mut i: i64 = 0; i < environment.given.length(); i++) {
-            if (environment.given[i].name == name) { return Option::Some(environment.given[i].code); }
+            if (environment.given[i].name == name) { return Option::Some(environment.given[i]); }
         }
         return this.code_of(environment.inside?, name);
     }

@@ -10,13 +10,24 @@ import std::collections::string::{ String };
 import std::fs::path::{ Path };
 
 
-/// Location information attached to a diagnostic.
-type struct SourceSpan with [Eq] {
+/// Why code stands where it was not written: a macro was called there.
+type struct PastedFrom {
+    /// The macro whose code it is.
+    name: string;
+    /// The call, which is itself pasted where another macro's code writes it.
+    call: SourceSpan;
+}
+
+/// A place in the source.
+type struct SourceSpan {
     file:       string;
     start_line: u32;
     start_col:  u32;
     end_line:   u32;
     end_col:    u32;
+    /// What pasted the code written here into the program; null for code that
+    /// stands where it is written.
+    pasted:     PastedFrom*;
 
     /// A span with no location (for diagnostics without source context).
     static none() -> SourceSpan {
@@ -26,6 +37,7 @@ type struct SourceSpan with [Eq] {
             start_col:  0,
             end_line:   0,
             end_col:    0,
+            pasted:     null,
         };
     }
 
@@ -38,7 +50,36 @@ type struct SourceSpan with [Eq] {
             start_col:  start_col,
             end_line:   end_line,
             end_col:    end_col,
+            pasted:     null,
         };
+    }
+
+    /// This place, whose code `pasted` put into the program.
+    pasted_by(&this, pasted: PastedFrom*) -> SourceSpan {
+        mut at: SourceSpan = *this;
+        at.pasted = pasted;
+        return at;
+    }
+
+    /// The place from one position to another of the code this one is in.
+    part(&this, start_line: u32, start_col: u32, end_line: u32, end_col: u32) -> SourceSpan {
+        return SourceSpan::new(this.file, start_line, start_col, end_line, end_col).pasted_by(this.pasted);
+    }
+
+    /// The place in the program this code stands at: the call the program
+    /// writes, for code a macro's call pasted.
+    outermost(&this) -> SourceSpan {
+        mut at: SourceSpan = *this;
+        while (at.pasted != null) { at = at.pasted.call; }
+        return at;
+    }
+
+    /// What a running program says its place here is in, `function` being the
+    /// function it stands in: for code a macro's call pasted, the macro and
+    /// the line in it too, a file named as `names` names it.
+    inside(&this, function_name: string, names: &ProgramFileNames) -> string {
+        if (this.pasted == null) { return function_name; }
+        return f"{function_name}, from macro `{this.pasted.name}` at {names.name_of(this.file)}:{this.start_line}:{this.start_col}".into_raw();
     }
 
     has_location(&this) -> boolean {
@@ -46,9 +87,10 @@ type struct SourceSpan with [Eq] {
     }
 
     /// True when this span lies inside `other`, in the same file: it starts
-    /// no earlier and ends no later.  A span with no location lies inside
-    /// nothing.
+    /// no earlier and ends no later, or a macro called inside `other` pasted
+    /// it.  A span with no location lies inside nothing.
     within(&this, other: &SourceSpan) -> boolean {
+        if (this.pasted != other.pasted) { return this.pasted != null && this.pasted.call.within(other); }
         if (!this.has_location() || !other.has_location() || this.file != other.file) { return false; }
         const starts_inside: boolean = this.start_line > other.start_line
             || (this.start_line == other.start_line && this.start_col >= other.start_col);
@@ -60,13 +102,13 @@ type struct SourceSpan with [Eq] {
     /// The zero-width point where this span ends, where text written after
     /// it is inserted.  No location when the span has none.
     end_point(&this) -> SourceSpan {
-        return SourceSpan::new(this.file, this.end_line, this.end_col, this.end_line, this.end_col);
+        return this.part(this.end_line, this.end_col, this.end_line, this.end_col);
     }
 
     /// The empty span where this one starts: where an insertion before the
     /// spanned text goes.
     start_point(&this) -> SourceSpan {
-        return SourceSpan::new(this.file, this.start_line, this.start_col, this.start_line, this.start_col);
+        return this.part(this.start_line, this.start_col, this.start_line, this.start_col);
     }
 
     /// The span from where this one starts to where `inner`, a span inside
@@ -74,13 +116,15 @@ type struct SourceSpan with [Eq] {
     /// operand.  No location when either has none.
     up_to(&this, inner: SourceSpan) -> SourceSpan {
         if (!this.has_location() || !inner.has_location()) { return SourceSpan::none(); }
-        return SourceSpan::new(this.file, this.start_line, this.start_col, inner.start_line, inner.start_col);
+        return this.part(this.start_line, this.start_col, inner.start_line, inner.start_col);
     }
 
     /// True when this span starts before `other`: by file path, then line,
     /// then column.  A span with no location starts before none, and every
-    /// located span starts before it.
+    /// located span starts before it.  Code that different calls put into the
+    /// program is in the order of the calls.
     starts_before(&this, other: &SourceSpan) -> boolean {
+        if (this.pasted != other.pasted) { return this.outermost().starts_before(&other.outermost()); }
         if (!this.has_location()) { return false; }
         if (!other.has_location()) { return true; }
         if (this.file != other.file) { return Str::new(this.file).compare(&Str::new(other.file)) == Ordering::Less; }
@@ -91,12 +135,13 @@ type struct SourceSpan with [Eq] {
     /// The smallest span covering both operands: earliest start, latest end.
     /// A location-less operand contributes nothing (the other is returned as
     /// is), so a caller can fold over spans that may be absent without
-    /// guarding each one.  Operands from different files are NOT merged -
-    /// `a` is returned, since a range straddling two files points nowhere.
+    /// guarding each one.  Operands from different files, or put into the
+    /// program by different calls, are NOT merged - `a` is returned, since a
+    /// range straddling the two points nowhere.
     static covering(a: SourceSpan, b: SourceSpan) -> SourceSpan {
         if (!a.has_location()) { return b; }
         if (!b.has_location()) { return a; }
-        if (!a.file.eq(b.file)) { return a; }
+        if (!a.file.eq(b.file) || a.pasted != b.pasted) { return a; }
 
         mut start_line: u32 = a.start_line;
         mut start_col:  u32 = a.start_col;
@@ -114,7 +159,7 @@ type struct SourceSpan with [Eq] {
             end_col  = b.end_col;
         }
 
-        return SourceSpan::new(a.file, start_line, start_col, end_line, end_col);
+        return a.part(start_line, start_col, end_line, end_col);
     }
 
     to_string(&this) -> string {
@@ -122,6 +167,13 @@ type struct SourceSpan with [Eq] {
             return "<unknown>";
         }
         return fmt::format("%s:%u:%u", this.file, this.start_line, this.start_col).into_raw();
+    }
+}
+
+implement trait Eq for struct SourceSpan {
+    equals(&this, other: &SourceSpan) -> boolean {
+        return this.file == other.file && this.start_line == other.start_line && this.start_col == other.start_col
+            && this.end_line == other.end_line && this.end_col == other.end_col && this.pasted == other.pasted;
     }
 }
 
