@@ -4,7 +4,7 @@
 namespace compiler::thir::build_constants;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirPatternId, HirPatternKind, HirStatementKind };
+import compiler::hir::{ HirArray, HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirPatternId, HirPatternKind, HirStatementKind };
 import compiler::thir::{ ExpressionId, LoweringFailure, ScopeId, ScopeKind, ThirBlock, ThirBuilder, ThirExpressionKind, ThirLiteral };
 import compiler::typeck::{ MemberAnswer };
 import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, TypeKind, TypeRef };
@@ -59,6 +59,10 @@ implement struct ThirBuilder {
             Option::Some(value) => { return Result::Ok(this.add(value, held, span)); }
             Option::None        => { }
         }
+        match (this.known_array(local, held, span)) {
+            Option::Some(array) => { return Result::Ok(array); }
+            Option::None        => { }
+        }
         match (this.known_part(local, span)) {
             Option::Some(part) => { return Result::Ok(part); }
             Option::None       => { }
@@ -67,17 +71,59 @@ implement struct ThirBuilder {
         const name: string = this.ctx.resolve_str(declared.name);
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"this code runs while the program is compiled, and `{name}` is not known until it runs");
         match (HirConstants::initializer_of(this.owner, local)) {
+            // The code that was to give it is refused, or did not run.
+            Option::Some(given) if (this.owner.is_run(given.value) && this.ctx.const_table.given_by(this.owner.id, given.value).is_none()) => {
+                return Result::Err(LoweringFailure { reason: "local given by code that gave nothing", span: span, is_refused: true });
+            }
             // What a macro is given is the call's to say.
             Option::Some(given) if (span.in_macro() != null && declared.kind == HirLocalKind::Parameter) => {
                 refusal = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED,
                     f"macro `{span.in_macro().name}` reads `{name}` while the program is compiled, and what it is given is not known until the program runs");
-                refusal = refusal.at_with_label(this.owner.expression(given.value).span, f"given for `{name}`").with_note_at("read here", span);
+                refusal = refusal.at_with_label(this.owner.expression(this.unknown_element(given.value, held)).span, f"given for `{name}`").with_note_at("read here", span);
             }
             _ => { refusal = refusal.at_with_label(span, "read here").with_note_at(f"`{name}` is declared here", declared.span); }
         }
         refusal = refusal.help("give it a number, a string literal or a constant, or a `const` that holds one");
         this.ctx.emit_diagnostic(refusal);
         return Result::Err(LoweringFailure { reason: "local not known while compiling", span: span, is_refused: true });
+    }
+
+    /// The array `local` holds, of type `held`, where each of its elements is
+    /// known; none for any other local.
+    private known_array(mut &this, local: HirLocalId, held: TypeRef, span: SourceSpan) -> Option<ExpressionId> {
+        const given: LocalInitializer = HirConstants::initializer_of(this.owner, local)?;
+        const elements: &[HirExpressionId] = this.elements_of(given.value)?;
+        const each: TypeRef = this.element_of(held);
+        mut known: [ExpressionId] = [];
+        for (mut i: i64 = 0; i < elements.length(); i++) { known.push(this.add(this.known_given(elements[i], each)?, each, span)); }
+        const is_fixed: boolean = this.arena.kind_of(held) == TypeKind::Array;
+        return Option::Some(this.add(if (is_fixed) { ThirExpressionKind::Array(known) } else { ThirExpressionKind::GrowableArray(known) }, held, span));
+    }
+
+    /// The elements the array `value` is written with; none for anything else,
+    /// and for one a step the check recorded makes another value of.
+    private elements_of(&this, value: HirExpressionId) -> Option<&[HirExpressionId]> {
+        if (this.results.adjustments.contains_key(&value.index)) { return Option::None; }
+        return match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Array(HirArray::Elements(elements)) => { Option::Some(&elements) }
+            _                                                      => { Option::None }
+        };
+    }
+
+    private element_of(&this, array: TypeRef) -> TypeRef {
+        return if (this.arena.kind_of(array) == TypeKind::Array) { this.arena.lookup(array).as_array().element } else { this.arena.default_array_element(array) };
+    }
+
+    /// The first element of `value`, of type `held`, that is not known; `value`
+    /// itself where that is no array.
+    private unknown_element(&this, value: HirExpressionId, held: TypeRef) -> HirExpressionId {
+        match (this.elements_of(value)) {
+            Option::Some(elements) => {
+                for (element in elements.iter()) { if (this.known_given(element, this.element_of(held)).is_none()) { return element; } }
+            }
+            Option::None           => { }
+        }
+        return value;
     }
 
     /// The part `local` names of what code gave while it was compiled, where a
@@ -139,19 +185,30 @@ implement struct ThirBuilder {
         };
     }
 
-    private known_value(&this, local: HirLocalId, held: TypeRef) -> Option<ThirExpressionKind> {
-        const constants: HirConstants = HirConstants::new(this.program, this.ctx.const_table, this.ctx.intern_table);
-        const given: LocalInitializer = HirConstants::initializer_of(this.owner, local)?;
+    private constants(&this) -> HirConstants { return HirConstants::new(this.program, this.ctx.const_table, this.ctx.intern_table); }
+
+    private is_whole_number(&this, held: TypeRef) -> boolean {
         const kind: TypeKind = this.arena.kind_of(held);
-        if (kind == TypeKind::Int || kind == TypeKind::Bool || kind == TypeKind::Char) {
-            return Option::Some(ThirExpressionKind::Literal(this.number_of(constants.local_constant(this.owner, local)?.value, held)));
+        return kind == TypeKind::Int || kind == TypeKind::Bool || kind == TypeKind::Char;
+    }
+
+    private known_value(&this, local: HirLocalId, held: TypeRef) -> Option<ThirExpressionKind> {
+        if (this.is_whole_number(held)) {
+            return Option::Some(ThirExpressionKind::Literal(this.number_of(this.constants().local_constant(this.owner, local)?.value, held)));
         }
-        if (kind == TypeKind::Float) { return Option::Some(ThirExpressionKind::Literal(ThirLiteral::Float(constants.real(this.owner, given.value)?))); }
+        return this.known_given(HirConstants::initializer_of(this.owner, local)?.value, held);
+    }
+
+    /// What `value`, held as one of type `held`, is where it is known while the
+    /// program is compiled.
+    private known_given(&this, value: HirExpressionId, held: TypeRef) -> Option<ThirExpressionKind> {
+        if (this.is_whole_number(held)) { return Option::Some(ThirExpressionKind::Literal(this.number_of(this.constants().fold(this.owner, value)?.value, held))); }
+        if (this.arena.kind_of(held) == TypeKind::Float) { return Option::Some(ThirExpressionKind::Literal(ThirLiteral::Float(this.constants().real(this.owner, value)?))); }
         // A step the check recorded makes another value of it.
-        if (this.results.adjustments.contains_key(&given.value.index)) { return Option::None; }
-        return match (&this.owner.expression(given.value).kind) {
-            _ if (this.owner.is_run(given.value) || this.ctx.const_table.is_decided(this.owner.id, given.value)) => {
-                Option::Some(this.what_holds(&this.ctx.const_table.given_by(this.owner.id, given.value)?, held))
+        if (this.results.adjustments.contains_key(&value.index)) { return Option::None; }
+        return match (&this.owner.expression(value).kind) {
+            _ if (this.owner.is_run(value) || this.ctx.const_table.is_decided(this.owner.id, value)) => {
+                Option::Some(this.what_holds(&this.ctx.const_table.given_by(this.owner.id, value)?, held))
             }
             HirExpressionKind::Literal(literal) => { Option::Some(ThirExpressionKind::Literal(this.literal_of(&literal, false, held))) }
             HirExpressionKind::Local(other)     => { this.known_value(other, held) }

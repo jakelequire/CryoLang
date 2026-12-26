@@ -239,6 +239,7 @@ implement struct HirLowering {
             ExprKind::Insertion(n) if (this.environments.name_of(this.place.environment, e).is_some()) => { this.lower_inserted_name(e, n, [], origin) }
             ExprKind::Insertion(_) => {
                 match (this.code_inserted(e)) {
+                    Option::Some(pasted) if (!this.is_pasted_rightly(e, &pasted, 0, span)) => { this.error_of([], span, origin) }
                     Option::Some(pasted) if (pasted.taken.kind.takes_values()) => { this.lower_given_block(&pasted, [], []) }
                     Option::Some(pasted) => { this.lower_given(&pasted.code, span) }
                     Option::None       => {
@@ -522,6 +523,25 @@ implement struct HirLowering {
         return lowered;
     }
 
+    /// Hold `pasted`, code that a run gave `e`, to where it is pasted, with `count`
+    /// values at `span`: whether it takes as many, and a loop is around a
+    /// loop's code.  Of code `e` names itself the name layer has asked both.
+    private is_pasted_rightly(&this, e: ExpressionNode*, pasted: &HirGivenCode, count: i64, span: SourceSpan) -> boolean {
+        if (this.environments.standing(this.place.environment, e).is_none()) { return true; }
+        const written: string = ExpressionNode::spell(e, this.intern);
+        const is_loose: boolean = pasted.taken.kind == CodeKind::Loop && this.place.loops.outermost.is_none();
+        const refusal: Option<Diagnostic> = match (NameResolver::wrong_values_given(written, pasted.taken, count, this.here(span))) {
+            Option::Some(wrong)      => { Option::Some(wrong) }
+            Option::None if (is_loose) => { Option::Some(NameResolver::pasted_outside_loop(written, pasted.taken, this.here(span))) }
+            Option::None             => { Option::None }
+        };
+        match (refusal) {
+            Option::Some(wrong) => { this.ctx.diagnostics.emit(wrong); }
+            Option::None        => { return true; }
+        }
+        return false;
+    }
+
     /// Lower the block `pasted`, which is given `values` after `statements`
     /// run.  A local of the block holds each value under the name the block
     /// gives it, or under none where it is a block handed on, which takes
@@ -629,24 +649,38 @@ implement struct HirLowering {
         return this.error_of([], span, origin);
     }
 
+    /// `given`, code a macro is given, named as a value at `span`.
+    private code_as_value(mut &this, given: &HirGivenCode, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        match (given.code.piece) {
+            PieceOfCode::Type(annotation) => {
+                const outside: HirPlace = this.enter(&given.code);
+                const written: HirTypeId = this.lower_type(annotation);
+                this.place = outside;
+                return this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: true }), span, origin);
+            }
+            _ => { }
+        }
+        const id: HirCodeId = HirCodeId { index: this.codes.length() as u32 };
+        this.codes.push(*given);
+        return this.add_expression(HirExpressionKind::Code(id), span, origin);
+    }
+
     /// The local `symbol`, named `name` at `span`, that nothing lowered here
     /// binds: the code a macro is given, or what the rest of some code declares
     /// where only a part of it is pasted.
     private lower_unbound(mut &this, symbol: SymbolID, name: SymbolStr, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
         match (this.environments.code_of(this.place.environment, symbol)) {
+            Option::Some(given) => { return this.code_as_value(&given, span, origin); }
+            Option::None        => { }
+        }
+        match (this.environments.pieces_of(this.place.environment, symbol)) {
             Option::Some(given) => {
-                match (given.code.piece) {
-                    PieceOfCode::Type(annotation) => {
-                        const outside: HirPlace = this.enter(&given.code);
-                        const written: HirTypeId = this.lower_type(annotation);
-                        this.place = outside;
-                        return this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: true }), span, origin);
-                    }
-                    _ => { }
-                }
-                const id: HirCodeId = HirCodeId { index: this.codes.length() as u32 };
-                this.codes.push(given);
-                return this.add_expression(HirExpressionKind::Code(id), span, origin);
+                const kind: CodeKind = given.kind;
+                mut pieces: [HirGivenCode] = [];
+                pieces.append(&given.pieces);
+                mut named: [HirExpressionId] = [];
+                for (mut i: i64 = 0; i < pieces.length(); i++) { named.push(this.code_as_value(&pieces[i], span, origin)); }
+                return this.add_expression(HirExpressionKind::Pieces(kind, named), span, origin);
             }
             Option::None        => { }
         }
@@ -790,6 +824,7 @@ implement struct HirLowering {
                 mut values: [HirExpressionId] = before;
                 values.append(&this.lower_expressions(&n.arguments));
                 values.append(&after);
+                if (!this.is_pasted_rightly(n.callee, &pasted, values.length(), e.span)) { return this.error_of(values, e.span, origin); }
                 return this.lower_given_block(&pasted, values, []);
             }
             _ => { }

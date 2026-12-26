@@ -583,7 +583,8 @@ MacroDecl          ::= Visibility? "macro" MemberName Generics?
 MacroParams        ::= MacroParam ("," MacroParam)* ","?
 MacroParam         ::= (BindingName | "this") ":" Type "..."?
                        (* a CodeKind is a Type; with `...` the parameter takes
-                          any number of arguments, each of the type before it.
+                          any number of arguments, each of the type before it,
+                          and is the last (E0111).
                           The first may be named `this`, and is then a Type
                           that is no CodeKind: the macro may be called on a
                           value (E0111) *)

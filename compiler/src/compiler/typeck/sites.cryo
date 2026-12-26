@@ -11,7 +11,8 @@ import compiler::declarations::{ DeclarationChecks, ItemScope };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::expansion::{ ChoiceStep, PastedSite };
 import compiler::hir::{
-    HirBlock, HirCalledMacro, HirCalledOnValue, HirChoiceId, HirExpressionId, HirExtent, HirGenericParameter, HirItemKind, HirLocal, HirOwner, HirSignature, HirSite, HirStatementKind,
+    HirBlock, HirCalledMacro, HirChoiceId, HirExpressionId, HirExtent, HirGenericParameter, HirHeldValues, HirItemKind, HirLocal,
+    HirOwner, HirParameter, HirSignature, HirSite, HirStatementKind,
 };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::resolver::{ NameContext };
@@ -25,6 +26,9 @@ type struct GivenToMacro {
     called:         i64;
     type_arguments: [TypeRef];
     held:           [TypeRef];
+    /// What each value is held as that its last parameter takes, where that
+    /// takes any number of them; none where it does not.
+    each:           Option<TypeRef>;
 }
 
 implement struct BodyChecker {
@@ -44,7 +48,7 @@ implement struct BodyChecker {
                     return Option::None;
                 }
                 if (site.macros.is_empty()) {
-                    this.refuse_no_macro(site, &called, this.checker.behind_indirections(given));
+                    this.refuse_no_macro(site, called, this.checker.behind_indirections(given));
                     return Option::None;
                 }
                 receiver = Option::Some(given);
@@ -57,7 +61,12 @@ implement struct BodyChecker {
         const before: HirExtent = this.owner.extent();
         const pasted: PastedSite = this.ctx.pasting.expand(this.owner.id, site, given.called);
         this.make_room(&before);
-        for (mut i: i64 = 0; i < pasted.parameters.length(); i++) { this.results.locals[pasted.parameters[i].index as i64] = given.held[i]; }
+        for (mut i: i64 = 0; i < pasted.parameters.length(); i++) {
+            this.results.locals[pasted.parameters[i].local.index as i64] = match (pasted.parameters[i].given) {
+                HirHeldValues::One(position)  => { given.held[position] }
+                HirHeldValues::Several(array) => { this.gathered(array, given.each.unwrap()) }
+            };
+        }
         if (!pasted.type_parameters.is_empty()) {
             mut bound: ResolutionContext = ResolutionContext::new();
             const generics: &Slice<HirGenericParameter> = head.item.generics();
@@ -69,17 +78,25 @@ implement struct BodyChecker {
         return if (this.holds_up(&before, said)) { Option::Some(pasted.root) } else { Option::None };
     }
 
+    /// The type of `array`, which gathers values that are checked already, each
+    /// held as one of type `each`: a `[T]`, however many there are.
+    private gathered(mut &this, array: HirExpressionId, each: TypeRef) -> TypeRef {
+        const held: TypeRef = this.ctx.type_arena.dynamic_array_of(each);
+        this.results.expressions[array.index as i64] = held;
+        return held;
+    }
+
     /// Refuse the call at `site` on a value of type `value`, where no macro in
-    /// scope that is `called` on one has the name.
-    private refuse_no_macro(&this, site: &HirSite, called: &HirCalledOnValue, value: TypeRef) -> void {
-        const name: string = this.ctx.resolve_str(called.name);
+    /// scope that is called on one has the name `called`.
+    private refuse_no_macro(&this, site: &HirSite, called: SymbolStr, value: TypeRef) -> void {
+        const name: string = this.ctx.resolve_str(called);
         const refusals: MethodRefusals = this.method_refusals();
-        if (this.has_member(value, called.name)) {
-            this.ctx.emit_diagnostic(NameContext::call_with_needless_mark(f"`{name}` is a member of `{refusals.shown(value)}`, not a macro", site.callee, called.mark));
+        if (this.has_member(value, called)) {
+            this.ctx.emit_diagnostic(NameContext::call_with_needless_mark(f"`{name}` is a member of `{refusals.shown(value)}`, not a macro", site.callee, site.mark));
             return;
         }
-        const known: MissingMethod = this.missing_macro(called.name).unwrap_or(MissingMethod::Unknown([], this.macros_taking(value)));
-        this.ctx.emit_diagnostic(refusals.missing_macro(called.name, value, &known, site.callee));
+        const known: MissingMethod = this.missing_macro(called).unwrap_or(MissingMethod::Unknown([], this.macros_taking(value)));
+        this.ctx.emit_diagnostic(refusals.missing_macro(called, value, &known, site.callee));
     }
 
     /// Whether `name` may be called on a value of type `value` as a method, or
@@ -264,7 +281,7 @@ implement struct BodyChecker {
         }
         mut bound: [TypeRef] = [];
         const judged: [TypeRef] = this.given_as_functions(called, &given);
-        match (this.arguments_bound(called, written, &site.type_arguments, &site.values, &judged, TypeRef::invalid(), span, site.callee)) {
+        match (this.arguments_bound(called, written, &site.type_arguments, &site.values, &judged, TypeRef::invalid(), span, SourceSpan::covering(site.callee, site.mark))) {
             TypeArguments::Bound(found) => { bound = found; }
             TypeArguments::Waits        => { this.wait(id, "call"); return Option::None; }
             TypeArguments::Refused      => { return Option::None; }
@@ -274,7 +291,28 @@ implement struct BodyChecker {
         mut passed: [TypeRef] = given;
         this.settle_arguments(&site.values, &passed, &wanted);
         for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(&called.place_of(i), site.values[i], passed[i], wanted[i]); }
-        return Option::Some(GivenToMacro { called: position, type_arguments: bound, held: wanted });
+        const each: Option<TypeRef> = this.each_of_several(site, position, called, &bound);
+        return Option::Some(GivenToMacro { called: position, type_arguments: bound, held: wanted, each: each });
+    }
+
+    /// What the last parameter of `called`, the macro at `position` of those the
+    /// call at `site` may mean, holds each value as with the type arguments
+    /// `bound`, where it takes any number of values; none where it does not.
+    private each_of_several(&this, site: &HirSite, position: i64, called: &GenericFunction, bound: &[TypeRef]) -> Option<TypeRef> {
+        const head: &HirOwner = this.heads().owner_defining(site.macros[position].definition)?;
+        const signature: &HirSignature = BodyChecker::macro_signature(head)?;
+        if (signature.parameters.is_empty()) { return Option::None; }
+        const last: &HirParameter = &signature.parameters[signature.parameters.length() - 1];
+        if (!last.is_several) { return Option::None; }
+        const written: TypeRef = this.ctx.type_resolver.resolve_written(this.program, head, last.parameter_type?, &ItemScope::of(this.ctx, this.program, head.id));
+        return Option::Some(this.ctx.type_resolver.reduce_projections(this.with_arguments(called, bound).resolved(written), false));
+    }
+
+    private static macro_signature(head: &HirOwner) -> Option<&HirSignature> {
+        return match (&head.item.kind) {
+            HirItemKind::Macro(declared) => { Option::Some(&declared) }
+            _                            => { Option::None }
+        };
     }
 
     /// The macro at `position` of those the call at `site` may mean as the call
@@ -283,10 +321,7 @@ implement struct BodyChecker {
     private macro_as_called(&this, site: &HirSite, position: i64, is_on_value: boolean) -> Option<GenericFunction> {
         const taken: &HirCalledMacro = &site.macros[position];
         const head: &HirOwner = this.heads().owner_defining(taken.definition)?;
-        const signature: &HirSignature = match (&head.item.kind) {
-            HirItemKind::Macro(declared) => { &declared }
-            _                            => { return Option::None; }
-        };
+        const signature: &HirSignature = BodyChecker::macro_signature(head)?;
         const read_in: ResolutionContext = ItemScope::of(this.ctx, this.program, head.id);
         mut parameters: [TypeRef] = [];
         for (mut i: i64 = 0; i < taken.parameters.length(); i++) {

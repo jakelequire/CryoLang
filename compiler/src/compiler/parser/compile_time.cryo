@@ -141,6 +141,32 @@ implement struct Parser {
         return declaration;
     }
 
+    /// Refuse the `...` after the type of `parameter`, which a function takes: only
+    /// a macro takes any number of values of a type.
+    refuse_several_of_a_type(mut &this, parameter: VarDecl*) -> void {
+        if (!this.check(TokenType::Ellipsis) || parameter.type_annotation == null) { return; }
+        const written: SourceSpan = this.span_from_token(this.advance());
+        const each: string = this.written_text_of(annotation_span(parameter.type_annotation));
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro takes any number of values of a type");
+        diag = diag.at_with_label(written, "this declares no macro");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.help(f"take `&Slice<{each}>`, which a call gives as `&[..]`, or write a macro"));
+    }
+
+    /// Refuse the macro written here among the members of a type, a trait or an
+    /// implementation; whether there is one.
+    refuse_macro_member(mut &this) -> boolean {
+        if (!this.check(TokenType::KwMacro) || this.name_length(1) == 0) { return false; }
+        const declared: DeclarationNode* = this.parse_macro_declaration(Visibility::Private);
+        const name: string = DeclarationNode::macro_of(declared).name.text(this.ctx.intern_table);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"the macro `{name}` is declared among the members of a type");
+        diag = diag.at_with_label(declared.name_span, "a macro is declared on its own");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.help_with_example("declare it outside, and name its first parameter `this` to call it on a value, as `value.name!()`",
+            f"macro {name}(this: &Type) {{ ... }}".into_raw()));
+        return true;
+    }
+
     /// Parse what follows the name of the attribute begun at `start` into
     /// `declared`: `(parameters)];` of a tag, or
     /// `(parameters)] on target: #struct { body }`.  Gives the part through
@@ -199,6 +225,7 @@ implement struct Parser {
             const parameter: DeclarationNode* = this.parse_macro_parameter();
             if (parameter != null) {
                 this.check_macro_receiver(start, parameter, declared);
+                this.check_after_several(parameter, declared);
                 declared.parameters.push(parameter);
             }
             if (!this.match_tok(TokenType::Comma)) { break; }
@@ -237,7 +264,6 @@ implement struct Parser {
             const span: SourceSpan = SourceSpan::covering(annotation_span(each), this.end_of_last_consumed());
             parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
             declaration.span = this.span_from(start);
-            this.note_unavailable("a parameter that takes any number of arguments", declaration.span, span);
         }
         if (parameter.is_mutable && parameter.code_kind().is_some()) {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
@@ -259,6 +285,18 @@ implement struct Parser {
         }
     }
 
+    /// Refuse `parameter`, written after the parameters `declared` has, where
+    /// the last of those takes every argument that is left.
+    private check_after_several(mut &this, parameter: DeclarationNode*, declared: MacroDecl*) -> void {
+        if (!declared.takes_any_number()) { return; }
+        const several: DeclarationNode* = declared.parameters[declared.parameters.length() - 1];
+        const name: string = DeclarationNode::var_of(several).name.text(this.ctx.intern_table);
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"a parameter follows `{name}`, which takes every argument that is left");
+        diag = diag.at_with_label(parameter.span, "given nothing").also_at(several.span, "takes any number of arguments");
+        this.ctx.diagnostics.emit(diag.help(f"write `{name}` last"));
+    }
+
     /// What is wrong with `parameter`, the `this` written at `written`.
     private wrong_macro_receiver(&this, written: SourceSpan, parameter: DeclarationNode*, declared: MacroDecl*) -> Option<Diagnostic> {
         const receiver: VarDecl* = DeclarationNode::var_of(parameter);
@@ -278,6 +316,11 @@ implement struct Parser {
             return Option::Some(diag.at_with_label(written, "says nothing of what the macro is called on")
                 .suggest(Suggestion::single(written, f"this: {borrows}<type>".into_raw(),
                     "a macro belongs to no type, so write the type of the value it is called on", Applicability::HasPlaceholders)));
+        }
+        if (receiver.is_several()) {
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a macro is one value");
+            return Option::Some(diag.at_with_label(annotation_span(receiver.type_annotation), "takes any number of values")
+                .help("write the type of the value the macro is called on without `...`, or give the parameter another name and call the macro by its name alone"));
         }
         if (receiver.code_kind().is_some()) {
             const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a macro is a value, and takes no code");

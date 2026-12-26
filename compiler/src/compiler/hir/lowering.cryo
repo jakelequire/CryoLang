@@ -32,10 +32,10 @@ import compiler::ast::{
 };
 import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan };
 import compiler::hir::{
-    HirAlias, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
-    HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGlobal,
+    HirAlias, HirArray, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
+    HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenPieces, HirGlobal,
     HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
-    HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirCalledOnValue, HirSegment, HirSignature, HirSite,
+    HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite,
     HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirUnsettled, HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
@@ -111,9 +111,23 @@ type struct PastedMacro {
     root:            HirExpressionId;
     /// What each of its type parameters is in it, in order.
     type_parameters: [SymbolID];
-    /// The local that holds each value the call gives, in the order it
-    /// gives them.
-    parameters:      [HirLocalId];
+    /// What holds the values the call gives.
+    parameters:      [HirHeldParameter];
+}
+
+/// The local that a parameter of a macro is, which holds what it is given as a
+/// value.
+type struct HirHeldParameter {
+    local: HirLocalId;
+    given: HirHeldValues;
+}
+
+type enum HirHeldValues {
+    /// The value at the position among those of the call.
+    One(i64);
+    /// The array the expression is, of every value given to the macro's last
+    /// parameter, which takes any number.
+    Several(HirExpressionId);
 }
 
 type struct HirLowering {
@@ -203,13 +217,23 @@ type struct HirLowering {
                 declared: this.declared.declaration_of(call.macros[chosen].definition).span },
             is_part: false,
         };
+        mut pieces: [HirGivenCode] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[call.macros[chosen].parameters[i]];
-            const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
+            const declared: VarDecl* = DeclarationNode::var_of(parameter);
+            const taken: CodeAnnotation* = declared.code_taken();
             if (taken == null) { continue; }
-            this.environments.give(inside.environment, HirGivenCode {
+            const given: HirGivenCode = HirGivenCode {
                 name: this.answers.binding(parameter.id), taken: taken, code: HirCode { piece: call.arguments[i].given, place: site.place },
                 block: call.arguments[i].block,
+            };
+            if (declared.is_several()) { pieces.push(given); } else { this.environments.give(inside.environment, given); }
+        }
+        const last: i64 = called.parameters.length() - 1;
+        const several: DeclarationNode* = if (called.takes_any_number()) { called.parameters[last] } else { null };
+        if (several != null && DeclarationNode::var_of(several).code_taken() != null) {
+            this.environments.give_several(inside.environment, HirGivenPieces {
+                name: this.answers.binding(several.id), kind: DeclarationNode::var_of(several).code_taken().kind, pieces: pieces,
             });
         }
         mut type_parameters: [SymbolID] = [];
@@ -219,22 +243,53 @@ type struct HirLowering {
             type_parameters.push(pasted);
         }
         this.place = inside;
-        mut parameters: [HirLocalId] = [];
+        mut parameters: [HirHeldParameter] = [];
         mut statements: [HirStatementId] = [];
+        const values: [HirExpressionId] = this.values_for(written, chosen, last);
+        mut is_gathered: boolean = several == null || DeclarationNode::var_of(several).code_taken() != null;
         for (mut i: i64 = 0; i < written.values.length(); i++) {
-            const parameter: DeclarationNode* = called.parameters[written.macros[chosen].parameters[i]];
-            const declared: VarDecl* = DeclarationNode::var_of(parameter);
-            const local: HirLocalId = this.declare(this.answers.binding(parameter.id), declared.name.spelling(), HirLocalKind::Parameter,
-                declared.is_mutable, parameter.span, declared.kw_span);
-            const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
-            parameters.push(local);
-            statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(written.values[i])), parameter.span,
-                HirOrigin::Written));
+            const position: i64 = written.macros[chosen].parameters[i];
+            if (several == null || position != last) {
+                parameters.push(this.hold(called.parameters[position], written.values[i], HirHeldValues::One(i), &statements));
+                continue;
+            }
+            if (is_gathered) { continue; }
+            is_gathered = true;
+            parameters.push(this.hold_several(several, &values, site.span, &statements));
         }
+        if (!is_gathered) { parameters.push(this.hold_several(several, &values, site.span, &statements)); }
         this.lower_statements(called.body.as_block(), &statements);
         this.place = site.place;
         const code: LoweredPiece = this.piece(this.pasted_block(statements, called.body.as_block(), site.span));
         return PastedMacro { nodes: code.nodes, root: code.root, type_parameters: type_parameters, parameters: parameters };
+    }
+
+    /// The values the call `written` gives the parameter at `position` of the
+    /// macro at `chosen` of those it may mean.
+    private values_for(&this, written: &HirSite, chosen: i64, position: i64) -> [HirExpressionId] {
+        mut values: [HirExpressionId] = [];
+        for (mut i: i64 = 0; i < written.values.length(); i++) {
+            if (written.macros[chosen].parameters[i] == position) { values.push(written.values[i]); }
+        }
+        return values;
+    }
+
+    /// Have a local hold `value`, which is `given` for `parameter` of a macro, by
+    /// a statement added to `statements`.
+    private hold(mut &this, parameter: DeclarationNode*, value: HirExpressionId, given: HirHeldValues, statements: mut &[HirStatementId]) -> HirHeldParameter {
+        const declared: VarDecl* = DeclarationNode::var_of(parameter);
+        const local: HirLocalId = this.declare(this.answers.binding(parameter.id), declared.name.spelling(), HirLocalKind::Parameter,
+            declared.is_mutable, parameter.span, declared.kw_span);
+        const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), parameter.span, HirOrigin::Written);
+        statements.push(this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(value)), parameter.span, HirOrigin::Written));
+        return HirHeldParameter { local: local, given: given };
+    }
+
+    /// Have a local hold the array of `values`, all that a call at `call` gives
+    /// for `parameter`, which takes any number.
+    private hold_several(mut &this, parameter: DeclarationNode*, values: &[HirExpressionId], call: SourceSpan, statements: mut &[HirStatementId]) -> HirHeldParameter {
+        const array: HirExpressionId = this.add_expression(HirExpressionKind::Array(HirArray::Elements(values.clone())), call, HirOrigin::Generated);
+        return this.hold(parameter, array, HirHeldValues::Several(array), statements);
     }
 
     private macro_declared(&this, called: &CalledMacro) -> MacroDecl* {
@@ -594,11 +649,10 @@ type struct HirLowering {
             for (mut k: i64 = 0; k < macros.length(); k++) { macros[k].parameters.push(call.macros[k].parameters[i]); }
         }
         const member: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);
-        const on_value: Option<HirCalledOnValue> =
-            if (member == null) { Option::None } else { Option::Some(HirCalledOnValue { name: member.member.spelling(), mark: this.here(n.macro_mark) }) };
+        const on_value: Option<SymbolStr> = if (member == null) { Option::None } else { Option::Some(member.member.spelling()) };
         return HirSite {
             id: this.written_site(e), macros: macros, on_value: on_value, callee: this.here(if (member == null) { n.callee.span } else { member.member_span }),
-            type_arguments: type_arguments, values: values,
+            mark: this.here(n.macro_mark), type_arguments: type_arguments, values: values,
         };
     }
 
@@ -985,10 +1039,10 @@ type struct HirLowering {
         const local: HirLocalId = this.declare(this.answers.binding(d.id), p.name.spelling(), kind, p.is_mutable, d.span,
             p.kw_span);
         const taken: CodeAnnotation* = if (takes_code) { p.code_taken() } else { null };
-        if (taken != null) { return HirParameter { local: local, parameter_type: Option::None, given_types: this.lower_types(&taken.parameters) }; }
+        if (taken != null) { return HirParameter { local: local, parameter_type: Option::None, given_types: this.lower_types(&taken.parameters), is_several: p.is_several() }; }
         mut parameter_type: Option<HirTypeId> = Option::None;
-        if (p.type_annotation != null) { parameter_type = Option::Some(this.lower_type(p.type_annotation)); }
-        return HirParameter { local: local, parameter_type: parameter_type, given_types: [] };
+        if (p.type_annotation != null) { parameter_type = Option::Some(this.lower_type(p.each_annotation())); }
+        return HirParameter { local: local, parameter_type: parameter_type, given_types: [], is_several: p.is_several() };
     }
 
     lower_generics(mut &this, generics: &[DeclarationNode*]) -> [HirGenericParameter] {

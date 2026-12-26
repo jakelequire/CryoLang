@@ -20,7 +20,6 @@ import compiler::ast::{
 import compiler::lex::{ TokenType };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
-import std::fmt;
 
 /// A call of a macro as it is written.
 type struct WrittenMacroCall {
@@ -406,14 +405,24 @@ implement struct NameResolver {
     /// Refuse `inserted`, code taken as `taken`, where it is pasted at `span`
     /// with `count` values and is given another number of them.
     private refuse_values_given(&this, inserted: ExpressionNode*, taken: CodeAnnotation*, count: i64, span: SourceSpan) -> void {
+        match (NameResolver::wrong_values_given(ExpressionNode::spell(inserted, this.resolver.intern_table), taken, count, span)) {
+            Option::Some(refusal) => {
+                this.ctx.diagnostics.emit(refusal);
+                this.ctx.resolutions.refuse(inserted.id);
+            }
+            Option::None          => { }
+        }
+    }
+
+    /// What is wrong where `written`, code taken as `taken`, is pasted at `span`
+    /// with `count` values; none where it takes as many.
+    static wrong_values_given(written: string, taken: CodeAnnotation*, count: i64, span: SourceSpan) -> Option<Diagnostic> {
         const wanted: i64 = taken.parameters.length();
-        if (count == wanted) { return; }
-        const written: string = ExpressionNode::spell(inserted, this.resolver.intern_table);
+        if (count == wanted) { return Option::None; }
         const code: ErrorCode = if (count < wanted) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS };
         mut d: Diagnostic = Diagnostic::error(code, f"`{written}` pastes {taken.what()}, but {count} were supplied");
         d = d.at_with_label(span, if (count < wanted) { "a value is missing" } else { "more values than it takes" });
-        this.ctx.diagnostics.emit(d.also_at(taken.span, "what it takes is said here"));
-        this.ctx.resolutions.refuse(inserted.id);
+        return Option::Some(d.also_at(taken.span, "what it takes is said here"));
     }
 
     /// The macro `callee`, visited already, names; an invalid definition for
@@ -629,6 +638,20 @@ implement struct NameResolver {
 
     // ---- Macros of one name ----
 
+    /// Those of `macros` that a call which gives `count` arguments may be of:
+    /// those that take as many, and where there are none, those that take any
+    /// number.
+    private taking_as_many(&this, macros: &[DefId], count: i64) -> [DefId] {
+        mut taking: [DefId] = [];
+        mut taking_any: [DefId] = [];
+        for (mut i: i64 = 0; i < macros.length(); i++) {
+            const declared: MacroDecl* = this.macro_declared(macros[i]);
+            if (!declared.takes_as_many(count)) { continue; }
+            if (declared.takes_any_number()) { taking_any.push(macros[i]); } else { taking.push(macros[i]); }
+        }
+        return if (taking.is_empty()) { taking_any } else { taking };
+    }
+
     /// Those of `beside`, the macros of one name, that `call` may mean: the
     /// only one, or those that take as many arguments, by the names
     /// they are given by.  Where none does by those names, the one of the count
@@ -638,10 +661,7 @@ implement struct NameResolver {
     private macros_meant(&this, call: &WrittenMacroCall, beside: &[DefId]) -> [CalledMacro] {
         const written: &[ExpressionNode*] = call.arguments;
         if (beside.length() == 1) { return [CalledMacro { definition: beside[0], parameters: [] }]; }
-        mut taking: [DefId] = [];
-        for (mut i: i64 = 0; i < beside.length(); i++) {
-            if (this.macro_declared(beside[i]).parameters.length() == written.length()) { taking.push(beside[i]); }
-        }
+        const taking: [DefId] = this.taking_as_many(beside, written.length());
         if (taking.is_empty()) {
             this.refuse_count_of_every(call, beside);
             return [];
@@ -671,7 +691,7 @@ implement struct NameResolver {
     }
 
     /// The position of the parameter of `taken` that each of `written`, as many
-    /// as it has, is for; none where that is not one for each.
+    /// as it takes, is for; none where that is not one for each.
     private parameters_given(&this, written: &[ExpressionNode*], taken: MacroDecl*) -> Option<[i64]> {
         mut parameters: [i64] = [];
         mut is_named: boolean = false;
@@ -682,9 +702,11 @@ implement struct NameResolver {
                     this.parameter_named(taken, named.name.text(this.resolver.intern_table))
                 }
                 _ if (is_named)                => { -1 }
-                _                              => { i }
+                _                              => { taken.parameter_in_order(i) }
             };
-            if (parameter < 0 || parameters.contains(&parameter)) { return Option::None; }
+            if (parameter < 0) { return Option::None; }
+            const is_several: boolean = DeclarationNode::var_of(taken.parameters[parameter]).is_several();
+            if (if (is_several) { is_named } else { parameters.contains(&parameter) }) { return Option::None; }
             parameters.push(parameter);
         }
         return Option::Some(parameters);
@@ -713,9 +735,9 @@ implement struct NameResolver {
     /// of its name, takes.
     private refuse_count_of_every(&this, call: &WrittenMacroCall, macros: &[DefId]) -> void {
         const count: i64 = call.count_given();
-        mut fewest: i64 = this.macro_declared(macros[0]).parameters.length() - call.count_before();
+        mut fewest: i64 = this.macro_declared(macros[0]).fewest_arguments() - call.count_before();
         for (mut i: i64 = 1; i < macros.length(); i++) {
-            const taken: i64 = this.macro_declared(macros[i]).parameters.length() - call.count_before();
+            const taken: i64 = this.macro_declared(macros[i]).fewest_arguments() - call.count_before();
             if (taken < fewest) { fewest = taken; }
         }
         const name: string = this.macro_declared(macros[0]).name.text(this.resolver.intern_table);
@@ -730,13 +752,14 @@ implement struct NameResolver {
         this.ctx.diagnostics.emit(d);
     }
 
-    /// The first position where the macros `one` and `other`, of as many
-    /// parameters, do not take the same code by the same name; -1 where they
-    /// do at each.
+    /// The first argument for which the macros `one` and `other`, which take as
+    /// many or both any number, do not take the same code by the same name; -1
+    /// where they do for each.
     private static unlike_parameter(one: MacroDecl*, other: MacroDecl*) -> i64 {
-        for (mut i: i64 = 0; i < one.parameters.length(); i++) {
-            const first: VarDecl* = DeclarationNode::var_of(one.parameters[i]);
-            const second: VarDecl* = DeclarationNode::var_of(other.parameters[i]);
+        const count: i64 = if (one.parameters.length() > other.parameters.length()) { one.parameters.length() } else { other.parameters.length() };
+        for (mut i: i64 = 0; i < count; i++) {
+            const first: VarDecl* = DeclarationNode::var_of(one.parameters[one.parameter_in_order(i)]);
+            const second: VarDecl* = DeclarationNode::var_of(other.parameters[other.parameter_in_order(i)]);
             const taken: CodeAnnotation* = first.code_taken();
             const taken_there: CodeAnnotation* = second.code_taken();
             if (taken == null && taken_there == null) { continue; }
@@ -745,26 +768,31 @@ implement struct NameResolver {
         return -1;
     }
 
-    /// Refuse the macro `d` where one declared before it under its name has as
-    /// many parameters and takes other code (E0205): what an argument of a call
-    /// is read as would be for its type to say, which code has none of.
+    /// Refuse the macro `d` where one declared before it under its name takes as
+    /// many arguments, or both any number, and takes other code (E0205): what an
+    /// argument of a call is read as would be for its type to say, which code
+    /// has none of.
     refuse_unlike_macro(&this, d: DeclarationNode*, declared: MacroDecl*) -> void {
         const here: DefId = this.ctx.resolutions.definition(d.id);
         const beside: [DefId] = this.resolver.macros_beside(here);
         for (mut i: i64 = 0; i < beside.length() && beside[i] != here; i++) {
             const before: MacroDecl* = this.macro_declared(beside[i]);
-            if (before.parameters.length() != declared.parameters.length()) { continue; }
+            const take_any: boolean = declared.takes_any_number();
+            if (before.takes_any_number() != take_any || (!take_any && before.parameters.length() != declared.parameters.length())) { continue; }
             const at: i64 = NameResolver::unlike_parameter(before, declared);
             if (at < 0) { continue; }
-            const first: VarDecl* = DeclarationNode::var_of(before.parameters[at]);
-            const second: VarDecl* = DeclarationNode::var_of(declared.parameters[at]);
+            const taken_there: DeclarationNode* = before.parameters[before.parameter_in_order(at)];
+            const taken_here: DeclarationNode* = declared.parameters[declared.parameter_in_order(at)];
+            const first: VarDecl* = DeclarationNode::var_of(taken_there);
+            const second: VarDecl* = DeclarationNode::var_of(taken_here);
             const takes_alike: boolean = first.code_taken() != null && second.code_taken() != null && first.code_taken().is_like(second.code_taken());
             const what: string = if (takes_alike) { "the same code by the same name" } else { "the same code" };
             const count: i64 = declared.parameters.length();
+            const taking: String = if (take_any) { String::from("take any number of arguments") } else { f"have {count} {if (count == 1) { "parameter" } else { "parameters" }}" };
             mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0205_REDEFINED_SYMBOL,
-                f"two macros `{declared.name.text(this.resolver.intern_table)}` have {count} {if (count == 1) { "parameter" } else { "parameters" }} and do not take {what}");
-            refusal = refusal.at_with_label(declared.parameters[at].span, this.taken_by(second, takes_alike));
-            refusal = refusal.also_at(before.parameters[at].span, this.taken_by(first, takes_alike));
+                f"two macros `{declared.name.text(this.resolver.intern_table)}` {taking} and do not take {what}");
+            refusal = refusal.at_with_label(taken_here.span, this.taken_by(second, takes_alike));
+            refusal = refusal.also_at(taken_there.span, this.taken_by(first, takes_alike));
             this.ctx.diagnostics.emit(refusal.help(
                 "a call says which it means by how many arguments it gives and by the types of its values: take the same code in both, by the same names, or another number of parameters"));
             return;
@@ -806,6 +834,12 @@ implement struct NameResolver {
                 const name: string = named.name.text(this.resolver.intern_table);
                 const parameter: i64 = this.parameter_named(taken, name);
                 if (parameter >= 0) {
+                    if (DeclarationNode::var_of(taken.parameters[parameter]).is_several()) {
+                        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"what `{name}` of {callee} takes is given in order, not by name");
+                        d = d.at_with_label(named.name_span, "takes any number of arguments");
+                        this.ctx.diagnostics.emit(d.help("write each of its arguments alone, after those for the parameters before it"));
+                        return Option::None;
+                    }
                     if (giving[parameter] < 0) { return Option::Some(parameter); }
                     mut d: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS, f"{callee} is given `{name}` twice");
                     d = d.at_with_label(named.name_span, "given again");
@@ -822,7 +856,8 @@ implement struct NameResolver {
                 mut offered: [string] = [];
                 for (mut p: i64 = 0; p < count; p++) {
                     const free: string = DeclarationNode::var_of(taken.parameters[p]).name.text(this.resolver.intern_table);
-                    if (giving[p] < 0 && !this.is_named_in(written, free)) { offered.push(free); }
+                    const is_named: boolean = !DeclarationNode::var_of(taken.parameters[p]).is_several();
+                    if (is_named && giving[p] < 0 && !this.is_named_in(written, free)) { offered.push(free); }
                 }
                 this.ctx.diagnostics.emit(d.did_you_mean(name, offered, "parameter", named.name_span, true));
                 return Option::None;
@@ -841,7 +876,8 @@ implement struct NameResolver {
                 _ => { }
             }
         }
-        if (i < count) { return Option::Some(i); }
+        const parameter: i64 = taken.parameter_in_order(i);
+        if (parameter >= 0) { return Option::Some(parameter); }
         if (i == count) {
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS,
                 f"{callee} takes {count - call.count_before()} argument(s) but {call.count_given()} were supplied");
@@ -880,7 +916,9 @@ implement struct NameResolver {
         const name: string = taken.name.text(this.resolver.intern_table);
         mut listed: [string] = [];
         for (mut i: i64 = call.count_before(); i < taken.parameters.length(); i++) {
-            listed.push(f"`{DeclarationNode::var_of(taken.parameters[i]).name.text(this.resolver.intern_table)}`".into_raw());
+            const parameter: VarDecl* = DeclarationNode::var_of(taken.parameters[i]);
+            const called: string = parameter.name.text(this.resolver.intern_table);
+            listed.push(if (parameter.is_several()) { f"any number of `{called}`".into_raw() } else { f"`{called}`".into_raw() });
         }
         if (call.is_on_value && listed.is_empty()) { return f"`{name}` takes nothing but the value it is called on".into_raw(); }
         return if (listed.is_empty()) { f"`{name}` takes nothing".into_raw() } else { f"`{name}` takes {listed.join(", ")}".into_raw() };
@@ -890,16 +928,16 @@ implement struct NameResolver {
     /// was refused.
     private refuse_missing_arguments(&this, call: &WrittenMacroCall, taken: MacroDecl*, giving: &[i64]) -> boolean {
         mut missing: [string] = [];
+        const fewest: i64 = taken.fewest_arguments();
         for (mut p: i64 = 0; p < giving.length(); p++) {
-            if (giving[p] < 0) { missing.push(f"`{DeclarationNode::var_of(taken.parameters[p]).name.text(this.resolver.intern_table)}`".into_raw()); }
+            if (giving[p] < 0 && p < fewest) { missing.push(f"`{DeclarationNode::var_of(taken.parameters[p]).name.text(this.resolver.intern_table)}`".into_raw()); }
         }
         if (missing.is_empty()) { return false; }
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0216_TOO_FEW_ARGS,
-            fmt::format("macro `%s` takes %lld argument(s) but %lld were supplied", taken.name.text(this.resolver.intern_table),
-                giving.length() - call.count_before(), call.count_given()));
+            f"macro `{taken.name.text(this.resolver.intern_table)}` takes {if (taken.takes_any_number()) { "at least " } else { "" }}{fewest - call.count_before()} argument(s) but {call.count_given()} were supplied");
         d = d.at_with_label(call.span, f"missing {missing.join(", ")}");
         for (mut p: i64 = 0; p < giving.length(); p++) {
-            if (giving[p] < 0) { d = d.also_at(taken.parameters[p].span, "for this parameter"); }
+            if (giving[p] < 0 && p < fewest) { d = d.also_at(taken.parameters[p].span, "for this parameter"); }
         }
         this.ctx.diagnostics.emit(d);
         return true;
@@ -1139,8 +1177,8 @@ implement struct NameResolver {
         this.in_loop = outside;
     }
 
-    /// The code `answer` names, taken by a parameter of the macro being
-    /// walked; null when it names anything else.
+    /// The one piece of code `answer` names, taken by a parameter of the macro
+    /// being walked; null when it names anything else.
     code_named(&this, answer: Res) -> CodeAnnotation* {
         match (answer) {
             Res::Local(named) => {
@@ -1341,12 +1379,17 @@ implement struct NameResolver {
     private check_pasted_block(&this, e: ExpressionNode*, taken: CodeAnnotation*) -> void {
         if (this.callee != e) { this.refuse_values_given(e, taken, 0, e.span); }
         if (taken.kind != CodeKind::Loop || this.in_loop) { return; }
-        const written: string = ExpressionNode::spell(e, this.resolver.intern_table);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0400_INVALID_BREAK, f"`{written}` is a loop's code, pasted outside of a loop");
-        d = d.at_with_label(e.span, "no loop of the macro is around it");
-        d = d.also_at(taken.span, "a `break` in this code stops the macro's loop");
-        this.ctx.diagnostics.emit(d.help("paste it in a loop, or take a `#block`, whose `break` is of the loop around the call"));
+        this.ctx.diagnostics.emit(NameResolver::pasted_outside_loop(ExpressionNode::spell(e, this.resolver.intern_table), taken, e.span));
         this.ctx.resolutions.refuse(e.id);
+    }
+
+    /// The refusal of `written`, a loop's code taken as `taken`, which is pasted at
+    /// `span` with no loop around it.
+    static pasted_outside_loop(written: string, taken: CodeAnnotation*, span: SourceSpan) -> Diagnostic {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0400_INVALID_BREAK, f"`{written}` is a loop's code, pasted outside of a loop");
+        d = d.at_with_label(span, "no loop of the macro is around it");
+        d = d.also_at(taken.span, "a `break` in this code stops the macro's loop");
+        return d.help("paste it in a loop, or take a `#block`, whose `break` is of the loop around the call");
     }
 
     /// Refuse the macro `written` names at `e`, where a value stands and no
