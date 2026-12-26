@@ -3,8 +3,9 @@
 ///! `ConstantTable` holds the constants a type declares (`i32::MAX`,
 ///! `Point::ORIGIN`) and the value each constant folds to once it has been
 ///! folded (`HirConstants`).  Both are keyed by the constant's definition, a
-///! local `const`'s by its binding's symbol: what the name layer answered at
-///! the use, so a use is one exact lookup and never a search by spelling.
+///! local `const`'s by the body it is in and its number there, so a use is
+///! one exact lookup and never a search by spelling, and code pasted twice
+///! has a constant of its own each time.
 ///!
 ///! A folded value is a `FoldedInteger`: wide enough for every value of every
 ///! integer type at once, so `u128::MAX` and `i128::MIN` are both constants,
@@ -17,7 +18,8 @@ namespace compiler::types::const_table;
 import compiler::resolver::{ Declared };
 import compiler::ast::{ LiteralKind };
 import compiler::types::{ InstantiatedType, IntegerKind, OverloadId, Type, TypeArena, TypeKind, TypeRef };
-import compiler::names::{ DefId, DefKey, DefTable, InternTable, Res, ResBase, SymbolKey, SymbolStr };
+import compiler::hir::{ HirLocalId, OwnerId };
+import compiler::names::{ DefId, DefKey, DefTable, InternTable, ResBase, SymbolStr };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import std::core::option::{ Option };
 import std::core::cmp::{ Ord, Ordering };
@@ -28,6 +30,13 @@ import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
 
+/// A constant a program declares.
+type enum DeclaredConstant {
+    Item(DefId);
+    /// A local `const` of a body.
+    Local(OwnerId, HirLocalId);
+}
+
 type struct ConstantTable {
     /// The compilation's definitions, for a definition's slot.  Borrowed;
     /// set by `CompilationContext`, which owns it.
@@ -36,10 +45,10 @@ type struct ConstantTable {
     declared: Declared*;
 
     /// The value each constant folds to, by the constant's
-    /// definition, a local `const`'s by its binding's symbol: an index into
-    /// `folded`.  Only a success is kept.
+    /// definition, a local `const`'s by its body and then by its number: an
+    /// index into `folded`.  Only a success is kept.
     folded_by_def: HashMap<DefKey, i64, GlobalAllocator, FnvHasher>;
-    folded_by_local: HashMap<SymbolKey, i64, GlobalAllocator, FnvHasher>;
+    folded_by_local: HashMap<u64, i64, GlobalAllocator, FnvHasher>;
     folded:        [ConstantValue];
     /// The constants and variants whose expression is being folded: one
     /// reached again from inside its own fold names itself, directly or
@@ -51,18 +60,19 @@ type struct ConstantTable {
             defs: declared.defs,
             declared: declared,
             folded_by_def: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(),
-            folded_by_local: HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new(),
+            folded_by_local: HashMap::<u64, i64, GlobalAllocator, FnvHasher>::new(),
             folded:        [],
             folding:       [],
         };
     }
 
-    /// The value the constant `answer` names was recorded as folding to.
-    folded_value(&this, answer: Res) -> Option<ConstantValue> {
-        const at: Option<i64> = match (answer) {
-            Res::Def(d)         => { this.folded_by_def.get(&this.defs.table_key(d)) }
-            Res::Local(binding) => { this.folded_by_local.get(&binding.table_key()) }
-            _                   => { Option::None }
+    private static local_key(owner: OwnerId, local: HirLocalId) -> u64 { return (owner.index as u64 << 32) | local.index as u64; }
+
+    /// The value `constant` was recorded as folding to.
+    folded_value(&this, constant: DeclaredConstant) -> Option<ConstantValue> {
+        const at: Option<i64> = match (constant) {
+            DeclaredConstant::Item(definition)    => { this.folded_by_def.get(&this.defs.table_key(definition)) }
+            DeclaredConstant::Local(owner, local) => { this.folded_by_local.get(&ConstantTable::local_key(owner, local)) }
         };
         return match (at) {
             Option::Some(i) => { Option::Some(this.folded[i]) }
@@ -70,12 +80,11 @@ type struct ConstantTable {
         };
     }
 
-    /// Record that the constant `answer` names folds to `value`.
-    record_folded(mut &this, answer: Res, value: ConstantValue) -> void {
-        match (answer) {
-            Res::Def(d)         => { this.folded_by_def.insert(this.defs.table_key(d), this.folded.length()); }
-            Res::Local(binding) => { this.folded_by_local.insert(binding.table_key(), this.folded.length()); }
-            _                   => { return; }
+    /// Record that `constant` folds to `value`.
+    record_folded(mut &this, constant: DeclaredConstant, value: ConstantValue) -> void {
+        match (constant) {
+            DeclaredConstant::Item(definition)    => { this.folded_by_def.insert(this.defs.table_key(definition), this.folded.length()); }
+            DeclaredConstant::Local(owner, local) => { this.folded_by_local.insert(ConstantTable::local_key(owner, local), this.folded.length()); }
         }
         this.folded.push(value);
     }

@@ -19,6 +19,16 @@ import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
 
+/// How far the nodes of an owner go: what comes after is code pasted since.
+type struct HirExtent {
+    types:       i64;
+    expressions: i64;
+    statements:  i64;
+
+    /// Before the first node.
+    static nothing() -> HirExtent { return HirExtent { types: 0, expressions: 0, statements: 0 }; }
+}
+
 type struct HirOwner {
     /// Its position among the program's owners, given as it is added.
     id:          OwnerId;
@@ -42,13 +52,15 @@ type struct HirOwner {
     /// for a function with no body, and for every other item, whose values
     /// are named in the item itself.
     body:        Option<HirExpressionId>;
+    /// Each piece of code pasted in it.
+    pasted:      [HirExpressionId];
 
     /// The owner `item` is, holding `nodes`, before a program has it.
     static new(item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>, nodes: HirNodes) -> HirOwner {
         mut owner: HirOwner = HirOwner {
             id: OwnerId { index: 0 }, module_index: 0, item: item, origin: origin, types: HirNodeList::new(), expressions: HirNodeList::new(),
             patterns: HirNodeList::new(), statements: HirNodeList::new(), locals: HirNodeList::new(), loop_count: 0, unmarked: [],
-            written_expressions: [], written_patterns: [], body: body,
+            written_expressions: [], written_patterns: [], body: body, pasted: [],
         };
         owner.append(nodes);
         return owner;
@@ -65,6 +77,11 @@ type struct HirOwner {
         for (unmarked in nodes.unmarked) { this.unmarked.push(unmarked); }
         for (written in nodes.written_expressions) { this.written_expressions.push(written); }
         for (written in nodes.written_patterns) { this.written_patterns.push(written); }
+    }
+
+    /// How many nodes of each kind it has.
+    extent(&this) -> HirExtent {
+        return HirExtent { types: this.types.length(), expressions: this.expressions.length(), statements: this.statements.length() };
     }
 
     /// The body of a function, or the value a global starts with; none for
@@ -109,10 +126,11 @@ type struct HirOwner {
 
     local(&this, id: HirLocalId) -> &HirLocal { return &this.locals[id.index as i64]; }
 
+    /// Whether `id` is a block that gives no value.
     is_block(&this, id: HirExpressionId) -> boolean {
         return match (&this.expression(id).kind) {
-            HirExpressionKind::Block(_) => { true }
-            _                           => { false }
+            HirExpressionKind::Block(block) => { !block.gives_value }
+            _                               => { false }
         };
     }
 
@@ -149,8 +167,9 @@ type struct HirOwner {
     /// Whether `id` is written as a statement alone, and so gives no value.
     private is_statement(&this, id: HirExpressionId) -> boolean {
         return match (&this.expression(id).kind) {
-            HirExpressionKind::Block(_) | HirExpressionKind::Loop(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_)
-                | HirExpressionKind::Return(_) | HirExpressionKind::Assembly(_) => { true }
+            HirExpressionKind::Loop(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_) | HirExpressionKind::Return(_)
+                | HirExpressionKind::Assembly(_) => { true }
+            HirExpressionKind::Block(block) => { !block.gives_value }
             HirExpressionKind::If(_, then_branch, _) => { this.is_block(then_branch) }
             _ => { false }
         };
@@ -241,8 +260,11 @@ public:
     owner_count(&this) -> i64 { return this.owners.length(); }
 
     /// Give the body of `id` the nodes `nodes`, numbered from where its own
-    /// end.
-    grow(mut &this, id: OwnerId, nodes: HirNodes) -> void { this.owners[id.index as i64].append(nodes); }
+    /// end: the code pasted as `root`.
+    grow(mut &this, id: OwnerId, nodes: HirNodes, root: HirExpressionId) -> void {
+        this.owners[id.index as i64].append(nodes);
+        this.owners[id.index as i64].pasted.push(root);
+    }
 
     /// The owner named `name` among `owners`; none when none is.
     owner_named(&this, owners: &[OwnerId], name: SymbolStr) -> Option<OwnerId> {

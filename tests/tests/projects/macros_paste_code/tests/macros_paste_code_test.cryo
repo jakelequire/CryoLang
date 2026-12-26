@@ -1,0 +1,387 @@
+///! A macro's call is the code the macro writes, and does what the same code
+///! written there by hand does.
+
+![config(testing)]
+namespace CryoTests::Tests::Lang::MacrosPasteCode;
+
+import MacrosPasteCode::Tools::{ advanced, advanced_twice };
+import MacrosPasteCode::Tools;
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::future;
+import std::test::assert::{ expect_equal };
+import std::test::error::{ TestError };
+
+/// What ran, a digit for each step.
+mut g_steps: i64 = 0;
+
+function step(digit: i32) -> i32 {
+    g_steps = g_steps * 10 + digit as i64;
+    return digit;
+}
+
+/// The steps since the last call, which are forgotten.
+function steps() -> i64 {
+    const taken: i64 = g_steps;
+    g_steps = 0;
+    return taken;
+}
+
+type struct Tracked { digit: i32; }
+
+implement trait Drop for struct Tracked {
+    drop(mut &this) -> void { step(this.digit); }
+}
+
+/// The name of a function `Tools` has one of its own of.
+function scale(value: i32) -> i32 { return value * 1000; }
+
+// ---- A value and an expression ----
+
+macro doubled(value: i32) { value + value }
+
+macro doubled_as_written(value: #expression) { $value + $value }
+
+![test]
+function a_value_is_worked_out_once() -> Result<(), TestError> {
+    steps();
+    expect_equal(doubled(step(4)), 8)?;
+    expect_equal(steps(), 4)?;
+    expect_equal(doubled_as_written(step(4)), 8)?;
+    return expect_equal(steps(), 44);
+}
+
+macro in_order(first: i32, second: #expression, third: i32) {
+    step(9);
+    first * 100 + $second * 10 + third
+}
+
+![test]
+function values_are_worked_out_in_the_order_they_are_written() -> Result<(), TestError> {
+    steps();
+    expect_equal(in_order(step(1), step(2), step(3)), 123)?;
+    expect_equal(steps(), 1392)?;
+    expect_equal(in_order(third: step(3), second: step(2), first: step(1)), 123)?;
+    expect_equal(steps(), 3192)?;
+    expect_equal(in_order(step(1), third: step(3), second: { step(2) + 0 },), 123)?;
+    return expect_equal(steps(), 1392);
+}
+
+macro grouped(value: #expression) { ($value + 1) * 2 }
+
+![test]
+function pasted_code_is_one_piece() -> Result<(), TestError> {
+    expect_equal(doubled_as_written(1 + 2) * 2, 12)?;
+    expect_equal(grouped(1 + 2), 8)?;
+    return expect_equal(10 - doubled(1 + 2), 4);
+}
+
+macro five() { 5 }
+
+![test]
+function a_value_is_of_the_type_expected() -> Result<(), TestError> {
+    const small: u8 = five();
+    const wide: i64 = five();
+    const other: Option<u16> = Option::Some(five());
+    expect_equal(small, 5)?;
+    expect_equal(wide, 5)?;
+    return expect_equal(other.unwrap(), 5);
+}
+
+// ---- Names ----
+
+macro swapped(left: #expression, right: #expression) {
+    const kept: i32 = $left;
+    $left = $right;
+    $right = kept;
+}
+
+![test]
+function a_name_means_what_it_does_where_it_is_written() -> Result<(), TestError> {
+    mut kept: i32 = 1;
+    mut other: i32 = 2;
+    swapped(kept, other);
+    expect_equal(kept, 2)?;
+    expect_equal(other, 1)?;
+    swapped(other, kept);
+    expect_equal(kept, 1)?;
+    return expect_equal(other, 2);
+}
+
+macro with_total(body: #block) {
+    mut total: i32 = 100;
+    $body;
+    total += 1;
+    total
+}
+
+![test]
+function a_block_reads_and_writes_the_callers_names() -> Result<(), TestError> {
+    mut total: i32 = 0;
+    const theirs: i32 = with_total({
+        const total_before: i32 = total;
+        total += 5 + total_before;
+    });
+    expect_equal(theirs, 101)?;
+    return expect_equal(total, 5);
+}
+
+![test]
+function an_imported_macro_names_what_is_private_to_its_module() -> Result<(), TestError> {
+    expect_equal(advanced(1), 22)?;
+    expect_equal(Tools::measured(3), 16)?;
+    expect_equal(advanced_twice(1), 64)?;
+    return expect_equal(scale(1), 1000);
+}
+
+// ---- Blocks ----
+
+macro twice(body: #block) { $body; $body; }
+
+macro never_pasted(_body: #block) { }
+
+![test]
+function a_block_is_pasted_as_often_as_it_is_named() -> Result<(), TestError> {
+    steps();
+    twice({ const digit: i32 = step(3); step(digit + 1); });
+    expect_equal(steps(), 3434)?;
+    never_pasted({ step(1); });
+    return expect_equal(steps(), 0);
+}
+
+macro repeated(times: i32, body: #block) {
+    mut count: i32 = 0;
+    while (count < times) {
+        $body;
+        count += 1;
+    }
+}
+
+![test]
+function a_block_leaves_the_callers_loop() -> Result<(), TestError> {
+    mut passes: i32 = 0;
+    for (mut i: i32 = 0; i < 5; i++) {
+        repeated(3, {
+            passes += 1;
+            if (i == 1) { continue; }
+            if (i == 3) { break; }
+        });
+        step(i);
+    }
+    return expect_equal(passes, 3 + 1 + 3 + 1);
+}
+
+function returned_from_a_block(limit: i32) -> i32 {
+    mut count: i32 = 0;
+    repeated(10, {
+        count += 1;
+        if (count == limit) { return count * 100; }
+    });
+    return -1;
+}
+
+macro guarded(condition: boolean, otherwise: #block) { if (!condition) { $otherwise; } }
+
+function checked_quotient(left: i32, right: i32) -> i32 {
+    guarded(right != 0, { return -7; });
+    return left / right;
+}
+
+![test]
+function a_block_returns_from_the_callers_function() -> Result<(), TestError> {
+    expect_equal(returned_from_a_block(4), 400)?;
+    expect_equal(returned_from_a_block(20), -1)?;
+    expect_equal(checked_quotient(6, 3), 2)?;
+    return expect_equal(checked_quotient(6, 0), -7);
+}
+
+function read(value: i32) -> Result<i32, string> {
+    return if (value < 0) { Result::Err("negative") } else { Result::Ok(value) };
+}
+
+function summed(first: i32, second: i32) -> Result<i32, string> {
+    mut sum: i32 = 0;
+    twice({ sum += read(first)?; });
+    return Result::Ok(sum + doubled_as_written(read(second)?));
+}
+
+![test]
+function a_question_mark_returns_from_the_callers_function() -> Result<(), TestError> {
+    expect_equal(summed(1, 2).unwrap(), 6)?;
+    expect_equal(summed(-1, 2).is_err(), true)?;
+    return expect_equal(summed(1, -2).is_err(), true);
+}
+
+async function later(value: i32) -> i32 { return value; }
+
+async function awaited() -> i32 {
+    mut sum: i32 = 0;
+    twice({ sum += await later(3); });
+    return sum + doubled_as_written(await later(4)) + doubled(await later(5));
+}
+
+![test]
+function code_waits_in_the_callers_async_function() -> Result<(), TestError> {
+    return expect_equal(future::block_on(awaited()), 6 + 8 + 10);
+}
+
+// ---- Release ----
+
+macro held(value: Tracked, body: #block) {
+    const _inner: Tracked = Tracked { digit: 5 };
+    $body;
+    step(value.digit);
+}
+
+function released_by_the_macro() -> void {
+    const _outer: Tracked = Tracked { digit: 1 };
+    held(Tracked { digit: 2 }, { const _own: Tracked = Tracked { digit: 3 }; step(4); });
+    step(6);
+}
+
+function released_by_hand() -> void {
+    const _outer: Tracked = Tracked { digit: 1 };
+    {
+        const value: Tracked = Tracked { digit: 2 };
+        const _inner: Tracked = Tracked { digit: 5 };
+        { const _own: Tracked = Tracked { digit: 3 }; step(4); }
+        step(value.digit);
+    }
+    step(6);
+}
+
+![test]
+function what_a_macro_holds_is_released_as_by_hand() -> Result<(), TestError> {
+    steps();
+    released_by_hand();
+    const by_hand: i64 = steps();
+    released_by_the_macro();
+    expect_equal(steps(), by_hand)?;
+    return expect_equal(by_hand, 4325261);
+}
+
+macro made(digit: i32) {
+    const kept: Tracked = Tracked { digit: digit };
+    step(8);
+    kept
+}
+
+![test]
+function a_value_is_moved_out_of_the_macro() -> Result<(), TestError> {
+    steps();
+    {
+        const _own: Tracked = made(3);
+        step(1);
+    }
+    expect_equal(steps(), 813)?;
+    made(4);
+    step(1);
+    return expect_equal(steps(), 841);
+}
+
+// ---- Types ----
+
+macro converted(value: #expression, kind: #type) {
+    const made: $kind = $value as $kind;
+    made
+}
+
+macro emptied(kind: #type) {
+    const none: Option<$kind> = Option::None;
+    none
+}
+
+type struct Pair { left: i32; right: i32; }
+
+macro size_of(kind: #type) { sizeof($kind) }
+
+![test]
+function a_type_is_pasted_where_types_are_written() -> Result<(), TestError> {
+    expect_equal(converted(3, i64), 3)?;
+    expect_equal(converted(kind: { u8 }, value: 300), 44)?;
+    expect_equal(emptied([i32]).is_none(), true)?;
+    expect_equal(emptied(&Pair).is_none(), true)?;
+    expect_equal(size_of(Pair), 8)?;
+    return expect_equal(size_of((i32, i32, i32)), 12);
+}
+
+macro zeroed(count: #expression) {
+    const length: i64 = $count;
+    const held: [i32; length] = [0; length];
+    sizeof([i32; length]) as i64 + held[0] as i64
+}
+
+![test]
+function a_constant_is_its_own_in_each_piece() -> Result<(), TestError> {
+    expect_equal(zeroed(2), 8)?;
+    return expect_equal(zeroed(5), 20);
+}
+
+// ---- Forms a macro ends in ----
+
+macro named(value: i32) {
+    match (value) {
+        0 => { "none" }
+        1 => { "one" }
+        _ => { "many" }
+    }
+}
+
+macro counted(value: i32) {
+    match (value) {
+        0 => { step(1); }
+        _ => { step(2); }
+    }
+}
+
+![test]
+function a_match_ends_a_macro() -> Result<(), TestError> {
+    const shown: string = named(1);
+    expect_equal(shown, "one")?;
+    expect_equal(named(7), "many")?;
+    steps();
+    counted(0);
+    counted(3);
+    return expect_equal(steps(), 12);
+}
+
+// ---- Macros and closures ----
+
+macro applied(value: i32, by: #expression) {
+    const added: i32 = 7;
+    const work: (i32) -> i32 = (each: i32) -> i32 { return each * 10 + $by; };
+    work(value) + added
+}
+
+function called(work: (i32) -> i32) -> i32 { return work(1); }
+
+![test]
+function a_closure_captures_what_code_pasted_in_it_names() -> Result<(), TestError> {
+    mut own: i32 = 3;
+    expect_equal(called((each: i32) -> i32 { return doubled_as_written(own + each); }), 8)?;
+    expect_equal(called((each: i32) -> i32 { return doubled(own) + each; }), 7)?;
+    own += 1;
+    return expect_equal(applied(2, 5), 32);
+}
+
+macro clamped(value: i32, low: i32, high: i32) { smaller(larger(value, low), high) }
+
+macro larger(left: i32, right: i32) {
+    const chosen: i32 = if (left > right) { left } else { right };
+    chosen
+}
+
+macro smaller(left: i32, right: i32) {
+    const chosen: i32 = if (left < right) { left } else { right };
+    chosen
+}
+
+![test]
+function a_macro_calls_macros() -> Result<(), TestError> {
+    expect_equal(clamped(5, 1, 3), 3)?;
+    expect_equal(clamped(0, 1, 3), 1)?;
+    repeated(2, { repeated(2, { step(1); }); step(2); });
+    return expect_equal(3 |> larger(4) |> doubled(), 8);
+}

@@ -25,8 +25,8 @@ module {
 }
 
 export compiler::ast::compile_time::{
-    AssociatedTypeBinding, CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf, FormEntries,
-    InsertionExpr, MacroDecl, NamedArgumentExpr, PastedAnnotation, PieceOfCode, Replacement, RunExpr, SeveralAnnotation,
+    AssociatedTypeBinding, CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf, FormEntries, InsertionExpr,
+    MacroDecl, NamedArgumentExpr, PastedAnnotation, PieceOfCode, Replacement, RunExpr, SeveralAnnotation,
 };
 export compiler::ast::declaration::{
     AssocTypeDeclNode, BindingAccessor, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, EnumDecl, EnumVariant, ExternBlock,
@@ -56,6 +56,7 @@ export compiler::ast::walk::{ Walk };
 export compiler::ast::written_name::{ WrittenName };
 
 import compiler::diag::{ SourceSpan };
+import compiler::lex::{ TokenType };
 import compiler::names::{ InternTable, LangItem, SymbolStr };
 import std::fmt;
 
@@ -435,6 +436,58 @@ implement enum TypeAnnotation {
                     language_item: Option::None,
                 })
             }
+        };
+    }
+
+    /// The type `value` spells, an argument read before it is known that a
+    /// type is wanted there; null where it is spelled as no type is.  A name
+    /// in it keeps its node, so what it names is asked of the same one.
+    static spelled_by(value: ExpressionNode*) -> TypeAnnotation* {
+        return match (value.kind) {
+            ExprKind::Identifier(name) if (name.is_this_type_keyword) => {
+                new TypeAnnotation::ThisType(new ThisTypeAnnotation { span: value.span })
+            }
+            ExprKind::Identifier(name) if (name.generic_args.is_empty()) => {
+                new TypeAnnotation::Named(new NamedAnnotation {
+                    id: value.id, path: WrittenPath::single(WrittenName::Spelling(name.name), value.span), span: value.span,
+                    language_item: Option::None,
+                })
+            }
+            ExprKind::ScopeResolution(path) if (path.scope_is_this_type && path.generic_args.is_empty()) => {
+                new TypeAnnotation::Projection(new ProjectionAnnotation {
+                    id: value.id, base: new TypeAnnotation::ThisType(new ThisTypeAnnotation { span: path.scope.span() }),
+                    member: path.member_name, span: value.span,
+                })
+            }
+            ExprKind::ScopeResolution(path) if (path.generic_args.is_empty() && path.impl_trait == null) => {
+                mut whole: WrittenPath = path.scope.copy();
+                whole.push(path.member_name, path.member_span, []);
+                new TypeAnnotation::Named(new NamedAnnotation { id: value.id, path: whole, span: value.span, language_item: Option::None })
+            }
+            ExprKind::Array(array) if (array.elements.length() == 1) => {
+                const element: TypeAnnotation* = TypeAnnotation::spelled_by(array.elements[0]);
+                if (element == null) { return null; }
+                const size: i64 = if (array.repeat_count_expr == null) { ArrayAnnotation::heap_dynamic_size() }
+                    else { ArrayAnnotation::fixed_pending_size() };
+                new TypeAnnotation::Array(new ArrayAnnotation { element: element, size: size, size_expr: array.repeat_count_expr, span: value.span })
+            }
+            ExprKind::Tuple(parts) => {
+                mut elements: [TypeAnnotation*] = [];
+                for (mut i: i64 = 0; i < parts.elements.length(); i++) {
+                    const element: TypeAnnotation* = TypeAnnotation::spelled_by(parts.elements[i]);
+                    if (element == null) { return null; }
+                    elements.push(element);
+                }
+                new TypeAnnotation::Tuple(new TupleAnnotation { elements: elements, span: value.span })
+            }
+            ExprKind::Unary(reference) if (reference.op.kind == TokenType::Amp && !reference.is_postfix) => {
+                const inner: TypeAnnotation* = TypeAnnotation::spelled_by(reference.operand);
+                if (inner == null) { return null; }
+                new TypeAnnotation::Reference(new ReferenceAnnotation { inner: inner, is_mutable: false, span: value.span })
+            }
+            ExprKind::Typeof(asked) => { new TypeAnnotation::Typeof(new TypeofAnnotation { operand: asked.operand, span: value.span }) }
+            ExprKind::Insertion(_)  => { new TypeAnnotation::Pasted(new PastedAnnotation { inserted: value, span: value.span }) }
+            _                       => { null }
         };
     }
 

@@ -15,7 +15,7 @@
 
 namespace compiler::resolver::resolutions;
 
-import compiler::ast::{ DeclarationNode, NodeId, TraitRef, TypeAnnotation };
+import compiler::ast::{ DeclarationNode, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -31,9 +31,6 @@ type enum Reading {
     /// `f < T > (x)` where `T` names a type and no value: the call the
     /// expression's `call_reading` spells, `f::<T>(x)`.
     CallWithTypeArguments;
-    /// An argument of a macro's call that is a name alone, and names a type
-    /// and no value: that type.
-    TypeArgument;
     /// A pattern that is a bare name, where the name is a constant's: a
     /// constant pattern, answered with what the name refers to.
     ConstantPattern(Res);
@@ -57,6 +54,22 @@ type enum Reading {
     /// type written with arguments (`Pair<i32>`, `i32?`): the path takes
     /// the target's arguments.
     AliasArguments(TypeAnnotation*);
+}
+
+/// What the call of a macro gives one of its parameters.
+type struct MacroArgument {
+    /// The parameter's position among the macro's.
+    parameter: i64;
+    /// The code given, of the kind the parameter takes; the expression whose
+    /// value is given, where it takes a value.
+    given:     PieceOfCode;
+}
+
+/// The call of a macro: which one, and what it is given, in the order it is
+/// written.
+type struct MacroCall {
+    called:    DefId;
+    arguments: [MacroArgument];
 }
 
 /// The definitions the brace entries of one import name: `definitions[k]`
@@ -95,9 +108,12 @@ private:
     ungrantable: HashMap<u64, [i64], GlobalAllocator, FnvHasher>;
     /// How each node whose reading depends on a name is read, by node.
     readings:    HashMap<u64, Reading, GlobalAllocator, FnvHasher>;
+    /// Each call of a macro that is refused nowhere, by node.
+    macro_calls: HashMap<u64, MacroCall, GlobalAllocator, FnvHasher>;
     /// How many answers were recorded, for the stamping's own check: one
     /// for each node given a definition, a binding, a name, a member or a
-    /// refusal, and one for each import with entries and each reading.  The
+    /// refusal, and one for each import with entries, each reading and each
+    /// call of a macro.  The
     /// module an import names and the entries an `export` cannot grant are
     /// what a tool and the check of exports ask, and are not counted.
     recorded:    u64;
@@ -141,6 +157,7 @@ public:
             modules: HashMap::<u64, ModulePath, GlobalAllocator, FnvHasher>::new(),
             ungrantable: HashMap::<u64, [i64], GlobalAllocator, FnvHasher>::new(),
             readings: HashMap::<u64, Reading, GlobalAllocator, FnvHasher>::new(),
+            macro_calls: HashMap::<u64, MacroCall, GlobalAllocator, FnvHasher>::new(),
             recorded: 0, in_macro: false,
         };
     }
@@ -399,6 +416,24 @@ public:
         return this.readings.get_reference(&at);
     }
 
+    /// Record that the call `node` is the macro's call `call`.
+    call_macro(mut &this, node: NodeId, call: MacroCall) -> void {
+        const at: u64 = Resolutions::slot(node, this.names.length(), "a macro's call") as u64;
+        if (this.macro_calls.contains_key(&at)) {
+            panic(fmt::format("node %llu was recorded as a macro's call twice", at).into_raw(), intrinsics::location());
+        }
+        this.macro_calls.insert(at, call);
+        this.count();
+    }
+
+    /// The macro's call the call `node` is; none for the call of anything
+    /// else, and for one that is refused.
+    macro_call(&this, node: NodeId) -> Option<&MacroCall> {
+        if (!node.is_valid()) { return Option::None; }
+        const at: u64 = node.position();
+        return this.macro_calls.get_reference(&at);
+    }
+
     /// How many answers were recorded.
     answers_recorded(&this) -> u64 { return this.recorded; }
 
@@ -437,6 +472,7 @@ private:
     refused:  [boolean];
     readings: [boolean];
     imported: [boolean];
+    expanded: [boolean];
 
     /// Count the answer of kind `marks` for the node `id` the first time it
     /// is read.
@@ -461,7 +497,7 @@ public:
             defined: AnswersRead::unmarked(count), bound: AnswersRead::unmarked(count),
             named: AnswersRead::unmarked(count), membered: AnswersRead::unmarked(count),
             refused: AnswersRead::unmarked(count), readings: AnswersRead::unmarked(count),
-            imported: AnswersRead::unmarked(count),
+            imported: AnswersRead::unmarked(count), expanded: AnswersRead::unmarked(count),
         };
     }
 
@@ -530,6 +566,16 @@ public:
         return entries;
     }
 
+    /// The macro's call the call `id` is.
+    macro_call(mut &this, id: NodeId) -> Option<&MacroCall> {
+        const call: Option<&MacroCall> = this.table.macro_call(id);
+        match (call) {
+            Option::Some(_) => { AnswersRead::count(&this.expanded, id, &this.read); }
+            Option::None    => { }
+        }
+        return call;
+    }
+
     /// Stop the compiler where `reader` read fewer answers than the table
     /// holds: its walk missed a node.
     require_all_read(&this, reader: string) -> void {
@@ -564,6 +610,9 @@ public:
             }
             if (!this.imported[at] && table.imports.get_reference(&n).is_some()) {
                 return fmt::format("the imports of node %llu", n).into_raw();
+            }
+            if (!this.expanded[at] && table.macro_calls.get_reference(&n).is_some()) {
+                return fmt::format("the macro's call of node %llu", n).into_raw();
             }
         }
         return "none";

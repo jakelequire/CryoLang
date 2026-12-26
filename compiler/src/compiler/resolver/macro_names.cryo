@@ -6,13 +6,49 @@
 
 namespace compiler::resolver::macro_names;
 
-import compiler::resolver::{ NameResolver, Reading };
+import compiler::resolver::{ MacroArgument, MacroCall, NameResolver };
 import compiler::names::{ DefId, DefKind, Res, ResSlot };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import std::core::option::{ Option };
-import compiler::ast::{ CallExpr, CodeKind, ExpressionNode, ExprKind, InsertionExpr, PieceOfCode };
+import compiler::ast::{
+    CallExpr, CodeAnnotation, CodeKind, DeclarationNode, ExpressionNode, ExprKind, IdentifierExpr, InsertionExpr, MacroDecl, PieceOfCode, Stmt, TypeAnnotation,
+    VarDecl,
+};
+import std::collections::string::{ String };
+import std::fmt;
 
 implement struct NameResolver {
+    /// Resolve the names in the call `e`, which is given `arguments`.
+    walk_called(mut &this, e: ExpressionNode*, node: CallExpr*, arguments: &[ExpressionNode*]) -> void {
+        // The callee is visited as the callee it is, so one that binds to
+        // nothing is refused as a function rather than as a value.  Set for
+        // the callee's own visit only: an argument is not a callee.
+        const outer_callee: ExpressionNode* = this.callee;
+        this.callee = node.callee;
+        this.walk_expr(node.callee);
+        this.callee = outer_callee;
+
+        const called: DefId = this.macro_called(node.callee);
+        if (called.is_valid()) {
+            this.walk_macro_call(e, node, arguments, called);
+            return;
+        }
+
+        this.stamp_type_argument_list(&node.generic_args);
+        // A callee refused where it is written may be a macro's name mistyped,
+        // so only its own report is made.
+        const reported: boolean = match (this.ctx.resolutions.name(node.callee.id)) {
+            ResSlot::Answered(Res::Err) => { true }
+            _                           => { false }
+        };
+        for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_function_argument(arguments[i], reported); }
+        if (node.trailing_comma.has_location() && !reported) {
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro's call may end its arguments with a comma");
+            d = d.at_with_label(node.trailing_comma, "no argument after it");
+            this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(node.trailing_comma, "", "remove it")));
+        }
+    }
+
     /// The macro `callee`, visited already, names; an invalid definition for
     /// anything else.
     macro_called(&this, callee: ExpressionNode*) -> DefId {
@@ -31,40 +67,262 @@ implement struct NameResolver {
 
     names_macro(&this, d: DefId) -> boolean { return d.is_valid() && this.resolver.defs.kind_of(d) == DefKind::Macro; }
 
-    /// Resolve the names in the call `e` of the macro `called`: those of its
-    /// arguments, where the call is written.
-    walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, called: DefId) -> void {
-        match (this.ctx.hidden_call(called, this.resolver.current_module_path(), node.callee.span)) {
-            Option::Some(refusal) => { this.ctx.diagnostics.emit(refusal); }
-            Option::None          => {
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "calling a macro is not available yet");
-                this.ctx.diagnostics.emit(d.at_with_label(e.span, "written correctly, but nothing expands it"));
-            }
-        }
-        this.ctx.resolutions.restate(node.callee.id, Res::Err);
-        this.ctx.resolutions.refuse(e.id);
+    /// Resolve the names in the call `e` of the macro `called`, those of its
+    /// `written` arguments where the call is, and record which parameter each
+    /// is for.
+    walk_macro_call(mut &this, e: ExpressionNode*, node: CallExpr*, written: &[ExpressionNode*], called: DefId) -> void {
+        const taken: MacroDecl* = DeclarationNode::macro_of(this.ctx.declared.declaration_of(called));
+        mut is_refused: boolean = this.refuse_macro_call(e, node, called, taken);
         const outside: boolean = this.ctx.resolutions.enter_macro(true);
         this.stamp_type_argument_list(&node.generic_args);
-        for (mut i: i64 = 0; i < node.arguments.length(); i++) { this.walk_macro_argument(node.arguments[i]); }
-        this.ctx.resolutions.enter_macro(outside);
-    }
-
-    /// Resolve the names in `argument` of a macro's call.  A name alone is a
-    /// type where it names one and no value.
-    walk_macro_argument(mut &this, argument: ExpressionNode*) -> void {
-        match (argument.kind) {
-            ExprKind::NamedArgument(named) => { this.walk_macro_argument(named.value); }
-            ExprKind::Identifier(_)        => {
-                match (this.type_and_no_value(argument)) {
-                    Option::Some(named) => {
-                        this.ctx.resolutions.answer(argument.id, named);
-                        this.ctx.resolutions.read_as(argument.id, Reading::TypeArgument);
+        mut arguments: [MacroArgument] = [];
+        // The argument each parameter is given, by position.
+        mut giving: [i64] = [];
+        for (mut i: i64 = 0; i < taken.parameters.length(); i++) { giving.push(-1); }
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const value: ExpressionNode* = ExpressionNode::argument_value(written[i]);
+            match (this.parameter_given(written, i, taken, &giving)) {
+                Option::Some(parameter) => {
+                    giving[parameter] = i;
+                    match (this.given_as(value, taken, parameter)) {
+                        Option::Some(given) => { arguments.push(MacroArgument { parameter: parameter, given: given }); }
+                        Option::None        => { is_refused = true; }
                     }
-                    Option::None        => { this.walk_expr(argument); }
+                }
+                Option::None => {
+                    is_refused = true;
+                    this.walk_unplaced_argument(value);
                 }
             }
-            _ => { this.walk_expr(argument); }
         }
+        this.ctx.resolutions.enter_macro(outside);
+        if (!is_refused) { is_refused = this.refuse_missing_arguments(written.length(), taken, &giving, e.span); }
+        if (is_refused) {
+            this.ctx.resolutions.restate(node.callee.id, Res::Err);
+            this.ctx.resolutions.refuse(e.id);
+        } else {
+            this.ctx.resolutions.call_macro(e.id, MacroCall { called: called, arguments: arguments });
+        }
+    }
+
+    /// Refuse the call `e` of the macro `called`, declared as `taken`, for
+    /// what it calls and not for what it gives; whether it was refused.
+    private refuse_macro_call(&this, e: ExpressionNode*, node: CallExpr*, called: DefId, taken: MacroDecl*) -> boolean {
+        match (this.ctx.hidden_call(called, this.resolver.current_module_path(), node.callee.span)) {
+            Option::Some(refusal) => {
+                this.ctx.diagnostics.emit(refusal);
+                return true;
+            }
+            Option::None => { }
+        }
+        if (taken.generic_params.is_empty()) { return false; }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "calling a macro with type parameters is not available yet");
+        this.ctx.diagnostics.emit(d.at_with_label(e.span, "written correctly, but nothing expands it"));
+        return true;
+    }
+
+    /// The parameter of `taken` that argument `i` of a call given `written`
+    /// is for, where those before it are `giving`; refused, and none, where
+    /// it is for none of them.
+    private parameter_given(&this, written: &[ExpressionNode*], i: i64, taken: MacroDecl*, giving: &[i64]) -> Option<i64> {
+        const count: i64 = taken.parameters.length();
+        const callee: String = f"macro `{taken.name.text(this.resolver.intern_table)}`";
+        match (written[i].kind) {
+            ExprKind::NamedArgument(named) => {
+                const name: string = named.name.text(this.resolver.intern_table);
+                mut offered: [string] = [];
+                for (mut p: i64 = 0; p < count; p++) {
+                    const parameter: string = DeclarationNode::var_of(taken.parameters[p]).name.text(this.resolver.intern_table);
+                    if (parameter != name) {
+                        offered.push(parameter);
+                        continue;
+                    }
+                    if (giving[p] < 0) { return Option::Some(p); }
+                    mut d: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS, f"{callee} is given `{name}` twice");
+                    d = d.at_with_label(named.name_span, "given again");
+                    this.ctx.diagnostics.emit(d.also_at(written[giving[p]].span, "first given here"));
+                    return Option::None;
+                }
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS, f"{callee} has no parameter `{name}`");
+                d = d.at_with_label(named.name_span, "no parameter of this name");
+                this.ctx.diagnostics.emit(d.did_you_mean(name, offered, "parameter", named.name_span, false));
+                return Option::None;
+            }
+            _ => { }
+        }
+        for (mut before: i64 = 0; before < i; before++) {
+            match (written[before].kind) {
+                ExprKind::NamedArgument(_) => {
+                    mut d: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, "an argument given in order follows one given by name");
+                    d = d.at_with_label(written[i].span, "for no parameter in particular");
+                    d = d.also_at(written[before].span, "given by name");
+                    this.ctx.diagnostics.emit(d.help("give it by name too, or write it before those given by name"));
+                    return Option::None;
+                }
+                _ => { }
+            }
+        }
+        if (i < count) { return Option::Some(i); }
+        if (i == count) {
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS,
+                f"{callee} takes {count} argument(s) but {written.length()} were supplied");
+            this.ctx.diagnostics.emit(d.at_with_label(written[i].span, "unexpected argument"));
+        }
+        return Option::None;
+    }
+
+    /// Refuse the call at `span`, of `count` arguments, where a parameter of
+    /// `taken` is given nothing; whether it was refused.
+    private refuse_missing_arguments(&this, count: i64, taken: MacroDecl*, giving: &[i64], span: SourceSpan) -> boolean {
+        mut missing: [string] = [];
+        for (mut p: i64 = 0; p < giving.length(); p++) {
+            if (giving[p] < 0) { missing.push(f"`{DeclarationNode::var_of(taken.parameters[p]).name.text(this.resolver.intern_table)}`".into_raw()); }
+        }
+        if (missing.is_empty()) { return false; }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0216_TOO_FEW_ARGS,
+            fmt::format("macro `%s` takes %lld argument(s) but %lld were supplied", taken.name.text(this.resolver.intern_table), giving.length(),
+                count));
+        this.ctx.diagnostics.emit(d.at_with_label(span, f"missing {missing.join(", ")}"));
+        return true;
+    }
+
+    /// Resolve the names in `value`, an argument that is for no parameter.  A
+    /// name alone is a type where it names one and no value.
+    private walk_unplaced_argument(mut &this, value: ExpressionNode*) -> void {
+        match (this.type_and_no_value(value)) {
+            Option::Some(named) => { this.ctx.resolutions.answer(value.id, named); }
+            Option::None        => { this.walk_expr(value); }
+        }
+    }
+
+    /// Resolve the names in `value`, given for the parameter of `taken` at
+    /// position `parameter`, and read it as the kind of code the parameter
+    /// takes; refused, and none, where it is not of that kind.
+    private given_as(mut &this, value: ExpressionNode*, taken: MacroDecl*, parameter: i64) -> Option<PieceOfCode> {
+        const declared: VarDecl* = DeclarationNode::var_of(taken.parameters[parameter]);
+        const read: Option<PieceOfCode> = match (declared.code_kind()) {
+            Option::None                       => { this.read_as_value(value) }
+            Option::Some(CodeKind::Expression) => { NameResolver::read_as_expression(value) }
+            Option::Some(CodeKind::Type)       => { NameResolver::read_as_type(value) }
+            Option::Some(CodeKind::Block)      => { this.read_as_block(value) }
+            Option::Some(_)                    => { Option::None }
+        };
+        match (read) {
+            Option::Some(PieceOfCode::Type(annotation)) => { this.stamp_annotation(annotation); }
+            Option::Some(PieceOfCode::Expression(held)) => { this.walk_expr(held); }
+            Option::Some(PieceOfCode::Block(_))         => { this.walk_expr(value); }
+            Option::None                                => {
+                this.refuse_given(value, taken, declared);
+                this.walk_unplaced_argument(value);
+            }
+        }
+        return read;
+    }
+
+    /// `value` as what a parameter that takes a value is given: braces make
+    /// it code, and a type's name is no value.
+    private read_as_value(&this, value: ExpressionNode*) -> Option<PieceOfCode> {
+        return match (value.kind) {
+            ExprKind::Code(_)                                       => { Option::None }
+            _ if (this.type_and_no_value(value).is_some()) => { Option::None }
+            _                                                       => { Option::Some(PieceOfCode::Expression(value)) }
+        };
+    }
+
+    /// `value` as an `#expression`: itself, or the one a pair of braces
+    /// holds and nothing else.
+    private static read_as_expression(value: ExpressionNode*) -> Option<PieceOfCode> {
+        match (value.kind) {
+            ExprKind::Code(code) => {
+                match (code.code) {
+                    PieceOfCode::Expression(held) => { return Option::Some(PieceOfCode::Expression(held)); }
+                    PieceOfCode::Block(block)     => {
+                        const held: ExpressionNode* = block.as_block().only_value();
+                        if (held == null || code.lists_parameters) { return Option::None; }
+                        return Option::Some(PieceOfCode::Expression(held));
+                    }
+                    PieceOfCode::Type(_) => { return Option::None; }
+                }
+            }
+            _ => { return Option::Some(PieceOfCode::Expression(value)); }
+        }
+    }
+
+    /// `value` as a `#type`: one written as only a type is, or a value
+    /// spelled as a type is, alone or in braces.
+    private static read_as_type(value: ExpressionNode*) -> Option<PieceOfCode> {
+        match (value.kind) {
+            ExprKind::Code(code) => {
+                match (code.code) {
+                    PieceOfCode::Type(annotation) => { return Option::Some(PieceOfCode::Type(annotation)); }
+                    _                             => { }
+                }
+            }
+            _ => { }
+        }
+        const spelled: ExpressionNode* = match (NameResolver::read_as_expression(value)) {
+            Option::Some(PieceOfCode::Expression(held)) => { held }
+            _                                           => { return Option::None; }
+        };
+        const annotation: TypeAnnotation* = TypeAnnotation::spelled_by(spelled);
+        return if (annotation == null) { Option::None } else { Option::Some(PieceOfCode::Type(annotation)) };
+    }
+
+    /// `value` as a `#block`: one in braces, or one the macro around the call
+    /// is given, passed on with `$`.
+    private read_as_block(&this, value: ExpressionNode*) -> Option<PieceOfCode> {
+        match (value.kind) {
+            ExprKind::Code(code) if (!code.lists_parameters) => {
+                match (code.code) {
+                    PieceOfCode::Block(block) => { return Option::Some(PieceOfCode::Block(block)); }
+                    _                         => { }
+                }
+            }
+            ExprKind::Insertion(insertion) => {
+                match (this.code_inserted(insertion)) {
+                    Option::Some(CodeKind::Block) => { return Option::Some(PieceOfCode::Expression(value)); }
+                    _                             => { }
+                }
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
+    /// The kind of the code `insertion` pastes, before its name is resolved;
+    /// none where it names no parameter that takes code.
+    private code_inserted(&this, insertion: InsertionExpr*) -> Option<CodeKind> {
+        const name: IdentifierExpr* = ExpressionNode::identifier_of(insertion.value);
+        if (name == null) { return Option::None; }
+        return this.code_named(Res::Local(this.resolver.lookup_value(name.name, this.resolver.current_scope)));
+    }
+
+    /// Refuse `value`, which is not what `parameter` of `taken` takes.
+    private refuse_given(&this, value: ExpressionNode*, taken: MacroDecl*, parameter: VarDecl*) -> void {
+        const wanted: string = match (parameter.code_kind()) {
+            Option::Some(kind) => { kind.named_as_one() }
+            Option::None       => { "a value" }
+        };
+        const found: string = match (value.kind) {
+            ExprKind::Code(code)           => { code.what() }
+            ExprKind::Insertion(insertion) => {
+                match (this.code_inserted(insertion)) {
+                    Option::Some(kind) => { kind.named_as_one() }
+                    Option::None       => { "a value" }
+                }
+            }
+            _ if (this.type_and_no_value(value).is_some()) => { "a type" }
+            _ => { "a value" }
+        };
+        const help: string = match (parameter.code_kind()) {
+            Option::None                  => { "write a value alone, without braces" }
+            Option::Some(CodeKind::Block) => { "write a block in braces, `{ ... }`" }
+            Option::Some(CodeKind::Type)  => { "write a type alone, or in braces" }
+            Option::Some(_)               => { "write one expression, alone or in braces" }
+        };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
+            f"`{parameter.name.text(this.resolver.intern_table)}` of macro `{taken.name.text(this.resolver.intern_table)}` takes {wanted}, found {found}");
+        this.ctx.diagnostics.emit(d.at_with_label(value.span, f"not {wanted}").help(help));
     }
 
     /// Resolve the names in `argument` of a call that names no macro, and
@@ -83,11 +341,7 @@ implement struct NameResolver {
             ExprKind::Code(code) => {
                 this.ctx.resolutions.refuse(argument.id);
                 if (!reported) {
-                    const what: string = match (code.code) {
-                        PieceOfCode::Block(_)      => { "a block" }
-                        PieceOfCode::Expression(_) => { "an expression" }
-                        PieceOfCode::Type(_)       => { "a type" }
-                    };
+                    const what: string = code.what();
                     mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"only a macro is given {what}");
                     this.ctx.diagnostics.emit(d.at_with_label(argument.span, f"{what}, and the callee is no macro"));
                 }
