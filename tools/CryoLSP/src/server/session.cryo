@@ -51,6 +51,7 @@ import std::collections::hashmap::{ HashMap };
 import std::io::stdio;
 
 import std::alloc::arena;
+import std::fs::path;
 import std::time::clock::{ Instant };
 
 import compiler::utils::{ Log, LogArea };
@@ -62,6 +63,7 @@ import compiler::modules::{ ModuleGraph, ModuleOrigin, ModulePath };
 import compiler::project::{ ProjectConfig };
 import compiler::diag::diagnostic;
 import compiler::diag::{ Severity };
+import compiler::hir::{ HirOwner, OwnerId };
 import compiler::driver::instance;
 import compiler::ast::node_arena;
 import compiler::ast::node;
@@ -71,6 +73,7 @@ import compiler::ast::declaration;
 import lsp::protocol::conv;
 import lsp::server::docs;
 import lsp::server::diag_render_cache;
+import lsp::server::code_runs::{ CodeRun, Findings, RunAnswer, RunPermissions };
 import std::ffi::libc;
 
 
@@ -171,6 +174,15 @@ type struct Project {
     /// The arena of the analysis running now, null between analyses: the
     /// one to publish again when the compiler resumes after its hook.
     building: mut arena::Arena*;
+    /// Its analyses run the code that runs while compiling: only in the
+    /// process made for that (`code_runs::CodeRun`).
+    runs_code: boolean;
+    /// A file of it was saved since its code last ran.
+    saved:     boolean;
+    /// The process running its code now.
+    run:       Option<CodeRun>;
+    /// What the last run of its code found that its analysis had not.
+    found:     Findings;
 
     static new(key: str::Str, config: str::Str, layout: ProjectConfig) -> Project {
         return Project {
@@ -188,6 +200,10 @@ type struct Project {
             focus:       String::new(),
             instance:    instance::CompilerInstance::new(instance::CompilerConfig::default()),
             building:    null,
+            runs_code:   false,
+            saved:       false,
+            run:         Option::None,
+            found:       Findings::none(),
         };
     }
 
@@ -236,7 +252,7 @@ type struct Project {
             });
         }
         const build: instance::ProjectBuild = this.instance.compile_for_lsp_project(
-            this.config.as_pointer() as string, focus_s, overlays);
+            this.config.as_pointer() as string, focus_s, overlays, this.runs_code);
         node_arena::cryo_alloc_arena_set_active(false);
         this.building = null;
         a.ctx = build.ctx;
@@ -462,6 +478,38 @@ type struct Project {
         return notices;
     }
 
+    /// The directory the project is in: its cryoconfig's, or the lone file's.
+    directory(&this) -> str::Str {
+        const file: str::Str = if (this.config.is_empty()) { this.key.as_str() } else { this.config.as_str() };
+        return path::Path::from(file).parent().unwrap_or(path::Path::from("")).as_str();
+    }
+
+    /// Whether the last analysis read a whole program.
+    read_a_program(&this) -> boolean { return this.current.ctx != null && this.last.ctx == null; }
+
+    /// Whether a module of the project's own holds code that runs while
+    /// compiling.
+    has_code_to_run(&this) -> boolean {
+        const ctx: compilation_context::CompilationContext* = this.current.ctx;
+        for (mut i: i64 = 0; i < ctx.program.owner_count(); i++) {
+            const owner: &HirOwner = ctx.program.owner(OwnerId { index: i as u32 });
+            if (owner.runs.is_empty()) { continue; }
+            match (ctx.module_graph.get_module(owner.module_index).origin) {
+                ModuleOrigin::Local => { return true; }
+                _                   => { }
+            }
+        }
+        return false;
+    }
+
+    /// Stop the run of its code, and forget what the last one found.
+    forget_run(mut &this) -> void {
+        this.run = Option::None;
+        if (this.found.files.is_empty()) { return; }
+        this.found = Findings::none();
+        this.unpublished = true;
+    }
+
     set_focus(mut &this, path: str::Str) -> void {
         mut old: String = String::from_str(path);
         mem::swap(&old, &this.focus);
@@ -487,10 +535,14 @@ type struct Projects {
     /// A document was closed: a project may now answer no open document,
     /// and is owed its release (`release_unanswering`).
     release_owed: boolean;
+    /// The user allowed code to run that waits for it.
+    run_owed: boolean;
     /// A project whose analysis takes at most this many milliseconds is
     /// analysed again each time typing pauses; a slower one only when a
     /// file of it is saved; 0 analyses every project only on save.
     typing_limit_milliseconds: u64;
+    /// Which projects' code may run.
+    permissions: RunPermissions;
 
     /// A project that analyses in at most this many milliseconds is
     /// analysed while typing, unless the editor sets another limit.
@@ -504,8 +556,9 @@ type struct Projects {
 
     static new() -> Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
-                          analysing: false, analyses: 0, release_owed: false,
-                          typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS };
+                          analysing: false, analyses: 0, release_owed: false, run_owed: false,
+                          typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS,
+                          permissions: RunPermissions::new() };
     }
 
     /// Run project `p`'s owed analysis, unless one is already running.
@@ -642,11 +695,81 @@ type struct Projects {
     note_saved(mut &this, path: str::Str) -> void {
         const p: mut Project* = this.existing_project_for(path);
         if (p == null) { return; }
+        p.saved = true;
         if (p.holds_library(path)) {
             p.owed = true;
             return;
         }
         Projects::owe(p, path);
+    }
+
+    /// Start running the code of each project saved since its last run, where
+    /// it has any and may.  A run of what was saved before is stopped.
+    start_code_runs(mut &this, docs: &docs::Docs) -> void {
+        this.run_owed = false;
+        for (p in this.by_key.values_mutable()) {
+            if (!p.saved || p.owed) { continue; }
+            // What was saved is no whole program: the last run's findings
+            // stay, and the next save runs what it holds.
+            if (!p.read_a_program()) { p.saved = false; continue; }
+            if (!p.has_code_to_run()) {
+                p.saved = false;
+                p.forget_run();
+                continue;
+            }
+            match (this.permissions.of(p.directory())) {
+                Option::Some(allowed) => {
+                    p.saved = false;
+                    if (allowed) { p.run = CodeRun::start(p, docs); }
+                }
+                Option::None          => { this.permissions.note_unanswered(p.directory()); }
+            }
+        }
+    }
+
+    /// The directory of each project whose code waits for an answer the user
+    /// has not been asked for.
+    take_unasked(mut &this) -> Array<String> { return this.permissions.take_unasked(); }
+
+    /// The user's answer: what waited for it runs at the next flush, and what
+    /// may no longer run is stopped, and what it found forgotten.
+    answer_run_code(mut &this, answer: RunAnswer) -> void {
+        this.permissions.record(answer);
+        for (p in this.by_key.values_mutable()) {
+            match (this.permissions.of(p.directory())) {
+                Option::Some(allowed) => {
+                    if (!allowed) { p.saved = false; p.forget_run(); }
+                    this.run_owed = this.run_owed || p.saved;
+                }
+                Option::None          => { }
+            }
+        }
+    }
+
+    /// Whether the code of a project is running.
+    runs_code(&this) -> boolean {
+        for (p in this.by_key.value_references()) {
+            if (p.run.is_some()) { return true; }
+        }
+        return false;
+    }
+
+    /// Stop every run of code.
+    stop_code_runs(mut &this) -> void {
+        for (p in this.by_key.values_mutable()) { p.run = Option::None; }
+    }
+
+    /// Take what each run that has ended found, to be published.
+    take_ended_runs(mut &this) -> void {
+        for (p in this.by_key.values_mutable()) {
+            const found: Findings = match (&p.run) {
+                Option::Some(_) => { match (p.run.unwrap_pointer().ended()) { Option::Some(found) => { found } Option::None => { continue; } } }
+                Option::None    => { continue; }
+            };
+            p.run = Option::None;
+            p.found = found;
+            p.unpublished = true;
+        }
     }
 
     /// A buffer was edited: its project is analysed again once typing
@@ -704,7 +827,7 @@ type struct Projects {
     }
 
     has_owed(&this) -> boolean {
-        if (this.release_owed) { return true; }
+        if (this.release_owed || this.run_owed) { return true; }
         for (p in this.by_key.value_references()) {
             if (p.owed || p.unpublished) { return true; }
         }

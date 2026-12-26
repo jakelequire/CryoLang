@@ -51,6 +51,20 @@ that runs to the end, so a project's mode follows how long it takes on
 your machine. Until an analysis finishes, questions are answered from the
 last one, with positions carried over to the text you have typed since.
 
+## Code that runs while compiling
+
+What a call such as `#table()`, an `#if` or an `#error` comes to is known
+only once its code has run. The editor runs none of a project's code until
+you allow it. The first time you save a file of a project that has such code,
+the editor asks whether to run it. If you allow it, the code runs after each
+save, in a process of its own, and its errors are shown with the others. They
+stay, moved along with their lines, until the next save.
+
+The answer holds for the folder you have open, and is kept by the editor on
+this computer, never in the project: a project you download cannot allow
+itself. **Cryo: Choose Whether Compile-Time Code Runs on Save** changes it.
+Allow it only for a project you trust, as you would before building it.
+
 ## Settings
 
 | Setting | Default | What it does |
@@ -65,6 +79,8 @@ last one, with positions carried over to the text you have typed since.
 
 - **Cryo: Restart Language Server**, **Cryo: Shutdown Language Server**
 - **Cryo: Show Output**: the server's log.
+- **Cryo: Choose Whether Compile-Time Code Runs on Save**: for the folder the
+  open file is in.
 - **Cryo: Toggle Method Signatures in Hover** (`Shift+Alt+M`)
 
 ## Licence

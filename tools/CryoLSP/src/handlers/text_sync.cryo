@@ -30,6 +30,7 @@ import std::encoding::value;
 
 import lsp::server::docs;
 import lsp::server::session;
+import lsp::server::code_runs::{ RunAnswer };
 import lsp::server::diag_render_cache;
 import lsp::handlers::diagnostics;
 import lsp::handlers::inactive_regions;
@@ -151,7 +152,7 @@ public function flush(docs: mut &docs::Docs, projects: mut &session::Projects,
             if (!owned && !p.holds_library(d.path.as_str())) { continue; }
             if (owned) {
                 const lines: Array<conv::LineNotice> = p.import_notices(d.path.as_str());
-                diagnostics::DiagnosticPublisher::publish_for(writer, d.uri.as_str(), a.ctx,
+                diagnostics::DiagnosticPublisher::publish_for(writer, d, &p.found, a.ctx,
                                                               p.file_notice(d.path.as_str()), &lines, cache, docs);
             }
             inactive_regions::InactiveRegionsPublisher::publish_for(writer, d.uri.as_str(),
@@ -160,8 +161,19 @@ public function flush(docs: mut &docs::Docs, projects: mut &session::Projects,
         docs.measure_buffers = false;
         p.last.release();
     }
+    projects.start_code_runs(docs);
+    for (project in projects.take_unasked()) { outbound.ask_to_run_code(writer, project.as_str()); }
     if (ready.length() > 0) { outbound.send_semantic_tokens_refresh(writer); }
     mem::drop(ready);
+}
+
+/// `cryo/runCode`: whether the code of the projects in a folder may run,
+/// `{ "folder": <uri>, "allowed": <boolean> }`.
+public function did_answer_run_code(projects: mut &session::Projects, params: &value::Value) -> void {
+    match (RunAnswer::read(params)) {
+        Option::Some(answer) => { projects.answer_run_code(answer); }
+        Option::None         => { }
+    }
 }
 
 
@@ -251,9 +263,12 @@ type struct OutboundRequests {
     /// The client declared `workspace.semanticTokens.refreshSupport`; a
     /// refresh request to a client that did not is an unknown method to it.
     refresh_supported: boolean;
+    /// The client asks the user whether code may run
+    /// (`cryo/asksToRunCode`).
+    asks_to_run_code: boolean;
 
     static new() -> OutboundRequests {
-        return OutboundRequests { next: 1 as i64, refresh_supported: false };
+        return OutboundRequests { next: 1 as i64, refresh_supported: false, asks_to_run_code: false };
     }
 
     /// Hand out the next request id and advance the counter.
@@ -261,6 +276,16 @@ type struct OutboundRequests {
         const id: i64 = this.next;
         this.next = id + 1 as i64;
         return id;
+    }
+
+    /// Tell the client that the project in the directory `project` has code to
+    /// run while compiling, and no answer says whether it may.
+    ask_to_run_code(&this, writer: mut &stdio::Stdout, project: str::Str) -> void {
+        if (!this.asks_to_run_code) { return; }
+        mut params: value::Object = value::Object::new();
+        params.put("project", value::Value::String(conv::UriPath::uri_string_from_fs_path(session::PathFinder::build_cstring_buffer(project).as_pointer() as string)));
+        const body: String = jsonrpc::JsonRpcCodec::encode_notification(str::Str::from("cryo/asksToRunCode"), value::Value::Object(params));
+        const _: boolean = framing::FrameCodec::write_message(writer, body.as_str()).is_ok();
     }
 
     /// Send `workspace/semanticTokens/refresh` so the client re-requests

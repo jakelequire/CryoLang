@@ -1,0 +1,607 @@
+///! Running the code a project runs while it is compiled.
+///!
+///! The server itself runs none: such code may never end, end the process it
+///! is in, or write to the server's own output.  A process of the server's
+///! binary (`--run-code`) reads a request from its input - the project and
+///! every text the server's analysis read in place of a file - analyses the
+///! project with its code run, and writes what is wrong with each file to the
+///! file the request names.  Its own output is no part of the answer: the code
+///! may write there.
+///!
+///! What the server's analysis says as well is taken out of the answer
+///! (`Findings::beyond`), so what is kept is what only running the code
+///! shows.  It is kept until the next run ends, each part carried to where its
+///! lines are in the buffer now.
+
+namespace lsp::server::code_runs;
+
+import std::collections::array::{ Array };
+import std::collections::str;
+import std::collections::string::{ String };
+import std::core::mem;
+import std::core::option;
+import std::core::result;
+import std::encoding::json;
+import std::encoding::value;
+import std::env;
+import std::fs::file::{ File };
+import std::fs::path;
+import std::io::stdio;
+import std::io::traits::{ Read, Write };
+import std::process;
+import std::process::child::{ Child, ChildStdin };
+import std::process::command::{ Command, Stdio };
+import std::time::clock::{ Instant };
+
+import compiler::diag::{ Severity };
+import compiler::modules::{ ModuleGraph, ModuleOrigin };
+
+import lsp::protocol::conv;
+import lsp::protocol::lsp;
+import lsp::server::diag_render_cache::{ DiagRenderCache };
+import lsp::server::docs;
+import lsp::server::line_index::{ LineIndex };
+import lsp::server::session;
+
+/// What the process that runs a project's code is asked.
+type struct RunRequest {
+    /// The project's cryoconfig; empty for a lone file.
+    config:  String;
+    /// The file whose save asks for it.
+    focus:   String;
+    /// Where the answer is written.
+    answer:  String;
+    /// Columns count bytes in the answer, as in what the server sends.
+    utf8:    boolean;
+    /// The texts read in place of their files.
+    buffers: Array<BufferText>;
+}
+
+type struct BufferText {
+    uri:  String;
+    text: String;
+}
+
+implement struct RunRequest {
+    /// The argument that makes the server's binary the process that answers
+    /// one request and ends.
+    const FLAG: string = "--run-code";
+
+    /// Answer the request on this process's input; its exit code.
+    static serve() -> i32 {
+        mut input: stdio::Stdin = stdio::stdin();
+        mut text: String = String::new();
+        if (input.read_to_string(&text).is_err()) { return 1; }
+        return match (RunRequest::parse(text.as_str())) {
+            Option::Some(request) => { if (request.answer_it()) { 0 } else { 1 } }
+            Option::None          => { 1 }
+        };
+    }
+
+    to_json(&this) -> value::Value {
+        mut buffers: Array<value::Value> = Array::<value::Value>::new();
+        for (buffer in this.buffers.iterate_references()) {
+            mut entry: value::Object = value::Object::new();
+            entry.put("uri", value::Value::from(buffer.uri.as_str()));
+            entry.put("text", value::Value::from(buffer.text.as_str()));
+            buffers.push(value::Value::Object(entry));
+        }
+        mut request: value::Object = value::Object::new();
+        request.put("config", value::Value::from(this.config.as_str()));
+        request.put("focus", value::Value::from(this.focus.as_str()));
+        request.put("answer", value::Value::from(this.answer.as_str()));
+        request.put("utf8", value::Value::Bool(this.utf8));
+        request.put("buffers", value::Value::Array(buffers));
+        return value::Value::Object(request);
+    }
+
+    /// The request `text` holds; none where it is not one.
+    static parse(text: str::Str) -> Option<RunRequest> {
+        const read: value::Value = json::Json::parse(text).ok()?;
+        mut buffers: Array<BufferText> = Array::<BufferText>::new();
+        const written: &value::Value = read.get(str::Str::from("buffers"))?;
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const entry: &value::Value = written.at(i)?;
+            buffers.push(BufferText { uri: RunRequest::text_of(entry, "uri")?, text: RunRequest::text_of(entry, "text")? });
+        }
+        return Option::Some(RunRequest {
+            config:  RunRequest::text_of(&read, "config")?,
+            focus:   RunRequest::text_of(&read, "focus")?,
+            answer:  RunRequest::text_of(&read, "answer")?,
+            utf8:    read.get(str::Str::from("utf8"))?.as::<boolean>()?,
+            buffers: buffers,
+        });
+    }
+
+    static text_of(entry: &value::Value, field: string) -> Option<String> {
+        const text: str::Str = entry.get(str::Str::from(field))?.as::<str::Str>()?;
+        return Option::Some(String::from_str(text));
+    }
+
+    /// The texts as the documents an analysis of them has its places in.
+    documents(&this) -> docs::Docs {
+        mut open: docs::Docs = docs::Docs::new();
+        open.utf8 = this.utf8;
+        open.measure_buffers = true;
+        for (buffer in this.buffers.iterate_references()) {
+            open.insert(docs::Document::new(buffer.uri.clone(), buffer.text.clone(), 0));
+        }
+        return open;
+    }
+
+    /// Analyse the project with its code run, and write what is wrong with
+    /// each of its files where the request says.
+    answer_it(&this) -> boolean {
+        mut open: docs::Docs = this.documents();
+        mut projects: session::Projects = session::Projects::new();
+        mut project: session::Project = session::Project::new(this.focus.as_str(), this.config.as_str(), projects.layout_of(this.config.as_str()));
+        project.runs_code = true;
+        project.set_focus(this.focus.as_str());
+        project.refresh(&open, projects.yield_hook);
+        project.published_analysis().publish_arena();
+        const answer: value::Value = Findings::of(&project, &open).to_json();
+        return File::write_text(path::Path::from(this.answer.as_str()), json::Json::to_text(&answer).as_str()).is_ok();
+    }
+}
+
+/// The process running a project's code, from its start until what it found is
+/// read.  It is stopped when this is dropped.
+type struct CodeRun {
+    process: Child;
+    answer:  String;
+    /// The file whose save asked for it.
+    focus:   String;
+    /// What the server's analysis of the same texts says.
+    known:   Findings;
+}
+
+implement struct CodeRun {
+    /// Start running the code of `project` as its analysis read it; none
+    /// where no process can be started.
+    static start(project: &session::Project, open: &docs::Docs) -> Option<CodeRun> {
+        const request: RunRequest = CodeRun::request(project, open);
+        mut command: Command = Command::new(env::current_executable()?.as_str());
+        command.argument(str::Str::from(RunRequest::FLAG));
+        // What the code writes is for no one: the output is the server's, and
+        // so is the error stream, the editor's log.
+        command.stdin(Stdio::Piped).stdout(Stdio::Null).stderr(Stdio::Null).group_descendants();
+        mut process: Child = command.spawn().ok()?;
+        project.current.publish_arena();
+        const known: Findings = Findings::of(project, &request.documents());
+        mut run: CodeRun = CodeRun { process: process, answer: request.answer.clone(), focus: request.focus.clone(), known: known };
+        // Closed once written: the request ends where the input does.
+        mut input: Option<ChildStdin> = run.process.stdin.take();
+        const text: String = json::Json::to_text(&request.to_json());
+        const is_asked: boolean = match (&input) {
+            Option::Some(_) => { input.unwrap_pointer().write(text.as_str()).is_ok() }
+            Option::None    => { false }
+        };
+        mem::drop(input);
+        if (!is_asked) { return Option::None; }
+        return Option::Some(run);
+    }
+
+    private static request(project: &session::Project, open: &docs::Docs) -> RunRequest {
+        mut buffers: Array<BufferText> = Array::<BufferText>::new();
+        for (document in open.by_uri.value_references()) {
+            // One opened since the analysis is still as it is on disk.
+            match (project.current.text_read(document.path.as_str())) {
+                Option::Some(text) => { buffers.push(BufferText { uri: document.uri.clone(), text: String::from_str(text) }); }
+                Option::None       => { }
+            }
+        }
+        const name: String = f"cryolsp-run-{process::id()}-{Instant::now().as_nanoseconds()}.json";
+        return RunRequest {
+            config:  project.config.clone(),
+            focus:   project.focus.clone(),
+            answer:  String::from_str(env::temporary_directory().as_path().join(name.as_str()).as_path().as_str()),
+            utf8:    open.utf8,
+            buffers: buffers,
+        };
+    }
+
+    /// What the run found that the server's analysis had not, once it has
+    /// ended.
+    ended(mut &this) -> Option<Findings> {
+        match (this.process.try_wait()) {
+            Result::Ok(Option::None) => { return Option::None; }
+            _                        => { }
+        }
+        const text: String = File::read_text(path::Path::from(this.answer.as_str())).unwrap_or(String::new());
+        return Option::Some(match (Findings::parse(text.as_str())) {
+            Option::Some(found) => { found.beyond(&this.known) }
+            Option::None        => { this.ended_early() }
+        });
+    }
+
+    /// What is said where the code ended the process before it could answer.
+    private ended_early(&this) -> Findings {
+        const start: lsp::Range = lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0));
+        const said: value::Value = conv::DiagnosticConverter::notice_json(start, Severity::Warning,
+            String::from_str("the code this project runs while it is compiled ended the process it ran in, so nothing is known of what it finds; `cryo build` shows what it does"));
+        mut found: Array<Finding> = Array::<Finding>::new();
+        found.push(Finding { diagnostic: said, report: String::new() });
+        mut findings: Findings = Findings::none();
+        const text: String = File::read_text(path::Path::from(this.focus.as_str())).unwrap_or(String::new());
+        findings.files.push(FileFindings { path: this.focus.clone(), text: text, found: found });
+        return findings;
+    }
+}
+
+implement trait Drop for struct CodeRun {
+    drop(mut &this) -> void {
+        match (this.process.try_wait()) {
+            Result::Ok(Option::None) => {
+                const _: boolean = this.process.kill_tree().is_ok() && this.process.wait().is_ok();
+            }
+            _ => { }
+        }
+        const _: boolean = File::remove(path::Path::from(this.answer.as_str())).is_ok();
+    }
+}
+
+/// Whether the code of the projects in a folder may run, as the user
+/// answered.
+type struct RunAnswer with [Clone] {
+    folder:  String;
+    allowed: boolean;
+}
+
+implement struct RunAnswer {
+    /// The answer `written` holds, `{ "folder": <uri>, "allowed": <boolean> }`.
+    static read(written: &value::Value) -> Option<RunAnswer> {
+        const folder: str::Str = written.get(str::Str::from("folder"))?.as::<str::Str>()?;
+        const allowed: boolean = written.get(str::Str::from("allowed"))?.as::<boolean>()?;
+        return Option::Some(RunAnswer { folder: conv::UriPath::uri_to_fs_path(folder), allowed: allowed });
+    }
+
+    /// The answers an `initialize` request brings, `initializationOptions`'
+    /// `runCode`; none where the editor asks no one.
+    static given(params: &value::Value) -> Option<Array<RunAnswer>> {
+        const written: &value::Value = params.get(str::Str::from("initializationOptions"))?.get(str::Str::from("runCode"))?;
+        mut answers: Array<RunAnswer> = Array::<RunAnswer>::new();
+        for (mut i: i64 = 0; i < written.length(); i++) { answers.push(RunAnswer::read(written.at(i)?)?); }
+        return Option::Some(answers);
+    }
+}
+
+/// Which projects' code may run, by the folders the user has answered for.
+type struct RunPermissions {
+    answers:    Array<RunAnswer>;
+    /// The projects the user has been asked about, which is done once.
+    asked:      Array<String>;
+    unanswered: Array<String>;
+}
+
+implement struct RunPermissions {
+    static new() -> RunPermissions {
+        return RunPermissions { answers: Array::<RunAnswer>::new(), asked: Array::<String>::new(), unanswered: Array::<String>::new() };
+    }
+
+    /// The answer for the project in `directory`: that of the innermost
+    /// folder which holds it.
+    of(&this, directory: str::Str) -> Option<boolean> {
+        mut best: Option<&RunAnswer> = Option::None;
+        for (answer in this.answers.iterate_references()) {
+            if (!path::Path::from(directory).starts_with(path::Path::from(answer.folder.as_str()))) { continue; }
+            const is_inner: boolean = match (best) {
+                Option::Some(found) => { answer.folder.length() > found.folder.length() }
+                Option::None        => { true }
+            };
+            if (is_inner) { best = Option::Some(answer); }
+        }
+        return Option::Some(best?.allowed);
+    }
+
+    /// Record `answer`, in place of an earlier one for the same folder.
+    record(mut &this, answer: RunAnswer) -> void {
+        const folder: String = answer.folder.clone();
+        this.answers.retain((earlier: &RunAnswer) -> boolean { return earlier.folder != folder; });
+        this.answers.push(answer);
+    }
+
+    note_unanswered(mut &this, directory: str::Str) -> void {
+        const project: String = String::from_str(directory);
+        if (this.asked.contains(&project)) { return; }
+        this.asked.push(project.clone());
+        this.unanswered.push(project);
+    }
+
+    take_unasked(mut &this) -> Array<String> {
+        mut taken: Array<String> = Array::<String>::new();
+        mem::swap(&taken, &this.unanswered);
+        return taken;
+    }
+}
+
+/// One thing wrong with a file: the diagnostic as the editor is told it, and
+/// its full report, which the editor asks for by the diagnostic's id.
+type struct Finding {
+    diagnostic: value::Value;
+    report:     String;
+}
+
+implement struct Finding {
+    id(&this) -> Option<str::Str> { return this.diagnostic.get(str::Str::from("data"))?.get(str::Str::from("diagId"))?.as::<str::Str>(); }
+
+    /// Whether `other` says the same of the same place.
+    is_same(&this, other: &Finding) -> boolean {
+        for (field in ["range", "severity", "code", "message"]) {
+            if (Finding::written(&this.diagnostic, field) != Finding::written(&other.diagnostic, field)) { return false; }
+        }
+        return true;
+    }
+
+    private static written(diagnostic: &value::Value, field: string) -> String {
+        return match (diagnostic.get(str::Str::from(field))) {
+            Option::Some(found) => { json::Json::to_text(found) }
+            Option::None        => { String::new() }
+        };
+    }
+}
+
+/// What an analysis says is wrong with one file, and the text of the file it
+/// read, which the places are in.
+type struct FileFindings {
+    path:  String;
+    text:  String;
+    found: Array<Finding>;
+}
+
+/// What an analysis says is wrong with each of a project's own files.
+type struct Findings {
+    files: Array<FileFindings>;
+}
+
+implement struct Findings {
+    static none() -> Findings { return Findings { files: Array::<FileFindings>::new() }; }
+
+    /// What `project`'s published analysis says of its files, their places
+    /// as `positions` has them.
+    static of(project: &session::Project, positions: &docs::Docs) -> Findings {
+        mut findings: Findings = Findings::none();
+        const analysis: const session::Analysis* = project.published_analysis();
+        if (analysis.ctx == null) { return findings; }
+        const graph: ModuleGraph* = analysis.ctx.module_graph;
+        for (mut i: i64 = 0; i < graph.module_count(); i++) {
+            const is_own: boolean = match (graph.get_module(i).origin) {
+                ModuleOrigin::Local => { true }
+                _                   => { false }
+            };
+            if (!is_own) { continue; }
+            const file: str::Str = str::Str::from(graph.get_module(i).file_path);
+            const lines: Array<conv::LineNotice> = project.import_notices(file);
+            mut reports: DiagRenderCache = DiagRenderCache::new();
+            const said: Array<value::Value> = conv::DiagnosticConverter::of_file(file, &analysis.ctx.diagnostics.diagnostics, project.file_notice(file), &lines, &reports, positions);
+            if (said.length() == 0) { continue; }
+            mut found: Array<Finding> = Array::<Finding>::new();
+            for (diagnostic in said) {
+                mut finding: Finding = Finding { diagnostic: diagnostic, report: String::new() };
+                const report: String = match (finding.id()) {
+                    Option::Some(id) => { String::from_str(reports.get(id).unwrap_or(str::Str::from(""))) }
+                    Option::None     => { String::new() }
+                };
+                finding.report = report;
+                found.push(finding);
+            }
+            const text: String = positions.analysed_text(file).unwrap_or(String::new());
+            findings.files.push(FileFindings { path: String::from_str(file), text: text, found: found });
+        }
+        return findings;
+    }
+
+    of_file(&this, path: str::Str) -> Option<&FileFindings> {
+        for (file in this.files.iterate_references()) {
+            if (file.path.as_str() == path) { return Option::Some(file); }
+        }
+        return Option::None;
+    }
+
+    /// What these say that `known` does not.
+    beyond(&this, known: &Findings) -> Findings {
+        mut more: Findings = Findings::none();
+        for (file in this.files.iterate_references()) {
+            mut found: Array<Finding> = Array::<Finding>::new();
+            for (finding in file.found.iterate_references()) {
+                const is_known: boolean = match (known.of_file(file.path.as_str())) {
+                    Option::Some(same) => { same.says(finding) }
+                    Option::None       => { false }
+                };
+                if (!is_known) { found.push(Finding { diagnostic: finding.diagnostic.clone(), report: finding.report.clone() }); }
+            }
+            more.files.push(FileFindings { path: file.path.clone(), text: file.text.clone(), found: found });
+        }
+        return more;
+    }
+
+    to_json(&this) -> value::Value {
+        mut files: Array<value::Value> = Array::<value::Value>::new();
+        for (file in this.files.iterate_references()) {
+            mut found: Array<value::Value> = Array::<value::Value>::new();
+            for (finding in file.found.iterate_references()) {
+                mut entry: value::Object = value::Object::new();
+                entry.put("diagnostic", finding.diagnostic.clone());
+                entry.put("report", value::Value::from(finding.report.as_str()));
+                found.push(value::Value::Object(entry));
+            }
+            mut written: value::Object = value::Object::new();
+            written.put("path", value::Value::from(file.path.as_str()));
+            written.put("text", value::Value::from(file.text.as_str()));
+            written.put("found", value::Value::Array(found));
+            files.push(value::Value::Object(written));
+        }
+        return value::Value::Array(files);
+    }
+
+    /// The findings `text` holds; none where it holds no whole answer.
+    static parse(text: str::Str) -> Option<Findings> {
+        const read: value::Value = json::Json::parse(text).ok()?;
+        if (!read.is_array()) { return Option::None; }
+        mut findings: Findings = Findings::none();
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            const file: &value::Value = read.at(i)?;
+            const written: &value::Value = file.get(str::Str::from("found"))?;
+            mut found: Array<Finding> = Array::<Finding>::new();
+            for (mut k: i64 = 0; k < written.length(); k++) {
+                const entry: &value::Value = written.at(k)?;
+                found.push(Finding { diagnostic: entry.get(str::Str::from("diagnostic"))?.clone(), report: RunRequest::text_of(entry, "report")? });
+            }
+            findings.files.push(FileFindings { path: RunRequest::text_of(file, "path")?, text: RunRequest::text_of(file, "text")?, found: found });
+        }
+        return Option::Some(findings);
+    }
+
+    /// The diagnostics to show in the open document `shown`: each whose lines
+    /// it still has, where they are now.  `reports` is given their reports.
+    shown_in(&this, shown: &docs::Document, reports: mut &DiagRenderCache) -> Array<value::Value> {
+        mut placed: Array<value::Value> = Array::<value::Value>::new();
+        const file: &FileFindings = match (this.of_file(shown.path.as_str())) {
+            Option::Some(found) => { found }
+            Option::None        => { return placed; }
+        };
+        const analysed: LineIndex = LineIndex::build(file.text.as_str());
+        const shared: docs::SharedLines = docs::SharedLines::between(shown.text.as_str(), &shown.line_index, file.text.as_str(), &analysed);
+        const moved: MovedLines = MovedLines { uri: shown.uri.as_str(), shared: &shared };
+        for (finding in file.found.iterate_references()) {
+            const diagnostic: value::Value = match (moved.diagnostic(&finding.diagnostic)) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            match (finding.id()) {
+                Option::Some(id) => { reports.insert(String::from_str(id), finding.report.clone()); }
+                Option::None     => { }
+            }
+            placed.push(diagnostic);
+        }
+        return placed;
+    }
+}
+
+implement struct FileFindings {
+    says(&this, finding: &Finding) -> boolean {
+        for (own in this.found.iterate_references()) {
+            if (own.is_same(finding)) { return true; }
+        }
+        return false;
+    }
+}
+
+/// Where the lines of a document are now that an analysis read earlier.
+type struct MovedLines {
+    uri:    str::Str;
+    shared: docs::SharedLines*;
+}
+
+implement struct MovedLines {
+    /// `diagnostic` where its lines are now; none where one of them was
+    /// edited.  A place in another file stays as it was read, and a fix is
+    /// kept only where every line it changes is still there.
+    diagnostic(&this, diagnostic: &value::Value) -> Option<value::Value> {
+        return match (diagnostic) {
+            value::Value::Object(written) => { this.fields(written) }
+            _                             => { Option::None }
+        };
+    }
+
+    private fields(&this, written: &value::Object) -> Option<value::Value> {
+        mut moved: value::Object = value::Object::new();
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const field: String = String::from_str(written.key_at(i)?);
+            const value: &value::Value = written.value_at(i)?;
+            const placed: value::Value = match (field.as_str()) {
+                "range"              => { this.range(value)? }
+                "relatedInformation" => { this.related(value) }
+                "data"               => { this.data(value) }
+                _                    => { value.clone() }
+            };
+            moved.insert(field, placed);
+        }
+        return Option::Some(value::Value::Object(moved));
+    }
+
+    private range(&this, range: &value::Value) -> Option<value::Value> {
+        mut moved: value::Object = value::Object::new();
+        moved.put("start", this.position(range.get(str::Str::from("start"))?)?);
+        moved.put("end", this.position(range.get(str::Str::from("end"))?)?);
+        return Option::Some(value::Value::Object(moved));
+    }
+
+    private position(&this, position: &value::Value) -> Option<value::Value> {
+        const line: i64 = this.shared.buffer_line_of(position.get(str::Str::from("line"))?.as::<i64>()?);
+        if (line < 0) { return Option::None; }
+        mut moved: value::Object = value::Object::new();
+        moved.put("line", value::Value::integer_value(line));
+        moved.put("character", position.get(str::Str::from("character"))?.clone());
+        return Option::Some(value::Value::Object(moved));
+    }
+
+    /// `entry` with its `range` moved where it is one of this document, whose
+    /// `uri` stands in `holder`.
+    private placed(&this, entry: &value::Value, holder: &value::Value) -> Option<value::Value> {
+        const uri: str::Str = holder.get(str::Str::from("uri"))?.as::<str::Str>()?;
+        if (uri != this.uri) { return Option::Some(entry.clone()); }
+        return this.range(entry);
+    }
+
+    private related(&this, related: &value::Value) -> value::Value {
+        mut kept: Array<value::Value> = Array::<value::Value>::new();
+        for (mut i: i64 = 0; i < related.length(); i++) {
+            match (this.one_related(related.at(i).unwrap())) {
+                Option::Some(entry) => { kept.push(entry); }
+                Option::None        => { }
+            }
+        }
+        return value::Value::Array(kept);
+    }
+
+    private one_related(&this, entry: &value::Value) -> Option<value::Value> {
+        const location: &value::Value = entry.get(str::Str::from("location"))?;
+        mut place: value::Object = value::Object::new();
+        place.put("uri", location.get(str::Str::from("uri"))?.clone());
+        place.put("range", this.placed(location.get(str::Str::from("range"))?, location)?);
+        mut moved: value::Object = value::Object::new();
+        moved.put("location", value::Value::Object(place));
+        moved.put("message", entry.get(str::Str::from("message"))?.clone());
+        return Option::Some(value::Value::Object(moved));
+    }
+
+    private data(&this, data: &value::Value) -> value::Value {
+        mut moved: value::Object = value::Object::new();
+        mut kept: Array<value::Value> = Array::<value::Value>::new();
+        match (data.get(str::Str::from("suggestions"))) {
+            Option::Some(suggestions) => {
+                for (mut i: i64 = 0; i < suggestions.length(); i++) {
+                    match (this.suggestion(suggestions.at(i).unwrap())) {
+                        Option::Some(suggestion) => { kept.push(suggestion); }
+                        Option::None             => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        match (data.get(str::Str::from("diagId"))) {
+            Option::Some(id) => { moved.put("diagId", id.clone()); }
+            Option::None     => { }
+        }
+        moved.put("suggestions", value::Value::Array(kept));
+        return value::Value::Object(moved);
+    }
+
+    private suggestion(&this, suggestion: &value::Value) -> Option<value::Value> {
+        const parts: &value::Value = suggestion.get(str::Str::from("parts"))?;
+        mut placed: Array<value::Value> = Array::<value::Value>::new();
+        for (mut i: i64 = 0; i < parts.length(); i++) {
+            const part: &value::Value = parts.at(i)?;
+            mut moved: value::Object = value::Object::new();
+            moved.put("range", this.placed(part.get(str::Str::from("range"))?, part)?);
+            moved.put("uri", part.get(str::Str::from("uri"))?.clone());
+            moved.put("newText", part.get(str::Str::from("newText"))?.clone());
+            placed.push(value::Value::Object(moved));
+        }
+        mut kept: value::Object = value::Object::new();
+        kept.put("message", suggestion.get(str::Str::from("message"))?.clone());
+        kept.put("applicability", suggestion.get(str::Str::from("applicability"))?.clone());
+        kept.put("parts", value::Value::Array(placed));
+        return Option::Some(value::Value::Object(kept));
+    }
+}
