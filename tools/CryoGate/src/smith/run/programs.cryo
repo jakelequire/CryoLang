@@ -24,7 +24,7 @@ import std::io::error::{ IoError };
 import std::time::clock;
 import std::time::duration::{ Duration };
 
-import cryogate::core::child::{ Completion, Job };
+import cryogate::core::child::{ Completion, Job, Outcome };
 import cryogate::core::log::{ RunLogs };
 import cryogate::core::schedule::{ Cost, Scheduler };
 import cryogate::core::wsl::{ Wsl, WslMapping };
@@ -109,8 +109,23 @@ public type struct SmithRun {
 
     /// Have the CryoSmith at `smith` write the programs of `count` seeds
     /// from `first_seed` into the work directory, from the generation
-    /// options `generation`; why it could not.
+    /// options `generation`, and again as they do their work while they are
+    /// compiled where a configuration builds them so; why it could not.
     public write_programs(&this, smith: Str, first_seed: u64, count: u64, generation: &Array<String>, logs: &RunLogs) -> Result<(), String> {
+        this.write_batch(smith, first_seed, count, generation, this.work.as_path(), Str::new("generate"), logs)?;
+        for (configuration in this.configurations.iterate_references()) {
+            if (!configuration.form.is_compile_time()) { continue; }
+            mut options: Array<String> = generation.clone();
+            options.push(String::from("--compile-time"));
+            return this.write_batch(smith, first_seed, count, &options, this.layout.compile_time_programs().as_path(), Str::new("generate-compile-time"), logs);
+        }
+        return Result::Ok(());
+    }
+
+    /// One `cryosmith batch` into `directory`, its log's name ending with
+    /// `log`.
+    private write_batch(&this, smith: Str, first_seed: u64, count: u64, generation: &Array<String>, directory: Path, log: Str,
+                        logs: &RunLogs) -> Result<(), String> {
         mut batch: Job = Job::new(smith);
         batch.argument(Str::new("batch"));
         batch.argument(Str::new("--first-seed"));
@@ -118,9 +133,9 @@ public type struct SmithRun {
         batch.argument(Str::new("--count"));
         batch.argument(f"{count}".as_str());
         batch.argument(Str::new("--out-dir"));
-        batch.argument(this.work.as_path().as_str());
+        batch.argument(directory.as_str());
         for (option in generation.iterate_references()) { batch.argument(option.as_str()); }
-        batch.log_to(logs.file(f"{this.log_prefix.as_str()}-generate".as_str()).as_str());
+        batch.log_to(logs.file(f"{this.log_prefix.as_str()}-{log}".as_str()).as_str());
         const generated: Completion = batch.run();
         if (!generated.outcome.succeeded()) {
             return Result::Err(f"cryosmith could not write the programs: {generated.outcome.describe().as_str()}; {generated.log.as_str()}");
@@ -275,9 +290,10 @@ public type struct SmithRun {
     private build(&this, seed: u64, configuration: &Configuration, level: Str, logs: &RunLogs) -> Job {
         const directory: PathBuf = this.layout.build_directory(seed, configuration.key.as_str());
         const program: PathBuf = this.layout.build_source(seed, configuration.key.as_str());
-        if (!configuration.formatted && Directory::create_all(directory.as_path()).is_ok()) {
+        if (!configuration.form.is_formatted() && Directory::create_all(directory.as_path()).is_ok()) {
             // A copy that fails is reported by the build finding no program.
-            const _: Result<i64, IoError> = File::copy(this.layout.source(seed).as_path(), program.as_path());
+            const written: PathBuf = if (configuration.form.is_compile_time()) { this.layout.compile_time_source(seed) } else { this.layout.source(seed) };
+            const _: Result<i64, IoError> = File::copy(written.as_path(), program.as_path());
         }
         mut job: Job = this.started(configuration, configuration.compiler.as_str(), this.build_limit);
         job.argument(Str::new("build"));
@@ -320,7 +336,7 @@ public type struct SmithRun {
             const seed: u64 = first_seed.wrapping_add(offset);
             for (configuration in this.configurations.iterate_references()) {
                 failed.push(Option::None);
-                if (!configuration.formatted) { first_at.push(-1); continue; }
+                if (!configuration.form.is_formatted()) { first_at.push(-1); continue; }
                 match (this.disturb(seed, configuration)) {
                     Result::Ok(_) => { first_at.push(first.add(this.format(seed, configuration, false, logs), Cost::Light)); }
                     Result::Err(problem) => {
@@ -653,8 +669,14 @@ public type struct SmithRun {
         const level: String = SmithRun::level(configuration);
         const quoted: String = CorpusJudge::first_lines(errors.as_str(), output.as_str());
         const both: String = f"{errors.as_str()}\n{output.as_str()}";
+        const outcome: Outcome = configuration.outcome_of(&done.outcome);
+        const observed: Option<Observation> = if (configuration.form.is_compile_time()) {
+            Observation::of_compile_time_build(&outcome, both.as_str())
+        } else {
+            Observation::of_build(&outcome, both.as_str())
+        };
         return Attempt {
-            observation: Observation::of_build(&configuration.outcome_of(&done.outcome), both.as_str()).unwrap(),
+            observation: observed.unwrap(),
             stage:       Stage::Build,
             reason:      f"--opt-level={level} build failed ({done.outcome.describe().as_str()}): {quoted.as_str()}",
             leftover:    Option::None,

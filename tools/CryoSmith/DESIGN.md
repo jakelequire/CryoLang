@@ -1152,7 +1152,8 @@ cryosmith selftest
 Generation options: `--features LIST` (default `default`), `--functions N`
 (helper functions; default chosen from the seed, 2 to 6), `--size N` (the
 statement budget of one function, default 24), `--no-header`,
-`--plant NAME` (section 7), `--swarm` and `--probe-blocks` (below).
+`--plant NAME` (section 7), `--swarm`, `--probe-blocks` and
+`--compile-time` (below).
 
 - `generate` writes one program to `--out`, or to standard output without
   one.
@@ -1207,6 +1208,13 @@ statement budget of one function, default 24), `--no-header`,
   output contract holds; `cryogate smith-coverage` builds probed programs
   and sums the line. A closure's body and a `match` expression's arm are
   values on one line, not blocks, and are not probed.
+- **`--compile-time`** writes the program so that it does its work while it
+  is compiled. What `main` does otherwise is a function `run`, which gives
+  the hash instead of printing it, and `main` prints what `#run()` gave:
+  everything the program calls is run by the compiler, and the line must be
+  the usual program's. It is not given with `--probe-blocks`, whose flags
+  are globals read after the run. CryoGate's `--interpret` builds it
+  (INTERPRETER.md, section 9).
 - **`measure`** generates `K` seeds' programs and reports how varied they
   are, read from each program's model: the constructs it uses (every
   expression kind, every statement kind with a loop counted by its shape,
@@ -1377,6 +1385,9 @@ statement budget of one function, default 24), `--no-header`,
   counted from the model, apart from the printer - and the report counts
   that many; with every probe line taken out the text is the unprobed
   program's.
+- **The compile-time audit** prints 40 programs with `--compile-time`: each
+  is the usual program's text with `main` renamed, its last two statements
+  the hash's return, and a `main` that calls it by `#`.
 - **The swarm audit** generates seeds 1 to 40 as swarm programs: each is
   the same text twice, names the switch in its header, and is generated
   again from the options its header writes out; without the switch the

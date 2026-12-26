@@ -22,9 +22,39 @@ import cryogate::core::text::{ Text };
 import cryogate::core::wsl::{ WslMapping };
 import cryogate::smith::corpus::{ CorpusJudge };
 
+/// Which text of a program a configuration takes.
+public type enum ProgramForm {
+    /// As CryoSmith wrote it.
+    Written;
+    /// As its compiler's `cryo fmt` lays it out again from a disturbed
+    /// layout (`smith/layout.cryo`).
+    Formatted;
+    /// As CryoSmith writes it to do its work while it is compiled: the hash
+    /// is what `#` gave, and the run only prints it.
+    CompileTime;
+}
+
+implement enum ProgramForm {
+    /// Whether the formatter lays the program out.
+    public is_formatted(&this) -> boolean {
+        return match (&this) {
+            ProgramForm::Formatted => { true }
+            _                      => { false }
+        };
+    }
+
+    /// Whether the program does its work while it is compiled.
+    public is_compile_time(&this) -> boolean {
+        return match (&this) {
+            ProgramForm::CompileTime => { true }
+            _                        => { false }
+        };
+    }
+}
+
 /// One way of getting a program's hash line: a compiler building it at one
 /// optimisation level and the build run, or a compiler's interpreter
-/// evaluating it.
+/// evaluating it, on its own or while it builds.
 public type struct Configuration {
     /// The name a report gives it: `tree -O0`, `reference 1 -O2`,
     /// `tree interpreted built MIR`.
@@ -42,10 +72,8 @@ public type struct Configuration {
     /// The stdlib its compiler is given in place of the run's: a Linux
     /// compiler inside WSL cannot read a Windows path.
     public stdlib: Option<String>;
-    /// Whether it builds the program as its compiler's `cryo fmt` lays it
-    /// out again from a disturbed layout (`smith/layout.cryo`), rather
-    /// than as CryoSmith wrote it.
-    public formatted: boolean;
+    /// The text of the program it takes.
+    public form: ProgramForm;
     /// What else its compiler is told when it builds or interprets.
     public flags: Array<String>;
 
@@ -61,7 +89,7 @@ public type struct Configuration {
             level:    Option::Some(String::from_str(level)),
             wsl:      Option::None,
             stdlib:   Option::None,
-            formatted: false,
+            form:     ProgramForm::Written,
             flags:    Array::<String>::new(),
         };
     }
@@ -74,7 +102,7 @@ public type struct Configuration {
     /// print; and a layout it chose must be one it keeps.
     public static formatted(label: Str, compiler: Str) -> Configuration {
         mut configuration: Configuration = Configuration::compiled(f"{label} formatted".as_str(), Str::new("formatted"), compiler, Str::new("0"));
-        configuration.formatted = true;
+        configuration.form = ProgramForm::Formatted;
         return configuration;
     }
 
@@ -136,12 +164,27 @@ public type struct Configuration {
     }
 
     /// `compiler`'s `cryo interpret` at both ends of what the compiler does
-    /// to MIR.  As built, the interpreter finds out as it runs what a
-    /// release still holds; optimized, it runs the releases the compiler
-    /// decided, through the passes a compiled program goes through.  Where
-    /// the two part, a step between them is wrong.
+    /// to MIR, then its interpreter at work inside a build.  As built, the
+    /// interpreter finds out as it runs what a release still holds;
+    /// optimized, it runs the releases the compiler decided, through the
+    /// passes a compiled program goes through.  Where the two part, a step
+    /// between them is wrong.
     public static interpretations(label: Str, compiler: Str) -> Array<Configuration> {
-        return [Configuration::interpreted(label, compiler, Str::new("built")), Configuration::interpreted(label, compiler, Str::new("optimized"))];
+        return [
+            Configuration::interpreted(label, compiler, Str::new("built")),
+            Configuration::interpreted(label, compiler, Str::new("optimized")),
+            Configuration::compile_time(label, compiler)
+        ];
+    }
+
+    /// `compiler` building at `-O0` the program that does its work while it
+    /// is compiled: `tree compile-time -O0`, keyed `compile-time-O0`.  A
+    /// function gives the same value wherever it runs, so the line is the
+    /// others'.
+    private static compile_time(label: Str, compiler: Str) -> Configuration {
+        mut configuration: Configuration = Configuration::compiled(f"{label} compile-time".as_str(), Str::new("compile-time"), compiler, Str::new("0"));
+        configuration.form = ProgramForm::CompileTime;
+        return configuration;
     }
 
     /// `compiler`'s `cryo interpret` running the program's MIR at `phase`,
@@ -157,7 +200,7 @@ public type struct Configuration {
             level:    Option::None,
             wsl:      Option::None,
             stdlib:   Option::None,
-            formatted: false,
+            form:     ProgramForm::Written,
             flags:    [f"--mir-phase={phase}", String::from_str(Str::new("--fixed-random")), String::from_str(Str::new("--step-limit=200000000"))],
         };
     }
@@ -177,7 +220,7 @@ implement trait Clone for Configuration {
     clone(&this) -> Configuration {
         return Configuration {
             name: this.name.clone(), key: this.key.clone(), compiler: this.compiler.clone(), level: this.level.clone(),
-            wsl: this.wsl.clone(), stdlib: this.stdlib.clone(), formatted: this.formatted, flags: this.flags.clone(),
+            wsl: this.wsl.clone(), stdlib: this.stdlib.clone(), form: this.form, flags: this.flags.clone(),
         };
     }
 }
@@ -320,6 +363,20 @@ implement enum Observation {
             Option::None => { }
         }
         return Observation::of_run(outcome, output);
+    }
+
+    /// What a build of a program that does its work while it is compiled
+    /// observed, ending with `outcome` and writing `output`: a build's
+    /// observation, except that a construct the interpreter does not run is
+    /// not covered, as in an interpretation.
+    public static of_compile_time_build(outcome: &Outcome, output: Str) -> Option<Observation> {
+        for (line in Text::lines(output).iterate_references()) {
+            match (line.as_str().strip_prefix("error[E0650]: the compiler cannot run this code: ")) {
+                Option::Some(construct) => { return Option::Some(Observation::NotCovered(String::from_str(construct))); }
+                Option::None            => { }
+            }
+        }
+        return Observation::of_build(outcome, output);
     }
 
     /// The finding this observation is, `None` for a printed line or a

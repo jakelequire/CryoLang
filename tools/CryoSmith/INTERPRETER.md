@@ -514,15 +514,20 @@ Every program CryoSmith writes at its default options and at `--swarm` runs.
 ## 9. The corpus check's comparisons
 
 `cryogate corpus-check --interpret` adds the interpreter to the comparison
-as two configurations on the runner it shares with `smith-diff` (CryoGate's
+as three configurations on the runner it shares with `smith-diff` (CryoGate's
 `smith/run/programs.cryo`): each seed is built at `-O0` and `-O2` as before
 and also run with `cryo interpret --mir-phase=built` and with `cryo interpret
---mir-phase=optimized`, the two ends of what the compiler does to MIR. The
+--mir-phase=optimized`, the two ends of what the compiler does to MIR. A
+third is the interpreter at work inside a build: CryoSmith writes the program
+once more with `--compile-time`, so that its whole work is one call with `#`,
+the compiler builds that at `-O0`, and the run prints the hash the compiler
+came to. This is the check of the rule that a function gives the same value
+while compiling as in the program. The
 builds are judged first, exactly as without `--interpret`; a seed whose
 builds pass then passes when each interpretation prints the same line and
 exits 0, and the releases agree (below). `smith-diff --interpret` puts the
-same two among its others, each with a step limit, since a program that does
-not end is a finding there, and its verdict leaves a not-covered configuration
+same three among its others, `cryo interpret` with a step limit and the build
+with its time limit, since a program that does not end is a finding there, and its verdict leaves a not-covered configuration
 out of the comparison.
 
 **The releases.** A hash says nothing of where a value is released, so the

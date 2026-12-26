@@ -1338,6 +1338,15 @@ function size_for(items: i64) -> i64 { return items * 16; }
 
 **When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more. There is no limit on how long the code runs: once it has run for three seconds the build says which it is, on standard error. Nothing runs in a program whose names or declarations are refused, nor in an editor.
 
+**What cannot run while compiling.** A function gives the value it gives in the running program, and may use whatever that program could: files, other processes, threads, `async` functions, C libraries. The exceptions are few. Code that comes to one of them stops the build at the call (`E0650`, "the compiler cannot run this code"), and code that has one and does not come to it runs:
+
+- inline assembly;
+- a cast to an integer of a float that the integer's type cannot hold;
+- a value of four gigabytes or more;
+- a signal handler for a fault (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`), or one that is told where the signal came from;
+- in calls of C: `setjmp`, `longjmp` and `vfork`, a call from C of a function with variable arguments, and the parts of the system's own thread, lock and wait calls that the standard library does not use;
+- any call of a C library in a build for another target than the compiler's own.
+
 **Choosing code.** `#if` decides while compiling which code there is, and `#const` names a value that is worked out while compiling, by an expression that needs no `#` of its own:
 
 ```cryo
