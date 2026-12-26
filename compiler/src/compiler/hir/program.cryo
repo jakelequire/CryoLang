@@ -1,41 +1,23 @@
 /// The whole program in HIR: one owner for each declaration with a
 /// signature or a body of its own, holding every node written in it, and
 /// each module's items in the order they are written.  No node points at
-/// another, at the syntax tree, or into another owner; HIR is never written
-/// to once it is lowered.
+/// another, at the syntax tree, or into another owner.  A body may be given
+/// more nodes once it is lowered; one it has is never written to.
 
 namespace compiler::hir::program;
 
-import compiler::ast::{ Directive, LiteralKind, NodeId };
+import compiler::ast::{ Directive, LiteralKind };
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{
-    HirBound, HirExpression, HirExpressionId, HirExpressionKind, HirItem, HirItemKind, HirLocal, HirLocalId, HirLoopId, HirOrigin, HirPattern, HirPatternId,
-    HirPatternKind, HirStatement, HirStatementId, HirStatementKind, HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
+    HirBound, HirExpression, HirExpressionId, HirExpressionKind, HirItem, HirItemKind, HirLocal, HirLocalId, HirNodeList, HirNodes, HirOrigin, HirPattern,
+    HirPatternId, HirPatternKind, HirStatement, HirStatementId, HirStatementKind, HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
+    UnmarkedArguments, WrittenExpression, WrittenPattern,
 };
 import compiler::names::{ DefId, DefKey, ResBase, SymbolID, SymbolKey, SymbolStr };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
-
-/// A call whose type arguments are written without the `::` before them,
-/// `f<T>(x)`, and its `<`.
-type struct UnmarkedArguments {
-    call:  HirExpressionId;
-    angle: SourceSpan;
-}
-
-/// The expression the syntax node `node` was lowered to: more than one node
-/// may be one expression, and one the compiler wrote is no node's.
-type struct WrittenExpression {
-    node:       NodeId;
-    expression: HirExpressionId;
-}
-
-type struct WrittenPattern {
-    node:    NodeId;
-    pattern: HirPatternId;
-}
 
 type struct HirOwner {
     /// Its position among the program's owners, given as it is added.
@@ -45,11 +27,11 @@ type struct HirOwner {
     module_index: u32;
     item:        HirItem;
     origin:      HirOrigin;
-    types:       [HirType];
-    expressions: [HirExpression];
-    patterns:    [HirPattern];
-    statements:  [HirStatement];
-    locals:      [HirLocal];
+    types:       HirNodeList<HirType>;
+    expressions: HirNodeList<HirExpression>;
+    patterns:    HirNodeList<HirPattern>;
+    statements:  HirNodeList<HirStatement>;
+    locals:      HirNodeList<HirLocal>;
     loop_count:  u32;
     unmarked:    [UnmarkedArguments];
     /// What was written as each expression and each pattern, for a tool that
@@ -60,6 +42,30 @@ type struct HirOwner {
     /// for a function with no body, and for every other item, whose values
     /// are named in the item itself.
     body:        Option<HirExpressionId>;
+
+    /// The owner `item` is, holding `nodes`, before a program has it.
+    static new(item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>, nodes: HirNodes) -> HirOwner {
+        mut owner: HirOwner = HirOwner {
+            id: OwnerId { index: 0 }, module_index: 0, item: item, origin: origin, types: HirNodeList::new(), expressions: HirNodeList::new(),
+            patterns: HirNodeList::new(), statements: HirNodeList::new(), locals: HirNodeList::new(), loop_count: 0, unmarked: [],
+            written_expressions: [], written_patterns: [], body: body,
+        };
+        owner.append(nodes);
+        return owner;
+    }
+
+    /// Give it `nodes`, which are numbered from where its own end.
+    append(mut &this, nodes: HirNodes) -> void {
+        this.types.append(nodes.types);
+        this.expressions.append(nodes.expressions);
+        this.patterns.append(nodes.patterns);
+        this.statements.append(nodes.statements);
+        this.locals.append(nodes.locals);
+        this.loop_count = nodes.loop_count;
+        for (unmarked in nodes.unmarked) { this.unmarked.push(unmarked); }
+        for (written in nodes.written_expressions) { this.written_expressions.push(written); }
+        for (written in nodes.written_patterns) { this.written_patterns.push(written); }
+    }
 
     /// The body of a function, or the value a global starts with; none for
     /// any other item, and where neither is written.
@@ -157,76 +163,6 @@ type struct HirOwner {
             if (this.unmarked[i].call == id) { return Option::Some(this.unmarked[i].angle); }
         }
         return Option::None;
-    }
-}
-
-/// The nodes of the owner being lowered, numbered as they are added.
-type struct HirNodes {
-    types:       [HirType];
-    expressions: [HirExpression];
-    patterns:    [HirPattern];
-    statements:  [HirStatement];
-    locals:      [HirLocal];
-    loop_count:  u32;
-    unmarked:    [UnmarkedArguments];
-    written_expressions: [WrittenExpression];
-    written_patterns:    [WrittenPattern];
-
-    static new() -> HirNodes {
-        return HirNodes {
-            types: [], expressions: [], patterns: [], statements: [], locals: [], loop_count: 0, unmarked: [], written_expressions: [],
-            written_patterns: [],
-        };
-    }
-
-    /// Keep that `expression` is what the syntax node `node` was lowered to.
-    wrote_expression(mut &this, node: NodeId, expression: HirExpressionId) -> void {
-        if (node.is_valid()) { this.written_expressions.push(WrittenExpression { node: node, expression: expression }); }
-    }
-
-    wrote_pattern(mut &this, node: NodeId, pattern: HirPatternId) -> void {
-        if (node.is_valid()) { this.written_patterns.push(WrittenPattern { node: node, pattern: pattern }); }
-    }
-
-    add_type(mut &this, node: HirType) -> HirTypeId {
-        this.types.push(node);
-        return HirTypeId { index: (this.types.length() - 1) as u32 };
-    }
-
-    add_expression(mut &this, node: HirExpression) -> HirExpressionId {
-        this.expressions.push(node);
-        return HirExpressionId { index: (this.expressions.length() - 1) as u32 };
-    }
-
-    add_pattern(mut &this, node: HirPattern) -> HirPatternId {
-        this.patterns.push(node);
-        return HirPatternId { index: (this.patterns.length() - 1) as u32 };
-    }
-
-    add_statement(mut &this, node: HirStatement) -> HirStatementId {
-        this.statements.push(node);
-        return HirStatementId { index: (this.statements.length() - 1) as u32 };
-    }
-
-    add_local(mut &this, node: HirLocal) -> HirLocalId {
-        this.locals.push(node);
-        return HirLocalId { index: (this.locals.length() - 1) as u32 };
-    }
-
-    add_loop(mut &this) -> HirLoopId {
-        const id: HirLoopId = HirLoopId { index: this.loop_count };
-        this.loop_count += 1;
-        return id;
-    }
-
-    /// The owner these nodes belong to, once its item is lowered.
-    into_owner(this, item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>) -> HirOwner {
-        return HirOwner {
-            id: OwnerId { index: 0 }, module_index: 0, item: item, origin: origin, types: this.types, expressions: this.expressions,
-            patterns: this.patterns, statements: this.statements, locals: this.locals,
-            loop_count: this.loop_count, unmarked: this.unmarked, written_expressions: this.written_expressions,
-            written_patterns: this.written_patterns, body: body,
-        };
     }
 }
 
