@@ -13,7 +13,7 @@ namespace compiler::passes::ast_validation;
 
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PassResult, RepeatedCode, SourceSpan };
 import compiler::ast::{
-    BlockStmt, CodePass, CompileTimeForm, DeclarationNode, DeclKind, EnumDecl, ExternBlock, FunctionDecl, ImplBlock, ImportDecl, IntrinsicDecl, MethodDecl,
+    BlockStmt, CodePass, CompileTimeForm, DeclarationNode, DeclKind, EnumDecl, ExternBlock, FunctionDecl, ImplBlock, ImportDecl, IntrinsicDecl, Listed, MethodDecl,
     Node, ProgramNode, Stmt, StmtKind, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl,
 };
 import compiler::modules::{ SourceContext };
@@ -40,7 +40,7 @@ type struct ASTValidator {
     }
 
     emit<T>(mut &this, code: ErrorCode, message: T, span: SourceSpan) -> void where T: Display {
-        this.ctx.diagnostics.error_at(code, message, span);
+        this.ctx.diagnostics.error_at(code, message, this.pass.at(span));
         this.error_count += 1;
     }
 
@@ -168,13 +168,6 @@ type struct ASTValidator {
 
         const name: string = node.name.text(this.ctx.intern_table, this.pass);
 
-        for (mut i: i64 = 0; i < node.fields.length(); i++) {
-            if (node.fields[i] == null) {
-                this.emit(ErrorCode::E0054_NULL_FIELD,
-                    fmt::format("null field at index %lld in struct `%s`", i, name),
-                    d.span);
-            }
-        }
         this.check_duplicates(node.fields, ErrorCode::E0356_DUPLICATE_FIELD, "field", name);
 
         this.validate_methods(node.methods, name, d.span);
@@ -200,13 +193,6 @@ type struct ASTValidator {
                 d.span);
         }
 
-        for (mut i: i64 = 0; i < node.fields.length(); i++) {
-            if (node.fields[i] == null) {
-                this.emit(ErrorCode::E0054_NULL_FIELD,
-                    fmt::format("null field at index %lld in union `%s`", i, name),
-                    d.span);
-            }
-        }
         this.check_duplicates(node.fields, ErrorCode::E0356_DUPLICATE_FIELD, "field", name);
 
         this.validate_methods(node.methods, name, d.span);
@@ -216,21 +202,22 @@ type struct ASTValidator {
     /// Refuse, as `code`, a member of `members` whose name one before it has: each
     /// is a `kind`, a field or a variant, of the type `container`, and is found by
     /// its name alone.
-    private check_duplicates(mut &this, members: &[DeclarationNode*], code: ErrorCode, kind: string, container: string) -> void {
+    private check_duplicates(mut &this, members: &[Listed<DeclarationNode>], code: ErrorCode, kind: string, container: string) -> void {
         mut seen: HashMap<u32, SourceSpan> = HashMap::<u32, SourceSpan>::new();
-        for (member in members.iter()) {
-            if (member == null) { continue; }
-            const name: SymbolStr = match (DeclarationNode::named_in(member, this.pass)) {
+        for (listed in members.iterate_references()) {
+            const (member, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
+            const name: SymbolStr = match (DeclarationNode::named_in(member, within)) {
                 Option::Some(written) => { written }
                 Option::None          => { continue; }
             };
+            const at: SourceSpan = within.at(member.name_span);
             match (seen.get(&name.id)) {
                 Option::Some(first) => {
                     this.error_count += 1;
                     this.ctx.diagnostics.emit(Diagnostic::error(code, f"duplicate {kind} `{this.ctx.intern_table.resolve(name)}` in `{container}`")
-                        .at_with_label(member.name_span, "declared again here").also_at(first, "first declared here"));
+                        .at_with_label(at, "declared again here").also_at(first, "first declared here"));
                 }
-                Option::None        => { seen.insert(name.id, member.name_span); }
+                Option::None        => { seen.insert(name.id, at); }
             }
         }
     }
@@ -249,14 +236,6 @@ type struct ASTValidator {
                 fmt::format("enum `%s` has no variants", name), d.span);
         }
 
-        for (mut i: i64 = 0; i < node.variants.length(); i++) {
-            if (node.variants[i] == null) {
-                this.emit(ErrorCode::E0058_NULL_ENUM_VARIANT,
-                    fmt::format("null variant at index %lld in enum `%s`", i, name),
-                    d.span);
-            }
-        }
-
         this.check_duplicates(node.variants, ErrorCode::E0205_REDEFINED_SYMBOL, "variant", name);
 
         this.validate_generic_params(node.generic_params, d.span, name);
@@ -271,15 +250,7 @@ type struct ASTValidator {
 
         const name: string = node.name.text(this.ctx.intern_table, this.pass);
 
-        for (mut i: i64 = 0; i < node.methods.length(); i++) {
-            if (node.methods[i] == null) {
-                this.emit(ErrorCode::E0055_NULL_METHOD,
-                    fmt::format("null method at index %lld in trait `%s`", i, name),
-                    d.span);
-            } else {
-                this.validate_function(node.methods[i]);
-            }
-        }
+        for (listed in node.methods.iterate_references()) { this.validate_member(listed); }
 
         this.validate_generic_params(node.generic_params, d.span, name);
     }
@@ -318,15 +289,7 @@ type struct ASTValidator {
     }
 
     validate_extern_block(mut &this, d: DeclarationNode*, node: ExternBlock*) -> void {
-        for (mut i: i64 = 0; i < node.functions.length(); i++) {
-            if (node.functions[i] == null) {
-                this.emit(ErrorCode::E0050_NULL_AST_NODE,
-                    fmt::format("null function at index %lld in extern block", i),
-                    d.span);
-            } else {
-                this.validate_function(node.functions[i]);
-            }
-        }
+        for (listed in node.functions.iterate_references()) { this.validate_member(listed); }
     }
 
     validate_variable(mut &this, d: DeclarationNode*, node: VarDecl*) -> void {
@@ -354,11 +317,24 @@ type struct ASTValidator {
     }
 
 
-    /// Validate a [DeclarationNode*] array (used by struct, union, impl).
-    validate_methods(mut &this, methods: &[DeclarationNode*], owner: string,
+    /// Validate `listed`, a function that a trait or an `extern` block declares, in
+    /// the pass it is in.
+    private validate_member(mut &this, listed: &Listed<DeclarationNode>) -> void {
+        const (declared, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
+        const outside: CodePass = this.pass;
+        this.pass = within;
+        this.validate_function(declared);
+        this.pass = outside;
+    }
+
+    /// Validate the methods of a struct, a union or an implementation, each in the
+    /// pass it is in.
+    validate_methods(mut &this, methods: &[Listed<DeclarationNode>], owner: string,
                      owner_span: SourceSpan) -> void {
+        const outside: CodePass = this.pass;
         for (mut i: i64 = 0; i < methods.length(); i++) {
-            const method_decl: DeclarationNode* = methods[i];
+            const (method_decl, within): (DeclarationNode*, CodePass) = methods[i].at(outside);
+            this.pass = within;
             const method: MethodDecl* = DeclarationNode::method_of(method_decl);
             if (method == null) {
                 this.emit(ErrorCode::E0055_NULL_METHOD,
@@ -375,6 +351,7 @@ type struct ASTValidator {
             }
             this.validate_function(method.func);
         }
+        this.pass = outside;
     }
 
     /// Validate generic parameter list for null entries.

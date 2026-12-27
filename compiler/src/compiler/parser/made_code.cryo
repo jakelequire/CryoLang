@@ -6,13 +6,14 @@
 namespace compiler::parser::made_code;
 
 import compiler::ast::{
-    CodeKind, CodePass, CodeQuestion, CompileTimeFunction, DeclarationNode, DeclKind, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, ImplBlock,
-    ItemsOfCode, KnownName, ListKind, Node, NodeNumbering, NodeRun, PieceOfCode, Stmt, StructDecl, UnionDecl,
+    CodeKind, CodePass, CodeQuestion, CompileTimeFunction, DeclarationNode, DeclKind, DirectiveNode, EnumDecl, EnumVariant, Expansion, ExpressionNode, ExprKind,
+    FormEntries, HeldMember, ImplBlock, ItemsOfCode, Listed, ListKind, MembersOfList, Node, NodeId, NodeNumbering, NodeRun, PieceOfCode, Stmt, StructDecl,
+    UnionDecl, WrittenName,
 };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan };
 import compiler::lex::{ Lexer, Token, TokenType };
 import compiler::modules::{ SourceContext };
-import compiler::parser::{ BlockUse, DecidedForm, Parser, ReadItems, ReadMember, ReadName };
+import compiler::parser::{ BlockUse, Parser, ReadName };
 import std::core::mem;
 import std::core::option::{ Option };
 import std::thread;
@@ -106,39 +107,33 @@ implement struct Parser {
         return thread::Builder::new().stack_size(PARSER_STACK_BYTES).spawn::<F, T>(parse).join().unwrap();
     }
 
-    /// The parser of the tokens `written` in the braces at `span`, code that
-    /// `pasted` puts in a list.
-    static of_entries(written: &[Token], span: SourceSpan, pasted: PastedFrom*, ctx: mut SourceContext*) -> Parser {
-        mut tokens: [Token] = [];
-        tokens.append(written);
-        mut parser: Parser = Parser::new(tokens, span.file, ctx);
-        parser.pasted = pasted;
-        parser.in_form_items = true;
-        return parser;
-    }
-
     // Items
 
-    /// The items written in the braces `entries` are, read again as nodes of
-    /// their own, which `pasted` puts there; each of `names` is spelled where
-    /// `$` inserts it, and `decided` are the forms among the members of an item.
-    static read_items_again(entries: &FormEntries, names: [KnownName], decided: [DecidedForm*], pasted: PastedFrom*, ctx: mut SourceContext*) -> ReadItems {
-        mut parser: Parser = Parser::of_entries(&entries.tokens, entries.span, pasted, ctx);
-        parser.known_names = names;
-        parser.decided_forms = decided;
-        const parser_at: mut Parser* = &parser;
-        const items: [Node] = Parser::on_its_own_stack(move () -> [Node] { return parser_at.parse_items(true); });
-        mut members: [ReadMember] = [];
-        members.append(&parser.read_members);
-        return ReadItems { items: items, members: members };
+    /// The item `written` with `members` in place of its own; `runs_code` says that
+    /// code among them runs while compiling.
+    static holding(written: DeclarationNode*, members: &[HeldMember], runs_code: boolean) -> DeclarationNode* {
+        const item: mut DeclarationNode* = DeclarationNode::without_members(written);
+        item.runs_code = written.runs_code || runs_code;
+        for (held in members.iterate_references()) { Parser::hold_member(item, held.member, held.pass); }
+        return item;
     }
 
-    /// Have `item`, a generic type or an implementation for one, read again for one
-    /// set of types, declare what is that instance's alone: its type parameters are
-    /// types where it stands, and a method of `open`, the same item with every form
-    /// left open that asks about them, is one of each instance.
+    /// The variant that `$name;` is among those of an enum: `given` inserts its name,
+    /// and `documentation` and `directives` are written above it.
+    static variant_named(given: ExpressionNode*, documentation: string, directives: &[DirectiveNode*]) -> DeclarationNode* {
+        const variant: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variant(EnumVariant::new(WrittenName::insertion(given))), given.span);
+        variant.set_name_span(given.span);
+        variant.set_documentation(documentation);
+        for (directive in directives.iter()) { variant.add_directive(directive); }
+        return variant;
+    }
+
+    /// Have `item`, a generic type or an implementation for one as it is for one set
+    /// of types, declare what is that instance's alone: its type parameters are types
+    /// where it stands, and a method of `open`, the same item with every form left
+    /// open that asks about them, is one of each instance.
     static as_instance(item: DeclarationNode*, open: DeclarationNode*) -> void {
-        const of_each: [DeclarationNode*] = DeclarationNode::methods_of(open);
+        const of_each: [Listed<DeclarationNode>] = DeclarationNode::methods_of(open);
         match (item.kind) {
             DeclKind::Struct(declared) => {
                 const written: mut StructDecl* = Expansion::writable(declared);
@@ -166,11 +161,11 @@ implement struct Parser {
         }
     }
 
-    /// Leave those of `methods` out that are written where one of `others` is.
-    private static leave_out_methods(methods: mut &[DeclarationNode*], others: &[DeclarationNode*]) -> void {
-        methods.retain((method: &DeclarationNode*) -> boolean {
-            const at: SourceSpan = (*method).span;
-            return !others.iterate_references().any((other: &DeclarationNode*) -> boolean { return at.is_at(&(*other).span.pasted_by(at.pasted)); });
+    /// Leave those of `methods` out that are among `others`.
+    private static leave_out_methods(methods: mut &[Listed<DeclarationNode>], others: &[Listed<DeclarationNode>]) -> void {
+        methods.retain((method: &Listed<DeclarationNode>) -> boolean {
+            const written: NodeId = method.in_any().id;
+            return !others.iterate_references().any((other: &Listed<DeclarationNode>) -> boolean { return other.in_any().id == written; });
         });
     }
 
@@ -183,16 +178,30 @@ implement struct Parser {
         mem::swap(&read.list, list);
     }
 
-    /// Read `items`, code that `pasted` puts in `list`, as entries of it, for what
-    /// decides what they are.
-    static read_code_in(items: ItemsOfCode*, list: ListKind, pasted: PastedFrom*, ctx: mut SourceContext*) -> mut FormEntries* {
-        mut parser: Parser = Parser::of_entries(&items.list.tokens, items.list.span, pasted, ctx);
+    /// Read `items`, code that `pasted` puts in `list`, a list of members, as
+    /// entries of it.
+    static read_members_in(items: ItemsOfCode*, list: ListKind, pasted: PastedFrom*, ctx: mut SourceContext*) -> FormEntries* {
+        const members: FormEntries* = Parser::read_code_in(items, list, pasted, ctx);
+        Expansion::writable(items).as_members.push(MembersOfList { list: list, entries: members });
+        return members;
+    }
+
+    /// Read the tokens of `items`, code that `pasted` puts in `list`, as entries of
+    /// it.  They are there once: a pass over them says what puts them there again.
+    private static read_code_in(items: ItemsOfCode*, list: ListKind, pasted: PastedFrom*, ctx: mut SourceContext*) -> mut FormEntries* {
+        mut tokens: [Token] = [];
+        tokens.append(&items.tokens);
+        mut parser: Parser = Parser::new(tokens, items.list.span.file, ctx);
+        parser.pasted = pasted;
+        parser.in_form_items = true;
         const parser_at: mut Parser* = &parser;
         const numbered_from: NodeRun = NodeNumbering::here();
         const entries: [Node] = Parser::on_its_own_stack(move () -> [Node] { return parser_at.parse_members(list); });
-        const held: mut FormEntries* = new FormEntries { entries: entries, span: items.list.span, ends_in_value: false, nodes: NodeNumbering::since(numbered_from) };
-        held.tokens.append(&items.list.tokens);
-        held.names.append(&parser.inserted_names);
+        const held: mut FormEntries* = new FormEntries {
+            entries: entries, span: items.list.span.pasted_by(pasted), ends_in_value: false, nodes: NodeNumbering::since(numbered_from),
+            runs_code: !parser.code_outside_bodies.is_empty(),
+        };
+        mem::swap(&held.names, &parser.inserted_names);
         mem::swap(&held.awaited, &parser.awaited_implementations);
         return held;
     }

@@ -25,7 +25,7 @@ import compiler::analysis::{
 };
 import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
 import compiler::hir::{
-    HirChange, HirCode, HirDecidedPlace, HirEntriesOf, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirSite,
+    HirChange, HirCode, HirDecidedPlace, HirEntriesOf, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLeftItems, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirSite,
     HirSiteId, HirStanding, HirWrittenSite, NamesRead,
 };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
@@ -222,9 +222,9 @@ type struct ExpandedSource {
     loops:  i64;
     /// How often something was met that decides code and that nothing decided.
     undecided: i64;
-    /// The items around what is filled in that were read again with the names that
-    /// `$` inserts in them, which have a name itself where it does.
-    read_again: [FormEntries*];
+    /// The items around what is filled in for which it is known what `$` inserts in
+    /// them as a name.
+    named:     [FormEntries*];
 
     /// The text of the file `written` is the tree of, in the checked program
     /// of `ctx`, with its macro calls filled in.
@@ -255,7 +255,7 @@ type struct ExpandedSource {
             ctx: ctx, file: file, names: names, asked: asked, codes: [FilledCode::of_file()],
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
             pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
-            texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], read_again: [],
+            texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [],
         };
     }
 
@@ -1638,22 +1638,26 @@ type struct CodeFiller {
         this.put(end, this.end(span), if (is_scope) { [TextPiece::ScopeEnd] } else { [] });
     }
 
-    /// Fill in the members `members` that the entries `placed` left in their item,
-    /// and the forms among the entries.
-    private fill_members(mut &this, placed: &HirPlacedEntries, members: &[Node]) -> void {
+    /// Fill in the members that the entries `placed` left in their item, `left`, and
+    /// the forms among the entries.
+    private fill_members(mut &this, placed: &HirPlacedEntries, left: &HirLeftItems) -> void {
         const entries: FormEntries* = placed.entries;
+        const outside: CodePass = this.place.nodes;
         const around: SourceSpan = this.entries_at;
         this.entries_at = entries.span;
-        this.program.read_again.push(entries);
-        for (member in members.iter()) {
+        this.program.named.push(entries);
+        this.place.nodes = this.lowering().environments.pass_over(left.environment);
+        for (member in left.items.iter()) {
             this.write_given_directives(member);
             this.left_member = member.member_id();
             this.walk_node(member);
             this.left_member = NodeId::none();
         }
+        // The forms are decided outside that pass.
+        this.place.nodes = outside;
         for (entry in entries.entries.iter()) { if (CompileTimeForm::in_place_of(entry) != null) { this.walk_node(entry); } }
         this.write_names(this.start(&entries.span), this.end(&entries.span));
-        this.program.read_again.pop();
+        this.program.named.pop();
         this.entries_at = around;
     }
 
@@ -1666,7 +1670,7 @@ type struct CodeFiller {
     private fill_entries(mut &this, placed: &HirPlacedEntries) -> void {
         const outside: CodePass = this.place.nodes;
         const items: &[Node] = match (this.lowering().items_left(placed)) {
-            Option::Some(left) if (left.are_members) => { return this.fill_members(placed, &left.items); }
+            Option::Some(left) if (left.are_members) => { return this.fill_members(placed, left); }
             Option::Some(left)                       => {
                 this.place.nodes = this.lowering().environments.pass_over(left.environment);
                 &left.items
@@ -1712,19 +1716,19 @@ type struct CodeFiller {
                 return;
             }
         };
-        this.program.read_again.push(entries);
+        this.program.named.push(entries);
         this.fill_entries(&placed[0]);
         for (entry in entries.entries.iter()) {
             for (form in DeclarationNode::member_forms(entry.as_decl()).iter()) { this.walk_decl(form); }
         }
         this.write_names(this.start(&entries.span), this.end(&entries.span));
-        this.program.read_again.pop();
+        this.program.named.pop();
     }
 
-    /// Write each name that `$` inserts from `start` to `end`, among items that
-    /// were read again with the names, where nothing is in its place yet.
+    /// Write each name that `$` inserts from `start` to `end`, among items whose
+    /// names are known, where nothing is in its place yet.
     private write_names(mut &this, start: i64, end: i64) -> void {
-        for (entries in this.program.read_again.iter()) {
+        for (entries in this.program.named.iter()) {
             if (entries.span.file != this.file) { continue; }
             for (each in entries.names.iterate_references()) {
                 const inserted: InsertionExpr* = ExpressionNode::insertion_of(each.inserted);
@@ -1757,7 +1761,7 @@ type struct CodeFiller {
     /// the `$` is that inserts it.
     private name_place(&this, span: &SourceSpan, start: i64, end: i64) -> (i64, i64) {
         const from: i64 = this.start(span);
-        for (entries in this.program.read_again.iter()) {
+        for (entries in this.program.named.iter()) {
             if (entries.span.file != this.file) { continue; }
             for (each in entries.names.iterate_references()) {
                 const place: (i64, i64) = this.name_extent(each.inserted, ExpressionNode::insertion_of(each.inserted));
@@ -1806,6 +1810,9 @@ type struct CodeFiller {
 }
 
 implement trait Walk for CodeFiller {
+    pass_walked(&this) -> CodePass { return this.place.nodes; }
+    walk_in(mut &this, pass: CodePass) -> void { this.place.nodes = pass; }
+
     /// A name that the pass over the declarations it is in knows is written with the
     /// others of its entries.
     walk_name(mut &this, name: &WrittenName) -> void { this.walk_expr(name.inserted(this.place.nodes)); }
