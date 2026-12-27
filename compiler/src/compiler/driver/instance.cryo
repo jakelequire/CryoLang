@@ -52,7 +52,7 @@ import compiler::options::{
     BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, RunSources, Runtime, SourceOverride, YieldHook,
 };
 import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, PackageLibrary, PackageRoots, PathLine };
-import compiler::driver::{ CompileTimeRuns, HostProgram, HostReader, PassID, PassRegistry, Provision, ProvisionSet, RunWatch };
+import compiler::driver::{ CompileTimeRuns, HostProgram, HostReader, PassID, PassRegistry, Provision, ProvisionSet, Rounds, RunWatch };
 
 type struct CompilerConfig {
     show_ast:           boolean;
@@ -1928,12 +1928,21 @@ type struct CompilerInstance {
         ctx.frontend_complete = true;
         TimeTrace::span("stage", Str::new("parse"), Str::new(config.project_name), stage_start);
         stage_start = TimeTrace::now();
-        if (!this.run_module_resolution(ctx, &pipeline, ast_buf, &ctx.program)) {
+        if (!this.declare_module_names(ctx, &pipeline, ast_buf)) {
             return this.project_failure_release(ctx, ast_buf);
         }
-        TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
-        if (!CompilerInstance::declare_from_hir(ctx, &ctx.program, &ctx.heads)) { return this.project_failure_release(ctx, ast_buf); }
+        TimeTrace::span("stage", Str::new("declare names"), Str::new(config.project_name), stage_start);
+        ctx.pasting = new Pasting::of(ctx.names, &ctx.program);
         const program: mut MirProgram* = new MirProgram::new(ctx);
+        mut runs: CompileTimeRuns = CompileTimeRuns {
+            ctx: ctx, program: program, is_held_back: true, host: Option::Some(HostReader { instance: &this, config: &config, build: build, program: program }),
+            watch: this.run_watch,
+        };
+        mut items: CheckedItems = CheckedItems { ctx: ctx, program: &ctx.program };
+        if (!this.declare_program(ctx, &runs, &items)) {
+            delete program;
+            return this.project_failure_release(ctx, ast_buf);
+        }
         // What the code that runs uses is checked and built when it is asked
         // for.
         if (is_within_build) {
@@ -1941,12 +1950,8 @@ type struct CompilerInstance {
             this.end_target(ctx, ast_buf);
             return CompilationResult::ok(PathBuf::new());
         }
-        mut runs: CompileTimeRuns = CompileTimeRuns {
-            ctx: ctx, program: program, is_held_back: ctx.diagnostics.has_errors(), host: Option::Some(HostReader { instance: &this, config: &config, build: build, program: program }),
-            watch: this.run_watch,
-        };
+        runs.is_held_back = ctx.diagnostics.has_errors();
         ctx.runner = Option::Some(&runs);
-        mut items: CheckedItems = CheckedItems { ctx: ctx, program: &ctx.program };
         ctx.const_table.items = Option::Some(&items);
         CompilerInstance::check_from_hir(ctx, &ctx.program, program.thir);
         if (ctx.diagnostics.has_errors()) {
@@ -2363,24 +2368,21 @@ type struct CompilerInstance {
         return true;
     }
 
-    /// Module resolution, in three sweeps over every module: ImportResolution +
-    /// NameDeclaration, then every module's `export` lines, then
-    /// NameResolution.
+    /// The names every module declares: ImportResolution + NameDeclaration over
+    /// every module, before any module's `export` lines are bound or its names
+    /// resolved (`Rounds`).
     ///
     /// The sweeps are separate because an import is answered from the declaring
     /// module's EXPORTS, which exist only once that module has been declared,
     /// and has bound the `export` lines that pass names on.
-    /// Declaring and walking a module together makes that a property of the
+    /// Declaring and resolving a module together makes that a property of the
     /// topological order, and inside an import cycle no order can put every
     /// declarer first: the module walked first processes its import against a
     /// partner that has exported nothing, declares no symbol for it, and the
     /// name stays absent from its scope for the whole compilation.  Declaring
     /// every module first makes the invariant true by construction.
-    ///
-    /// The program is lowered to HIR into `program` once its names are
-    /// answered.
-    run_module_resolution(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                          ast_buf: void*, program: mut HirProgram*) -> boolean {
+    declare_module_names(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
+                          ast_buf: void*) -> boolean {
         const order: &[u32] = &ctx.module_graph.topo_order;
         const n: u32 = order.length() as u32;
 
@@ -2415,40 +2417,12 @@ type struct CompilerInstance {
             _ => { }
         }
 
-        // Every module's `export` lines, before any module's names are walked.
-        const exporters: [u32] = NameResolutionPass::export_order(ctx.names);
-        for (mut i: i64 = 0; i < exporters.length(); i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, exporters[i], n);
-            if (!NameResolutionPass::bind_exports(ctx.names).success) {
-                return false;
-            }
-        }
+        return true;
+    }
 
-        pipeline.set_passes([PassID::NameResolution]);
-        {
-            mut initial3b: ProvisionSet = ProvisionSet::empty();
-            initial3b.mark(Provision::ASTValidated);
-            initial3b.mark(Provision::NamesDeclared);
-            pipeline.validate(initial3b);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf,
-                                                     order[i], n);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-        }
-        NameResolutionPass::settle_alias_paths(ctx.names);
-        mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name, ctx.resolutions);
-        if (!ctx.diagnostics.has_errors()) {
-            const programs: [ProgramNode*] = ctx.module_graph.module_asts();
-            for (mut i: i64 = 0; i < programs.length(); i++) { stamps.check_program(programs[i]); }
-        }
-        const hir_start: i64 = TimeTrace::now();
-        ctx.pasting = new Pasting::of(ctx.names, program);
-        ctx.pasting.lowering.lower_program();
-        TimeTrace::span("stage", Str::new("lower to HIR"), Str::new(""), hir_start);
+    /// The program as it was lowered from what is written, when the build was
+    /// asked for it.
+    static write_hir(ctx: mut CompilationContext*, program: &HirProgram) -> void {
         match (ctx.options.emitted_form) {
             EmittedForm::Hir => {
                 const modules: &[HirModule] = program.modules();
@@ -2459,20 +2433,6 @@ type struct CompilerInstance {
             }
             _ => { }
         }
-        // Every written name leaves the name layer answered (stamped, or
-        // refused where it is written).  One left unanswered is the name
-        // layer's defect, and a later stage that met it would either stop
-        // with an error that blames the program or look the spelling up
-        // again; it is reported here, where it happened.  Checked only
-        // while the build is clean: a module that already failed may have
-        // stopped before stamping.
-        if (!ctx.diagnostics.has_errors() && stamps.unanswered > 0) {
-            ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                fmt::format("%llu written name(s) left name resolution with no answer; first: %s",
-                    stamps.unanswered, stamps.first_site));
-            return false;
-        }
-        return true;
     }
 
     /// What the declaration stages recorded, before any body is checked,
@@ -2518,43 +2478,54 @@ type struct CompilerInstance {
         return headed;
     }
 
-    /// The declaration stages that read HIR, then the declarations written
-    /// if asked; whether the declarations say enough for the bodies to be
-    /// checked against them.  `heads` takes where the head of each
-    /// implementation of a trait is recorded.
-    ///
-    /// A stage that records something is given the items it records it of;
-    /// what is judged of the program together is judged once every item is
-    /// declared.
-    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram, heads: mut &[RecordedHead]) -> boolean {
-        const items: HirItemList = program.every_item(&ctx.module_graph.topo_order);
+    /// Resolve and declare every item of the program, then judge it together;
+    /// whether the declarations say enough for the bodies to be checked against
+    /// them.  `runs` runs the code that decides which items there are, and
+    /// `checked` checks what that code reads.
+    private declare_program(&this, ctx: mut CompilationContext*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*) -> boolean {
+        mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name, ctx.resolutions);
+        mut rounds: Rounds = Rounds::of(ctx, &ctx.program, runs, checked, &stamps);
+        if (!rounds.run()) { return false; }
+        // What a form that was refused would have declared is missing wherever it
+        // is used, and only the form is wrong.
+        const is_refused: boolean = rounds.has_undecided && ctx.options.mode.decides_declarations();
+        return CompilerInstance::judge_declarations(ctx, &ctx.program, &ctx.program.every_item(&ctx.module_graph.topo_order), &ctx.heads) && !is_refused;
+    }
+
+    /// Record all that `items` declare, which name each other and what was
+    /// declared before them; whether none was refused.
+    static declare_items(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, heads: mut &[RecordedHead]) -> boolean {
         mut waiting: i64 = 0;
-        if (!CompilerInstance::declare_names(ctx, program, &items, &waiting, heads)) { return false; }
+        if (!CompilerInstance::declare_names(ctx, program, items, &waiting, heads)) { return false; }
         mut stage_start: i64 = TimeTrace::now();
-        const signed: boolean = SignatureDeclarations::run(ctx, program, &items, &waiting);
+        const signed: boolean = SignatureDeclarations::run(ctx, program, items, &waiting);
         TimeTrace::span("stage", Str::new("resolve signatures from HIR"), Str::new(""), stage_start);
-        const granted: boolean = CompilerInstance::check_export_grants(ctx);
-        if (!signed || !granted) { return false; }
-        CompilerInstance::check_extern_signature_clashes(ctx);
+        if (!signed) { return false; }
         stage_start = TimeTrace::now();
         // A length or a discriminant refused still leaves its type with
         // contents, and what else is wrong with the program is said too.
-        ContentDeclarations::run(ctx, program, &items, &waiting);
+        ContentDeclarations::run(ctx, program, items, &waiting);
         TimeTrace::span("stage", Str::new("record types' contents from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
-        const written: boolean = DeclarationChecks::run(ctx, program, &items);
-        const agreed: boolean = CoherenceChecks::run(ctx, program, &items, heads) && written;
-        TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
-        if (!agreed) { return false; }
-        stage_start = TimeTrace::now();
-        const directed: boolean = DirectiveDeclarations::run(ctx, program, &items) && DerivationChecks::run(ctx, program, &items)
-            && LinkNames::settle_written(ctx, program);
+        const directed: boolean = DirectiveDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("apply directives from HIR"), Str::new(""), stage_start);
-        if (!directed) { return false; }
-        CoherenceChecks::requirements(ctx, program, heads);
-        CompilerInstance::write_declarations(ctx);
         Log::debug(LogArea::Driver, f"declarations from HIR: {waiting} written types left for a later stage");
-        return true;
+        return directed;
+    }
+
+    /// Judge what the program declares together, once every item is declared,
+    /// and write the declarations if asked; whether none was refused.
+    private static judge_declarations(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, heads: &[RecordedHead]) -> boolean {
+        const stage_start: i64 = TimeTrace::now();
+        const granted: boolean = CompilerInstance::check_export_grants(ctx);
+        CompilerInstance::check_extern_signature_clashes(ctx);
+        const written: boolean = DeclarationChecks::run(ctx, program, items);
+        const agreed: boolean = CoherenceChecks::run(ctx, program, items, heads) && written && granted
+            && DerivationChecks::run(ctx, program, items) && LinkNames::settle_written(ctx, program);
+        if (agreed) { CoherenceChecks::requirements(ctx, program, heads); }
+        TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
+        if (agreed) { CompilerInstance::write_declarations(ctx); }
+        return agreed;
     }
 
     /// The check of every body on HIR, then the types it decided written if

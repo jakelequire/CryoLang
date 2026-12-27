@@ -10,8 +10,8 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Sugge
 import compiler::ast::{
     AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssocTypeDeclNode, AssociatedTypeBinding, BlockStmt, CallExpr, DeclarationNode,
     DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumDecl, EnumVariant, Expansion,
-    ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, IntrinsicDecl, KindKeyword,
-    MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, PrimitiveAnnotation, ProgramNode, ReceiverForm,
+    ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedPart, IntrinsicDecl, KindKeyword,
+    MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, ProgramNode, ReceiverForm,
     ReferenceAnnotation, StaticAssertItem, StaticMatchArmNode, StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound, TraitDecl, TraitRef,
     TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName, WrittenPath,
 };
@@ -74,14 +74,29 @@ implement struct Parser {
     /// It stands where this parser does, and its errors and the forms it read
     /// are this parser's.
     parse_expr_from_tokens(mut &this, toks: [Token]) -> mut ExpressionNode* {
-        mut sub: Parser = Parser::new(toks, this.source_file, this.ctx);
+        mut sub: Parser = this.beside(toks);
         sub.in_macro = this.in_macro;
         sub.scope_depth = this.scope_depth;
-        sub.reads_text = this.reads_text;
+        sub.in_form_items = this.in_form_items;
         const parsed: mut ExpressionNode* = sub.parse_expression();
+        this.inserted_names.append(&sub.inserted_names);
+        this.end_beside(&sub);
+        return parsed;
+    }
+
+    /// A parser of `tokens`, a part of what this one reads.
+    beside(&this, tokens: [Token]) -> Parser {
+        mut sub: Parser = Parser::new(tokens, this.source_file, this.ctx);
+        sub.reads_text = this.reads_text;
+        sub.pasted = this.pasted;
+        sub.known_names.append(&this.known_names);
+        return sub;
+    }
+
+    /// Keep what `sub`, made by `beside`, refused.
+    end_beside(mut &this, sub: &Parser) -> void {
         this.error_count += sub.error_count;
         this.unavailable_forms.append(&sub.unavailable_forms);
-        return parsed;
     }
 
     /// The braced body of a match arm or a lambda, a block that stands for a
@@ -310,8 +325,6 @@ implement struct Parser {
                 _ => { }
             }
             program.add_statement(items[i]);
-            Parser::hoist_extern_globals(program, items[i].as_decl());
-            Parser::hoist_type_constants(program, items[i].as_decl());
         }
 
         program.span = this.span_from(start);
@@ -385,7 +398,9 @@ implement struct Parser {
             // declarations of; each carries the directives above it.
             if (this.at_module_declaration()) {
                 const doc: string = this.take_documentation();
+                const first: Token = this.current();
                 const modules: [DeclarationNode*] = this.parse_module_declarations();
+                if (in_braces) { this.note_unavailable("`module` in the braces of an `#if` or a `#for`", this.span_from(first), this.span_from_token(first)); }
                 for (mut m: i64 = 0; m < modules.length(); m++) {
                     if (doc != "") { Expansion::writable(modules[m]).set_documentation(doc); }
                     for (mut i: i64 = 0; i < pending.length(); i++) {
@@ -397,7 +412,13 @@ implement struct Parser {
             }
 
             const errors_before: int = this.error_count;
+            const first: Token = this.current();
+            const runs_before: i64 = this.runs_outside_bodies;
             const node: Node = this.parse_top_level(&pending);
+            if (this.runs_outside_bodies > runs_before && node.as_decl() != null) { Expansion::writable(node.as_decl()).runs_code = true; }
+            if (in_braces && DeclarationNode::import_of(node.as_decl()) != null) {
+                this.note_unavailable("`import` in the braces of an `#if` or a `#for`", this.span_from(first), this.span_from_token(first));
+            }
             // A file holds declarations; a statement runs only in a
             // function's body, and one kept here would reach code
             // generation with no function to run it.  It is refused at
@@ -413,7 +434,16 @@ implement struct Parser {
                         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0101_UNEXPECTED_TOKEN,
                             "expected a declaration, found a statement");
                         diag = diag.at_with_label(statement.span, "a statement outside every function");
-                        diag = diag.help("a file holds declarations only: move the statement into the body of `main` or of another function");
+                        diag = match (statement.kind) {
+                            StmtKind::If(_) => {
+                                diag.suggest(Suggestion::machine_applicable(statement.span.start_point(), "#", "to choose while compiling which declarations the file has, write `#if`"))
+                            }
+                            StmtKind::ForIn(_) => { diag.help("to declare something for each item while compiling, write `#for`; what runs in the program goes into the body of a function") }
+                            StmtKind::Expr(value) if (ExpressionNode::call_of(value.expression) != null) => {
+                                diag.help("a call in the program goes into the body of `main` or of another function; what declares something is called here with `!` where it is a macro, `name!(...);`, and with `#` where it is a function that gives code, `#name(...);`")
+                            }
+                            _               => { diag.help("a file holds declarations only: move the statement into the body of `main` or of another function") }
+                        };
                         this.ctx.diagnostics.emit(diag);
                     } else if (!parsed) {
                         previous_item_failed = true;
@@ -431,6 +461,8 @@ implement struct Parser {
                     }
                 }
                 items.push(node);
+                Parser::hoist_extern_globals(&items, decl);
+                Parser::hoist_type_constants(&items, decl);
                 for (mut d: i64 = 0; d < this.derived_implementations.length(); d++) {
                     items.push(Node::Decl(this.derived_implementations[d]));
                 }
@@ -595,7 +627,9 @@ implement struct Parser {
             return Parser::declared(func_decl, directives, modifier);
         }
 
-        if (tok.kind == TokenType::KwMacro) {
+        const is_async_macro: boolean = tok.kind == TokenType::KwAsync && this.peek_at(1).kind == TokenType::KwMacro;
+        if (is_async_macro) { this.refuse_async_macro(); }
+        if (is_async_macro || tok.kind == TokenType::KwMacro) {
             const macro_decl: mut DeclarationNode* = this.parse_macro_declaration(visibility);
             if (doc != "") { macro_decl.set_documentation(doc_text); }
             return Parser::declared(macro_decl, directives, modifier);
@@ -832,7 +866,7 @@ implement struct Parser {
     /// a destructure pattern rather than a local's name.
     opens_destructure_pattern(&this, offset: i64) -> boolean {
         const kind: TokenType = this.peek_at(offset).kind;
-        return kind == TokenType::LBrace || (kind == TokenType::LParen && this.insertion_length(offset) == 0);
+        return kind == TokenType::LBrace || (kind == TokenType::LParen && this.insertion_length(offset) == 0 && !this.opens_failed_name(offset));
     }
 
     /// Parse a destructure declaration: a struct pattern,
@@ -1197,6 +1231,7 @@ implement struct Parser {
             if (param != null) {
                 params.push(param);
                 this.refuse_several_of_a_type(DeclarationNode::var_of(param));
+                this.refuse_default_value(DeclarationNode::var_of(param), "write a second function that calls this one with the value");
             }
 
             if (!this.match_tok(TokenType::Comma)) {
@@ -1248,11 +1283,7 @@ implement struct Parser {
         // test that shapes every written annotation cannot be reached
         // from here; asking the keyword table restores it.
         if (TokenType::from_keyword(Keyword::new(this.current_type_name)).is_primitive_type()) {
-            const prim_ann: PrimitiveAnnotation* = new PrimitiveAnnotation {
-                name: this.ctx.intern_table.intern(this.current_type_name),
-                span: span,
-            };
-            inner = new TypeAnnotation::Primitive(prim_ann);
+            inner = this.type_named(WrittenName::Spelling(this.ctx.intern_table.intern(this.current_type_name)), span);
         } else if (this.current_type_name == "()") {
             // The unit target is spelled `()`, which is not a keyword,
             // so the primitive test above cannot reach it.  A WRITTEN
@@ -1424,22 +1455,23 @@ implement struct Parser {
             this.ctx.diagnostics.emit(diag);
         }
 
-        // The value is read for the parse to go on after it.
-        if (this.check(TokenType::Equal)) {
-            const equal: Token = this.advance();
-            const written: ExpressionNode* = this.parse_expression();
-            // With no value read, a syntax error here is reported already.
-            if (written != null) {
-                this.error_count += 1;
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
-                    f"the parameter `{name.name.text(this.ctx.intern_table)}` is given a default value, and a parameter takes none");
-                diag = diag.at_with_label(SourceSpan::covering(this.span_from_token(equal), written.span), "every call gives a value for each parameter");
-                this.ctx.diagnostics.emit(diag.help("write a second function that calls this one with the value"));
-            }
-        }
-
         param_decl.span = this.span_from(start);
         return param_decl;
+    }
+
+    /// Refuse the default value written after `parameter`, with `instead` for
+    /// what to write; it is read for the parse to go on after it.
+    refuse_default_value(mut &this, parameter: VarDecl*, instead: string) -> void {
+        if (!this.check(TokenType::Equal)) { return; }
+        const equal: Token = this.advance();
+        const written: ExpressionNode* = this.parse_expression();
+        // With no value read, a syntax error here is reported already.
+        if (written == null) { return; }
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
+            f"the parameter `{parameter.name.text(this.ctx.intern_table)}` is given a default value, and a parameter takes none");
+        diag = diag.at_with_label(SourceSpan::covering(this.span_from_token(equal), written.span), "every call gives a value for each parameter");
+        this.ctx.diagnostics.emit(diag.help(instead));
     }
 
     /// Parse a struct declaration: type struct Name<T> { fields, methods }.
@@ -2664,7 +2696,7 @@ implement struct Parser {
         mut trait_ann: TypeAnnotation* = null;
         if (this.check(TokenType::KwTrait)) {
             this.advance(); // consume 'trait'
-            trait_ann = this.parse_type_annotation();
+            trait_ann = this.parse_trait_annotation();
             this.consume(TokenType::KwFor, "`for`");
         } else {
             // Detect trait-impl heads that are missing the `trait` keyword
@@ -2765,7 +2797,8 @@ implement struct Parser {
         //     (e.g. `HashMap<T, ()>` underpinning `HashSet<T>`).
         //   * `$name` is the type it gives.
         const is_unit: boolean = this.check(TokenType::LParen) && this.peek_at(1).kind == TokenType::RParen;
-        const target: ReadName = if (is_unit) { this.take_name() } else { this.read_member_name("type name") };
+        const target: ReadName = if (is_unit) { this.take_name() } else { this.read_member_name_or_code("type name") };
+        this.note_inserted_name(&target, InsertedPart::Implemented);
         mut type_name: WrittenName = target.name;
         // `()` is two tokens, and the name of the type is both.  It types the
         // `&this` receiver below: `(` alone names nothing.
@@ -2869,6 +2902,16 @@ implement struct Parser {
         this.current_type_name = "";
         decl.span = this.span_from(start);
         return decl;
+    }
+
+    /// Parse the trait that an implementation's head names, with its arguments:
+    /// `$` inserts a name there, and no type.
+    private parse_trait_annotation(mut &this) -> TypeAnnotation* {
+        const before: i64 = this.inserted_names.length();
+        const is_bare: boolean = this.insertion_length(0) > 0;
+        const written: TypeAnnotation* = this.parse_type_annotation();
+        if (is_bare && this.inserted_names.length() > before) { this.inserted_names[before].part = InsertedPart::Name; }
+        return written;
     }
 
     /// Parse the members of an `implement` block, or of a form among them, up
@@ -3218,41 +3261,35 @@ implement struct Parser {
         return decl;
     }
 
-    /// Move an `extern "C"` block's imported globals into the top-level
-    /// statement stream.  They ARE top-level globals - only their storage lives
-    /// elsewhere - so hoisting lets the declaration index, name resolution, type
-    /// resolution and codegen reach them through the paths that already handle
-    /// globals, instead of each learning to look inside an extern block.
     /// List a struct's, union's or inherent `implement` block's constants
     /// among the module's items, each marked with the declaration that owns
     /// it: a type's constant is a global like any other, so every pass that
     /// handles the module's globals handles it, while its `owner` keeps any
     /// module scope from binding its name.
-    static hoist_type_constants(program: mut ProgramNode*, node: DeclarationNode*) -> void {
-        if (program == null || node == null) { return; }
+    static hoist_type_constants(items: mut &[Node], node: DeclarationNode*) -> void {
+        if (node == null) { return; }
         match (&node.kind) {
-            DeclKind::Struct(s) => { Parser::hoist_owned_constants(program, node, &s.constants); }
-            DeclKind::Union(u)  => { Parser::hoist_owned_constants(program, node, &u.constants); }
-            DeclKind::Impl(b)   => { Parser::hoist_owned_constants(program, node, &b.constants); }
+            DeclKind::Struct(s) => { Parser::hoist_owned_constants(items, node, &s.constants); }
+            DeclKind::Union(u)  => { Parser::hoist_owned_constants(items, node, &u.constants); }
+            DeclKind::Impl(b)   => { Parser::hoist_owned_constants(items, node, &b.constants); }
             _                   => { }
         }
     }
 
-    static hoist_owned_constants(program: mut ProgramNode*, owner: DeclarationNode*,
-                                 constants: &[DeclarationNode*]) -> void {
+    static hoist_owned_constants(items: mut &[Node], owner: DeclarationNode*, constants: &[DeclarationNode*]) -> void {
         for (mut i: i64 = 0; i < constants.length(); i++) {
             Expansion::writable(DeclarationNode::var_of(constants[i])).owner = owner;
-            program.add_statement(Node::Decl(constants[i]));
+            items.push(Node::Decl(constants[i]));
         }
     }
 
-    static hoist_extern_globals(program: mut ProgramNode*, node: DeclarationNode*) -> void {
-        if (program == null || node == null) { return; }
+    /// List an `extern "C"` block's globals among the module's items.  Only
+    /// their storage is elsewhere, so every pass that handles the module's
+    /// globals handles them, and none looks inside the block for them.
+    static hoist_extern_globals(items: mut &[Node], node: DeclarationNode*) -> void {
         const blk: ExternBlock* = DeclarationNode::extern_of(node);
         if (blk == null) { return; }
-        for (mut i: i64 = 0; i < blk.globals.length(); i++) {
-            program.add_statement(Node::Decl(blk.globals[i]));
-        }
+        for (mut i: i64 = 0; i < blk.globals.length(); i++) { items.push(Node::Decl(blk.globals[i])); }
     }
 
     /// Parse an intrinsic declaration:

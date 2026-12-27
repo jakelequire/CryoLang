@@ -11,13 +11,13 @@ import compiler::declarations::{ DeclarationChecks, ItemScope };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::expansion::{ ChoiceStep, PastedSite };
 import compiler::hir::{
-    HirBlock, HirCalledMacro, HirChoiceId, HirExpressionId, HirExtent, HirGenericParameter, HirHeldValues, HirItemKind, HirLocal,
-    HirOwner, HirParameter, HirSignature, HirSite, HirStatementKind,
+    HirBlock, HirCalledMacro, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirExtent, HirGenericParameter, HirGivenCode, HirHeldValues, HirItemKind, HirLocal,
+    HirOwner, HirParameter, HirSignature, HirSite, HirStanding, HirStatementKind,
 };
-import compiler::names::{ DefId, SymbolStr };
+import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::resolver::{ NameContext };
-import compiler::typeck::{ ArgumentPlace, BodyChecker, GenericFunction, InsertedInPlace, MethodRefusals, MissingMethod, PastedPiece, Selection, TypeArguments };
-import compiler::types::{ CompileTimeValue, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
+import compiler::typeck::{ ArgumentPlace, BodyChecker, CapturedValue, GenericFunction, InsertedInPlace, KnownPasses, MethodRefusals, MissingMethod, PastedPiece, Selection, TypeArguments };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
 
 /// What a macro's call gives it: which it is, by its position among those the
 /// call may mean, the type of each of its type parameters, and the one each
@@ -92,7 +92,7 @@ implement struct BodyChecker {
         const name: string = this.ctx.resolve_str(called);
         const refusals: MethodRefusals = this.method_refusals();
         if (this.has_member(value, called)) {
-            this.ctx.emit_diagnostic(NameContext::call_with_needless_mark(f"`{name}` is a member of `{refusals.shown(value)}`, not a macro", site.callee, site.mark));
+            this.ctx.emit_diagnostic(NameContext::call_with_needless_mark(f"`{name}` is a member of `{refusals.shown(value)}`, not a macro", site.callee, site.mark, false));
             return;
         }
         const known: MissingMethod = this.missing_macro(called).unwrap_or(MissingMethod::Unknown([], this.macros_taking(value)));
@@ -117,7 +117,8 @@ implement struct BodyChecker {
         return this.ctx.diagnostics.errors_since(said) == 0;
     }
 
-    /// Paste what `id`, the choice `choice`, is, what decides it run in turn.
+    /// Paste what `id`, the choice `choice`, is, what decides it run in turn:
+    /// `id` itself where it leaves declarations, which the results then hold.
     /// None where one is refused, or nothing runs in this build.
     choose(mut &this, id: HirExpressionId, choice: HirChoiceId) -> Option<HirExpressionId> {
         loop {
@@ -128,21 +129,118 @@ implement struct BodyChecker {
             if (!this.holds_up(&before, said)) { return Option::None; }
             match (step) {
                 ChoiceStep::Condition(condition) => { this.ctx.pasting.decide(choice, this.is_met(condition)?); }
-                ChoiceStep::Items(items, kept)   => { this.ctx.pasting.repeat(choice, &kept, &this.passes_of(items, &kept)?); }
-                ChoiceStep::Name(run, is_alone)  => {
-                    match (this.inserted_in_place(run, is_alone)?) {
-                        InsertedInPlace::Name(name) => { this.ctx.pasting.name(choice, run, name); }
-                        InsertedInPlace::Code(code) => {
-                            if (code.code.place.maker != null && !this.ctx.pasting.takes_code(choice)) { return Option::None; }
-                            this.ctx.pasting.insert(choice, code);
+                ChoiceStep::Items(items, kept)   => {
+                    const passes: KnownPasses = this.passes_of(items, &kept)?;
+                    this.ctx.pasting.repeat(choice, &kept, &passes.shown, passes.captured);
+                }
+                ChoiceStep::Name(run, sought)    => {
+                    match (this.inserted_in_place(run, &sought)?) {
+                        InsertedInPlace::Name(name)    => { this.ctx.pasting.name(choice, run, name); }
+                        InsertedInPlace::Other(stands) => {
+                            const is_made: boolean = match (&stands) { HirStanding::Code(code) => { code.code.place.maker != null } _ => { false } };
+                            if (is_made && !this.ctx.pasting.takes_code(choice)) { return Option::None; }
+                            this.ctx.pasting.stand(choice, stands);
                         }
                     }
+                }
+                ChoiceStep::Put(run)             => {
+                    const given: HirGivenCode = this.code_among_items(run)?;
+                    if (!this.ctx.pasting.takes_code(choice)) { return Option::None; }
+                    this.ctx.pasting.stand(choice, HirStanding::Code(given));
+                }
+                ChoiceStep::Call(call)           => {
+                    if (!this.put_macro(choice, call)) { return Option::None; }
+                }
+                ChoiceStep::Report(report)       => {
+                    this.expression(report, TypeRef::invalid());
+                    this.results.declares = Option::Some([]);
+                    return Option::Some(id);
                 }
                 ChoiceStep::Code(code)           => {
                     this.results.pasted.insert(id.index, PastedPiece { called: 0, first: before.expressions as u32, root: code, type_arguments: [] });
                     return Option::Some(code);
                 }
+                ChoiceStep::Declarations(placed) => {
+                    this.results.declares = Option::Some(placed);
+                    return Option::Some(id);
+                }
             }
+        }
+    }
+
+    /// Check the macro's `call`, which is the choice `choice` among a module's
+    /// items, run the values it gives, and have the macro put its declarations
+    /// there; whether nothing of it is refused.
+    private put_macro(mut &this, choice: HirChoiceId, call: HirExpressionId) -> boolean {
+        const site: &HirSite = match (this.site_at(call)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const given: GivenToMacro = match (if (site.macros.length() == 1) { this.given_to_macro(call, site, Option::None) } else { this.given_to_one(call, site, Option::None) }) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const values: [HirCapturedId] = match (this.captured_for(call, &given)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        if (!this.ctx.pasting.takes_call(choice)) { return false; }
+        const parameters: [SymbolID] = this.ctx.pasting.put_macro(this.owner.id, choice, this.site_at(call).unwrap(), given.called, &values);
+        for (mut i: i64 = 0; i < parameters.length(); i++) { this.ctx.type_resolver.made_parameters.insert(parameters[i].table_key(), given.type_arguments[i]); }
+        return true;
+    }
+
+    private site_at(&this, call: HirExpressionId) -> Option<&HirSite> {
+        return match (&this.owner.expression(call).kind) {
+            HirExpressionKind::Site(found) => { Option::Some(&found) }
+            _                              => { Option::None }
+        };
+    }
+
+    /// What the macro's `call` among a module's items gives each parameter of the
+    /// macro that takes a value, captured; none where one gave no constant.
+    private captured_for(mut &this, call: HirExpressionId, given: &GivenToMacro) -> Option<[HirCapturedId]> {
+        const signature: &HirSignature = BodyChecker::macro_signature(this.heads().owner_defining(this.site_at(call)?.macros[given.called].definition)?)?;
+        mut captured: [HirCapturedId] = [];
+        for (mut position: i64 = 0; position < signature.parameters.length(); position++) {
+            if (signature.parameters[position].parameter_type.is_none()) { continue; }
+            // The body grows with each array that is made.
+            const site: &HirSite = this.site_at(call)?;
+            mut each: [HirCapturedId] = [];
+            for (mut i: i64 = 0; i < site.values.length(); i++) {
+                if (site.macros[given.called].parameters[i] == position) { each.push(this.capture(site.values[i], given.held[i])?); }
+            }
+            if (!signature.parameters[position].is_several) {
+                captured.push(each[0]);
+                continue;
+            }
+            const run: HirExpressionId = this.ctx.pasting.gathered(this.owner.id, &each, this.owner.expression(call).span);
+            const held: TypeRef = this.ctx.type_arena.dynamic_array_of(given.each.unwrap());
+            this.results.make_room(this.owner);
+            this.expression(run, held);
+            captured.push(this.capture(run, held)?);
+        }
+        return Option::Some(captured);
+    }
+
+    /// Capture what the run `id` gave, held as a value of type `held`; none where
+    /// it gave no constant.
+    private capture(&this, id: HirExpressionId, held: TypeRef) -> Option<HirCapturedId> {
+        if (!this.ctx.const_table.is_decided(this.owner.id, id)) { return Option::None; }
+        const constant: CompileTimeConstant = this.ctx.const_table.given_by(this.owner.id, id)?;
+        const captured: HirCapturedId = this.ctx.code_values.next_captured();
+        this.ctx.code_values.captured.push(CapturedValue { held: held, constant: constant });
+        return Option::Some(captured);
+    }
+
+    /// Whether what is checked is a form among a module's items.
+    is_among_items(&this) -> boolean { return match (&this.owner.item.kind) { HirItemKind::Form(_) => { true } _ => { false } }; }
+
+    /// Decide `form`, the choice that a form among a module's items is.
+    form_among_items(mut &this, form: HirExpressionId) -> void {
+        match (&this.owner.expression(form).kind) {
+            HirExpressionKind::Choice(choice) => { this.choose(form, choice.id); }
+            _                                 => { }
         }
     }
 
@@ -258,7 +356,7 @@ implement struct BodyChecker {
                     !site.type_arguments.is_empty(), span);
             }
             Selection::Nothing               => {
-                this.calls().no_macro(&this.written_call(id, &site.values), name, &plain, &generic, &given, this.any_literal(&site.values));
+                this.calls().no_macro(&this.written_call(id, &site.values), name, &plain, &generic, &given, &this.are_literals(&site.values));
             }
         }
         return Option::None;

@@ -58,7 +58,7 @@ implement struct TypeResolver {
                     HirArrayLength::Computed(size) => {
                         const constants: HirConstants = HirConstants::new(program, this.const_table, this.intern_table);
                         match (constants.without_constant(owner, size)) {
-                            Option::Some(run) => { this.refuse_early_run(program, run, "the length of an array in a declaration", owner.expression(size).span); return TypeRef::invalid(); }
+                            Option::Some(run) => { this.refuse_early_run(program, run, "the length of this array", owner.expression(size).span); return TypeRef::invalid(); }
                             Option::None      => { }
                         }
                         return match (this.array_length(constants.fold(owner, size), owner.expression(size).span, written.span)) {
@@ -91,8 +91,11 @@ implement struct TypeResolver {
             HirTypeKind::Projection(projection) => { return this.resolve_written_projection(program, owner, &projection, ctx); }
             HirTypeKind::TypeOf(_) => { return ctx.measured_type(owner.item.definition, id).unwrap_or(TypeRef::invalid()); }
             HirTypeKind::Given(run) => {
-                const given: Option<TypeRef> = ctx.measured_type(owner.item.definition, id);
-                if (given.is_none()) { this.refuse_early_run(program, WrittenRun { owner: owner.id, expression: run }, "a type in a declaration", owner.expression(run).span); }
+                const given: Option<TypeRef> = this.const_table.type_given(owner.id, run);
+                if (given.is_none()) {
+                    this.refuse_early_run(program, WrittenRun { owner: owner.id, expression: run }, "this type", owner.expression(run).span);
+                    this.const_table.record_type(owner.id, run, TypeRef::invalid());
+                }
                 return given.unwrap_or(TypeRef::invalid());
             }
             HirTypeKind::Code(kind) => { return this.arena.get_code(kind, false); }
@@ -123,15 +126,16 @@ implement struct TypeResolver {
         }
     }
 
-    /// Refuse `run`, which `place`, written at `needed`, is made of, where
-    /// nothing can run yet: every other one that gave no constant has said
-    /// why.
+    /// Refuse `run`, which `place`, written at `needed`, is made of, where it
+    /// was not run: it needs what it is to say.  Every other one that gave no
+    /// constant has said why, and so has what another error kept from running.
     refuse_early_run(&this, program: &HirProgram, run: WrittenRun, place: string, needed: SourceSpan) -> void {
         if (this.const_table.is_decided(run.owner, run.expression)) { return; }
         this.const_table.record_no_constant(run.owner, run.expression);
+        if (this.diagnostics.has_errors()) { return; }
         const written: SourceSpan = program.owner(run.owner).expression(run.expression).span;
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"running a function with `#` for {place} is not available yet");
-        refusal = refusal.at_with_label(written, "written correctly, but needed before anything can run");
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"{place} is needed to compile the code that gives it");
+        refusal = refusal.at_with_label(written, "this runs only once what it names is declared, and that waits for this");
         if (!written.within(&needed)) { refusal = refusal.with_note_at("needed here", needed); }
         this.diagnostics.emit(refusal);
     }
@@ -176,7 +180,12 @@ implement struct TypeResolver {
             HirTypeKind::Object(implemented, _) => { return this.written_refused(program, owner, implemented); }
             HirTypeKind::Projection(projection) => { return this.written_refused(program, owner, projection.base); }
             HirTypeKind::ThisType => { return this.is_for_refused(program, owner); }
-            HirTypeKind::Given(run) => { return this.const_table.is_decided(owner.id, run) && this.const_table.given_by(owner.id, run).is_none(); }
+            HirTypeKind::Given(run) => {
+                return match (this.const_table.type_given(owner.id, run)) {
+                    Option::Some(named) => { !named.is_valid() }
+                    Option::None        => { false }
+                };
+            }
             HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) | HirTypeKind::Code(_) => { return false; }
         }
     }
@@ -436,7 +445,7 @@ implement struct TypeResolver {
     /// whatever is written after it.
     resolve_written_base(&this, program: &HirProgram, owner: &HirOwner, path: &HirPath, ctx: ResolutionContext*) -> TypeRef {
         match (path.base) {
-            ResBase::GenericParam(symbol) => { return ctx.lookup_binding(symbol); }
+            ResBase::GenericParam(symbol) => { return this.made_parameters.get(&symbol.table_key()).unwrap_or(ctx.lookup_binding(symbol)); }
             ResBase::PrimTy(spelling)     => { return this.resolve_primitive(spelling); }
             ResBase::TraitThis(_)         => { return ctx.this_type; }
             ResBase::Def(definition) => {

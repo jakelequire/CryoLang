@@ -4,13 +4,14 @@
 
 namespace compiler::resolver::name_context;
 
-import compiler::ast::{ DeclarationNode, DirectiveArgKind, DirectiveNode, ExpressionNode, Visibility };
-import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, SourceSpan, Suggestion };
+import compiler::ast::{ CompileTimeForm, DeclarationNode, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, NodeId, Visibility, WrittenName };
+import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, ForPass, SourceSpan, Suggestion, SuggestionPart };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
 import compiler::names::{ DeclVisibility, DefId, DefKey, DefKind, DefTable, InternTable, LangItem, SymbolID, SymbolStr };
-import compiler::resolver::{ Declared, Resolutions, Resolver, ScopeID, Symbol, SymbolKind };
+import compiler::resolver::{ Declared, DeclaredExtent, NamedDefinitions, Resolutions, Resolver, ScopeID, Symbol, SymbolKind };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
@@ -33,6 +34,57 @@ type struct AliasPathRef {
     path: ExpressionNode*;
     /// Whether it is in code that is lowered later (`Resolutions::defer`).
     deferred: boolean;
+}
+
+/// How much was declared before some code was resolved that may be left out
+/// again.
+type struct DeclaredSoFar {
+    declared:    DeclaredExtent;
+    claims:      i64;
+    aliases:     i64;
+    alias_paths: i64;
+}
+
+/// How things stood before the names of one piece of the program were tried.
+type struct NameTrial {
+    around:     CheckAround;
+    before:     DiagnosticSnapshot;
+    declared:   DeclaredSoFar;
+    follow_ups: i64;
+}
+
+/// What becomes of code that names what is not declared.
+type enum UnknownName {
+    /// It is left for a later round, which may declare the name.
+    Waits;
+    /// It is left without a word, for what might have declared the name was
+    /// refused; but it is refused where a form needs it and no form would declare
+    /// each name it lacks.
+    Unsaid;
+    /// It is refused where a form needs it: nothing else is wrong, so the forms
+    /// wait for each other.
+    Circular;
+    /// It is refused.
+    Refused;
+}
+
+/// A declaration that an import line has bound: `offered`, by its brace entry at
+/// position `entry`, 0 in a line with none.
+type struct BoundImport {
+    entry:   i64;
+    offered: SymbolID;
+}
+
+/// A declaration in the braces of an `#if` that is not among its module's.
+type struct LeftOut {
+    name:    SymbolStr;
+    module_: ModulePath;
+    /// Where the name is written.
+    written: SourceSpan;
+    /// The `#if` around it.
+    form:    SourceSpan;
+    /// Whether that chose another branch, rather than none so far.
+    is_decided: boolean;
 }
 
 type struct NameContext {
@@ -67,6 +119,15 @@ type struct NameContext {
     /// so the lists own none of the nodes.
     alias_decls: [AliasDeclRef];
     alias_paths: [AliasPathRef];
+    /// What each import line has bound that is read again in the next round,
+    /// by its node: what it names may offer more by then.
+    open_imports: HashMap<u64, [BoundImport]>;
+    /// What is declared where no module has it, for a refusal of its name to say.
+    left_out: [LeftOut];
+    /// How many names were refused that a form which is not decided would declare.
+    follow_ups: i64;
+    /// The definitions of the items that wait for a later round.
+    waiting: HashSet<DefKey>;
 
     static new(source: mut SourceContext*) -> NameContext {
         const resolutions: mut Resolutions* = new Resolutions::new();
@@ -75,6 +136,7 @@ type struct NameContext {
             resolutions: resolutions, declared: new Declared::new(source.defs, resolutions),
             resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph),
             entry_fn: DefId::invalid(), written_main: DefId::invalid(), test_starts: HashMap::<DefKey, DefId>::new(), lang_claims: [], alias_decls: [], alias_paths: [],
+            open_imports: HashMap::<u64, [BoundImport]>::new(), left_out: [], follow_ups: 0, waiting: HashSet::<DefKey>::new(),
         };
     }
 
@@ -83,6 +145,19 @@ type struct NameContext {
 
     /// What `name` is bound to as a value in `module_`, outside every function.
     bound_in(&this, name: SymbolStr, module_: ModulePath) -> SymbolID { return this.resolver.lookup_value(name, this.scope_of(module_)); }
+
+    /// The refusal of the declaration of `declared`, named at `again`, which was
+    /// declared at `before` already.  What each pass of a `#for` declares is
+    /// written once: what makes it differ is what to say of it.
+    declared_again(&this, code: ErrorCode, message: String, declared: SymbolStr, again: SourceSpan, before: SourceSpan) -> Diagnostic {
+        const refusal: Diagnostic = Diagnostic::error(code, message).at_with_label(again, "declared again");
+        const pass: ForPass* = if (again.pasted == null) { null } else { again.pasted.pass };
+        if (pass == null || !again.pasted_by(null).is_at(&before.pasted_by(null))) { return refusal.also_at(before, "first declared here"); }
+        const name: string = this.intern_table.resolve(declared);
+        if (this.source.diag_renderer.source_text(again) != name) { return refusal.help("two passes of the `#for` give it this name: each needs one of its own"); }
+        if (pass.names.contains(&name)) { return refusal.help(f"every pass of the `#for` declares it: for a name that is what `{name}` is, write `(${name})`"); }
+        return refusal.help(f"every pass of the `#for` declares it: put what differs between them in the name, `($f\"{name}_{{{pass.names[0]}}}\")`");
+    }
 
     /// The refusal of a call of the macro `written`, named at `name`, with no
     /// `!`.
@@ -93,11 +168,14 @@ type struct NameContext {
     }
 
     /// The refusal of a call written with a `!`, at `mark`, whose `callee` is no
-    /// macro, `what` saying so.
-    static call_with_needless_mark(what: String, callee: SourceSpan, mark: SourceSpan) -> Diagnostic {
+    /// macro, `what` saying so.  Where it is a function called among a file's
+    /// declarations, `is_put`, `#` is what puts its code there.
+    static call_with_needless_mark(what: String, callee: SourceSpan, mark: SourceSpan, is_put: boolean) -> Diagnostic {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, what);
         d = d.at_with_label(callee, "called with `!`, which only a macro is");
-        return d.suggest(Suggestion::machine_applicable(mark, "", "remove the `!`"));
+        if (!is_put) { return d.suggest(Suggestion::machine_applicable(mark, "", "remove the `!`")); }
+        const parts: [SuggestionPart] = [SuggestionPart::new(callee.start_point(), "#"), SuggestionPart::new(mark, "")];
+        return d.suggest(Suggestion::multipart(parts, "run it with `#`, which puts the code it gives here", Applicability::MachineApplicable));
     }
 
     /// What `name` is bound to in `module_` where that is a macro called on a
@@ -173,6 +251,125 @@ type struct NameContext {
             fmt::format("directive `![language]`: the language item `%s` is also declared by `%s`",
                 item.name(), this.intern_table.shown(this.defs.path_of(other))),
             at);
+    }
+
+    /// Try the names of one piece of the program from here on: whether each is
+    /// known yet, saying nothing where one is not.  An import is never tried,
+    /// since it binds names in the scope of its module.
+    begin_trial(mut &this) -> NameTrial {
+        this.resolutions.begin_trial();
+        return NameTrial {
+            around: this.diagnostics.begin_check(true), before: this.diagnostics.snapshot(), declared: this.declared_so_far(), follow_ups: this.follow_ups,
+        };
+    }
+
+    /// How much is declared now, for `take_back_to`.
+    declared_so_far(&this) -> DeclaredSoFar {
+        return DeclaredSoFar {
+            declared: this.declared.extent(), claims: this.lang_claims.length(), aliases: this.alias_decls.length(), alias_paths: this.alias_paths.length(),
+        };
+    }
+
+    /// Take back what was declared since `before`.
+    take_back_to(mut &this, before: &DeclaredSoFar) -> void {
+        this.declared.take_back_to(before.declared);
+        this.lang_claims.truncate(before.claims);
+        this.alias_decls.truncate(before.aliases);
+        this.alias_paths.truncate(before.alias_paths);
+    }
+
+    /// Whether the piece tried in `trial` was refused for no more than names that
+    /// forms which are not decided would declare.
+    only_follows(&this, trial: &NameTrial) -> boolean {
+        return this.diagnostics.errors_since(trial.before) as i64 == this.follow_ups - trial.follow_ups;
+    }
+
+    /// End `trial`: what the piece names, where it was refused nowhere, and is
+    /// resolved for good.  None where it was: it is as though it had not been
+    /// met.  What was made for it is left, and nothing names it.
+    end_trial(mut &this, trial: NameTrial) -> Option<NamedDefinitions> {
+        const is_known: boolean = this.diagnostics.errors_since(trial.before) == 0;
+        this.diagnostics.end_check(trial.around);
+        const named: NamedDefinitions = this.resolutions.named_in_trial();
+        this.resolutions.end_trial(is_known);
+        if (!is_known) { this.take_back_to(&trial.declared); }
+        return if (is_known) { Option::Some(named) } else { Option::None };
+    }
+
+    /// Whether `definition`, or what it is declared in, is that of an item that
+    /// waits.
+    is_waiting(&this, definition: DefId) -> boolean { return this.is_among(&this.waiting, definition); }
+
+    /// Whether `definition`, or what it is declared in, is among `items`.
+    is_among(&this, items: &HashSet<DefKey>, definition: DefId) -> boolean {
+        if (items.is_empty()) { return false; }
+        mut around: DefId = definition;
+        while (around.is_valid()) {
+            if (items.contains(&this.defs.table_key(around))) { return true; }
+            around = this.defs.parent_of(around);
+        }
+        return false;
+    }
+
+    /// Keep what `list`, in the braces of the form at `form`, declares, as left out
+    /// of the module stood in.
+    leave_out(mut &this, list: FormEntries*, form: SourceSpan, is_decided: boolean) -> void {
+        for (entry in list.entries.iter()) {
+            const inside: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
+            if (inside != null) {
+                for (each in inside.lists().iter()) { this.leave_out(each, form, is_decided); }
+                continue;
+            }
+            const declaration: DeclarationNode* = entry.as_decl();
+            if (declaration == null) { continue; }
+            match (DeclarationNode::name_of(declaration)) {
+                Option::Some(WrittenName::Spelling(name)) => {
+                    this.left_out.push(LeftOut { name: name, module_: this.resolver.current_module, written: declaration.name_span, form: form, is_decided: is_decided });
+                }
+                _                                         => { }
+            }
+        }
+    }
+
+    /// `refusal`, of `name`, written at `span`, which `module_` does not declare,
+    /// with where it would; none where nothing is left out by that name.
+    with_left_out(mut &this, refusal: &Diagnostic, name: SymbolStr, module_: ModulePath, span: SourceSpan) -> Option<Diagnostic> {
+        mut noted: Option<Diagnostic> = Option::None;
+        mut is_follow_up: boolean = false;
+        const shown: string = this.intern_table.resolve(name);
+        for (left in this.left_out.iterate_references()) {
+            if (left.name != name || left.module_ != module_) { continue; }
+            const before: Diagnostic = match (&noted) {
+                Option::Some(so_far) => { so_far.clone() }
+                Option::None         => { refusal.clone() }
+            };
+            is_follow_up = is_follow_up || !left.is_decided;
+            noted = Option::Some(if (left.is_decided) {
+                before.with_note_at(f"`{shown}` is declared here, in a branch of an `#if` that was not chosen", left.written)
+            } else {
+                if (span.within(&left.form)) {
+                    before.with_note_at(f"`{shown}` is declared here, by the `#if` that asks for it", left.written)
+                        .help(f"an `#if` is decided before what is in its braces is declared: declare `{shown}` outside of it")
+                } else {
+                    before.with_note_at(f"`{shown}` is declared here, by an `#if` that is never decided", left.written)
+                        .help(f"an `#if` cannot wait for what it declares itself, directly or through another `#if`: declare `{shown}` outside of it")
+                }
+            });
+        }
+        if (is_follow_up) { this.follow_ups += 1; }
+        return noted;
+    }
+
+    /// Whether the import line `node` has bound `offered` by its entry `entry`.
+    has_bound(&this, node: NodeId, entry: i64, offered: SymbolID) -> boolean {
+        return match (this.open_imports.get_reference(&node.position())) {
+            Option::Some(bound) => {
+                mut is_bound: boolean = false;
+                for (known in bound.iterate_references()) { is_bound = is_bound || (known.entry == entry && known.offered == offered); }
+                is_bound
+            }
+            Option::None        => { false }
+        };
     }
 
     note_alias_decl(mut &this, decl: DeclarationNode*) -> void {
@@ -293,6 +490,15 @@ type struct NameContext {
         };
     }
 
+    /// Whether code in `use_module` may name the definition `d`, declared in
+    /// `home` with visibility `v`: as that module shows it, and as the file does
+    /// whose code declares it there.
+    shows(&this, v: Visibility, home: ModulePath, d: DefId, use_module: ModulePath) -> boolean {
+        if (this.reaches(v, home, use_module)) { return true; }
+        const written: SourceSpan = this.defs.span_of(d);
+        return written.pasted != null && this.reaches(v, this.module_of_file(written.file), use_module);
+    }
+
     /// Whether the definition `d` may not be named from `use_module`, by the
     /// visibility its registration recorded (`reaches`).
     ///
@@ -310,7 +516,7 @@ type struct NameContext {
         }
         const v: Visibility = this.declared_visibility(d);
         if (v == Visibility::Public) { return false; }
-        return !this.reaches(v, this.declaring_module(d), use_module);
+        return !this.shows(v, this.declaring_module(d), d, use_module);
     }
 
     /// The refusal (E0353) of a call, at `span` in `caller`, of the function

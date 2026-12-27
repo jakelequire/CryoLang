@@ -1,0 +1,579 @@
+/// The rounds a program's items are resolved and declared in.
+///
+/// An `#if` among a file's items says which declarations the file has, and
+/// code of the same program runs to decide it.  So a round resolves, lowers
+/// and declares the items whose names are all known, decides the forms among
+/// them, and hands the declarations those leave to the round after it.  An
+/// item that names what is not declared yet waits, without a word, and so does
+/// one that names an item that waits: whatever is declared can be checked and
+/// run.  What still waits is refused only in the last round, once no form is
+/// left that could declare it.
+///
+/// Code may also say what an item declares: a type in it, a length or the
+/// value of a variant.  That item waits until what the code names is declared,
+/// and the code runs just before the item is.
+///
+/// A program with no form among its items, and no code that runs outside the
+/// bodies of its functions, has one round, the last.
+
+namespace compiler::driver::rounds;
+
+import compiler::ast::{ CompileTimeForm, DeclarationNode, Node, ProgramNode };
+import compiler::diag::{ ErrorCode };
+import compiler::driver::{ CompilerInstance, CompileTimeRuns };
+import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemGroup, HirItemList, HirModule, HirPlacedEntries, HirProgram, OwnerId };
+import compiler::names::{ DefId, DefKey };
+import compiler::resolver::{ NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
+import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
+import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
+import std::core::cmp::{ Ordering };
+import std::core::hash::{ FnvHasher };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::collections::str::{ Str };
+import std::core::mem;
+
+/// Where items stand.
+type struct ItemPlace {
+    /// The module's position in the module graph.
+    module_index: u32;
+    /// The names around the items, and what they stand for, where they are
+    /// written in a `#for` or in code that is put there; none for items that see
+    /// their module's alone.
+    names:        Option<PlacedNames>;
+    environment:  Option<HirEnvironmentId>;
+    /// The code they are in that a call put there; null outside all of it.
+    put:          PutCode*;
+}
+
+/// Items of one place that are not lowered yet.
+type struct RoundItems {
+    place:  ItemPlace;
+    /// Where the list they are written in stands, as `WrittenItem` says it of an
+    /// item; empty for that of a file.
+    within: [i64];
+    items:  [OpenItem];
+}
+
+/// Items of one place that are lowered in the same round.
+type struct KnownItems {
+    place:     ItemPlace;
+    items:     [Node];
+    /// Where each is written, as `WrittenItem` says it.
+    positions: [[i64]];
+}
+
+/// Where a form stands, by the owner it is lowered as.
+type struct FormPlace {
+    form:     DeclarationNode*;
+    place:    ItemPlace;
+    /// Where it is written, as `WrittenItem` says it.
+    position: [i64];
+}
+
+/// An item of a module, and where it is written.
+type struct WrittenItem {
+    item:     OwnerId;
+    /// Its position in its file; for one that a form leaves there, that of the
+    /// form, which of the lists the form leaves it is in, and its position there.
+    /// So the one that is less is written first.
+    position: [i64];
+}
+
+/// What a round added to the module at `module_index`.
+type struct AddedItems {
+    module_index: u32;
+    items:        [OwnerId];
+}
+
+/// How a round treats what waits.
+type enum RoundKind {
+    /// Whatever names an item that waits is held, and so is what names a type
+    /// whose methods wait.
+    Strict;
+    /// A type whose methods wait may be named: the strict round before added
+    /// nothing, and a form that names such a type may ask for none of them.
+    Lenient;
+    /// Nothing is left that could declare a name.
+    Last;
+}
+
+type struct Rounds {
+    ctx:     mut CompilationContext*;
+    program: mut HirProgram*;
+    /// What runs the code that decides a form.
+    runs:    mut CompileTimeRuns*;
+    /// What checks an item that such code reads.
+    checked: mut CheckedItems*;
+    stamps:  mut StampCheck*;
+    /// What is not lowered yet.
+    next:    [RoundItems];
+    /// The forms lowered in this round, by the number of the owner each is.
+    forms:   HashMap<u32, FormPlace, GlobalAllocator, FnvHasher>;
+    /// How many items of each module were declared, by its position.
+    declared: [i64];
+    /// Where each item was written, as `WrittenItem` says it, by the number of the
+    /// owner it is; none in a program that has one round.
+    positions: HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
+    /// The code that calls put among the items, by the number of its environment.
+    put:      HashMap<u32, PutCode*, GlobalAllocator, FnvHasher>;
+    /// What the items that are next declare, and those of them that code which
+    /// runs has a part in: neither is there for code that runs before them.
+    undeclared:  HashSet<DefKey>;
+    made_by_run: HashSet<DefKey>;
+    /// Whether a form is, or was, among the items, or code outside every body.
+    has_code:      boolean;
+    /// Whether a form was refused, or was not decided because the program was, or
+    /// because no code runs in this build.
+    has_undecided: boolean;
+
+    static of(ctx: mut CompilationContext*, program: mut HirProgram*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*,
+              stamps: mut StampCheck*) -> Rounds {
+        return Rounds {
+            ctx: ctx, program: program, runs: runs, checked: checked, stamps: stamps, next: [], forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
+            declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
+            put: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(), undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
+        };
+    }
+
+    /// Resolve, lower and declare every item of the program, the names of whose
+    /// files are declared; whether what they declare can be judged.
+    run(mut &this) -> boolean {
+        const count: u32 = this.ctx.module_graph.module_count();
+        this.declared.resize(count as i64, 0);
+        for (mut i: u32 = 0; i < count; i++) {
+            if (this.ctx.module_graph.get_module_ast(i) != null) { this.program.open_module(i, this.ctx.module_graph.get_module(i as i64).def); }
+        }
+        for (module_index in this.ctx.module_graph.topo_order.iter()) {
+            const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
+            if (written != null) {
+                const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, put: null };
+                this.next.push(RoundItems { place: place, within: [], items: OpenItem::each_of(&written.items()) });
+            }
+        }
+        mut kind: RoundKind = RoundKind::Strict;
+        loop {
+            const is_stuck: boolean = kind == RoundKind::Last;
+            const has_form: boolean = this.has_form();
+            if (has_form || this.has_run()) { this.has_code = true; } else { kind = RoundKind::Last; }
+            const unknown: UnknownName = if (kind != RoundKind::Last) { UnknownName::Waits } else {
+                if ((is_stuck && has_form) || this.has_undecided) { UnknownName::Unsaid } else { UnknownName::Refused }
+            };
+            if (is_stuck) { this.leave_out_undecided(); }
+            // Every module's `export` lines, before any module's names are
+            // resolved: an import finds what another module passes on.
+            for (module_index in NameResolutionPass::export_order(this.ctx.names).iter()) {
+                NameResolutionPass::enter(this.ctx.names, module_index);
+                if (!NameResolutionPass::bind_exports(this.ctx.names, unknown).success) { return false; }
+            }
+            this.resolve(kind, unknown);
+            // A written name that was neither answered nor refused is a defect
+            // of the name layer.  It is reported here, where it happened: a
+            // later stage would blame the program for it.
+            if (this.stamps.unanswered > 0 && !this.ctx.diagnostics.has_errors()) {
+                this.ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+                    f"{this.stamps.unanswered} written name(s) left name resolution with no answer; first: {this.stamps.first_site}");
+                return false;
+            }
+            const added: [AddedItems] = this.added();
+            if (!this.declare(&added, !is_stuck)) { return false; }
+            if (kind == RoundKind::Last) { break; }
+            this.decide(&added);
+            kind = if (this.has_undecided) { RoundKind::Last } else {
+                if (!added.is_empty()) { RoundKind::Strict } else {
+                    if (kind == RoundKind::Strict) { RoundKind::Lenient } else { RoundKind::Last }
+                }
+            };
+        }
+        this.put_in_order();
+        if (!this.next.is_empty() && !this.ctx.diagnostics.has_errors() && this.ctx.options.mode.decides_declarations()) {
+            this.ctx.ice_at("items were left out of the program, and nothing said why", this.next[0].items[0].item.span());
+            return false;
+        }
+        return true;
+    }
+
+    /// Put the items of each module in the order they are written, whichever round
+    /// lowered them: the program computes its globals in that order.  One that is
+    /// written nowhere stays after them.
+    private put_in_order(mut &this) -> void {
+        if (this.positions.is_empty()) { return; }
+        for (mut i: i64 = 0; i < this.declared.length(); i++) {
+            if (this.declared[i] == 0) { continue; }
+            const module_: mut &HirModule = this.program.opened_module(i as u32);
+            mut written: [WrittenItem] = [];
+            for (item in module_.items.iter()) { written.push(WrittenItem { item: item, position: this.positions.remove(&item.index).unwrap_or([i64::MAX]) }); }
+            written.sort_by((a: &WrittenItem, b: &WrittenItem) -> Ordering { return a.position.as_slice().compare(b.position.as_slice()); });
+            for (mut k: i64 = 0; k < written.length(); k++) { module_.items[k] = written[k].item; }
+        }
+    }
+
+    /// Whether a form is among the items not lowered yet.
+    private has_form(&this) -> boolean {
+        for (held in this.next.iterate_references()) {
+            for (open in held.items.iterate_references()) { if (CompileTimeForm::in_place_of(open.item) != null) { return true; } }
+        }
+        return false;
+    }
+
+    /// Whether code runs outside every body in one of the items not lowered yet.
+    private has_run(&this) -> boolean {
+        for (held in this.next.iterate_references()) {
+            for (open in held.items.iterate_references()) { if (Rounds::runs_code(open)) { return true; } }
+        }
+        return false;
+    }
+
+    private static runs_code(open: &OpenItem) -> boolean {
+        const declaration: DeclarationNode* = open.item.as_decl();
+        return declaration != null && declaration.runs_code;
+    }
+
+    /// Say what the items that are next declare, and what of it code that runs
+    /// has a part in.
+    private find_undeclared(mut &this) -> void {
+        this.undeclared.clear();
+        this.made_by_run.clear();
+        if (!this.has_run()) { return; }
+        mut has_changed: boolean = true;
+        while (has_changed) {
+            const before: i64 = this.made_by_run.length();
+            for (mut m: i64 = 0; m < this.next.length(); m++) {
+                NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
+                for (open in this.next[m].items.iterate_references()) {
+                    const is_made: boolean = Rounds::runs_code(open) || this.names_any(&open.named.all, &this.made_by_run);
+                    for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item).iter()) {
+                        const key: DefKey = this.ctx.defs.table_key(declared);
+                        this.undeclared.insert(key);
+                        if (is_made) { this.made_by_run.insert(key); }
+                    }
+                }
+            }
+            has_changed = this.made_by_run.length() > before;
+        }
+    }
+
+    /// Whether one of `named`, or what it is declared in, is among `items`.
+    private names_any(&this, named: &[DefId], items: &HashSet<DefKey>) -> boolean {
+        return named.iterate_references().any((each: &DefId) -> boolean { return this.ctx.names.is_among(items, *each); });
+    }
+
+    /// Keep what the forms not lowered yet declare as left out, for nothing
+    /// decides them any more, and mark what they need as wanted, unless a form
+    /// was refused, which says why itself.
+    private leave_out_undecided(mut &this) -> void {
+        // Here the names that wait are those of what is wanted, for each item to
+        // be asked whether it declares one.
+        this.ctx.names.waiting.clear();
+        mut has_changed: boolean = true;
+        mut is_first: boolean = true;
+        while (has_changed) {
+            has_changed = false;
+            for (mut m: i64 = 0; m < this.next.length(); m++) {
+                NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
+                for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
+                    const open: mut OpenItem* = &this.next[m].items[i];
+                    const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
+                    if (is_first && form != null) {
+                        for (list in form.lists().iter()) { this.ctx.names.leave_out(list, open.item.span(), false); }
+                    }
+                    if (this.has_undecided || open.is_wanted || (form == null && !this.is_named(open.item, this.next[m].place.names))) { continue; }
+                    open.is_wanted = true;
+                    has_changed = true;
+                    for (named in open.named.all.iter()) { this.wait_for(named); }
+                }
+            }
+            is_first = false;
+        }
+        this.ctx.names.waiting.clear();
+    }
+
+    private wait_for(mut &this, definition: DefId) -> void {
+        if (definition.is_valid()) { this.ctx.names.waiting.insert(this.ctx.defs.table_key(definition)); }
+    }
+
+    /// Whether what `item`, which sees `names`, declares, or the type it gives
+    /// methods to, is among the names that wait.
+    private is_named(&this, item: Node, names: Option<PlacedNames>) -> boolean {
+        for (declared in NameResolutionPass::declared_by(this.ctx.names, item).iter()) { if (this.ctx.names.is_waiting(declared)) { return true; } }
+        return this.ctx.names.is_waiting(NameResolutionPass::implements_for(this.ctx.names, item, names));
+    }
+
+    /// Take the items that can be lowered in a round of `kind` out of those that
+    /// are next: each resolved one that names none that waits, and has no code
+    /// to run before it that needs one of this round.
+    private take_known(mut &this, kind: RoundKind) -> [KnownItems] {
+        this.ctx.names.waiting.clear();
+        if (kind == RoundKind::Last) {
+            this.undeclared.clear();
+            this.made_by_run.clear();
+        } else {
+            this.find_undeclared();
+        }
+        mut has_changed: boolean = kind != RoundKind::Last;
+        while (has_changed) {
+            const before: i64 = this.ctx.names.waiting.length();
+            for (mut m: i64 = 0; m < this.next.length(); m++) {
+                NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
+                for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
+                    if (!this.is_held(&this.next[m].items[i], kind)) { continue; }
+                    const item: Node = this.next[m].items[i].item;
+                    for (declared in NameResolutionPass::declared_by(this.ctx.names, item).iter()) { this.wait_for(declared); }
+                    if (kind == RoundKind::Strict) { this.wait_for(NameResolutionPass::implements_for(this.ctx.names, item, this.next[m].place.names)); }
+                }
+            }
+            has_changed = this.ctx.names.waiting.length() > before;
+        }
+        mut open_items: [RoundItems] = [];
+        mem::swap(&open_items, &this.next);
+        mut known: [KnownItems] = [];
+        for (opened in open_items) {
+            const { place: place, within: within, items: items }: RoundItems = opened;
+            mut taken: [Node] = [];
+            mut positions: [[i64]] = [];
+            mut left: [OpenItem] = [];
+            for (open in items) {
+                if (this.is_held(&open, kind)) {
+                    left.push(open);
+                    continue;
+                }
+                taken.push(open.item);
+                if (this.has_code) { positions.push(Rounds::position_in(&within, open.position)); }
+            }
+            if (!taken.is_empty()) { known.push(KnownItems { place: place, items: taken, positions: positions }); }
+            if (!left.is_empty()) { this.next.push(RoundItems { place: place, within: within, items: left }); }
+        }
+        return known;
+    }
+
+    /// The position `at` in the list that stands at `within`.
+    private static position_in(within: &[i64], at: i64) -> [i64] {
+        mut position: [i64] = within.clone();
+        position.push(at);
+        return position;
+    }
+
+    /// Whether `open` cannot be lowered in a round of `kind`.  What a type's own
+    /// constants run may be made of that type, so it holds the type for no
+    /// longer than something else can be declared before it.
+    private is_held(&this, open: &OpenItem, kind: RoundKind) -> boolean {
+        if (!open.is_resolved) { return true; }
+        if (kind == RoundKind::Strict && this.names_any(&open.named.by_constants, &this.undeclared)) { return true; }
+        return this.names_any(&open.named.all, &this.ctx.names.waiting) || this.names_any(&open.named.by_runs, &this.undeclared)
+            || this.names_any(&open.named.by_values, &this.made_by_run);
+    }
+
+    private resolve_names(mut &this, unknown: UnknownName) -> void {
+        for (mut m: i64 = 0; m < this.next.length(); m++) {
+            this.ctx.options.yield_between_modules();
+            NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
+            NameResolutionPass::resolve_items(this.ctx.names, &this.next[m].items, this.next[m].place.names, this.next[m].place.put, unknown);
+        }
+    }
+
+    /// Resolve the items that are next, in a round of `kind`, and lower those that
+    /// can be; the others are next again, for they name what is `unknown`.
+    private resolve(mut &this, kind: RoundKind, unknown: UnknownName) -> void {
+        mut stage_start: i64 = TimeTrace::now();
+        this.resolve_names(unknown);
+        if (unknown == UnknownName::Unsaid && !this.has_undecided && !this.ctx.diagnostics.has_errors()) { this.resolve_names(UnknownName::Circular); }
+        if (kind == RoundKind::Last) {
+            for (module_index in this.ctx.module_graph.topo_order.iter()) {
+                NameResolutionPass::enter(this.ctx.names, module_index);
+                NameResolutionPass::judge_module(this.ctx.names);
+            }
+        }
+        const known: [KnownItems] = this.take_known(kind);
+        NameResolutionPass::settle_alias_paths(this.ctx.names);
+        TimeTrace::span("stage", Str::new("resolve names of items"), Str::new(""), stage_start);
+        if (!this.ctx.diagnostics.has_errors()) {
+            for (held in known.iterate_references()) { this.stamps.check_items(&held.items); }
+        }
+        stage_start = TimeTrace::now();
+        const lowered: i64 = this.program.written_owners().length();
+        // In the order of the module graph, whichever module was resolved first.
+        for (mut i: u32 = 0; i < this.ctx.module_graph.module_count(); i++) {
+            for (held in known.iterate_references()) { if (held.place.module_index == i) { this.lower(held); } }
+        }
+        this.ctx.pasting.lowering.start_async_functions(lowered);
+        if (kind == RoundKind::Last) {
+            this.ctx.pasting.lowering.end_program(!this.next.is_empty());
+            CompilerInstance::write_hir(this.ctx, this.program);
+        }
+        TimeTrace::span("stage", Str::new("lower to HIR"), Str::new(""), stage_start);
+        if (Log::enabled(LogArea::Driver, LogLevel::Debug)) {
+            Log::debug(LogArea::Driver, f"{this.program.written_owners().length() - lowered} items lowered; items of {this.next.length()} files wait for a declaration");
+        }
+    }
+
+    /// Lower the items `held`, and note where each is written, and where each form
+    /// among them stands.
+    private lower(mut &this, held: &KnownItems) -> void {
+        const module_: mut &HirModule = this.program.opened_module(held.place.module_index);
+        mut at: i64 = module_.items.length();
+        const ends: [i64] = this.ctx.pasting.lowering.lower_placed(held.place.module_index, &held.items, held.place.environment);
+        if (!this.has_code) { return; }
+        for (mut i: i64 = 0; i < held.items.length(); i++) {
+            for (; at < ends[i]; at++) { this.positions.insert(module_.items[at].index, held.positions[i].clone()); }
+            if (CompileTimeForm::in_place_of(held.items[i]) == null) { continue; }
+            this.forms.insert(module_.items[at - 1].index, FormPlace { form: held.items[i].as_decl(), place: held.place, position: held.positions[i].clone() });
+        }
+    }
+
+    /// The items lowered since those that were declared last, in the order of
+    /// the modules.
+    private added(&this) -> [AddedItems] {
+        mut added: [AddedItems] = [];
+        for (module_index in this.ctx.module_graph.topo_order.iter()) {
+            match (this.program.module_at(module_index)) {
+                Option::Some(module_) => {
+                    mut held: [OwnerId] = [];
+                    for (mut i: i64 = this.declared[module_index as i64]; i < module_.items.length(); i++) { held.push(module_.items[i]); }
+                    if (!held.is_empty()) { added.push(AddedItems { module_index: module_index, items: held }); }
+                }
+                Option::None          => { }
+            }
+        }
+        return added;
+    }
+
+    /// Declare the items `added`, after the code that says what they declare has
+    /// run where it `can_run`; whether none was refused.
+    private declare(mut &this, added: &[AddedItems], can_run: boolean) -> boolean {
+        mut groups: [HirItemGroup] = [];
+        for (held in added.iterate_references()) {
+            const opens_module: boolean = this.declared[held.module_index as i64] == 0;
+            this.declared[held.module_index as i64] += held.items.length();
+            groups.push(HirItemGroup { module_: this.program.module_at(held.module_index).unwrap(), items: &held.items, opens_module: opens_module });
+        }
+        // Nothing runs while they are declared: a type that has a name and no
+        // fields yet would be laid out as one that has none.
+        if (this.has_code && can_run) {
+            this.open_runs();
+            for (held in added.iterate_references()) {
+                for (item in held.items.iter()) {
+                    this.run_ahead(item);
+                    for (member in this.program.owner(item).item.members().iter()) { this.run_ahead(member); }
+                }
+            }
+            this.close_runs();
+        }
+        return CompilerInstance::declare_items(this.ctx, this.program, &HirItemList { groups: groups }, &this.ctx.heads);
+    }
+
+    private run_ahead(mut &this, id: OwnerId) -> void {
+        if (this.program.owner(id).is_computed) { BodyChecker::run_ahead(this.ctx, this.program, id); }
+    }
+
+    /// Let what is declared run, until `close_runs`.
+    private open_runs(mut &this) -> void {
+        this.runs.is_held_back = this.ctx.diagnostics.has_errors();
+        this.runs.is_declaring = true;
+        this.ctx.runner = Option::Some(&*this.runs);
+        this.ctx.const_table.items = Option::Some(&*this.checked);
+    }
+
+    private close_runs(mut &this) -> void {
+        this.runs.is_declaring = false;
+        this.ctx.runner = Option::None;
+        this.ctx.const_table.items = Option::None;
+    }
+
+    /// Decide the forms among the items `added`, and add the declarations each
+    /// leaves to what is resolved next.
+    private decide(mut &this, added: &[AddedItems]) -> void {
+        this.open_runs();
+        for (held in added.iterate_references()) {
+            for (item in held.items.iter()) {
+                match (this.forms.remove(&item.index)) {
+                    Option::Some(found) => { this.decide_form(item, &found); }
+                    Option::None        => { }
+                }
+            }
+        }
+        this.forms.clear();
+        this.close_runs();
+    }
+
+    /// Where the entries `placed` stand, which the form at `found` leaves there,
+    /// but for the environment they are in.
+    private place_of(mut &this, placed: &HirPlacedEntries, found: &FormPlace) -> ItemPlace {
+        mut place: ItemPlace = found.place;
+        const (written, is_made): (PlacedNames, boolean) = match (placed.put_by) {
+            // What stands in a `#for` sees its names, and each pass says what they are.
+            HirEntriesOf::Form         => {
+                match (*CompileTimeForm::in_place_of(Node::Decl(found.form))) {
+                    CompileTimeForm::For(_) => { place.names = this.ctx.names.resolutions.placed_at(found.form.id); }
+                    _                       => { }
+                }
+                return place;
+            }
+            HirEntriesOf::Given(names) => {
+                place.names = Option::Some(names);
+                place.put = this.put_around(placed.environment);
+                return place;
+            }
+            HirEntriesOf::Macro(names) => { (names, false) }
+            HirEntriesOf::Made(names)  => { (names, true) }
+        };
+        const names: PlacedNames = NameResolutionPass::names_of_code(this.ctx.names, &written, placed.entries.span);
+        const around: PlacedNames = match (found.place.names) {
+            Option::Some(seen) => { seen }
+            Option::None       => { NameResolutionPass::names_of_module(this.ctx.names) }
+        };
+        place.names = Option::Some(names);
+        place.put = new PutCode { names: names, put_at: if (is_made) { Option::Some(around) } else { Option::None }, around: found.place.put };
+        this.put.insert(placed.environment.index, place.put);
+        return place;
+    }
+
+    /// The code put among the items that code of the environment `id` is written in;
+    /// null where that is none.
+    private put_around(&this, id: HirEnvironmentId) -> PutCode* {
+        mut at: Option<HirEnvironmentId> = Option::Some(id);
+        loop {
+            match (at) {
+                Option::Some(environment) => {
+                    match (this.put.get(&environment.index)) {
+                        Option::Some(code) => { return code; }
+                        Option::None       => { at = this.ctx.pasting.lowering.environments.around(environment); }
+                    }
+                }
+                Option::None              => { return null; }
+            }
+        }
+    }
+
+    /// Decide the form at `found`, which is the item `id`.
+    private decide_form(mut &this, id: OwnerId, found: &FormPlace) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(found.form));
+        mut is_decided: boolean = false;
+        match (BodyChecker::checked(this.ctx, this.program, id)) {
+            Option::Some(results) => {
+                NameResolutionPass::enter(this.ctx.names, found.place.module_index);
+                match (&results.declares) {
+                    Option::Some(declared) => {
+                        is_decided = true;
+                        for (mut k: i64 = 0; k < declared.length(); k++) {
+                            const placed: &HirPlacedEntries = &declared[k];
+                            for (list in form.lists().iter()) {
+                                if (list != placed.entries) { this.ctx.names.leave_out(list, found.form.span, true); }
+                            }
+                            const items: &[Node] = this.ctx.pasting.lowering.left_by(form, placed, found.form.span);
+                            mut place: ItemPlace = this.place_of(placed, found);
+                            NameResolutionPass::declare_items(this.ctx.names, items, place.put);
+                            const types: [NamedType] = this.ctx.pasting.lowering.types_named(form, placed);
+                            place.names = NameResolutionPass::with_types(this.ctx.names, place.names, &types);
+                            place.environment = if (place.names.is_some()) { Option::Some(placed.environment) } else { Option::None };
+                            this.next.push(RoundItems { place: place, within: Rounds::position_in(&found.position, k), items: OpenItem::each_of(items) });
+                        }
+                    }
+                    Option::None           => { }
+                }
+            }
+            Option::None          => { }
+        }
+        this.has_undecided = this.has_undecided || !is_decided;
+    }
+}

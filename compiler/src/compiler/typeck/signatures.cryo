@@ -315,22 +315,24 @@ type struct CallRefusals {
     /// Refuse (E0214) `call`, whose arguments of types `given` no signature
     /// of `signatures`, the overloads of `name`, takes.  Nothing is refused
     /// where no signature takes their number, which is the count's refusal.
-    /// `has_literal` says that an argument is a number's literal: an integer
+    /// `literals` says which arguments are numbers' literals: an integer
     /// one is `i32` wherever the signatures differ in its type, so one only
     /// another width accepts is refused, with the help to write it.
-    no_overload(&this, call: &WrittenCall, name: string, signatures: &[TypeRef], given: &[TypeRef], has_literal: boolean) -> void {
+    no_overload(&this, call: &WrittenCall, name: string, signatures: &[TypeRef], given: &[TypeRef], literals: &[boolean]) -> void {
         if (signatures.length() < 2) { return; }
         const rules: SignatureRules = SignatureRules { arena: this.ctx.type_arena };
-        mut literal_is_why: boolean = has_literal;
+        mut literal_is_why: boolean = false;
+        mut is_generic: boolean = false;
         mut candidates: [string] = [];
         for (mut i: i64 = 0; i < signatures.length(); i++) {
             const signature: FunctionType* = rules.function(signatures[i]);
             if (signature == null || signature.param_types.length() != given.length()) { continue; }
             candidates.push(fmt::format("`%s%s`", name, this.parameter_list(&signature.param_types)).into_raw());
+            literal_is_why = literal_is_why || this.differs_in_literals(given, &signature.param_types, literals);
             for (mut k: i64 = 0; k < given.length(); k++) {
                 // A type parameter takes a literal's type; it does not fix
                 // one.
-                if (this.ctx.type_arena.contains_generic_param(signature.param_types[k])) { literal_is_why = false; }
+                if (this.ctx.type_arena.contains_generic_param(signature.param_types[k])) { is_generic = true; }
             }
         }
         if (candidates.is_empty()) { return; }
@@ -338,17 +340,38 @@ type struct CallRefusals {
             fmt::format("no overload of `%s` accepts these arguments", name));
         diag = diag.at_with_label(call.span, fmt::format("no `%s` takes `%s`", name, this.parameter_list(given)));
         diag = diag.with_note(f"candidates are {candidates.join(", ")}");
-        if (literal_is_why) {
+        if (literal_is_why && !is_generic) {
             diag = diag.help(
                 "an integer literal is `i32` where the overloads differ in its type; write the type you mean with `as`");
         }
         this.ctx.emit_diagnostic(diag);
     }
 
+    /// Whether arguments of types `given` are what parameters of types `wanted`
+    /// take but for the type of integers among `literals`: to write that type
+    /// is then all the call needs.
+    private differs_in_literals(&this, given: &[TypeRef], wanted: &[TypeRef], literals: &[boolean]) -> boolean {
+        if (given.length() != wanted.length()) { return false; }
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut differs: boolean = false;
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            const kind: TypeKind = arena.kind_of(wanted[i]);
+            if (literals[i] && given[i] != wanted[i] && arena.kind_of(given[i]) == TypeKind::Int && (kind == TypeKind::Int || kind == TypeKind::Float)) {
+                differs = true;
+                continue;
+            }
+            match (this.argument_fit(&ArgumentPlace::InOrder(i), given[i], wanted[i], false)) {
+                ArgumentFit::Taken => { }
+                _                  => { return false; }
+            }
+        }
+        return differs;
+    }
+
     /// Refuse (E0214) `call`, whose values of types `given` no macro of the name
     /// `name` takes: neither one of `plain`, which have no type parameters, nor
-    /// of `generic`, which have.  `has_literal` is as for a function.
-    no_macro(&this, call: &WrittenCall, name: string, plain: &[GenericFunction], generic: &[GenericFunction], given: &[TypeRef], has_literal: boolean) -> void {
+    /// of `generic`, which have.  `literals` is as for a function.
+    no_macro(&this, call: &WrittenCall, name: string, plain: &[GenericFunction], generic: &[GenericFunction], given: &[TypeRef], literals: &[boolean]) -> void {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, f"no macro `{name}` takes these arguments");
         diag = diag.at_with_label(call.arguments[0], f"`{this.ctx.type_resolver.message_display(given[0])}`");
         for (mut i: i64 = 1; i < given.length(); i++) {
@@ -356,7 +379,22 @@ type struct CallRefusals {
         }
         for (mut i: i64 = 0; i < plain.length(); i++) { diag = diag.with_note_at(this.values_taken(&plain[i]), plain[i].declared); }
         for (mut i: i64 = 0; i < generic.length(); i++) { diag = diag.with_note_at(this.values_taken(&generic[i]), generic[i].declared); }
-        if (has_literal && generic.is_empty()) {
+        mut literal_is_why: boolean = false;
+        for (called in plain.iterate_references()) {
+            mut compared: [TypeRef] = [];
+            mut wanted: [TypeRef] = [];
+            for (mut i: i64 = 0; i < given.length() && i < called.parameters.length(); i++) {
+                // The value a macro is called on is borrowed where `this` is a reference.
+                const is_borrowed: boolean = match (called.place_of(i)) {
+                    ArgumentPlace::CalledOn(_, _) => { true }
+                    _                             => { false }
+                };
+                compared.push(if (is_borrowed) { this.checker.behind_indirections(given[i]) } else { given[i] });
+                wanted.push(if (is_borrowed) { this.checker.behind_indirections(called.parameters[i]) } else { called.parameters[i] });
+            }
+            literal_is_why = literal_is_why || this.differs_in_literals(&compared, &wanted, literals);
+        }
+        if (literal_is_why && generic.is_empty()) {
             diag = diag.help("an integer literal is `i32` where the macros differ in its type; write the type you mean with `as`");
         }
         this.ctx.emit_diagnostic(diag);

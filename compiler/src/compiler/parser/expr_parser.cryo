@@ -13,14 +13,14 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Sugge
 import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, Expansion,
     ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation,
-    InsertionExpr, LambdaExpr, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, NamedAnnotation, NewExpr, Node, NodeId,
+    InsertedPart, InsertionExpr, LambdaExpr, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, NamedAnnotation, NewExpr, Node, NodeId,
     NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern, PatternBinding, PatternElement, PatternKind, PatternLiteralFloat,
     PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation, PointerMark, PrimitiveAnnotation, ProjectionAnnotation, RangePattern,
     ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind, StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr,
     TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenPath, WrittenName,
 };
 import compiler::parser::{ BlockUse, ListKind, Parser, ReadName };
-import compiler::utils::{ Log, LogArea, LogLevel };
+import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, SymbolStr };
 import std::fmt;
 
@@ -1132,7 +1132,7 @@ implement struct Parser {
         const name: ReadName = this.take_name_or_code();
         const names_more: boolean = this.check(TokenType::ColonColon)
             || (this.check(TokenType::LBrace) && !this.struct_lit_suppressed() && this.is_struct_literal_ahead());
-        if (names_more) { this.note_inserted_name(&name); }
+        if (names_more) { this.note_inserted_name(&name, InsertedPart::Name); }
         const expr: mut ExpressionNode* = ExpressionNode::named(name.name, name.span);
 
         // Generic arguments on the name: `Name::<T, U>`.  A bare `<` after a
@@ -2215,6 +2215,7 @@ implement struct Parser {
             return Pattern::binding(this.intern_lexeme(id_tok), this.span_from(start));
         }
 
+        if (this.check(TokenType::Hash)) { return this.refuse_run_pattern(); }
         this.report_error(ErrorCode::E0113_INVALID_PATTERN,
             f"expected pattern, found {this.found(this.current())}");
         return null;
@@ -2232,7 +2233,7 @@ implement struct Parser {
     /// Whether a path pattern starts here: a name or a primitive type
     /// (`u32::MAX`) followed by `::`.
     at_path_pattern(&this) -> boolean {
-        const length: i64 = if (this.is_primitive_type_token()) { 1 } else { this.name_length(0) };
+        const length: i64 = if (this.is_primitive_type_token() || this.check(TokenType::KwThisType)) { 1 } else { this.name_length(0) };
         return length > 0 && this.peek_at(length).kind == TokenType::ColonColon;
     }
 
@@ -2344,7 +2345,7 @@ implement struct Parser {
         mut enum_path: WrittenPath = WrittenPath::empty();
         enum_path.push(first.name, first.span, []);
         while (this.check(TokenType::ColonColon)) {
-            this.note_inserted_name(&variant);
+            this.note_inserted_name(&variant, InsertedPart::Name);
             enum_path.push(variant.name, variant.span, []);
             this.advance(); // consume '::'
             variant = this.read_name_or_code("variant name");
@@ -2354,6 +2355,7 @@ implement struct Parser {
         mut pat: mut EnumPattern* = Expansion::writable(node.enum_payload());
         pat.set_segment_spans(enum_path.span(), variant.span);
         pat.enum_path = enum_path;
+        pat.is_of_this_type = start.kind == TokenType::KwThisType && pat.enum_path.length() == 1;
 
         // Optional destructuring: Variant(a, b, _)
         if (this.check(TokenType::LParen)) {
@@ -2432,7 +2434,10 @@ implement struct Parser {
         }
 
         node.span = this.span_from(start);
-        if (pat.elements.length() == 0) { pat.write_path(node.span); }
+        if (pat.elements.length() == 0) {
+            pat.write_path(node.span);
+            Expansion::writable(ExpressionNode::scope_resolution_of(pat.written_path)).scope_is_this_type = pat.is_of_this_type;
+        }
         return node;
     }
 
@@ -2645,7 +2650,7 @@ implement struct Parser {
         const member: ReadName = this.read_member_name_or_code("member name after `::`");
         if (this.check(TokenType::ColonColon) || (this.check(TokenType::LBrace) && !this.struct_lit_suppressed() && this.is_struct_literal_ahead())) {
             // More of a path, or a type: a name `$` does not insert yet.
-            if (!this.at_turbofish()) { this.note_inserted_name(&member); }
+            if (!this.at_turbofish()) { this.note_inserted_name(&member, InsertedPart::Name); }
         }
         const span: SourceSpan = Parser::merge_spans(start_span, member.span);
         const sr_e: mut ExpressionNode* = ExpressionNode::written_path_expr(scope, member.name, member.span, span);
@@ -3122,7 +3127,8 @@ implement struct Parser {
         if (this.name_length(0) > 0) {
             const head: ReadName = this.take_name_or_code();
             const names_more: boolean = this.check(TokenType::ColonColon) || this.check(TokenType::LAngle);
-            if (names_more || !(this.in_macro || this.scope_depth > 0)) { this.note_inserted_name(&head); }
+            if (names_more) { this.note_inserted_name(&head, InsertedPart::Name); }
+            else if (!this.in_macro && this.scope_depth == 0) { this.note_inserted_name(&head, InsertedPart::Type); }
             mut path: WrittenPath = WrittenPath::single(head.name, head.span);
             mut last: Token = head.token;
 
@@ -3148,7 +3154,7 @@ implement struct Parser {
             // The name's span covers its whole path, `A::B::C`, as written.
             const path_span: SourceSpan = this.span_from(tok);
             const named: TypeAnnotation* = if (path.length() == 1) {
-                TypeAnnotation::written(head.name, path_span)
+                this.type_named(head.name, path_span)
             } else {
                 new TypeAnnotation::Named(new NamedAnnotation {
                     id: NodeNumbering::take(),
@@ -3178,6 +3184,17 @@ implement struct Parser {
         this.report_error(ErrorCode::E0104_EXPECTED_TYPE,
             f"expected type, found {this.found(tok)}");
         return null;
+    }
+
+    /// The type `name` is at `span`.  A name that `$` makes of a text may be that
+    /// of a primitive type, which no declaration has.
+    type_named(&this, name: WrittenName, span: SourceSpan) -> TypeAnnotation* {
+        return match (name) {
+            WrittenName::Spelling(spelled) if (TokenType::from_keyword(Keyword::new(this.ctx.intern_table.resolve(spelled))).is_primitive_type()) => {
+                new TypeAnnotation::Primitive(new PrimitiveAnnotation { name: spelled, span: span })
+            }
+            _                                                                                                                                => { TypeAnnotation::written(name, span) }
+        };
     }
 
     /// Check if * after a cast type is a pointer suffix (not multiplication).

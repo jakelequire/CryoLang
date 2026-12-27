@@ -10,6 +10,7 @@ import compiler::driver::{ HostProgram, HostReader, InterpretedProgram };
 import compiler::hir::{ HirExpressionId, OwnerId };
 import compiler::interpret::{ KeptTypes, Machine, MirInterpreter };
 import compiler::mir::{ MirBuilding, MirInstance, MirProgram, MissingPart };
+import compiler::options::{ CompileMode };
 import compiler::thir::{ ThirBody, ThirBuilder };
 import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, GivenText, TypeckResults };
 import compiler::types::{ StaticData, TypeRef };
@@ -39,6 +40,8 @@ type struct CompileTimeRuns {
     /// Whether the names or the declarations of the program are refused: what
     /// a run would use may be none that can be built, so nothing runs.
     is_held_back: boolean;
+    /// Whether what runs decides what the files declare.
+    is_declaring: boolean = false;
     /// None for the program of this machine a build for another reads.
     host:    Option<HostReader>;
     /// Null unless something watches what runs.
@@ -161,14 +164,17 @@ type struct CompileTimeRuns {
     }
 
     /// Whether code runs in this build.
-    private runs(&this) -> boolean { return this.ctx.options.mode.runs_code() && !this.is_held_back; }
+    private runs(&this) -> boolean {
+        const mode: CompileMode = this.ctx.options.mode;
+        return !this.is_held_back && (if (this.is_declaring) { mode.decides_declarations() } else { mode.runs_code() });
+    }
 
     /// Refuse the run of the code at `span`, which comes to `part`, that the
     /// program of `ran_in` lacks.
     private refuse_missing(&this, ran_in: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> void {
         if (ran_in.versions.is_endless()) { return; }
         if (part.is_being_checked(ran_in)) {
-            this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span));
+            this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span, part.shown(ran_in), ran_in.defs.span_of(part.definition(ran_in))));
             return;
         }
         const is_reported: boolean = match (this.host_program()) {
@@ -176,17 +182,19 @@ type struct CompileTimeRuns {
             // One that was refused has said why.
             Option::None       => { this.ctx.diagnostics.has_errors() }
         };
-        if (!is_reported) { this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span)); }
+        if (!is_reported) { this.ctx.emit_diagnostic(CompileTimeRuns::needs_itself(span, part.shown(ran_in), SourceSpan::none())); }
         if (is_reported && this.ctx.options.mode.is_within_build()) { HostProgram::note_missing(this.ctx, part, span); }
     }
 
     /// What is reported of the code at `span` where it uses a function or a
     /// constant whose check has not ended: one that holds the code, or that
-    /// waits for one that does.
-    static needs_itself(span: SourceSpan) -> Diagnostic {
-        return Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, "this code needs its own result to run")
-            .at_with_label(span, "run while the program is compiled")
-            .with_note("it uses what it is written in, which is known only once this code has run");
+    /// waits for one that does.  That is `shown`, declared at `declared`, which
+    /// has no location where nothing declares it.
+    static needs_itself(span: SourceSpan, shown: String, declared: SourceSpan) -> Diagnostic {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, "this code needs its own result to run")
+            .at_with_label(span, "run while the program is compiled");
+        if (!declared.has_location()) { return refusal.with_note("it uses what it is written in, which is known only once this code has run"); }
+        return refusal.with_note_at(f"it uses {shown}, which is known only once this code has run", declared);
     }
 }
 

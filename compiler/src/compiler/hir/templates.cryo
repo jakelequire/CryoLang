@@ -7,7 +7,10 @@
 
 namespace compiler::hir::templates;
 
-import compiler::ast::{ BinaryExpr, CodeAnnotation, CodeExpr, CodeKind, ExpressionNode, ExprKind, IdentifierExpr, InsertionExpr, PieceOfCode, TypeAnnotation, Walk };
+import compiler::ast::{
+    BinaryExpr, BlockStmt, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, PieceOfCode, Stmt,
+    TypeAnnotation, Walk,
+};
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{
     CodeMaker, HirCapturedId, HirCode, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirGivenCode, HirItem, HirLowering, HirMeaning, HirOrigin, HirSegment,
@@ -48,7 +51,8 @@ type struct HirMadeCode {
 type struct NameRead {
     name:   SymbolStr;
     symbol: SymbolID;
-    span:   SourceSpan;
+    /// What reads it first, which stands for its value where that is worked out.
+    first:  ExpressionNode*;
     /// Whether it names code a macro is given, which `$` before it pastes.
     is_code: boolean;
     /// Where `$` inserts it first; none where it is only read.
@@ -70,6 +74,9 @@ type struct NamesRead {
         return reader.found;
     }
 
+    /// Find those that `$` reads for a name of the items `held`.
+    private read_names(mut &this, held: &FormEntries) -> void { for (each in held.names.iterate_references()) { this.walk_expr(each.inserted); } }
+
     private is_found(&this, symbol: SymbolID) -> boolean {
         for (read in this.found.iterate_references()) { if (read.symbol == symbol) { return true; } }
         return false;
@@ -79,7 +86,7 @@ type struct NamesRead {
 implement trait Walk for struct NamesRead {
     walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
         match (this.resolutions.name(e.id)) {
-            ResSlot::Answered(Res::Local(symbol)) if (!this.is_found(symbol)) => { this.found.push(NameRead { name: n.name, symbol: symbol, span: e.span, is_code: false, inserted: SourceSpan::none() }); }
+            ResSlot::Answered(Res::Local(symbol)) if (!this.is_found(symbol)) => { this.found.push(NameRead { name: n.name, symbol: symbol, first: e, is_code: false, inserted: SourceSpan::none() }); }
             _                                                                 => { }
         }
         IdentifierExpr::walk_children(n, this);
@@ -95,6 +102,16 @@ implement trait Walk for struct NamesRead {
             }
             _                                     => { }
         }
+    }
+
+    walk_block(mut &this, s: Stmt*, n: BlockStmt*) -> void {
+        if (n.items != null) { this.read_names(&n.items.list); }
+        BlockStmt::walk_children(n, this);
+    }
+
+    walk_form(mut &this, span: SourceSpan, n: CompileTimeForm*) -> void {
+        for (held in n.lists().iter()) { this.read_names(held); }
+        CompileTimeForm::walk_children(n, this);
     }
 
     /// `f<T>(x)` is the call it is read as, where that is what it is.
@@ -133,11 +150,12 @@ implement struct HirLowering {
                     Option::None        => { false }
                 };
             names.push(NameRead {
-                name: read.name, symbol: read.symbol, span: read.span, is_code: is_code,
+                name: read.name, symbol: read.symbol, first: read.first, is_code: is_code,
                 inserted: if (read.inserted.has_location()) { this.here(read.inserted) } else { read.inserted },
             });
-            const value: HirExpressionId = this.lower_name(Option::Some(Res::Local(read.symbol)), HirSegment::written(read.name, [], this.here(read.span)), read.span, HirOrigin::Generated);
-            captured.push(this.add_expression(HirExpressionKind::Borrow(value), read.span, HirOrigin::Generated));
+            const span: SourceSpan = read.first.span;
+            const value: HirExpressionId = this.lower_name(Option::Some(Res::Local(read.symbol)), HirSegment::written(read.name, [], this.here(span)), span, HirOrigin::Generated);
+            captured.push(this.add_expression(HirExpressionKind::Borrow(value), span, HirOrigin::Generated));
         }
         const id: HirTemplateId = HirTemplateId { index: this.templates.length() as u32 };
         this.templates.push(HirWrittenTemplate {

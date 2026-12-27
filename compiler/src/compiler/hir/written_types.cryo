@@ -4,7 +4,8 @@
 namespace compiler::hir::written_types;
 
 import compiler::resolver::{ NameContext };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOrigin, HirOwner, HirPath, HirTraitReference, HirType, HirTypeId, HirTypeKind };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ HirBound, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirTraitReference, HirType, HirTypeId, HirTypeKind };
 import compiler::names::{ ResBase, SymbolID };
 
 implement struct HirOwner {
@@ -38,19 +39,12 @@ implement struct HirOwner {
     /// calls does; those inside another expression it holds are that one's.
     types_written_by(&this, id: HirExpressionId) -> [HirTypeId] {
         mut written: [HirTypeId] = [];
+        match (this.path_written_by(id)) {
+            Option::Some(path) => { this.append_arguments(path, &written); }
+            Option::None       => { }
+        }
         match (&this.expression(id).kind) {
-            HirExpressionKind::Path(path)             => { this.append_arguments(&path, &written); }
-            HirExpressionKind::QualifiedPath(path, implemented) => {
-                this.append_arguments(&path, &written);
-                written.push(implemented);
-            }
-            HirExpressionKind::Struct(path, _)        => { this.append_arguments(&path, &written); }
-            HirExpressionKind::New(made)              => {
-                match (&made.path) {
-                    Option::Some(path) => { this.append_arguments(&path, &written); }
-                    Option::None       => { }
-                }
-            }
+            HirExpressionKind::QualifiedPath(_, implemented) => { written.push(implemented); }
             HirExpressionKind::Call(callee, _)        => { written = this.types_written_by(callee); }
             HirExpressionKind::Member(_, name)        => { written.append(&name.arguments); }
             HirExpressionKind::MethodCall(call)       => { written.append(&call.method.arguments); }
@@ -73,6 +67,54 @@ implement struct HirOwner {
         return written;
     }
 
+    /// The path that the expression `id` is, or makes a value of.
+    private path_written_by(&this, id: HirExpressionId) -> Option<&HirPath> {
+        return match (&this.expression(id).kind) {
+            HirExpressionKind::Path(path)             => { Option::Some(&path) }
+            HirExpressionKind::QualifiedPath(path, _) => { Option::Some(&path) }
+            HirExpressionKind::Struct(path, _)        => { Option::Some(&path) }
+            HirExpressionKind::New(made)              => { made.path.as_reference() }
+            _                                         => { Option::None }
+        };
+    }
+
+    /// Where the expressions numbered from `first` to `last` name a type
+    /// parameter, or the type they are written in; none where none does.
+    parameter_named(&this, first: HirExpressionId, last: HirExpressionId) -> Option<SourceSpan> {
+        for (mut i: u32 = first.index; i <= last.index; i++) {
+            const id: HirExpressionId = HirExpressionId { index: i };
+            match (this.path_written_by(id)) {
+                Option::Some(path) if (HirOwner::is_parameter(path)) => { return Option::Some(path.span); }
+                _                                                    => { }
+            }
+            const written: [HirTypeId] = this.types_written_by(id);
+            const found: Option<SourceSpan> = this.parameter_among(&written);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
+    }
+
+    private parameter_among(&this, written: &[HirTypeId]) -> Option<SourceSpan> {
+        for (id in written.iter()) {
+            match (&this.type_at(id).kind) {
+                HirTypeKind::Path(path) if (HirOwner::is_parameter(&path)) => { return Option::Some(path.span); }
+                HirTypeKind::ThisType                                      => { return Option::Some(this.type_at(id).span); }
+                _                                                          => { }
+            }
+            const parts: [HirTypeId] = this.parts_of(id);
+            const inside: Option<SourceSpan> = this.parameter_among(&parts);
+            if (inside.is_some()) { return inside; }
+        }
+        return Option::None;
+    }
+
+    private static is_parameter(path: &HirPath) -> boolean {
+        return match (path.base) {
+            ResBase::GenericParam(_) => { true }
+            _                        => { false }
+        };
+    }
+
     /// Add to `written` the type arguments `path` writes.
     private append_arguments(&this, path: &HirPath, written: mut &[HirTypeId]) -> void {
         written.append(&path.arguments);
@@ -93,6 +135,53 @@ implement struct HirOwner {
             if (!inside[i]) { whole.push(HirTypeId { index: i as u32 }); }
         }
         return whole;
+    }
+
+    /// The types that what the owner declares is made of, each with all that is
+    /// written inside it: those of its body and of a value it holds are none.
+    declared_types(&this) -> [HirTypeId] {
+        mut written: [HirTypeId] = [];
+        match (&this.item.kind) {
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) | HirItemKind::Macro(signature) => { written.append(&signature.written_types()); }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                for (field in declared.fields.iterate_references()) { written.push(field.field_type); }
+            }
+            HirItemKind::Enum(declared)           => {
+                for (variant in declared.variants.iterate_references()) { written.append(&variant.payload); }
+            }
+            HirItemKind::Implementation(declared) => {
+                written.push(declared.target);
+                match (&declared.implemented) {
+                    Option::Some(implemented) => { written.append(&implemented.arguments); }
+                    Option::None              => { }
+                }
+                for (bound in declared.associated_types.iterate_references()) { written.push(bound.bound_type); }
+            }
+            HirItemKind::TypeAlias(declared)      => { written.push(declared.target); }
+            HirItemKind::Global(declared)         => {
+                match (declared.global_type) {
+                    Option::Some(held) => { written.push(held); }
+                    Option::None       => { }
+                }
+            }
+            _ => { }
+        }
+        for (mut i: i64 = 0; i < this.item.generics().length(); i++) {
+            match (this.item.generics()[i].default_type) {
+                Option::Some(given) => { written.push(given); }
+                Option::None        => { }
+            }
+        }
+        for (mut i: i64 = 0; i < this.item.bounds().length(); i++) {
+            const bound: &HirBound = &this.item.bounds()[i];
+            written.push(bound.subject);
+            for (required in bound.traits.iterate_references()) { written.append(&required.arguments); }
+            match (bound.signature) {
+                Option::Some(called) => { written.push(called); }
+                Option::None         => { }
+            }
+        }
+        return written;
     }
 
     /// Whether the type `id` names the type parameter `parameter` where an

@@ -3,14 +3,14 @@
 
 namespace compiler::expansion::pasting;
 
-import compiler::ast::{ NodeId };
+
 import compiler::diag::{ Diagnostic, ErrorCode, PastedFrom, SourceSpan, UsedVersion };
 import compiler::hir::{
-    CodeLooking, HirChoiceId, HirCode, HirExpressionId, HirGivenCode, HirHeldParameter, HirLowering, HirOwner, HirPlace, HirProgram, HirSite, HirSiteId, HirStanding, HirUnsettled,
-    HirWrittenSite, LoweredPiece, LoweredStep, OwnerId, PastedMacro,
+    ChosenCode, CodeLooking, HirCapturedId, HirChoiceId, HirCode, HirExpressionId, HirGivenCode, HirHeldParameter, HirLowering, HirOwner, HirPlace, HirPlacedEntries, HirProgram, HirSite, HirSiteId, HirStanding, HirUnsettled,
+    LoweredPiece, LoweredStep, OwnerId, PastedMacro,
 };
 import compiler::names::{ SymbolID, SymbolStr };
-import compiler::resolver::{ NameContext };
+import compiler::resolver::{ NameContext, NameOwner };
 
 /// The most macros whose code may be inside each other's.
 const PASTING_DEPTH_LIMIT: i64 = 128;
@@ -32,11 +32,20 @@ type enum ChoiceStep {
     /// (`Pasting::repeat`), and what it keeps for each of its names.
     Items(HirExpressionId, [HirExpressionId]);
     /// What gives a name that `$` inserts, which has to run and be read
-    /// (`Pasting::name`), and whether it stands alone there, as the name of no
-    /// member.
-    Name(HirExpressionId, boolean);
+    /// (`Pasting::name`), and where that is looked up.
+    Name(HirExpressionId, NameOwner);
+    /// The run that gives the code which stands among a module's items
+    /// (`Pasting::stand`).
+    Put(HirExpressionId);
+    /// The call of a macro there, each of whose values runs
+    /// (`Pasting::put_macro`).
+    Call(HirExpressionId);
+    /// An `#error` or a `#warning` there, which leaves nothing.
+    Report(HirExpressionId);
     /// The code, all that says what it is decided.
     Code(HirExpressionId);
+    /// The declarations it leaves among a module's items.
+    Declarations([HirPlacedEntries]);
 }
 
 type struct Pasting {
@@ -87,8 +96,16 @@ type struct Pasting {
         return match (this.lowering.lower_step(written, choice)) {
             Option::Some(LoweredStep::Condition(condition)) => { ChoiceStep::Condition(this.add(owner, condition)) }
             Option::Some(LoweredStep::Items(items, kept))   => { ChoiceStep::Items(this.add(owner, items), kept) }
-            Option::Some(LoweredStep::Name(given, is_alone)) => { ChoiceStep::Name(this.add(owner, given), is_alone) }
-            Option::None                                    => { ChoiceStep::Code(this.add(owner, this.lowering.lower_chosen(written, choice))) }
+            Option::Some(LoweredStep::Name(given, sought))  => { ChoiceStep::Name(this.add(owner, given), sought) }
+            Option::Some(LoweredStep::Put(given))           => { ChoiceStep::Put(this.add(owner, given)) }
+            Option::Some(LoweredStep::Call(call))           => { ChoiceStep::Call(this.add(owner, call)) }
+            Option::Some(LoweredStep::Report(report))       => { ChoiceStep::Report(this.add(owner, report)) }
+            Option::None                                    => {
+                match (this.lowering.lower_chosen(written, choice)) {
+                    ChosenCode::Code(code)              => { ChoiceStep::Code(this.add(owner, code)) }
+                    ChosenCode::Declarations(placed)    => { ChoiceStep::Declarations(placed) }
+                }
+            }
         };
     }
 
@@ -97,19 +114,54 @@ type struct Pasting {
 
     /// Say what was `kept` for the names of the `#for` pasted last at the choice
     /// `choice` in each of its passes, and how a message writes it: a row of
-    /// texts for each pass.
-    repeat(mut &this, choice: HirChoiceId, kept: &[HirExpressionId], shown: &[[string]]) -> void { this.lowering.repeat(choice, kept, shown); }
+    /// texts for each pass.  Among a module's items it was captured from `first`
+    /// on.
+    repeat(mut &this, choice: HirChoiceId, kept: &[HirExpressionId], shown: &[[string]], first: Option<HirCapturedId>) -> void {
+        this.lowering.repeat(choice, kept, shown, first);
+    }
 
     /// Say that what was pasted last at the choice `choice`, now `given`, gives
     /// `name`; refused where it names nothing there.
     name(mut &this, choice: HirChoiceId, given: HirExpressionId, name: SymbolStr) -> void { this.lowering.name(choice, given, name); }
 
-    /// Say that what was pasted last at the choice `choice` is `code`, which is
-    /// pasted there.
-    insert(mut &this, choice: HirChoiceId, code: HirGivenCode) -> void { this.lowering.insert(choice, code); }
+    /// Say that what was pasted last at the choice `choice` gives no name, and
+    /// that `stands` is what stands there.
+    stand(mut &this, choice: HirChoiceId, stands: HirStanding) -> void { this.lowering.stand(choice, stands); }
 
     /// Say that the run at the choice `choice` gave `code`, which is pasted there.
     put(mut &this, choice: HirChoiceId, code: HirGivenCode) -> void { this.lowering.put(choice, code); }
+
+    /// Have the macro at position `chosen` of those that `site` in the body of
+    /// `owner` may mean put its declarations at the choice `choice`; what each of
+    /// its type parameters is in them.  `values` is what was captured for each of
+    /// its parameters that takes a value.
+    put_macro(mut &this, owner: OwnerId, choice: HirChoiceId, site: &HirSite, chosen: i64, values: &[HirCapturedId]) -> [SymbolID] {
+        return this.lowering.put_macro(this.program.owner(owner), choice, site, chosen, values);
+    }
+
+    /// The run at `span` in the body of `owner` that makes the array of what was
+    /// `captured`.
+    gathered(mut &this, owner: OwnerId, captured: &[HirCapturedId], span: SourceSpan) -> HirExpressionId {
+        return this.add(owner, this.lowering.gathered(this.program.owner(owner), captured, span));
+    }
+
+    /// Whether the calls around the choice `choice`, whose code stands among a
+    /// module's items, are few enough for one more; where they are not they are
+    /// refused (E0323), and so, without a word, is each after that.
+    takes_call(mut &this, choice: HirChoiceId) -> boolean {
+        mut names: [string] = [];
+        mut calls: [SourceSpan] = [];
+        mut from: PastedFrom* = this.lowering.pasted_around(choice);
+        while (from != null) {
+            names.push(from.name);
+            calls.push(from.call);
+            from = from.call.placed_by();
+        }
+        if (calls.length() < PASTING_DEPTH_LIMIT) { return true; }
+        if (!this.is_past_limit) { this.lowering.ctx.diagnostics.emit(Pasting::calls_without_end(&names, &calls)); }
+        this.is_past_limit = true;
+        return false;
+    }
 
     /// Whether the code that functions made is inside itself few enough times
     /// around the choice `choice` for more to be put there; where it is not that
@@ -176,27 +228,31 @@ type struct Pasting {
         if (this.is_past_limit) { return false; }
         if (around.length() <= PASTING_DEPTH_LIMIT) { return true; }
         this.is_past_limit = true;
-        this.lowering.ctx.diagnostics.emit(this.past_limit(&around));
+        mut names: [string] = [];
+        mut calls: [SourceSpan] = [];
+        for (each in around.iter()) {
+            names.push(this.lowering.macro_name_at(each));
+            calls.push(this.lowering.sites[each.index as i64].span);
+        }
+        this.lowering.ctx.diagnostics.emit(Pasting::calls_without_end(&names, &calls));
         return false;
     }
 
-    /// The refusal of the calls `around`, each in the macro the one after it
-    /// calls: at the one the program writes, with each step from there until
-    /// one is taken again.
-    private past_limit(&this, around: &[HirSiteId]) -> Diagnostic {
-        const outermost: i64 = around.length() - 1;
+    /// The refusal of `calls` of the macros `names`, each in the macro the one
+    /// after it calls: at the one the program writes, with each step from there
+    /// until one is taken again.
+    private static calls_without_end(names: &[string], calls: &[SourceSpan]) -> Diagnostic {
+        const outermost: i64 = calls.length() - 1;
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0323_INSTANTIATION_TOO_DEEP,
-            f"macro `{this.name_at(around[outermost])}` pastes calls of macros without end: {PASTING_DEPTH_LIMIT} are inside each other");
-        d = d.at_with_label(this.lowering.sites[around[outermost].index as i64].span, "called here");
-        mut taken: [NodeId] = [];
+            f"macro `{names[outermost]}` pastes calls of macros without end: {PASTING_DEPTH_LIMIT} are inside each other");
+        d = d.at_with_label(calls[outermost], "called here");
+        mut taken: [SourceSpan] = [];
         for (mut i: i64 = outermost - 1; i >= 0; i--) {
-            const step: &HirWrittenSite = &this.lowering.sites[around[i].index as i64];
-            if (taken.contains(&step.call)) { break; }
-            taken.push(step.call);
-            d = d.with_note_at(f"`{this.name_at(around[i + 1])}` calls `{this.name_at(around[i])}`", step.span);
+            const step: SourceSpan = calls[i].pasted_by(null);
+            if (taken.contains(&step)) { break; }
+            taken.push(step);
+            d = d.with_note_at(f"`{names[i + 1]}` calls `{names[i]}`", calls[i]);
         }
         return d.help("a macro's code is pasted before the program runs, so an `if` in it does not end the calls: use `#if`, whose condition runs while compiling, or write a function, which may call itself");
     }
-
-    private name_at(&this, site: HirSiteId) -> string { return this.lowering.macro_name_at(site); }
 }
