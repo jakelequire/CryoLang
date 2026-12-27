@@ -7,7 +7,7 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, Pattern,
+    annotation_span, BlockStmt, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, Pattern,
     PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
@@ -388,7 +388,8 @@ type enum CompileTimeFunction {
 /// What stands in a list - of statements, declarations, match arms, array
 /// elements or arguments - in place of an entry of it.
 type enum CompileTimeForm {
-    /// `$name;` or `#name(...);` among declarations: the ones it gives.
+    /// `$name;`, `#name(...);` or `name!(...);` among declarations: the ones it
+    /// gives.
     Code(ExpressionNode*);
     /// `#if (condition) { ... } #else { ... }`.
     If(CompileTimeIf*);
@@ -615,6 +616,17 @@ type struct FormEntries {
     /// the items are read again.
     names:         [InsertedInItems] = [];
 
+    /// What `$` inserts in those items, in the forms among them too.
+    inserted_within(&this) -> [InsertedInItems] {
+        mut found: [InsertedInItems] = [];
+        found.append(&this.names);
+        for (entry in this.entries.iter()) {
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
+            if (form != null) { for (list in form.lists().iter()) { found.append(&list.inserted_within()); } }
+        }
+        return found;
+    }
+
     /// Whether they are statements the last of which gives a value.
     gives_value(&this) -> boolean {
         if (this.ends_in_value || this.entries.is_empty()) { return this.ends_in_value; }
@@ -633,6 +645,84 @@ type struct FormEntries {
 
     /// Whether they are statements, which declare for each other alone.
     are_statements(&this) -> boolean { return !this.entries.is_empty() && this.entries[0].as_stmt() != null; }
+}
+
+/// The braces of code that may be put among the declarations of a file.
+type struct ItemsOfCode {
+    /// Read from its tokens each time it is put somewhere.  Its entries are
+    /// what is read where the code is written, with each name that `$` inserts
+    /// standing for itself; there are none where nothing in it is a declaration.
+    list:        FormEntries;
+    /// The first declaration in it; nowhere where what is in it may stand among
+    /// statements as well.
+    declaration: SourceSpan;
+    /// Whether what `$` inserts in it is known, where nothing in it is a
+    /// declaration: it is read for that when it is first put among some.
+    is_read:     boolean = false;
+
+    declares(&this) -> boolean { return this.declaration.has_location(); }
+
+    /// Whether what it declares is all known only where it is put: a form is
+    /// among it, or `$` inserts a name.
+    is_open(&this) -> boolean {
+        return !this.list.names.is_empty() || this.list.entries.iter().any((entry: Node) -> boolean { return CompileTimeForm::in_place_of(entry) != null; });
+    }
+}
+
+/// What the statements that code was read as are made of.
+type struct CodeShape {
+    /// The first that declares something for a file; nowhere for none.
+    declaration: SourceSpan;
+    /// The first that stands only in a body; nowhere for none.
+    statement:   SourceSpan;
+    /// The first variable that `$` names; nowhere for none.
+    private named: SourceSpan;
+
+    static of(block: BlockStmt*) -> CodeShape {
+        mut shape: CodeShape = CodeShape { declaration: SourceSpan::none(), statement: SourceSpan::none(), named: SourceSpan::none() };
+        shape.add(&block.statements);
+        if (block.ends_in_value && !shape.statement.has_location()) { shape.statement = block.statements[block.statements.length() - 1].span; }
+        if (!shape.declaration.has_location() && !shape.statement.has_location()) { shape.declaration = shape.named; }
+        return shape;
+    }
+
+    private add(mut &this, statements: &[Stmt*]) -> void {
+        for (statement in statements.iter()) {
+            match (statement.kind) {
+                StmtKind::Form(form)  => { this.add_form(statement, form); }
+                StmtKind::Decl(held)  => {
+                    match (held.declaration.kind) {
+                        // Only a file's variable is named by what `$` inserts.
+                        DeclKind::Variable(variable) if (variable.name.inserted() != null && !this.named.has_location()) => { this.named = held.declaration.span; }
+                        DeclKind::Variable(_)    => { }
+                        DeclKind::Destructure(_) => { this.note_statement(statement.span); }
+                        _                        => { this.note_declaration(held.declaration.span); }
+                    }
+                }
+                StmtKind::StaticAssertion(_) => { this.note_declaration(statement.span); }
+                StmtKind::Expr(value) if (ExpressionNode::may_declare(value.expression)) => { }
+                _                     => { this.note_statement(statement.span); }
+            }
+        }
+    }
+
+    private add_form(mut &this, statement: Stmt*, form: CompileTimeForm*) -> void {
+        const lists: [FormEntries*] = match (*form) {
+            CompileTimeForm::If(_) | CompileTimeForm::For(_) => { form.lists() }
+            _                                                => { [] }
+        };
+        if (lists.is_empty()) { this.note_statement(statement.span); }
+        for (list in lists.iter()) {
+            mut held: [Stmt*] = [];
+            for (entry in list.entries.iter()) { held.push(entry.as_stmt()); }
+            this.add(&held);
+            if (list.ends_in_value) { this.note_statement(held[held.length() - 1].span); }
+        }
+    }
+
+    private note_declaration(mut &this, span: SourceSpan) -> void { if (!this.declaration.has_location()) { this.declaration = span; } }
+
+    private note_statement(mut &this, span: SourceSpan) -> void { if (!this.statement.has_location()) { this.statement = span; } }
 }
 
 type struct CompileTimeIf {

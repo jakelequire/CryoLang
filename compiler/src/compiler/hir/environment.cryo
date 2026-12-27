@@ -10,9 +10,9 @@
 
 namespace compiler::hir::environment;
 
-import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeIf, ExpressionNode, NodeId, PieceOfCode };
+import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeForm, CompileTimeIf, ExpressionNode, NodeId, PieceOfCode };
 import compiler::diag::{ PastedFrom, SourceSpan };
-import compiler::hir::{ HirCapturedId, HirExpressionId, HirLocalId, HirLoopId };
+import compiler::hir::{ HirCapturedId, HirExpressionId, HirLocalId, HirLoopId, HirPlacedEntries };
 import compiler::names::{ DefId, Res, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ NameMeant, PlacedNames };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -270,6 +270,12 @@ type enum HirStanding {
     Implemented(DefId);
 }
 
+/// The pieces of code that a form among a module's items put there.
+type struct HirPutItems {
+    form:   CompileTimeForm*;
+    placed: [HirPlacedEntries];
+}
+
 type struct HirInsertedCode {
     /// What inserts it: an expression whose kind is `ExprKind::Insertion` or
     /// `ExprKind::Run`.
@@ -296,8 +302,12 @@ type struct HirEnvironment {
     /// What pastes that code where it was placed first; null before it is, and
     /// for any other.
     placed:  PastedFrom*;
-    /// The pass of a `#for` it is that of; null for any other.
+    /// What puts the code of it there: the pass of a `#for`, or what pastes code
+    /// among a module's items.  Null for any other.
     pass:   PastedFrom*;
+    /// In that of made code which is put among a module's items: the environment
+    /// it is put in, which says what each name is that is looked up there.
+    put_in: Option<HirEnvironmentId>;
     /// What each binding became.
     bound:  HashMap<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>;
     given:  [HirGivenCode];
@@ -307,6 +317,8 @@ type struct HirEnvironment {
     decided: [HirDecision];
     /// The passes of each `#for` of the code whose items are known.
     repeated: [HirPasses];
+    /// What each form that puts code among a module's items put there.
+    put:      [HirPutItems];
     /// Each name that `$` inserts in the code and that is known.
     named:    [HirInsertedName];
     inserted: [HirInsertedCode];
@@ -331,8 +343,8 @@ type struct HirEnvironments {
     open(mut &this, inside: Option<HirEnvironmentId>) -> HirEnvironmentId {
         const id: HirEnvironmentId = HirEnvironmentId { index: this.held.length() as u32 };
         this.held.push(HirEnvironment {
-            inside: inside, is_made: false, placed: null, pass: null, bound: HashMap::<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>::new(), given: [], several: [],
-            types: [], decided: [], repeated: [], named: [], inserted: [], is_over: false, placed_names: [],
+            inside: inside, is_made: false, placed: null, pass: null, put_in: Option::None, bound: HashMap::<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>::new(), given: [], several: [],
+            types: [], decided: [], repeated: [], put: [], named: [], inserted: [], is_over: false, placed_names: [],
         });
         return id;
     }
@@ -350,6 +362,20 @@ type struct HirEnvironments {
         }
         return id;
     }
+
+    /// Say that the code of the environment `id` was given `value` as `name`.
+    capture(mut &this, id: HirEnvironmentId, name: SymbolID, value: HirCapturedId) -> void {
+        this.held[id.index as i64].bound.insert(name.table_key(), HirMeaning::Captured(value));
+    }
+
+    /// Say that `from` puts the code of the environment `id` among a module's
+    /// items.
+    put_by(mut &this, id: HirEnvironmentId, from: PastedFrom*) -> void { this.held[id.index as i64].pass = from; }
+
+    /// Say that made code, whose environment is `id`, is put among the items that
+    /// stand in the environment `around`.
+    put_in(mut &this, id: HirEnvironmentId, around: HirEnvironmentId) -> void { this.held[id.index as i64].put_in = Option::Some(around); }
+
 
     /// The environment of code made from a template written in the environment
     /// `inside`, where each of `names` is what was captured for it, from `first`
@@ -478,6 +504,19 @@ type struct HirEnvironments {
     /// are known.
     repeated_in(&this, id: HirEnvironmentId) -> &[HirPasses] { return &this.held[id.index as i64].repeated; }
 
+    /// Say that `form`, written in the environment `id` among a module's items,
+    /// puts `placed` there.
+    put(mut &this, id: HirEnvironmentId, form: CompileTimeForm*, placed: [HirPlacedEntries]) -> void {
+        this.held[id.index as i64].put.push(HirPutItems { form: form, placed: placed });
+    }
+
+    /// What `form`, written in the environment `id`, puts among a module's
+    /// items; none before that is known.
+    put_at(&this, id: HirEnvironmentId, form: CompileTimeForm*) -> Option<&[HirPlacedEntries]> {
+        for (known in this.held[id.index as i64].put.iterate_references()) { if (known.form == form) { return Option::Some(&known.placed); } }
+        return Option::None;
+    }
+
     /// Say what a name inserted in the environment `id` is.
     name(mut &this, id: HirEnvironmentId, named: HirInsertedName) -> void { this.held[id.index as i64].named.push(named); }
 
@@ -509,7 +548,11 @@ type struct HirEnvironments {
         const environment: &HirEnvironment = &this.held[id.index as i64];
         const found: Option<HirMeaning> = environment.bound.get(&name.table_key());
         if (found.is_some()) { return found; }
-        return this.meaning_of(environment.inside?, name);
+        const around: Option<HirMeaning> = match (environment.inside) {
+            Option::Some(outer) => { this.meaning_of(outer, name) }
+            Option::None        => { Option::None }
+        };
+        return if (around.is_some()) { around } else { this.meaning_of(environment.put_in?, name) };
     }
 
     /// What `name` is that the code around it declares, seen from the environment
@@ -548,7 +591,11 @@ type struct HirEnvironments {
         }
         // What was captured of it stands for it.
         if (environment.bound.contains_key(&name.table_key())) { return Option::None; }
-        return this.code_of(environment.inside?, name);
+        const around: Option<HirGivenCode> = match (environment.inside) {
+            Option::Some(outer) => { this.code_of(outer, name) }
+            Option::None        => { Option::None }
+        };
+        return if (around.is_some()) { around } else { this.code_of(environment.put_in?, name) };
     }
 
     /// The pieces of code `name` stands for, seen from the environment `id`;
@@ -557,6 +604,10 @@ type struct HirEnvironments {
         const environment: &HirEnvironment = &this.held[id.index as i64];
         for (given in environment.several.iterate_references()) { if (given.name == name) { return Option::Some(given); } }
         if (environment.bound.contains_key(&name.table_key())) { return Option::None; }
-        return this.pieces_of(environment.inside?, name);
+        const around: Option<&HirGivenPieces> = match (environment.inside) {
+            Option::Some(outer) => { this.pieces_of(outer, name) }
+            Option::None        => { Option::None }
+        };
+        return if (around.is_some()) { around } else { this.pieces_of(environment.put_in?, name) };
     }
 }

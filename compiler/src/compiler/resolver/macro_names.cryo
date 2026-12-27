@@ -7,11 +7,11 @@
 namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{
-    CalledMacro, CodeReturns, DeclaredInForm, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
+    CalledMacro, CodeReturns, DeclaredInForm, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, Res, ResBase, ResSlot, SymbolID, SymbolStr, QualifiedName };
-import compiler::diag::{ Applicability, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
+import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
     AskedOfCode, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl,
@@ -58,7 +58,7 @@ implement struct NameResolver {
             Option::Some(question) => {
                 if (node.calls_macro()) {
                     const what: String = f"`{this.name_called(node.callee)}` is a function, not a macro";
-                    this.ctx.diagnostics.emit(NameContext::call_with_needless_mark(what, node.callee.span, node.macro_mark));
+                    this.ctx.diagnostics.emit(NameContext::call_with_needless_mark(what, node.callee.span, node.macro_mark, false));
                 }
                 this.walk_code_question(e, node, question, arguments);
                 return;
@@ -224,7 +224,8 @@ implement struct NameResolver {
         }
         if (is_function) { what = f"`{written}` is a function, not a macro"; }
         if (is_member) { what = f"`{this.name_called(node.callee)}` is a member of `{QualifiedName::parent_of(written)}`, not a macro"; }
-        mut d: Diagnostic = NameContext::call_with_needless_mark(what, node.callee.span, node.macro_mark);
+        const is_put: boolean = is_function && this.put_here != null && ExpressionNode::call_of(this.put_here) == node;
+        mut d: Diagnostic = NameContext::call_with_needless_mark(what, node.callee.span, node.macro_mark, is_put);
         const declared: DeclarationNode* = if (is_function) { this.ctx.declared.declaration_of(if (member.is_valid()) { member } else { named.def_id() }) } else { null };
         if (declared != null) { d = d.also_at(declared.name_span, f"`{written}` is declared here"); }
         this.ctx.diagnostics.emit(d);
@@ -484,6 +485,7 @@ implement struct NameResolver {
     /// end with it.
     walk_entries(mut &this, held: &FormEntries, word: string) -> void {
         if (!held.are_statements()) {
+            this.walk_names_in(held);
             for (mut i: i64 = 0; i < held.entries.length(); i++) { this.walk_node(held.entries[i]); }
             return;
         }
@@ -494,6 +496,11 @@ implement struct NameResolver {
             const declared: DeclarationNode* = held.entries[i].as_stmt().declares();
             if (declared != null) { this.declared_in_forms.push(DeclaredInForm { declaration: declared, word: word, written: declared.name_span }); }
         }
+    }
+
+    /// Resolve what `$` inserts for a name of the items `held`.
+    walk_names_in(mut &this, held: &FormEntries) -> void {
+        for (each in held.names.iter()) { this.walk_inserted_name(&WrittenName::Insertion(each.inserted), NameOwner::InItems(each.part)); }
     }
 
     /// The form before whose braces declare the variable `name`, and where;
@@ -1009,9 +1016,7 @@ implement struct NameResolver {
         }
         this.declare_parameters(&named, "block");
         this.visit_block_contents(block);
-        mut declared: PlacedNames = this.names_here();
-        declared.end = SymbolID::invalid();
-        this.ctx.resolutions.open_block(block.id, declared);
+        this.open_code(block);
         this.resolver.exit_scope();
     }
 
@@ -1069,9 +1074,16 @@ implement struct NameResolver {
             PieceOfCode::Block(block)     => {
                 const outside: boolean = this.in_loop;
                 this.in_loop = outside || code.kind == CodeKind::Loop;
+                // What it declares for a file may name what the code around it
+                // there declares: what is wrong is said there.
+                const said: Option<CheckAround> = if (block.as_block().declares()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None };
                 match (value.kind) {
                     ExprKind::Code(written) => { this.walk_code_block(block, &written.parameters, value.span); }
                     _                       => { this.walk_expr(value); }
+                }
+                match (said) {
+                    Option::Some(around) => { this.ctx.diagnostics.end_check(around); }
+                    Option::None         => { }
                 }
                 this.in_loop = outside;
             }
@@ -1532,6 +1544,31 @@ implement struct NameResolver {
         d = d.at_with_label(span, f"`$` makes the name `{written}` here");
         this.ctx.diagnostics.emit(d.help(f"write its name: `{written}!(...)`"));
         return Res::Err;
+    }
+
+    /// Where the code the walk is in is put, and where the code around that is,
+    /// for as long as a function made it.
+    places_put_at(&this) -> [PlacedNames] {
+        mut places: [PlacedNames] = [];
+        mut code: PutCode* = this.put;
+        while (code != null) {
+            match (code.put_at) {
+                Option::Some(names) => { places.push(names); }
+                Option::None        => { break; }
+            }
+            code = code.around;
+        }
+        return places;
+    }
+
+    /// The value `name` where the code the walk is in is put; invalid where
+    /// nothing there has it.
+    value_where_put(&this, name: SymbolStr) -> SymbolID {
+        for (names in this.places_put_at().iterate_references()) {
+            const found: [SymbolID] = this.resolver.values_before(name, ScopeID::new(names.scope), names.end);
+            if (!found.is_empty()) { return found[0]; }
+        }
+        return SymbolID::invalid();
     }
 
     /// Resolve what the insertion `e` pastes, where a type stands when

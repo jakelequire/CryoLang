@@ -5,7 +5,7 @@
 namespace compiler::resolver::name_context;
 
 import compiler::ast::{ CompileTimeForm, DeclarationNode, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, NodeId, Visibility, WrittenName };
-import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, ForPass, SourceSpan, Suggestion };
+import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, ForPass, SourceSpan, Suggestion, SuggestionPart };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
 import compiler::names::{ DeclVisibility, DefId, DefKey, DefKind, DefTable, InternTable, LangItem, SymbolID, SymbolStr };
 import compiler::resolver::{ Declared, DeclaredExtent, NamedDefinitions, Resolutions, Resolver, ScopeID, Symbol, SymbolKind };
@@ -36,15 +36,21 @@ type struct AliasPathRef {
     deferred: boolean;
 }
 
-/// How things stood before the names of one piece of the program were tried.
-type struct NameTrial {
-    around:      CheckAround;
-    before:      DiagnosticSnapshot;
+/// How much was declared before some code was resolved that may be left out
+/// again.
+type struct DeclaredSoFar {
     declared:    DeclaredExtent;
     claims:      i64;
     aliases:     i64;
     alias_paths: i64;
-    follow_ups:  i64;
+}
+
+/// How things stood before the names of one piece of the program were tried.
+type struct NameTrial {
+    around:     CheckAround;
+    before:     DiagnosticSnapshot;
+    declared:   DeclaredSoFar;
+    follow_ups: i64;
 }
 
 /// What becomes of code that names what is not declared.
@@ -162,11 +168,14 @@ type struct NameContext {
     }
 
     /// The refusal of a call written with a `!`, at `mark`, whose `callee` is no
-    /// macro, `what` saying so.
-    static call_with_needless_mark(what: String, callee: SourceSpan, mark: SourceSpan) -> Diagnostic {
+    /// macro, `what` saying so.  Where it is a function called among a file's
+    /// declarations, `is_put`, `#` is what puts its code there.
+    static call_with_needless_mark(what: String, callee: SourceSpan, mark: SourceSpan, is_put: boolean) -> Diagnostic {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, what);
         d = d.at_with_label(callee, "called with `!`, which only a macro is");
-        return d.suggest(Suggestion::machine_applicable(mark, "", "remove the `!`"));
+        if (!is_put) { return d.suggest(Suggestion::machine_applicable(mark, "", "remove the `!`")); }
+        const parts: [SuggestionPart] = [SuggestionPart::new(callee.start_point(), "#"), SuggestionPart::new(mark, "")];
+        return d.suggest(Suggestion::multipart(parts, "run it with `#`, which puts the code it gives here", Applicability::MachineApplicable));
     }
 
     /// What `name` is bound to in `module_` where that is a macro called on a
@@ -250,10 +259,23 @@ type struct NameContext {
     begin_trial(mut &this) -> NameTrial {
         this.resolutions.begin_trial();
         return NameTrial {
-            around: this.diagnostics.begin_check(true), before: this.diagnostics.snapshot(), declared: this.declared.extent(),
-            claims: this.lang_claims.length(), aliases: this.alias_decls.length(), alias_paths: this.alias_paths.length(),
-            follow_ups: this.follow_ups,
+            around: this.diagnostics.begin_check(true), before: this.diagnostics.snapshot(), declared: this.declared_so_far(), follow_ups: this.follow_ups,
         };
+    }
+
+    /// How much is declared now, for `take_back_to`.
+    declared_so_far(&this) -> DeclaredSoFar {
+        return DeclaredSoFar {
+            declared: this.declared.extent(), claims: this.lang_claims.length(), aliases: this.alias_decls.length(), alias_paths: this.alias_paths.length(),
+        };
+    }
+
+    /// Take back what was declared since `before`.
+    take_back_to(mut &this, before: &DeclaredSoFar) -> void {
+        this.declared.take_back_to(before.declared);
+        this.lang_claims.truncate(before.claims);
+        this.alias_decls.truncate(before.aliases);
+        this.alias_paths.truncate(before.alias_paths);
     }
 
     /// Whether the piece tried in `trial` was refused for no more than names that
@@ -270,12 +292,7 @@ type struct NameContext {
         this.diagnostics.end_check(trial.around);
         const named: NamedDefinitions = this.resolutions.named_in_trial();
         this.resolutions.end_trial(is_known);
-        if (!is_known) {
-            this.declared.take_back_to(trial.declared);
-            this.lang_claims.truncate(trial.claims);
-            this.alias_decls.truncate(trial.aliases);
-            this.alias_paths.truncate(trial.alias_paths);
-        }
+        if (!is_known) { this.take_back_to(&trial.declared); }
         return if (is_known) { Option::Some(named) } else { Option::None };
     }
 
@@ -473,6 +490,15 @@ type struct NameContext {
         };
     }
 
+    /// Whether code in `use_module` may name the definition `d`, declared in
+    /// `home` with visibility `v`: as that module shows it, and as the file does
+    /// whose code declares it there.
+    shows(&this, v: Visibility, home: ModulePath, d: DefId, use_module: ModulePath) -> boolean {
+        if (this.reaches(v, home, use_module)) { return true; }
+        const written: SourceSpan = this.defs.span_of(d);
+        return written.pasted != null && this.reaches(v, this.module_of_file(written.file), use_module);
+    }
+
     /// Whether the definition `d` may not be named from `use_module`, by the
     /// visibility its registration recorded (`reaches`).
     ///
@@ -490,7 +516,7 @@ type struct NameContext {
         }
         const v: Visibility = this.declared_visibility(d);
         if (v == Visibility::Public) { return false; }
-        return !this.reaches(v, this.declaring_module(d), use_module);
+        return !this.shows(v, this.declaring_module(d), d, use_module);
     }
 
     /// The refusal (E0353) of a call, at `span` in `caller`, of the function

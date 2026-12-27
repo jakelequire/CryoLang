@@ -8,13 +8,14 @@
 ///
 /// The items in the braces of a `#for` are read again for each pass, and so are
 /// those whose names `$` inserts once these are known: what each declares is a
-/// declaration of its own, as any other of a file.
+/// declaration of its own, as any other of a file.  Code that is put among a
+/// file's declarations is read there in the same way.
 
 namespace compiler::hir::made_text;
 
-import compiler::ast::{ CodeAnnotation, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, InsertedPart, Node, NodeNumbering, PieceOfCode };
-import compiler::diag::{ DiagnosticSnapshot, PastedFrom, SourceSpan };
-import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEnvironmentId, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirRunPlace, HirStanding };
+import compiler::ast::{ CodeAnnotation, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, InsertedPart, ItemsOfCode, Node, NodeNumbering, PieceOfCode, Stmt };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan };
+import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirRunPlace, HirStanding, HirWrittenSite };
 import compiler::names::{ SymbolID, SymbolStr };
 import compiler::parser::{ KnownName, Parser };
 import compiler::passes::{ ASTValidationPass, ConfigGatingPasses };
@@ -139,12 +140,94 @@ implement struct HirLowering {
             return [Node::Decl(named)];
         }
         match (*form) {
-            CompileTimeForm::For(_) => { return this.items_of(placed.entries, placed.environment); }
-            _                       => { }
+            CompileTimeForm::For(_) | CompileTimeForm::Code(_) => { return this.items_of(placed.entries, placed.environment); }
+            _                                                  => { }
         }
         mut items: [Node] = [];
         items.append(&placed.entries.entries);
         return items;
+    }
+
+    /// The pieces of code that `given`, written where lowering stands, puts among
+    /// a module's items, one after another; what is none of its declarations is
+    /// refused.
+    items_put(mut &this, given: ExpressionNode*) -> [HirPlacedEntries] {
+        mut placed: [HirPlacedEntries] = [];
+        const code: HirGivenCode = match (this.code_inserted_at(given, this.place.environment)) {
+            Option::Some(found) => { found }
+            Option::None        => { return placed; }
+        };
+        const written: string = ExpressionNode::spell(given, this.intern);
+        for (piece in code.pieces()) {
+            const outside: HirPlace = this.enter(&piece, given.span, null);
+            const at: SourceSpan = given.span.pasted_by(outside.pasted);
+            match (piece.piece) {
+                PieceOfCode::Block(block)                                                     => {
+                    match (this.block_put(block)) {
+                        Option::Some(entries) => {
+                            if (piece.place.maker != null) { this.environments.put_in(this.place.environment, outside.environment); }
+                            const names: PlacedNames = this.answers.table().in_block(block.id).unwrap();
+                            placed.push(HirPlacedEntries {
+                                entries: entries, environment: this.place.environment,
+                                put_by: if (piece.place.maker != null) { HirEntriesOf::Made(names) } else { HirEntriesOf::Given(names) },
+                            });
+                        }
+                        Option::None          => { this.refuse_put(written, at, piece.piece, HirLowering::held_in(block)); }
+                    }
+                }
+                PieceOfCode::Expression(inner) if (ExpressionNode::pasted_value(inner) != null) => { placed.append(&this.items_put(inner)); }
+                PieceOfCode::Expression(_)                                                    => { this.refuse_put(written, at, piece.piece, "an expression"); }
+                PieceOfCode::Type(_)                                                          => { this.refuse_put(written, at, piece.piece, "a type"); }
+            }
+            this.place = outside;
+        }
+        return placed;
+    }
+
+    /// What the call at `site` puts among a module's items, where lowering stands
+    /// in the code of the macro it calls, `body`.
+    macro_put(mut &this, body: Stmt*, site: &HirWrittenSite) -> [HirPlacedEntries] {
+        match (this.block_put(body)) {
+            Option::Some(entries) => {
+                const names: PlacedNames = this.answers.table().in_block(body.id).unwrap();
+                return [HirPlacedEntries { entries: entries, environment: this.place.environment, put_by: HirEntriesOf::Macro(names) }];
+            }
+            Option::None          => {
+                this.refuse_put(f"{this.place.pasted.name}!(...)".into_raw(), site.span, PieceOfCode::Block(body), HirLowering::held_in(body));
+                return [];
+            }
+        }
+    }
+
+    /// The declarations of `block`, in whose code lowering stands, which is put
+    /// among a module's items; none where it holds statements.
+    private block_put(mut &this, block: Stmt*) -> Option<FormEntries*> {
+        const items: ItemsOfCode* = block.as_block().items;
+        if (items == null) { return Option::None; }
+        this.read_items(items);
+        this.environments.put_by(this.place.environment, this.place.pasted);
+        return Option::Some(&items.list);
+    }
+
+    /// Read `items` as declarations.  Code none of which declares something for
+    /// a file is read so where it is first put among some.
+    private read_items(mut &this, items: ItemsOfCode*) -> void {
+        if (items.declares() || items.is_read) { return; }
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        Parser::read_items_in(items, this.place.pasted, this.ctx.source);
+        this.end_tree();
+    }
+
+    /// What `block`, which declares nothing for a file, holds, for a message.
+    private static held_in(block: Stmt*) -> string { return if (block.as_block().only_value() == null) { "statements" } else { "a value" }; }
+
+    /// Refuse `written`, which stands at `at` among a module's items, whose code
+    /// `piece` is `what`.
+    private refuse_put(&this, written: string, at: SourceSpan, piece: PieceOfCode, what: string) -> void {
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"declarations stand here, and `{written}` gives {what}")
+            .at_with_label(at, f"{what}, not a declaration")
+            .with_note_at("this is the code it gives", piece.span())
+            .help("a file holds declarations only: put this code in the body of a function"));
     }
 
     /// Stop numbering the nodes of a tree, and make room for what is said of

@@ -562,16 +562,16 @@ PatElem            ::= "_" | "mut"? Ident | Literal
 (* The parser reads everything in this section.  A macro is declared, exported
    and imported like a function, and called with a `!` after its name; the
    names in it are resolved where it is declared.  What nothing expands yet is refused where it is written (E0120):
-   a macro or another item declared in a macro or in a function, a parameter
-   with `...`, an insertion that names a declaration, a macro or what a struct
-   literal makes where no `#for` around the declarations of a file holds it,
-   one that is a pattern alone or
-   stands for items, and what `#` begins except `#return`, `#const` among
-   statements, `#if` and `#for` among the declarations of a file, `import`
-   apart, among statements, the arms of a `match`, the
-   elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
-   call of the program's own function where a value, a statement or a type
-   is, `#type T` as a value,
+   a macro declared in a function, an insertion that names a declaration, a
+   macro or what a struct literal makes where neither a piece of code nor a
+   `#for` around the declarations of a file holds it, one that is a pattern
+   alone or stands for members, and what `#` begins except `#return`, `#const`
+   among statements, `#if` and `#for` among the declarations of a file,
+   `import` apart, among statements, the arms of a `match`, the
+   elements of an array and the arguments of a call that is no macro's,
+   `#error` and `#warning` in a body and among the declarations of a file, a
+   call of the program's own function where a value, a statement, a type or a
+   declaration of a file is, `#type T` as a value,
    `#block { ... }` and `#expression ...` too, what makes a text into code, the types `#field`, `#variant`,
    `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop` of
    what code that runs while compiling holds, and the last four of a macro's parameters.  *)

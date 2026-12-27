@@ -1513,7 +1513,7 @@ macro slot(index: i32) {
 function main() -> i32 { return slot!(3) - 3; }   // slot!(12) would stop the build, at this call
 ```
 
-Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Outside a function or a macro both are refused (`E0120`).
+Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Among the declarations of a file both stand by themselves, as `#error("...");`, and an `#if` around one decides there too.
 
 After the message, `at:` names what the report is about, which is then underlined in the place of the line itself: the code a macro is given, a piece of the program that is declared somewhere, such as a field, or a part of a text that the program writes. `help:` is a text that says what to do about it. Each is written at most once (`E0111`, `E0200`). Where `#error` reports what a macro is given, no other error is reported of what that call pastes.
 
@@ -1661,7 +1661,7 @@ function main() -> i32 {
 }
 ```
 
-It is then the nearest one declared before that place. Where other code is around it there, that is what this code declares, and then what is around it in turn. For code that `replace` put in place of a part, that is what the part could name, and then what there is where the changed code is put. A variable of a function that ran while compiling is over by then and is never meant. A name found in neither place is refused where the code is put, with a note at the name (`E0201`, `E0202`), so a misspelled name in code that is put nowhere is not reported. A type and a macro are always those where the code is written.
+It is then the nearest one declared before that place, and among the declarations of a file it is one that the file declares or imports. Where other code is around it there, that is what this code declares, and then what is around it in turn. For code that `replace` put in place of a part, that is what the part could name, and then what there is where the changed code is put. A variable of a function that ran while compiling is over by then and is never meant. A name found in neither place is refused where the code is put, with a note at the name (`E0201`, `E0202`), so a misspelled name in code that is put nowhere is not reported. A type and a macro are always those where the code is written.
 
 `$name` in it puts other code in, and is one operand there: an `$result + $part` put before `* 2` is multiplied as a whole. `$` inserts code or a name and never a number or a text, which are written by their names (`E0111`). An `#if` or a `#for` in it is decided when the code is put somewhere, by the values the code remembers.
 
@@ -1875,6 +1875,36 @@ Each time the code is written, called a pass, the name after `#for` is that item
 | `($"LIMIT_" + which)` | which the parts of the sum are when put together |
 
 What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written, among what the module declares and imports, so a local is not found by it, and it is refused as any other name is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
+
+**Putting declarations in a file.** A `#` call of a function that gives a block, followed by `;`, stands among the declarations of a file, and puts there what the block declares:
+
+```cryo
+type struct Unit { name: string; seconds: i64; }
+
+function units() -> [Unit] { return [Unit { name: "minute", seconds: 60 }, Unit { name: "hour", seconds: 3600 }]; }
+
+function lengths() -> #block {
+    mut all: #block = #block { };
+    for (unit in units()) { all.add(#block { const ($unit.name + "_length"): i64 = unit.seconds; }); }
+    return all;
+}
+
+#lengths();                                // minute_length and hour_length
+
+function getters() -> [#block] {
+    mut each: [#block] = [];
+    #for (name in ["low", "high"]) {
+        each.push(#block { function ($f"is_{name}")(text: string) -> boolean { return text == name; } });
+    }
+    return each;
+}
+
+#for (getter in getters()) { $getter; }    // is_low and is_high
+
+function main() -> i32 { return if (is_high("high")) { (hour_length / minute_length) as i32 - 60 } else { 1 }; }
+```
+
+It is the file's as though it were written there: the whole file may use it, above and below, and so may every file that imports it. A piece of code that holds a function, a type, an `implement` block or a macro is made of declarations only, the `#if`s, `#for`s and calls that put more of them included, and one with a statement beside them is refused (`E0111`). A block of constants and variables alone is good in both places. What gives statements, a value or a type is refused among declarations, and what declares something for a file is refused in a body (`E0111`). The function that gives the code runs before what it gives is there, so it may not need any of that (`E0201`, `E0202`, `E0203`). A macro is called there too ([section 4.7](#47-macros)).
 
 **Repeating declarations.** A `#for` around declarations of a file declares what is in it once for each item. What the passes declare is the file's, so each needs a name of its own, put together the same way:
 
@@ -2203,7 +2233,7 @@ A value is worked out once, in the order the call is written, before the macro's
 
 Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). An argument given by name, as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
 
-**What the code means.** The names in a macro's body are resolved in the macro's own module, once, so a macro may use what is private there, wherever it is called. Code the caller gives means what it does where the caller wrote it. No name in the macro's code is the caller's, and none of its own is seen by the caller, so neither has to avoid the other's. The name of the macro itself is the one the module declares or imports, whatever the locals of the function are.
+**What the code means.** The names in a macro's body are resolved in the macro's own module, once, so a macro may use what is private there, wherever it is called. Code the caller gives means what it does where the caller wrote it. No name in the macro's code is the caller's, and in a body none of its own is seen by the caller, so neither has to avoid the other's. The name of the macro itself is the one the module declares or imports, whatever the locals of the function are.
 
 **The value of a call** is the macro's last line, written without its `;`. A macro declares no return type.
 
@@ -2231,6 +2261,36 @@ function main() -> i32 {
 ```
 
 The caller names the values before the block, or leaves one unread with `_`. Each value is worked out once for each paste, in order, as the type the macro says (`E0200`), and the names are as many as the values (`E0214`, `E0215`, `E0216`). Code handed on to another macro, `$body` where a parameter takes code, is of the kind that parameter takes and is given as many values (`E0214`).
+
+**Declaring with a macro.** A macro whose code is declarations is called among the declarations of a file, with a `;`, and what it declares is the file's from there on:
+
+```cryo
+type trait Named { name(&this) -> string; }
+
+macro counter(name: string, start: i32) {
+    mut ($name): i32 = start;
+
+    function ($"next_" + name)() -> i32 {
+        ($name) += 1;
+        return ($name);
+    }
+}
+
+macro named(T: #type, body: #block) {
+    implement trait Named for $T { name(&this) -> string { return T.text(); } }
+    $body;
+}
+
+counter!("tickets", 40);
+named!(i32, { const FIRST: i32 = 1; });
+
+function main() -> i32 {
+    next_tickets();
+    return next_tickets() - 42 + FIRST.name().length() as i32 - 3;
+}
+```
+
+Its functions, types and globals are visible to the whole file and to the files that import it, as any others, and are declared in the file that calls the macro. A second call declares them again, which is refused where the names are the same (`E0205`, `E0206`), so a macro that is called more than once is given a name to make them of. The names it uses still mean what they do where the macro is written, private ones included, and those of a block it is given mean what they do where the caller wrote them. A value the macro is given is worked out while compiling, once, and is a constant in what the macro declares (`E0651`).
 
 **Leaving.** What leads out of a macro's call depends on who wrote it:
 
