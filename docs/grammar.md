@@ -565,13 +565,13 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    a macro declared in a function, an insertion that names a declaration, a
    macro or what a struct literal makes where neither a piece of code nor a
    `#for` around declarations or members holds it, one that is a pattern
-   alone or stands for members, and what `#` begins except `#return`, `#const`
+   alone, and what `#` begins except `#return`, `#const`
    among statements, `#if` and `#for` among the declarations of a file,
    `import` apart, the members of what a file declares, statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's,
    `#error` and `#warning` in a body and among the declarations of a file, a
-   call of the program's own function where a value, a statement, a type or a
-   declaration of a file is, `#type T` as a value,
+   call of the program's own function where a value, a statement, a type, a
+   declaration of a file or a member of one is, `#type T` as a value,
    `#block { ... }` and `#expression ...` too, what makes a text into code, the types `#field`, `#variant`,
    `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop` of
    what code that runs while compiling holds, and the last four of a macro's parameters.  *)
@@ -599,12 +599,16 @@ CodeKind           ::= "#" ("expression" | "type" | "struct" | "enum" | "functio
                      | "#" ("block" | "loop") ("(" (Type ("," Type)*)? ")")?
                        (* the types are those of the values the block is given *)
 CodeBlock          ::= "{" (Statement | TopLevelItem)* Expr? "}"
-                       (* code that is pasted: it may hold any item a file does *)
+                     | "{" (Member | TraitMember | MethodImpl | EnumVariant ";")* "}"
+                       (* code that is pasted: it may hold any item a file does,
+                          or what the braces of a type, a trait or an implement
+                          block do.  EnumVariants that are statements too, `A;`
+                          and `A(b);`, are what the place they are put in holds *)
 
 (* What a macro's code inserts.  An Insertion stands wherever a name does - of
    a declaration, a member, a type, a pattern, a segment of a path - and
    wherever an expression, a type or a pattern does; followed by `;` it
-   stands for declarations or statements.  `$` takes the name alone, so a
+   stands for declarations, members or statements.  `$` takes the name alone, so a
    member of what it names is inserted as `($field.type)`: in an expression
    `$field.type` is the member `type` of what is inserted, and as a type it
    is refused (E0111).  An item of a list is inserted as `($parts[0])`, and
@@ -644,7 +648,8 @@ FormIf             ::= "#" "if" Cond "{" Entries "}"
 FormFor            ::= "#" "for" "("? (BindingName | TuplePattern) "in" Expr ")"? "{" Entries "}"
 
 (* A function run while compiling.  A Run is an expression or a type; followed
-   by `;` it stands for declarations or statements.  `error`, `warning` and
+   by `;` it stands for declarations, members or statements, and so does a
+   macro's call.  `error`, `warning` and
    `original` right after the `#` are the language's own, and so is a kind of
    code before `::`; a function that has one of those names is called by a path
    (`#checks::error()`).                                                   *)

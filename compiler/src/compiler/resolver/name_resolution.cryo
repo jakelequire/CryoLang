@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasPathRef, BoundImport, DeclaredSoFar, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasPathRef, BoundImport, DeclaredSoFar, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::intrinsics;
 import std::core::pair::{ Pair };
@@ -20,7 +20,7 @@ import std::core::option::{ Option };
 import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
     AlignofExpr, annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation, CodeExpr, CodeFunction, CompileTimeFor, CompileTimeForm,
-    DecidesCode, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock,
+    DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock,
     FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, KindKeyword,
     ImportStyle, InsertionExpr, IntrinsicDecl, ItemsOfCode, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl,
     NamedAnnotation, NamedArgumentExpr, NewExpr, Node, NodeId, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation, RangeExpr,
@@ -73,6 +73,12 @@ type struct SourcePlace {
     module:     ModulePath;
     scope:      u64;
     this_means: ThisMeaning;
+}
+
+/// What was around the scope of a member that a form left in its item.
+type struct AroundMember {
+    place: SourcePlace;
+    put:   PutCode*;
 }
 
 /// What a module offers under a name: the module that declares it, or the one
@@ -165,6 +171,8 @@ type struct NameResolver {
     /// The item whose members are being decided, while what decides a form among
     /// them is resolved; null elsewhere.
     members_decided:   DeclarationNode*;
+    /// Where that item stands, for code put in it; none where the walk is there.
+    item_stands:       Option<PlacedNames>;
     /// The name a type alias binds, while its target annotation is stamped:
     /// barred from the did-you-mean, since rewriting the target to it would
     /// make the alias its own meaning.  Empty elsewhere.
@@ -215,6 +223,7 @@ type struct NameResolver {
             put_here:          null,
             declared_in_forms: [],
             members_decided:   null,
+            item_stands:       Option::None,
             defining_type:     SymbolStr::empty(),
             naming_trait:      false,
             in_body:           false,
@@ -901,8 +910,15 @@ type struct NameResolver {
                 this.close_repeated();
                 this.ctx.resolutions.defer(outside);
             }
-            CompileTimeForm::Named(items)                                => { this.resolve_deciders_of(items); }
-            CompileTimeForm::Code(given)                                 => {
+            CompileTimeForm::Named(items)                                => {
+                this.ctx.resolutions.place(id, this.names_here());
+                this.resolve_deciders_of(items);
+            }
+            CompileTimeForm::Code(given, list)                           => {
+                this.ctx.resolutions.place(given.id, this.names_here());
+                // What `$` inserts among variants may be the name of one, and is
+                // resolved with the names in the list.
+                if (list.is_variants() && ExpressionNode::insertion_of(given) != null) { return; }
                 const outside: boolean = this.ctx.resolutions.defer(true);
                 this.put_here = given;
                 this.walk_expr(given);
@@ -956,7 +972,14 @@ type struct NameResolver {
             return Option::Some(Res::Err);
         }
         const target: WrittenPath = WrittenPath::single(block.target_type, block.target_type_span);
-        return match (this.type_spelling_res(&target, span)) {
+        const outside: SourcePlace = this.place();
+        match (this.item_stands) {
+            Option::Some(names) => { this.resolver.restore_scope(names.module, names.scope); }
+            Option::None        => { }
+        }
+        const type_: ResSlot = this.type_spelling_res(&target, span);
+        this.resolver.restore_scope(outside.module, outside.scope);
+        return match (type_) {
             ResSlot::Answered(answer) => { Option::Some(answer) }
             _                         => { if (this.refuse_unbound_type(&target, block.target_type_span)) { Option::Some(Res::Err) } else { Option::None } }
         };
@@ -986,24 +1009,40 @@ type struct NameResolver {
     }
 
     /// Open a scope for `member`, written at `span`, one of an item that stands in
-    /// the scope `around`, with the names of the pass that left the member there;
-    /// whether one did, and the scope is to be closed.
-    private open_member(mut &this, member: NodeId, span: SourceSpan, around: ScopeID) -> boolean {
-        const seen: PlacedNames = match (this.ctx.resolutions.placed_at(member)) {
-            Option::Some(names) => { names }
-            Option::None        => { return false; }
-        };
+    /// the scope `around`, where a form left the member there: with the names of
+    /// the pass that did, or those of the code that was put there.  What was around
+    /// it, for `close_member`; none where no scope is opened.
+    private open_member(mut &this, member: NodeId, span: SourceSpan, around: ScopeID) -> Option<AroundMember> {
+        const seen: PlacedNames = this.ctx.resolutions.placed_at(member)?;
+        const outside: AroundMember = AroundMember { place: this.place(), put: this.put };
+        const code: PutCode* = this.ctx.resolutions.code_around(member);
+        // Code of another place names nothing of the item it is put in.
+        const is_of_item: boolean = code == this.put;
+        if (!is_of_item) { this.resolver.restore_scope(seen.module, seen.scope); }
+        this.put = code;
         this.resolver.enter_scope(ScopeKind::Block, "<member>", span);
-        this.resolver.show_names(ScopeID { id: seen.scope }, around);
-        return true;
+        if (is_of_item) { this.resolver.show_names(ScopeID { id: seen.scope }, around); }
+        return Option::Some(outside);
+    }
+
+    /// Close the scope that `open_member` opened, if it did.
+    private close_member(mut &this, opened: &Option<AroundMember>) -> void {
+        match (opened) {
+            Option::Some(outside) => {
+                this.resolver.exit_scope();
+                this.resolver.restore_scope(outside.place.module, outside.place.scope);
+                this.put = outside.put;
+            }
+            Option::None          => { }
+        }
     }
 
     /// Resolve the names of `member`, one of an item that stands in the scope
     /// `around`.
     private walk_member(mut &this, member: DeclarationNode*, around: ScopeID) -> void {
-        const is_opened: boolean = this.open_member(member.id, member.span, around);
+        const opened: Option<AroundMember> = this.open_member(member.id, member.span, around);
         this.walk_decl(member);
-        if (is_opened) { this.resolver.exit_scope(); }
+        this.close_member(&opened);
     }
 
     /// Resolve the names in `condition`, that of an `#if`, which is lowered when
@@ -1467,12 +1506,10 @@ type struct NameResolver {
     /// How `name`, that of a symbol of `kind`, is written to call it.
     private static written_to_call(name: string, kind: SymbolKind) -> string { return if (kind == SymbolKind::Macro) { f"{name}!".into_raw() } else { name }; }
 
-    /// Refuse a bare identifier no rib binds: E0202 when a call names it as
-    /// its callee, E0201 otherwise, with the help a writer needs - the
-    /// modules that do declare the leaf, or the nearest name in scope - and
-    /// stamp `Err`, so the report is made once, here, where the name was
-    /// written.
-    refuse_unbound_name(&this, e: ExpressionNode*, node: IdentifierExpr*) -> void {
+    /// The refusal of a bare identifier no rib binds: E0202 when a call names
+    /// it as its callee, E0201 otherwise, with the help a writer needs - the
+    /// modules that do declare the leaf, or the nearest name in scope.
+    private unbound_name(&this, e: ExpressionNode*, node: IdentifierExpr*) -> Diagnostic {
         const name: string = this.resolver.intern_table.resolve(node.name);
         const as_callee: boolean = this.callee == e;
         const as_macro: boolean = this.macro_callee == e;
@@ -1563,8 +1600,7 @@ type struct NameResolver {
                 Option::None                              => { }
             }
         }
-        this.ctx.diagnostics.emit(d);
-        this.ctx.resolutions.answer(e.id, Res::Err);
+        return d;
     }
 
     /// What a message says of `hidden`, where the code of a called macro declares
@@ -3698,6 +3734,20 @@ type struct NameResolver {
     visit_block_contents(mut &this, block: Stmt*) -> void {
         if (block == null) { return; }
         const b: BlockStmt* = block.as_block();
+        if (b.items != null && b.items.statement.has_location()) {
+            match (this.read_as_variants(&b.statements)) {
+                SaidOfVariants::Variants      => {
+                    this.ctx.resolutions.read_as(b.statements[0].id, Reading::Variants);
+                    return;
+                }
+                SaidOfVariants::Unknown(name) => {
+                    this.ctx.resolutions.read_as(b.statements[0].id, Reading::Variants);
+                    this.ctx.resolutions.refuse_in_body(b.statements[0].id, this.unbound_name(name, ExpressionNode::identifier_of(name)));
+                    return;
+                }
+                _                             => { }
+            }
+        }
         for (mut i: i64 = 0; i < b.statements.length(); i++) {
             this.walk_stmt(b.statements[i]);
         }
@@ -4489,8 +4539,9 @@ implement trait Walk for struct NameResolver {
         for (mut i: i64 = 0; i < node.fields.length(); i++) {
             const field_decl: DeclarationNode* = node.fields[i];
             const field: FieldDecl* = DeclarationNode::field_of(field_decl);
-            // A form among the members of some code declares them where it is put.
-            if (field != null) { this.resolver.declare_field(field.name.spelling(), field_decl.span); }
+            // A form among the members of some code declares them where it is put,
+            // and so is a field declared whose name `$` inserts.
+            if (field != null && field.name.inserted() == null) { this.resolver.declare_field(field.name.spelling(), field_decl.span); }
         }
 
         // Then walk them.  Declaring a field is not resolving what its type
@@ -4586,12 +4637,12 @@ implement trait Walk for struct NameResolver {
                 this.walk_decl(node.variants[i]);
                 continue;
             }
-            this.resolver.declare_enum_variant(variant.name.spelling(), node.variants[i].span);
+            if (variant.name.inserted() == null) { this.resolver.declare_enum_variant(variant.name.spelling(), node.variants[i].span); }
             // A payload is written type syntax; a variant carrying one spells
             // a type exactly as a field declaration does.
-            const is_opened: boolean = this.open_member(node.variants[i].id, node.variants[i].span, around);
+            const opened: Option<AroundMember> = this.open_member(node.variants[i].id, node.variants[i].span, around);
             this.stamp_annotation_list(&variant.associated_types);
-            if (is_opened) { this.resolver.exit_scope(); }
+            this.close_member(&opened);
         }
 
         this.resolver.exit_scope();
@@ -4603,9 +4654,9 @@ implement trait Walk for struct NameResolver {
         for (mut i: i64 = 0; i < node.variants.length(); i++) {
             const variant: EnumVariant* = DeclarationNode::variant_of(node.variants[i]);
             if (variant != null && variant.discriminant != null) {
-                const is_opened: boolean = this.open_member(node.variants[i].id, node.variants[i].span, around);
+                const opened: Option<AroundMember> = this.open_member(node.variants[i].id, node.variants[i].span, around);
                 this.walk_part(variant.discriminant, MadeOf::Value);
-                if (is_opened) { this.resolver.exit_scope(); }
+                this.close_member(&opened);
             }
         }
     }
@@ -4637,13 +4688,13 @@ implement trait Walk for struct NameResolver {
         // trait the way a where clause does, and is written in this file.
         for (mut i: i64 = 0; i < node.assoc_types.length(); i++) {
             if (node.assoc_types[i] == null) { continue; }
-            const is_opened: boolean = this.open_member(node.assoc_types[i].id, node.assoc_types[i].span, around);
+            const opened: Option<AroundMember> = this.open_member(node.assoc_types[i].id, node.assoc_types[i].span, around);
             for (mut j: i64 = 0; j < node.assoc_types[i].bounds.length(); j++) {
                 const tref: TraitRef* = &node.assoc_types[i].bounds[j];
                 this.stamp_trait_ref_identity(tref);
                 this.stamp_annotation_list(&tref.type_args);
             }
-            if (is_opened) { this.resolver.exit_scope(); }
+            this.close_member(&opened);
         }
 
         // Every signature is declared before any body is walked, so a default
@@ -4740,9 +4791,9 @@ implement trait Walk for struct NameResolver {
         // a method's does.  Both are read after the generic params are
         // declared, so a binding naming one is answered as that param.
         for (binding in node.assoc_bindings.iter()) {
-            const is_opened: boolean = this.open_member(binding.id, binding.span, around);
+            const opened: Option<AroundMember> = this.open_member(binding.id, binding.span, around);
             this.stamp_annotation(binding.annotation);
-            if (is_opened) { this.resolver.exit_scope(); }
+            this.close_member(&opened);
         }
         this.stamp_trait_bounds(&node.where_bounds);
 
@@ -4938,7 +4989,8 @@ implement trait Walk for struct NameResolver {
             // Refused here, as the name that does not exist that it is - a
             // function when a call names it, a value otherwise - and stamped
             // `Err` so no later stage reports it again or guesses at it.
-            this.refuse_unbound_name(e, node);
+            this.ctx.diagnostics.emit(this.unbound_name(e, node));
+            this.ctx.resolutions.answer(e.id, Res::Err);
             this.stamp_type_argument_list(&node.generic_args);
             return;
         }
@@ -5419,6 +5471,10 @@ implement trait Walk for struct NameResolver {
             _ => { }
         }
         CompileTimeForm::walk_children(node, this);
+    }
+
+    walk_decl_stmt(mut &this, s: Stmt*, node: DeclStmt*) -> void {
+        if (node.may_be_local()) { DeclStmt::walk_children(node, this); }
     }
 
     walk_loop(mut &this, s: Stmt*, node: LoopStmt*) -> void { this.walk_repeated(node.body); }
@@ -6067,6 +6123,21 @@ type struct NameResolutionPass {
         const names: PlacedNames = resolver.names_here();
         ctx.resolver.restore_scope(outside.module, outside.scope);
         return Option::Some(names);
+    }
+
+    /// Resolve what decides what `members` are, which `put` puts among those of
+    /// `item`: the names in them are those at `written`.  The item stands at
+    /// `around`.
+    static resolve_members_put(ctx: mut NameContext*, members: FormEntries*, item: DeclarationNode*, written: &PlacedNames, put: PutCode*, around: Option<PlacedNames>) -> void {
+        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        const outside: SourcePlace = resolver.place();
+        resolver.items_of = outside.module;
+        resolver.put = put;
+        resolver.members_decided = item;
+        resolver.item_stands = around;
+        ctx.resolver.restore_scope(written.module, written.scope);
+        resolver.resolve_deciders_in(members);
+        ctx.resolver.restore_scope(outside.module, outside.scope);
     }
 
     /// Resolve the names of those of `items`, of the module stood in, that are

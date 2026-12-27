@@ -9,12 +9,12 @@ import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf,
-    DeclarationNode, DeclKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems, InsertedPart, InsertionExpr, ItemsOfCode, KnownName, MacroDecl, MatchArmNode,
-    NamedArgumentExpr, Node, PastedAnnotation, Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, TraitBound,
-    TypeAnnotation, VarDecl, Visibility, WrittenName,
+    DeclarationNode, DeclKind, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems, InsertedPart, InsertionExpr, ItemsOfCode, KnownName, ListKind, MacroDecl, MatchArmNode,
+    NamedArgumentExpr, Node, PastedAnnotation, Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound,
+    TraitDecl, TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
 import compiler::names::{ SymbolStr };
-import compiler::parser::{ BlockUse, DecidedList, ForInHeader, GenericParameterList, Parser, ReadMember, ReadName };
+import compiler::parser::{ BlockUse, DecidedList, ForInHeader, GenericParameterList, MembersOfCode, Parser, ReadMember, ReadName };
 import std::core::mem;
 
 
@@ -27,44 +27,6 @@ type struct UnavailableForm {
     /// The part of it the refusal points at.
     head:    SourceSpan;
 }
-
-/// A list that `#if`, `#for` and `#const` may stand in, with what reading an
-/// entry of it asks for.
-type enum ListKind {
-    /// Whether they are a piece of code, which may hold any item.
-    Statements(boolean);
-    Items;
-    /// A type's, and the visibility of a member that writes none.
-    Members(Visibility);
-    Variants;
-    TraitMembers;
-    /// Whether the block implements a trait.
-    ImplementationMembers(boolean);
-    /// The visibility of a member that writes none.
-    ExternMembers(Visibility);
-    /// Whether each arm of the `match` gives a value.
-    Arms(boolean);
-    /// The arms of a `static match`.
-    TypeArms;
-    Elements;
-    Arguments;
-}
-
-implement enum ListKind {
-    is_items(&this) -> boolean { return match (this) { ListKind::Items => { true } _ => { false } }; }
-
-    /// Whether the entries are members of an item.
-    is_members(&this) -> boolean {
-        return match (this) {
-            ListKind::Members(_) | ListKind::Variants | ListKind::TraitMembers | ListKind::ImplementationMembers(_) | ListKind::ExternMembers(_) => { true }
-            _ => { false }
-        };
-    }
-
-    /// Whether `#if` and `#for` are expanded in the list.
-    takes_choices(&this) -> boolean { return match (this) { ListKind::TypeArms => { false } _ => { true } }; }
-}
-
 
 implement struct Parser {
 
@@ -487,7 +449,7 @@ implement struct Parser {
         const length: i64 = this.after_group(0);
         if (this.opens_name_in_parentheses(0)) {
             const (inner, closing): (SourceSpan, SourceSpan) = (this.span_from_token(this.peek_at(2)), this.span_from_token(this.peek_at(length - 2)));
-            for (mut read: i64 = 0; read < length; read++) { this.advance(); }
+            this.pass_group();
             this.error_count += 1;
             const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "what `$` inserts has parentheses of its own inside the name's").at_with_label(inner, "one pair is enough");
             this.ctx.diagnostics.emit(refusal.suggest(Suggestion::multipart([SuggestionPart::new(inner, ""), SuggestionPart::new(closing, "")],
@@ -508,7 +470,7 @@ implement struct Parser {
         }
         text.append("\")");
         const open: Token = this.current();
-        for (mut read: i64 = 0; read < length; read++) { this.advance(); }
+        this.pass_group();
         this.error_count += 1;
         const span: SourceSpan = this.span_from(open);
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "these parentheses make no name").at_with_label(span, "the name of a declaration stands here");
@@ -582,7 +544,7 @@ implement struct Parser {
     note_inserted_name(mut &this, name: &ReadName, part: InsertedPart) -> void {
         const inserted: ExpressionNode* = if (name.stands_for != null) { name.stands_for } else { name.name.inserted() };
         if (inserted == null) { return; }
-        if (this.in_form_items) {
+        if (this.in_form_items || part == InsertedPart::Variant) {
             if (name.stands_for != null || this.known_name(inserted).is_none()) { this.inserted_names.push(InsertedInItems { inserted: inserted, part: part }); }
             return;
         }
@@ -638,8 +600,20 @@ implement struct Parser {
         return length > 0 && this.peek_at(at + length).kind == TokenType::Semicolon;
     }
 
+    /// Whether `$` at the cursor inserts what is known to be the name of a
+    /// variant, and not what only stands for it.
+    at_known_variant(&this) -> boolean {
+        const length: i64 = this.insertion_length(0);
+        if (length == 0 || this.has_only_stand_ins) { return false; }
+        const inserted: SourceSpan = SourceSpan::covering(this.current_span(), this.span_from_token(this.peek_at(length - 1)));
+        for (known in this.known_names.iterate_references()) {
+            if (known.inserted.is_at(&inserted.pasted_by(known.inserted.pasted))) { return known.name.is_some(); }
+        }
+        return false;
+    }
+
     /// Whether a macro is called by its name `offset` tokens ahead.
-    private is_macro_call(&this, offset: i64) -> boolean {
+    is_macro_call(&this, offset: i64) -> boolean {
         mut at: i64 = offset;
         while (this.peek_at(at).kind == TokenType::Identifier && this.peek_at(at + 1).kind == TokenType::ColonColon) { at += 2; }
         return this.peek_at(at).kind == TokenType::Identifier && this.is_macro_mark(at + 1);
@@ -669,19 +643,17 @@ implement struct Parser {
         } else {
             mut given: ExpressionNode* = null;
             if (this.insertion_length(0) == 0) {
-                const head: SourceSpan = SourceSpan::covering(this.current_span(), this.span_from_token(this.peek_at(1)));
                 given = this.parse_expression();
                 if (given != null && !ExpressionNode::may_declare(given)) { this.refuse_value_declared(given); }
-                if (given != null && !list.is_items()) { this.note_unavailable("declaring members with a macro's call or a `#` call", given.span, head); }
             } else {
                 const inserted: ReadName = this.take_name_or_code();
                 given = ExpressionNode::named(inserted.name, inserted.span);
-                if (!list.is_items()) { this.note_unavailable("declaring members with a piece of code", given.span, given.span); }
+                if (list.is_variants()) { this.note_inserted_name(&inserted, InsertedPart::Variant); }
             }
             // Nothing is read, nor passed, where a mistake before it was not
             // got over.
             if (given == null) { this.synchronize(); } else { this.consume(TokenType::Semicolon, "`;`"); }
-            form = new CompileTimeForm::Code(given);
+            form = new CompileTimeForm::Code(given, list);
         }
         if (marked) {
             this.error_count += 1;
@@ -705,11 +677,6 @@ implement struct Parser {
         // The item does not wait for the forms that this one holds: what it leaves
         // says what they are.
         this.waits_for_members = waits;
-        if (this.scope_depth > 0) {
-            this.note_unavailable("choosing or repeating the members of a type declared in a function", form.span, form.span.start_point());
-            members.push(Node::Decl(form));
-            return;
-        }
         for (mut i: i64 = 0; i < this.decided_forms.length(); i++) {
             const written: SourceSpan = this.decided_forms[i].written;
             if (!written.is_at(&form.span.pasted_by(written.pasted))) { continue; }
@@ -721,7 +688,8 @@ implement struct Parser {
             }
             return;
         }
-        this.waits_for_members = true;
+        // A type is refused in the body of a function, which waits for nothing.
+        this.waits_for_members = this.scope_depth == 0;
         members.push(Node::Decl(form));
     }
 
@@ -741,14 +709,7 @@ implement struct Parser {
         } else {
             this.error_unexpected();
         }
-        this.panic_mode = false;
-        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
-            const opens_body: boolean = this.check(TokenType::LBrace);
-            const ends_here: boolean = opens_body || this.check(TokenType::Semicolon);
-            const length: i64 = this.after_group(0);
-            for (mut read: i64 = 0; read < length; read++) { this.advance(); }
-            if (ends_here) { return; }
-        }
+        this.pass_over_member();
     }
 
     /// Whether a statement is at the cursor, among the members of an item, and no
@@ -757,11 +718,16 @@ implement struct Parser {
         if (!this.is_statement_start()) { return false; }
         const next: TokenType = this.peek_at(1).kind;
         if (next == TokenType::Colon || next == TokenType::LAngle) { return false; }
-        if (next != TokenType::LParen) { return true; }
-        const first: i64 = if (this.peek_at(2).kind == TokenType::KwMut) { 3 } else { 2 };
+        return next != TokenType::LParen || !this.opens_parameters(1);
+    }
+
+    /// Whether the parentheses `offset` tokens ahead hold the parameters of a
+    /// function: nothing, a receiver, or `name: T`.
+    opens_parameters(&this, offset: i64) -> boolean {
+        const first: i64 = if (this.peek_at(offset + 1).kind == TokenType::KwMut) { offset + 2 } else { offset + 1 };
         const kind: TokenType = this.peek_at(first).kind;
         const name: i64 = this.name_length(first);
-        return kind != TokenType::RParen && kind != TokenType::Amp && !(name > 0 && this.peek_at(first + name).kind == TokenType::Colon);
+        return kind == TokenType::RParen || kind == TokenType::Amp || (name > 0 && this.peek_at(first + name).kind == TokenType::Colon);
     }
 
     /// Whether an `if` or a `for` without its `#` is at the cursor.
@@ -829,6 +795,8 @@ implement struct Parser {
         mut tokens: [Token] = [];
         tokens.append(&left.entries.tokens);
         mut sub: Parser = this.beside(tokens);
+        // Code put there may be of another file.
+        sub.source_file = left.entries.span.file;
         sub.pasted = left.pasted;
         sub.known_names.append(&left.known);
         sub.decided_forms.append(&left.forms);
@@ -847,9 +815,11 @@ implement struct Parser {
         return read;
     }
 
-    /// Parse the entries of `list`, which are members of an item, up to the `}`.
-    private parse_members(mut &this, list: ListKind) -> [Node] {
+    /// Parse the entries of `list`, declarations of a file or members of an item,
+    /// up to the `}`.
+    parse_members(mut &this, list: ListKind) -> [Node] {
         return match (list) {
+            ListKind::Items                              => { this.parse_items(true) }
             ListKind::Members(visibility)                => { this.parse_type_members(visibility) }
             ListKind::Variants                           => { this.parse_enum_variants() }
             ListKind::TraitMembers                       => { this.parse_trait_members() }
@@ -910,26 +880,36 @@ implement struct Parser {
 
     /// Whether `![...]` is at the cursor, on an item and not on a block.
     private opens_directed_item(&this) -> boolean {
-        mut at: i64 = 0;
-        while (this.peek_at(at).kind == TokenType::BangBracket) {
-            mut depth: i64 = 0;
-            while (true) {
-                const kind: TokenType = this.peek_at(at).kind;
-                if (kind == TokenType::EOF) { return false; }
-                if (kind == TokenType::BangBracket || kind == TokenType::LSquare) { depth += 1; }
-                if (kind == TokenType::RSquare) { depth -= 1; }
-                at += 1;
-                if (depth == 0) { break; }
-            }
-            while (Parser::is_comment(this.peek_at(at).kind)) { at += 1; }
-        }
-        return at > 0 && Parser::opens_declaration(this.peek_at(at).kind);
+        return this.check(TokenType::BangBracket) && Parser::opens_declaration(this.peek_at(this.past_directives(0)).kind);
     }
 
-    /// Parse the braces at the cursor, which hold code: statements, or
-    /// declarations for a file.
+    /// How far ahead what the comments and the `![...]` are on is, which begin
+    /// `offset` tokens ahead; `offset` where none do.
+    past_directives(&this, offset: i64) -> i64 {
+        mut at: i64 = offset;
+        loop {
+            if (Parser::is_comment(this.peek_at(at).kind)) { at += 1; } else {
+                if (this.peek_at(at).kind != TokenType::BangBracket) { return at; }
+                at = this.after_group(at);
+            }
+        }
+    }
+
+    /// Parse the braces at the cursor, which hold code: statements, declarations
+    /// for a file, or members for an item.
     private parse_code_block(mut &this) -> Stmt* {
         const first: i64 = this.pos + 1;
+        match (this.members_at(1)) {
+            Option::Some(members) => {
+                const brace: Token = this.current();
+                const block: mut Stmt* = Stmt::block(this.current_span());
+                this.pass_group();
+                block.span = this.span_from(brace);
+                this.read_as_members(block, first, &members);
+                return block;
+            }
+            Option::None          => { }
+        }
         const errors_before: int = this.error_count;
         const unavailable: i64 = this.unavailable_forms.length();
         const block: Stmt* = this.parse_inner_block(BlockUse::Code);
@@ -945,51 +925,107 @@ implement struct Parser {
         if (this.is_read_again) { return; }
         const body: mut BlockStmt* = Expansion::writable(block.as_block());
         const shape: CodeShape = CodeShape::of(body);
-        if (shape.statement.has_location()) {
-            if (shape.declaration.has_location()) { this.refuse_statement_beside(&shape); }
+        if (shape.statement.has_location() && shape.declaration.has_location()) {
+            this.refuse_statement_beside(&shape);
             return;
         }
-        mut list: FormEntries = this.no_entries();
-        list.span = block.span;
-        list.tokens.append(this.tokens[first..this.pos]);
+        if (shape.only_in_body.has_location()) { return; }
+        mut list: FormEntries = this.code_from(first, block.span);
         if (shape.declaration.has_location()) {
             this.unavailable_forms.truncate(unavailable);
-            this.read_items_of(&list, []);
-            const noted: i64 = this.unavailable_forms.length();
-            const inserted: [InsertedInItems] = list.inserted_within();
-            if (!inserted.is_empty()) {
-                mut named: [KnownName] = [];
-                for (each in inserted.iterate_references()) {
-                    const spelled: SymbolStr = this.ctx.intern_table.intern(ExpressionNode::spell(each.inserted, this.ctx.intern_table));
-                    named.push(KnownName { inserted: each.inserted.span, name: Option::Some(spelled) });
-                }
-                this.read_items_of(&list, named);
-                // The first reading has them.
-                this.unavailable_forms.truncate(noted);
-            }
+            this.read_code_of(&list, ListKind::Items);
             while (!body.statements.is_empty()) { body.statements.pop(); }
         }
-        body.items = new ItemsOfCode { list: list, declaration: shape.declaration };
+        body.items = new ItemsOfCode { list: list, members: Option::None, declaration: shape.declaration, of_file: shape.of_file, statement: shape.statement };
     }
 
-    /// Read the entries of `list` from its tokens, where `known` are what stands
-    /// for each name that `$` inserts in them; none where that is not known yet.
-    private read_items_of(mut &this, list: mut &FormEntries, known: [KnownName]) -> void {
+    /// Say that `block`, code whose tokens begin at the position `first`, holds
+    /// `members`, which an item is to have.
+    read_as_members(mut &this, block: Stmt*, first: i64, members: &MembersOfCode) -> void {
+        mut list: FormEntries = this.code_from(first, block.span);
+        if (!this.is_read_again) { this.read_code_of(&list, members.list); }
+        Expansion::writable(block.as_block()).items = new ItemsOfCode {
+            list: list, members: Option::Some(members.list), declaration: members.first, of_file: SourceSpan::none(), statement: SourceSpan::none(),
+        };
+    }
+
+    /// The code just read, whose tokens begin at the position `first` and which
+    /// stands at `span`, before it is read among declarations.
+    private code_from(&this, first: i64, span: SourceSpan) -> FormEntries {
+        mut list: FormEntries = this.no_entries();
+        list.span = span;
+        list.tokens.append(this.tokens[first..this.pos]);
+        return list;
+    }
+
+    /// Read `code` as entries of `list` where it is written: each name that `$`
+    /// inserts in it, which a first reading finds, stands for itself.
+    private read_code_of(mut &this, code: mut &FormEntries, list: ListKind) -> void {
+        const errors: int = this.error_count;
+        this.read_code_with(code, list, []);
+        if (this.error_count > errors) { return; }
+        const noted: i64 = this.unavailable_forms.length();
+        const inserted: [InsertedInItems] = code.inserted_within();
+        if (inserted.is_empty()) { return; }
+        mut named: [KnownName] = [];
+        for (each in inserted.iterate_references()) {
+            const spelled: SymbolStr = this.ctx.intern_table.intern(ExpressionNode::spell(each.inserted, this.ctx.intern_table));
+            named.push(KnownName { inserted: each.inserted.span, name: Option::Some(spelled) });
+        }
+        this.read_code_with(code, list, named);
+        // The first reading has them.
+        this.unavailable_forms.truncate(noted);
+    }
+
+    /// Read the entries of `code` from its tokens as those of `list`, where
+    /// `known` are what stands for each name that `$` inserts in them; none where
+    /// that is not known yet.
+    private read_code_with(mut &this, code: mut &FormEntries, list: ListKind, known: [KnownName]) -> void {
         mut tokens: [Token] = [];
-        tokens.append(&list.tokens);
+        tokens.append(&code.tokens);
         mut sub: Parser = this.beside(tokens);
         sub.has_only_stand_ins = !known.is_empty();
         sub.known_names.append(&known);
         sub.in_form_items = true;
-        list.entries = sub.parse_items(true);
-        mem::swap(&list.names, &sub.inserted_names);
+        const read: [Node] = sub.parse_members(list);
+        code.entries = if (list.is_items()) { read } else { sub.item_holding(list, &read, code.span) };
+        mem::swap(&code.names, &sub.inserted_names);
         this.end_beside(&sub);
+    }
+
+    /// `members`, those of `list` written at `span` in a piece of code, in an item
+    /// that stands for the one they are put in and that nothing can name.  A type
+    /// bound for a trait is an alias beside it.
+    private item_holding(mut &this, list: ListKind, members: &[Node], span: SourceSpan) -> [Node] {
+        const name: WrittenName = WrittenName::Spelling(this.ctx.intern_table.intern("This"));
+        const item: mut DeclarationNode* = DeclarationNode::of(match (list) {
+            ListKind::Variants     => { DeclKind::Enum(EnumDecl::new(name)) }
+            ListKind::TraitMembers => { DeclKind::Trait(TraitDecl::new(name)) }
+            _                      => { DeclKind::Struct(StructDecl::new(name)) }
+        }, span);
+        item.set_name_span(span.start_point());
+        mut held: [Node] = [];
+        mut items: [Node] = [];
+        for (member in members.iter()) {
+            match (member) {
+                Node::AssociatedTypeBinding(binding) => {
+                    const alias: mut TypeAliasDecl* = TypeAliasDecl::new(binding.name);
+                    alias.target_annotation = binding.annotation;
+                    alias.visibility = Visibility::Private;
+                    items.push(Node::Decl(DeclarationNode::of(DeclKind::TypeAlias(alias), binding.span)));
+                }
+                _                                    => { held.push(member); }
+            }
+        }
+        Parser::hold_members(item, &held);
+        items.push(if (this.waits_for_members) { this.item_that_waits(item, this.pos, this.inserted_names.length()) } else { Node::Decl(item) });
+        return items;
     }
 
     private refuse_statement_beside(mut &this, shape: &CodeShape) -> void {
         this.error_count += 1;
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a statement stands beside a declaration in one piece of code");
-        diag = diag.at_with_label(shape.statement, "runs in a function's body").also_at(shape.declaration, "declares something for a file");
+        diag = diag.at_with_label(shape.statement, "runs in a function's body").also_at(shape.declaration, "declares something outside every body");
         this.ctx.diagnostics.emit(diag.help("code is put either in a body or among a file's declarations: move the statement into a function that the code declares, or declare this outside the code"));
     }
 
@@ -1248,7 +1284,7 @@ implement struct Parser {
             return null;
         }
         if (this.check(TokenType::LBrace)) {
-            if (this.refuse_unnamed_literal()) { return null; }
+            if (!this.opens_members() && this.refuse_unnamed_literal()) { return null; }
             // A block that more of a value follows is no argument by itself.
             const next: TokenType = this.peek_at(this.after_group(0)).kind;
             if (next == TokenType::Comma || next == TokenType::RParen || !this.is_block_continued()) {

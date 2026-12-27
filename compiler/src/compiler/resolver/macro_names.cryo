@@ -14,8 +14,8 @@ import compiler::names::{ DefId, DefKind, Res, ResBase, ResSlot, SymbolID, Symbo
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    AskedOfCode, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl,
-    MemberAccessExpr, Node, PieceOfCode, ScopeResolutionExpr, Stmt, TypeAnnotation, VarDecl, WrittenName, WrittenPath,
+    AskedOfCode, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl,
+    MemberAccessExpr, Node, PieceOfCode, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenName, WrittenPath,
 };
 import compiler::lex::{ TokenType };
 import std::collections::str::{ Str };
@@ -49,6 +49,32 @@ type struct ReadMacroCall {
     /// The parameter each argument is for.
     parameters: [i64];
     is_refused: boolean;
+}
+
+/// What the names in code say of its statements, each of which is written as a
+/// variant of an enum may be.
+type enum SaidOfVariants {
+    /// They may be either.
+    Nothing;
+    /// One calls or changes what has a value.
+    Statements;
+    /// One gives what is no value the types it holds, `Circle(i32)`, or is the
+    /// name of a type.
+    Variants;
+    /// They are variants, or this name in them is a mistake.
+    Unknown(ExpressionNode*);
+}
+
+implement enum SaidOfVariants {
+    /// What this and `other`, said of two of the statements, say of both.
+    and(&this, other: SaidOfVariants) -> SaidOfVariants {
+        return match (this) {
+            SaidOfVariants::Nothing    => { other }
+            SaidOfVariants::Statements => { SaidOfVariants::Statements }
+            SaidOfVariants::Variants   => { match (other) { SaidOfVariants::Statements => { other } _ => { *this } } }
+            SaidOfVariants::Unknown(_) => { match (other) { SaidOfVariants::Statements | SaidOfVariants::Variants => { other } _ => { *this } } }
+        };
+    }
 }
 
 implement struct NameResolver {
@@ -376,6 +402,58 @@ implement struct NameResolver {
         this.ctx.resolutions.read_as(value.id, Reading::TypeValue(annotation));
         this.stamp_annotation_tree(annotation);
         return true;
+    }
+
+    /// What `statements`, each of which may be a variant of an enum, those in
+    /// forms among them too, are.
+    read_as_variants(&this, statements: &[Stmt*]) -> SaidOfVariants {
+        mut said: SaidOfVariants = SaidOfVariants::Nothing;
+        for (statement in statements.iter()) {
+            match (statement.kind) {
+                StmtKind::Expr(written) => { said = said.and(this.said_by(written.expression)); }
+                StmtKind::Form(form)    => {
+                    for (list in form.lists().iter()) {
+                        mut held: [Stmt*] = [];
+                        for (entry in list.entries.iter()) { held.push(entry.as_stmt()); }
+                        said = said.and(this.read_as_variants(&held));
+                    }
+                }
+                _                       => { }
+            }
+        }
+        return said;
+    }
+
+    /// What `value`, a statement written as a variant of an enum may be, says it is.
+    private said_by(&this, value: ExpressionNode*) -> SaidOfVariants {
+        return match (value.kind) {
+            // A value named alone does nothing: it says as little.
+            ExprKind::Identifier(_)                       => { if (this.names_value(value)) { SaidOfVariants::Nothing } else { this.said_by_name(value) } }
+            ExprKind::Binary(binary)                      => { if (this.names_value(binary.left)) { SaidOfVariants::Statements } else { this.said_by_name(binary.left) } }
+            ExprKind::Call(call) if (!call.calls_macro()) => {
+                if (this.names_value(call.callee) || call.arguments.is_empty()) { return SaidOfVariants::Statements; }
+                for (argument in call.arguments.iter()) { if (!this.spells_type(argument, false)) { return SaidOfVariants::Nothing; } }
+                SaidOfVariants::Variants
+            }
+            _                                             => { SaidOfVariants::Nothing }
+        };
+    }
+
+    /// What `name`, which has no value here, says alone or before a `=`.  One that
+    /// is looked up where the code is put says nothing.
+    private said_by_name(&this, name: ExpressionNode*) -> SaidOfVariants {
+        match (name.kind) { ExprKind::Identifier(_) => { } _ => { return SaidOfVariants::Nothing; } }
+        if (this.spells_type(name, false)) { return SaidOfVariants::Variants; }
+        const is_answered_where_put: boolean = this.in_placed || (this.put != null && this.put.put_at.is_some());
+        return if (is_answered_where_put) { SaidOfVariants::Nothing } else { SaidOfVariants::Unknown(name) };
+    }
+
+    /// Whether `e` is a name that has a value here.
+    private names_value(&this, e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::Identifier(name) => { this.resolver.lookup_value(name.name, this.resolver.current_scope).is_valid() }
+            _                          => { false }
+        };
     }
 
     /// Whether a module declares a type or a trait `name`, which nothing is
@@ -1374,6 +1452,11 @@ implement struct NameResolver {
             this.ctx.resolutions.note_run();
             this.ctx.resolutions.seek(e.id, SoughtName { owner: owner, place: this.place(), is_called: false });
             return;
+        }
+        match (owner) {
+            // Code holds the variants itself.
+            NameOwner::InItems(InsertedPart::Variant) => { return; }
+            _                                         => { }
         }
         const written: string = ExpressionNode::spell(e, this.resolver.intern_table);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{written}` pastes {taken.kind.named_as_one()}, and a name stands here");

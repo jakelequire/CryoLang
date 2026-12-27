@@ -1511,7 +1511,7 @@ function main() -> i32 {
 
 What is chosen is a member as though it were written there without the braces: fields and variants have the place they are written in, and `private:` and the like hold for the members in the braces too, while one that is written in the braces ends with them. A member that was not chosen is not there, and where it is used the error has a note at the `#if`.
 
-The type is declared once all that its members ask is known, so the condition cannot ask about the type itself: `sizeof(Token)`, `fields_of(This)` or a constant of the type is refused in its own braces (`E0203`). An `implement` block is no part of the type it is for: what it asks about `This` is answered. The members of a generic type cannot ask about its type parameters, and those of a type that is declared in a function are all written out (`E0120`).
+The type is declared once all that its members ask is known, so the condition cannot ask about the type itself: `sizeof(Token)`, `fields_of(This)` or a constant of the type is refused in its own braces (`E0203`). An `implement` block is no part of the type it is for: what it asks about `This` is answered. The members of a generic type cannot ask about its type parameters (`E0120`).
 
 **In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
 
@@ -1897,7 +1897,7 @@ function main() -> i32 {
 }
 ```
 
-What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. A `#for` stands where an `#if` does: among the declarations of a file, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call. A `match` with an arm for every variant needs no `_`.
+What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. A `#for` stands where an `#if` does: among the declarations of a file, the members of a type and of the blocks that hold some, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call. A `match` with an arm for every variant needs no `_`.
 
 Each time the code is written, called a pass, the name after `#for` is that item. It is a value known while compiling: `#if`, `#const`, a `#` call and a `#for` inside may read it, and the program that runs may where the item is a value it can hold. A piece of the program is none, so there only what the piece says of itself is read, such as `field.name`. Each pass is a block of its own: what it declares is not seen by the next one, and different passes may give the same name another type. A `#for` is no loop of the program: a `break` or `continue` in it is of the loop around it, and is refused where there is none (`E0400`). An error in one pass says which pass it is and what the item is there.
 
@@ -1941,6 +1941,44 @@ function main() -> i32 { return if (is_high("high")) { (hour_length / minute_len
 ```
 
 It is the file's as though it were written there: the whole file may use it, above and below, and so may every file that imports it. A piece of code that holds a function, a type, an `implement` block or a macro is made of declarations only, the `#if`s, `#for`s and calls that put more of them included, and one with a statement beside them is refused (`E0111`). A block of constants and variables alone is good in both places. What gives statements, a value or a type is refused among declarations, and what declares something for a file is refused in a body (`E0111`). The function that gives the code runs before what it gives is there, so it may not need any of that (`E0201`, `E0202`, `E0203`). A macro is called there too ([section 4.7](#47-macros)).
+
+**Putting members in a type.** The same call stands among the members of a type, a trait, an `implement` block or an `extern` block, and among the variants of an enum. So does a macro's call, and `$code;` for a block that a macro is given:
+
+```cryo
+function readable(names: [string]) -> #block {
+    return #block {
+        #for name in names {
+            private ($"held_" + name): i32;
+            ($name)(&this) -> i32 { return this.($"held_" + name); }
+        }
+    };
+}
+
+macro counted() {
+    count: i32;
+    count_on(mut &this) -> void { this.count += 1; }
+}
+
+macro choice(name: string, variants: #block) {
+    type enum ($name) { Unset; $variants; }
+}
+
+type struct Reading {
+    #readable(["low", "high"]);
+    counted!();
+}
+
+choice!("Answer", { Yes; No; Other(string); });
+
+function main() -> i32 {
+    mut reading: Reading = Reading { held_low: 3, held_high: 9, count: 0 };
+    reading.count_on();
+    const answer: Answer = Answer::Yes;
+    return match (answer) { Answer::Yes => { reading.low() + reading.high() - reading.count - 11 } _ => { 1 } };
+}
+```
+
+They are members as though they were written there: fields and variants have the place of the call, and `private:` before it holds for them. Code that holds members of a type holds nothing else, and has the kind of members that the place takes: fields put in an enum, variants put in a struct, and either put in a file or a body are refused (`E0111`). `Name;` and `Name(value);` may be a variant or a statement, so where such code is put decides which it is; in a macro or a function's code, which may be put in either, a name that is no value is a variant's. What the type asks while it is made cannot ask about the type itself, as in an `#if` ([section 3.2](#32-choosing-code)).
 
 **Repeating declarations.** A `#for` around declarations of a file declares what is in it once for each item. What the passes declare is the file's, so each needs a name of its own, put together the same way:
 
@@ -2358,6 +2396,8 @@ function main() -> i32 {
 ```
 
 Its functions, types and globals are visible to the whole file and to the files that import it, as any others, and are declared in the file that calls the macro. A second call declares them again, which is refused where the names are the same (`E0205`, `E0206`), so a macro that is called more than once is given a name to make them of. The names it uses still mean what they do where the macro is written, private ones included, and those of a block it is given mean what they do where the caller wrote them. A value the macro is given is worked out while compiling, once, and is a constant in what the macro declares (`E0651`).
+
+A macro whose code is members, `name: T;`, methods or the variants of an enum, is called in the braces of a type, a trait, an `implement` block or an `extern` block in the same way ([section 3.4](#34-repeating-code) has the rules).
 
 **Leaving.** What leads out of a macro's call depends on who wrote it:
 
@@ -3454,7 +3494,7 @@ const d: Cents = Cents::of(5);         // fine
 
 Visibility may also be declared per-field with a leading `private` / `public`. Within a struct, only `public:` and `private:` blocks are valid; `protected:` is refused (`E0117`).
 
-A method is declared in the module its declaration is written in: a `private` method in an `implement` block is private to the block's module, not to the module of the type it extends. A private method, static or not, is refused outside its module whether it is called or its path is named as a value: `Cents::round(5)` and `const f: (i64) -> i64 = Cents::round;` are both `E0353` in `app::report` when `static round(n: i64) -> i64` is private.
+A member that a macro or a `#` call puts in a type is private to the module of the type and may also be used by the module its code is written in, so that code may use a member it adds. A method is declared in the module its declaration is written in: a `private` method in an `implement` block is private to the block's module, not to the module of the type it extends. A private method, static or not, is refused outside its module whether it is called or its path is named as a value: `Cents::round(5)` and `const f: (i64) -> i64 = Cents::round;` are both `E0353` in `app::report` when `static round(n: i64) -> i64` is private.
 
 A destructure (`const { n: x }: Cents = c;`) binds every field of the type, so like a literal it may be written only where every field it binds is visible.
 

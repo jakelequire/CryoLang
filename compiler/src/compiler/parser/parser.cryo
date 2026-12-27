@@ -11,11 +11,11 @@ import compiler::ast::{
     AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssocTypeDeclNode, AssociatedTypeBinding, BlockStmt, CallExpr, DeclarationNode,
     DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumDecl, EnumVariant, Expansion,
     ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedPart, IntrinsicDecl, KindKeyword,
-    MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, ProgramNode, ReceiverForm,
+    ListKind, MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, ProgramNode, ReceiverForm,
     ReferenceAnnotation, StaticAssertItem, StaticMatchArmNode, StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound, TraitDecl, TraitRef,
     TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName, WrittenPath,
 };
-import compiler::parser::{ DeriveClause, ListKind, Parser, ReadName };
+import compiler::parser::{ DeriveClause, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, QualifiedName, SymbolStr };
 import std::ffi::libc;
@@ -1325,6 +1325,8 @@ implement struct Parser {
         diag = diag.at_with_label(at, "no receiver written");
         diag = diag.help(
             "write `&this` first among its parameters to read the receiver, `mut &this` to change it, or `this` to take it by value; a method with no receiver is `static`");
+        const is_bare: boolean = func.parameters.is_empty() && func.body == null && func.return_type_annotation == null;
+        if (is_bare) { diag = diag.help(Parser::how_code_is_put(name)); }
         // No edit is offered: which receiver the method needs - or whether
         // it is static, which changes how its callers call it - is the
         // author's choice, not one the declaration settles.
@@ -1515,7 +1517,7 @@ implement struct Parser {
         const derive_clause: DeriveClause = this.parse_derive_and_where(this.consumed_index_of(start), &node.where_bounds);
 
         this.consume(TokenType::LBrace, "`{`");
-        this.parse_type_body(&node.fields, &node.methods, &node.constants);
+        Parser::hold_members(decl, &this.parse_type_members(Visibility::Public));
         this.consume(TokenType::RBrace, "`}`");
 
         this.current_type_name = "";
@@ -1555,7 +1557,7 @@ implement struct Parser {
         const derive_clause: DeriveClause = this.parse_derive_and_where(this.consumed_index_of(start), &node.where_bounds);
 
         this.consume(TokenType::LBrace, "`{`");
-        this.parse_type_body(&node.fields, &node.methods, &node.constants);
+        Parser::hold_members(decl, &this.parse_type_members(Visibility::Public));
         this.consume(TokenType::RBrace, "`}`");
 
         this.current_type_name = "";
@@ -1564,18 +1566,43 @@ implement struct Parser {
         return decl;
     }
 
-    /// Parse the body of a struct or union declaration into its fields, its
-    /// methods and its constants.  What stands in place of members is listed
-    /// among the fields.
-    parse_type_body(mut &this, fields: mut &[DeclarationNode*], methods: mut &[DeclarationNode*],
-                    constants: mut &[DeclarationNode*]) -> void {
-        const members: [Node] = this.parse_type_members(Visibility::Public);
-        for (mut i: i64 = 0; i < members.length(); i++) {
-            const member: DeclarationNode* = members[i].as_decl();
-            match (member.kind) {
-                DeclKind::Method(_)   => { methods.push(member); }
-                DeclKind::Variable(_) => { constants.push(member); }
-                _                     => { fields.push(member); }
+    /// Have `item`, one that has members, hold `members`, each among those of its
+    /// kind.  What stands in place of members is listed where most of them are:
+    /// among the fields of a struct or a union, the variants of an enum, and the
+    /// methods or functions of any other.
+    static hold_members(item: DeclarationNode*, members: &[Node]) -> void {
+        for (member in members.iter()) {
+            const declaration: DeclarationNode* = member.as_decl();
+            const is_constant: boolean = DeclarationNode::var_of(declaration) != null;
+            const is_method: boolean = DeclarationNode::method_of(declaration) != null;
+            match (item.kind) {
+                DeclKind::Struct(n) => {
+                    const held: mut StructDecl* = Expansion::writable(n);
+                    if (is_method) { held.methods.push(declaration); } else { if (is_constant) { held.constants.push(declaration); } else { held.fields.push(declaration); } }
+                }
+                DeclKind::Union(n)  => {
+                    const held: mut UnionDecl* = Expansion::writable(n);
+                    if (is_method) { held.methods.push(declaration); } else { if (is_constant) { held.constants.push(declaration); } else { held.fields.push(declaration); } }
+                }
+                DeclKind::Enum(n)   => { Expansion::writable(n).variants.push(declaration); }
+                DeclKind::Trait(n)  => {
+                    match (member) {
+                        Node::AssociatedType(declared) => { Expansion::writable(n).assoc_types.push(declared); }
+                        _                              => { Expansion::writable(n).methods.push(declaration); }
+                    }
+                }
+                DeclKind::Impl(n)   => {
+                    const held: mut ImplBlock* = Expansion::writable(n);
+                    match (member) {
+                        Node::AssociatedTypeBinding(binding) => { held.assoc_bindings.push(binding); }
+                        _ if (is_constant)                   => { held.constants.push(declaration); }
+                        _                                    => { held.methods.push(declaration); }
+                    }
+                }
+                DeclKind::Extern(n) => {
+                    if (is_constant) { Expansion::writable(n).add_global(declaration); } else { Expansion::writable(n).add_function(declaration); }
+                }
+                _                   => { }
             }
         }
     }
@@ -1667,7 +1694,7 @@ implement struct Parser {
             }
 
             this.refuse_member_modifier();
-            if (this.refuse_macro_member()) { continue; }
+            if (this.refuse_misplaced_member(ListKind::Members(current_visibility))) { continue; }
 
             // A leading `async` is consumed ahead of the member head, so every
             // member kind below sees it: only a method can carry it, and the
@@ -1675,7 +1702,7 @@ implement struct Parser {
             // dropping the keyword silently. `static` is deliberately NOT
             // hoisted here: `static` begins a static method's own head.
             mut member_is_async: boolean = false;
-            if (this.check(TokenType::KwAsync) && this.at_method_modifier()) {
+            if (this.check(TokenType::KwAsync) && this.is_method_modifier(0)) {
                 member_is_async = true;
                 member_modifier_span = SourceSpan::covering(member_modifier_span,
                     this.span_from_token(this.current()));
@@ -1822,17 +1849,18 @@ implement struct Parser {
         if (this.check(TokenType::LBrace)) { this.parse_block_statement(); }
     }
 
-    /// True when the current token is a method MODIFIER keyword rather than a
-    /// method NAME.
+    /// True when the token `offset` tokens ahead is a method MODIFIER keyword
+    /// rather than a method NAME.
     ///
     /// A keyword may legally name a method (`as<T>()`, `type()`), so `static` /
     /// `async` read as modifiers only when what follows is neither a parameter
     /// list nor a generic-parameter list. Without this test, declaring a method
     /// called `async` or `static` would stop parsing.
-    at_method_modifier(&this) -> boolean {
-        if (!this.check(TokenType::KwStatic) && !this.check(TokenType::KwAsync)) { return false; }
-        const next: TokenType = this.peek_at(1).kind;
-        return this.insertion_length(1) > 0 || (next != TokenType::LParen && next != TokenType::LAngle);
+    is_method_modifier(&this, offset: i64) -> boolean {
+        const kind: TokenType = this.peek_at(offset).kind;
+        if (kind != TokenType::KwStatic && kind != TokenType::KwAsync) { return false; }
+        const next: TokenType = this.peek_at(offset + 1).kind;
+        return this.insertion_length(offset + 1) > 0 || (next != TokenType::LParen && next != TokenType::LAngle);
     }
 
     /// Consume the run of `static` / `async` keywords at the cursor. They may
@@ -1843,7 +1871,7 @@ implement struct Parser {
     consume_method_modifiers(mut &this, prefix: SourceSpan) -> MethodModifiers {
         mut m: MethodModifiers = MethodModifiers {
             is_static: false, is_async: false, span: prefix };
-        while (this.at_method_modifier()) {
+        while (this.is_method_modifier(0)) {
             if (this.check(TokenType::KwStatic)) { m.is_static = true; } else { m.is_async = true; }
             m.span = SourceSpan::covering(m.span, this.span_from_token(this.current()));
             this.advance();
@@ -2048,9 +2076,7 @@ implement struct Parser {
 
         this.consume(TokenType::LBrace, "`{`");
 
-        const variants: [Node] = this.parse_enum_variants();
-        for (mut i: i64 = 0; i < variants.length(); i++) { en.variants.push(variants[i].as_decl()); }
-
+        Parser::hold_members(node, &this.parse_enum_variants());
         this.consume(TokenType::RBrace, "`}`");
         node.span = this.span_from(start);
         this.derive_implementations(node, &derive_clause, errors_at_start);
@@ -2081,7 +2107,7 @@ implement struct Parser {
             }
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
 
-            if (this.at_declaration_form()) {
+            if (this.at_declaration_form() && !this.at_known_variant()) {
                 this.parse_member_form(ListKind::Variants, &pending_dirs, doc, &variants);
                 continue;
             }
@@ -2089,6 +2115,7 @@ implement struct Parser {
                 this.refuse_among_members(ListKind::Variants);
                 continue;
             }
+            if (this.refuse_misplaced_member(ListKind::Variants)) { continue; }
 
             const variant: mut DeclarationNode* = this.parse_enum_variant();
             if (variant != null) {
@@ -2190,14 +2217,7 @@ implement struct Parser {
 
         this.consume(TokenType::LBrace, "`{`");
 
-        const members: [Node] = this.parse_trait_members();
-        for (mut i: i64 = 0; i < members.length(); i++) {
-            match (members[i]) {
-                Node::AssociatedType(declared) => { tr.assoc_types.push(declared); }
-                _                              => { tr.methods.push(members[i].as_decl()); }
-            }
-        }
-
+        Parser::hold_members(node, &this.parse_trait_members());
         this.consume(TokenType::RBrace, "`}`");
         node.span = this.span_from(start);
         return node;
@@ -2229,7 +2249,7 @@ implement struct Parser {
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
             }
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
-            if (this.refuse_macro_member()) { continue; }
+            if (this.refuse_misplaced_member(ListKind::TraitMembers)) { continue; }
 
             // Associated-type member: `type Item;` or `type Item: Bound;`.
             // Intercepted before the method path because `type` is a keyword
@@ -2895,17 +2915,7 @@ implement struct Parser {
 
         this.consume(TokenType::LBrace, "`{`");
 
-        const members: [Node] = this.parse_implementation_members(node.trait_annotation != null);
-        for (mut i: i64 = 0; i < members.length(); i++) {
-            match (members[i]) {
-                Node::AssociatedTypeBinding(binding) => { node.assoc_bindings.push(binding); }
-                _ => {
-                    const member: DeclarationNode* = members[i].as_decl();
-                    if (DeclarationNode::var_of(member) != null) { node.constants.push(member); } else { node.methods.push(member); }
-                }
-            }
-        }
-
+        Parser::hold_members(decl, &this.parse_implementation_members(node.trait_annotation != null));
         this.consume(TokenType::RBrace, "`}`");
         this.current_type_name = "";
         decl.span = this.span_from(start);
@@ -2985,7 +2995,7 @@ implement struct Parser {
                 continue;
             }
 
-            if (this.refuse_macro_member()) { continue; }
+            if (this.refuse_misplaced_member(ListKind::ImplementationMembers(is_of_trait))) { continue; }
 
             if (this.at_declaration_form()) {
                 this.parse_member_form(ListKind::ImplementationMembers(is_of_trait), &pending_dirs, doc, &members);
@@ -3019,7 +3029,7 @@ implement struct Parser {
                     if (block) { continue; }
                 }
                 this.refuse_member_modifier();
-                if (this.refuse_macro_member()) { continue; }
+                if (this.refuse_misplaced_member(ListKind::ImplementationMembers(is_of_trait))) { continue; }
 
                 const mods: MethodModifiers = this.consume_method_modifiers(modifier_span);
                 is_static = mods.is_static;
@@ -3072,14 +3082,11 @@ implement struct Parser {
 
         this.consume(TokenType::LBrace, "`{`");
 
-        const members: [Node] = this.parse_extern_members(block_visibility);
-        for (mut i: i64 = 0; i < members.length(); i++) {
-            const member: DeclarationNode* = members[i].as_decl();
-            if (DeclarationNode::var_of(member) != null) { node.add_global(member); } else { node.add_function(member); }
-        }
-
+        const block: mut DeclarationNode* = DeclarationNode::of(DeclKind::Extern(node), this.span_from(start));
+        Parser::hold_members(block, &this.parse_extern_members(block_visibility));
         this.consume(TokenType::RBrace, "`}`");
-        return DeclarationNode::of(DeclKind::Extern(node), this.span_from(start));
+        block.span = this.span_from(start);
+        return block;
     }
 
     /// Parse the functions and globals of an extern block, or of a form among

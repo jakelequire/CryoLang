@@ -1,0 +1,133 @@
+///! MisplacedMembers
+///!
+///! What `Parser` says of an entry among the members of an item that belongs in
+///! another list: a field in an `implement` block, a method in an enum, a
+///! declaration of a file, a call.  Each is told whole, by its first tokens, and
+///! refused once.
+
+namespace compiler::parser::misplaced_members;
+
+import compiler::ast::{ ListKind };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import compiler::lex::{ Token, TokenType };
+import compiler::parser::{ CodeSurvey, Parser };
+
+implement struct Parser {
+    /// Refuse the entry at the cursor where it is no member of `list`, and one
+    /// that can be told for what it is; whether it was read past.
+    refuse_misplaced_member(mut &this, list: ListKind) -> boolean {
+        if (this.refuse_macro_member()) { return true; }
+        if (this.at_file_declaration()) {
+            this.refuse_member(list, "a declaration of a file", "move it out, among the declarations of the file");
+            return true;
+        }
+        if (this.check(TokenType::KwFunction) && this.member_name_length(1) > 0) { return this.refuse_function_member(list); }
+        const survey: CodeSurvey = this.surveyed_entry();
+        if (survey.has_field && !this.at_label()) {
+            const help: string = match (list) {
+                ListKind::Variants                 => { "what a variant holds is written in parentheses after its name: `Name(i32);`" }
+                ListKind::TraitMembers             => { "a trait declares methods: have one give the value, `name(&this) -> i32;`" }
+                ListKind::ImplementationMembers(_) => { "a field is declared with its type: `type struct Name { field: i32; }`" }
+                _                                  => { return false; }
+            };
+            this.refuse_member(list, "a field", help);
+            return true;
+        }
+        const (names_type, holds_types): (boolean, boolean) = (survey.binds_type || (survey.has_required && this.check(TokenType::KwType)),
+            match (list) { ListKind::TraitMembers | ListKind::ImplementationMembers(_) => { true } _ => { false } });
+        if (names_type && !holds_types) {
+            this.refuse_member(list, "a name for a type",
+                "an alias is declared among the declarations of the file, and a type that a trait asks for in the block that implements it: `implement trait Name for Type { ... }`");
+            return true;
+        }
+        if (list.is_variants()) {
+            if (!survey.member.has_location()) { return false; }
+            this.refuse_member(list, "a method", "the methods of an enum go in a block of their own: `implement enum Name { ... }`");
+            return true;
+        }
+        if (survey.bare_name.has_location()) {
+            const written: string = this.current().lexeme;
+            this.refuse_member(list, "a name alone", if (holds_types) { f"a method is written `{written}(&this) {{ ... }}`".into_raw() } else { f"a field is written with its type: `{written}: i32;`".into_raw() });
+            return true;
+        }
+        const name: i64 = this.member_name_length(0);
+        const is_call: boolean = name > 0 && this.peek_at(name).kind == TokenType::LParen && !this.opens_parameters(name)
+            && this.peek_at(this.after_group(name)).kind == TokenType::Semicolon;
+        if (is_call) { this.refuse_member(list, "a call", Parser::how_code_is_put(this.tokens_text(this.pos, this.pos + name))); }
+        return is_call;
+    }
+
+    /// How the declarations that `name` gives, a macro or a function, are put where
+    /// it is written.
+    static how_code_is_put(name: string) -> string {
+        return f"to put declarations here, call a macro with `!`, `{name}!(...);`, and a function that gives code with `#`, `#{name}(...);`".into_raw();
+    }
+
+    /// Whether `public:`, or another word that says how far what follows reaches,
+    /// is at the cursor.
+    private at_label(&this) -> boolean {
+        return this.peek_at(1).kind == TokenType::Colon && (this.is_visibility(0) || this.check(TokenType::KwProtected));
+    }
+
+    /// Whether what only a file declares is at the cursor, and no member that is
+    /// named by the same word.
+    private at_file_declaration(&this) -> boolean {
+        const next: TokenType = this.peek_at(1).kind;
+        return match (this.current().kind) {
+            TokenType::KwType      => {
+                match (next) {
+                    TokenType::KwStruct | TokenType::KwEnum | TokenType::KwUnion | TokenType::KwTrait => { this.name_length(2) > 0 }
+                    _                                                                                 => { false }
+                }
+            }
+            TokenType::KwImplement => { next.is_keyword() || next == TokenType::Identifier || next == TokenType::LAngle && this.peek_at(3).kind != TokenType::LParen }
+            TokenType::KwImport    => { next == TokenType::Identifier }
+            _                      => { false }
+        };
+    }
+
+    /// Refuse the `function` at the cursor, which begins an entry of `list`;
+    /// whether the entry was read past.  One with a receiver is a method.
+    private refuse_function_member(mut &this, list: ListKind) -> boolean {
+        const is_required: boolean = match (list) { ListKind::TraitMembers => { true } _ => { false } };
+        if (is_required) { return false; }
+        const name: i64 = this.member_name_length(1);
+        const opens: i64 = this.past_type_parameters(1 + name);
+        const first: i64 = if (this.peek_at(opens + 1).kind == TokenType::KwMut) { opens + 2 } else { opens + 1 };
+        const has_receiver: boolean = this.peek_at(first).kind == TokenType::Amp || this.peek_at(first).kind == TokenType::KwThis;
+        if (list.is_variants() || !has_receiver) {
+            const written: string = this.tokens_text(this.pos + 1, this.pos + 1 + name);
+            this.refuse_member(list, "a function", if (list.is_variants()) { "move it out, among the declarations of the file" } else {
+                f"a method is written without `function`: `{written}(&this) {{ ... }}`, or `static {written}() {{ ... }}` for one that takes no value of the type".into_raw()
+            });
+            return true;
+        }
+        const word: SourceSpan = this.span_from_token(this.advance());
+        const next: SourceSpan = this.current_span();
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0101_UNEXPECTED_TOKEN, "a method is written without `function`")
+            .at_with_label(word, "not part of a method")
+            .suggest(Suggestion::machine_applicable(word.part(word.start_line, word.start_col, next.start_line, next.start_col), "", "remove it")));
+        return false;
+    }
+
+    /// Refuse the entry at the cursor, which is `what` and stands in `list`, and
+    /// read past it.
+    private refuse_member(mut &this, list: ListKind, what: string, help: string) -> void {
+        const start: Token = this.current();
+        this.pass_over_member();
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0101_UNEXPECTED_TOKEN, f"expected {list.named_as_one()}, found {what}")
+            .at_with_label(this.span_from(start), f"{what} does not stand here").help(help));
+    }
+
+    /// Read to where the next member may begin.
+    pass_over_member(mut &this) -> void {
+        this.panic_mode = false;
+        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
+            const ends_here: boolean = this.check(TokenType::LBrace) || this.check(TokenType::Semicolon);
+            this.pass_group();
+            if (ends_here) { return; }
+        }
+    }
+}
