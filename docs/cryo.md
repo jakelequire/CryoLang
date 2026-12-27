@@ -287,9 +287,10 @@ function main() -> i32 {
     leftmost (`{−5:06}` → `-00005`, `{255:#06x}` → `0x00ff`).
   - `.precision` truncates a Display value to that many scalars
     (`{"hello":.3}` → `hel`) and sets the fractional digits of a float
-    (`{pi:.2}` → `3.14`). A float is rounded at the 17th place at most,
-    past the digits an `f64` carries; any further places requested are
-    written as zeros (`{1.5:.20}` → `1.50000000000000000000`).
+    (`{pi:.2}` → `3.14`), as many whatever the value is: `{1.0e-9:.2}` →
+    `0.00`, `{0.0:.1}` → `0.0`, `{1.0e20:.1}` → `100000000000000000000.0`.
+    The digits are those of the exact value, rounded at the last, a half away
+    from zero (`{2.5:.0}` → `3`, `{0.1:.20}` → `0.10000000000000000555`).
   - `type` selects an integer radix: `x`/`X` (hex), `o` (octal), `b`
     (binary); `#` adds the `0x`/`0o`/`0b` prefix. A radix formats the
     value's own-width two's-complement bits, so `{(-5i32):x}` → `fffffffb`.
