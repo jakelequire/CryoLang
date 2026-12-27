@@ -31,6 +31,7 @@ implement struct BodyChecker {
             CodeAnswerKind::Number        => { arena.get_i64() }
             CodeAnswerKind::One(kind)     => { arena.get_code(kind, false) }
             CodeAnswerKind::Several(kind) => { this.row_of(kind) }
+            CodeAnswerKind::Nothing       => { arena.get_void() }
         };
     }
 
@@ -131,8 +132,8 @@ implement struct BodyChecker {
         };
         if (!asked.form.is_fact()) {
             const called: string = asked.form.spell(asked.name);
-            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD, f"`{asked.name}` is asked with parentheses");
-            refusal = refusal.at_with_label(span, "a question, not a fact");
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD, f"`{asked.name}` is {if (asked.question.changes_what_is_asked()) { "called" } else { "asked" }} with parentheses");
+            refusal = refusal.at_with_label(span, if (asked.question.changes_what_is_asked()) { "it changes the code, and is no part of it" } else { "a question, not a fact" });
             this.ctx.emit_diagnostic(if (asked.form.takes_nothing()) {
                 refusal.suggest(Suggestion::machine_applicable(span, called, "add the parentheses"))
             } else { refusal.help(f"write `.{called}`") });
@@ -170,7 +171,7 @@ implement struct BodyChecker {
             } else { refusal.help(f"write `.{asked.name}`") });
             return given;
         }
-        const wanted: i64 = if (asked.form.takes_nothing()) { 0 } else { 1 };
+        const wanted: i64 = asked.form.count();
         const count: i64 = call.arguments.length();
         if (count != wanted) {
             const code: ErrorCode = if (count > wanted) { ErrorCode::E0215_TOO_MANY_ARGS } else { ErrorCode::E0216_TOO_FEW_ARGS };
@@ -182,11 +183,69 @@ implement struct BodyChecker {
         match (asked.form) {
             CodeQuestionForm::AboutType  => { this.about_type(call.arguments[0], f"what `{asked.name}` takes".into_raw()); }
             CodeQuestionForm::AboutTrait => { this.about_trait(call.arguments[0], asked.name); }
+            CodeQuestionForm::WithBlock  => { this.code_given(call.arguments[0], CodeKind::Block, "`add` puts a `#block` at the end of a block"); }
+            CodeQuestionForm::WithPart   => { this.part_given(call); }
             _                            => { }
         }
         this.record_steps(call.receiver, &receiver.steps);
+        if (asked.question.changes_what_is_asked()) { this.lend_to_change(receiver, asked.name, span); }
         this.results.asked.insert(id.index, asked.question);
         return given;
+    }
+
+    /// Check `argument`, which is to be a piece of code of `kind`; `does` says
+    /// what is done with it.
+    private code_given(mut &this, argument: HirExpressionId, kind: CodeKind, does: string) -> void {
+        const wanted: TypeRef = this.ctx.type_arena.get_code(kind, false);
+        const given: TypeRef = this.expression(argument, wanted);
+        if (!given.is_valid()) { return; }
+        const value: TypeRef = this.checker.behind_indirections(given);
+        const found: Option<CodeKind> = this.ctx.type_arena.lookup(value).code_kind();
+        if (found == Option::Some(kind)) {
+            this.record_steps(argument, &this.steps_to(given, value));
+            return;
+        }
+        const span: SourceSpan = this.owner.expression(argument).span;
+        const shown: string = this.ctx.type_arena.resolve_display_name(given);
+        const wanted_shown: string = this.ctx.type_arena.resolve_display_name(wanted);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{does}, and is given `{shown}`");
+        refusal = refusal.at_with_label(span, f"`{shown}`, not `{wanted_shown}`");
+        const is_named: boolean = match (&this.owner.expression(argument).kind) {
+            HirExpressionKind::Local(_) => { true }
+            _                           => { false }
+        };
+        const name: string = if (is_named) { this.ctx.source_text(span) } else { "name" };
+        const held: string = if (is_named) { "" } else { ", where `name` is a variable that holds it" };
+        this.ctx.emit_diagnostic(match (found) {
+            Option::Some(CodeKind::Expression) if (kind == CodeKind::Block) => { refusal.help(f"a statement that is the expression is written `#block {{ ${name}; }}`{held}") }
+            Option::Some(CodeKind::Block) if (kind == CodeKind::Expression) => { refusal.help(f"an expression that runs the block is written `#expression {{ ${name} }}`{held}") }
+            Option::None if (kind == CodeKind::Block)                       => { refusal.help("code is written as a value in `#block { ... }`") }
+            Option::None if (kind == CodeKind::Expression)                  => { refusal.help("code is written as a value after `#expression`") }
+            _                                                              => { refusal }
+        });
+    }
+
+    /// Check what `call`, of `replace`, is given: a part of code, and code of the
+    /// same kind.
+    private part_given(mut &this, call: &HirMethodCall) -> void {
+        const part: HirExpressionId = call.arguments[0];
+        const given: TypeRef = this.expression(part, TypeRef::invalid());
+        const value: TypeRef = if (given.is_valid()) { this.checker.behind_indirections(given) } else { given };
+        const kind: CodeKind = match (if (given.is_valid()) { this.ctx.type_arena.lookup(value).code_kind() } else { Option::None }) {
+            Option::Some(CodeKind::Block)      => { CodeKind::Block }
+            Option::Some(CodeKind::Expression) => { CodeKind::Expression }
+            _                                  => {
+                this.expression(call.arguments[1], TypeRef::invalid());
+                if (!given.is_valid()) { return; }
+                const shown: string = this.ctx.type_arena.resolve_display_name(given);
+                const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`replace` changes a part of the code, and is given `{shown}`");
+                this.ctx.emit_diagnostic(refusal.at_with_label(this.owner.expression(part).span, f"`{shown}`, not a part of the code")
+                    .help("a part is one of the code's `expressions` or `statements`, or a part of one"));
+                return;
+            }
+        };
+        this.record_steps(part, &this.steps_to(given, value));
+        this.code_given(call.arguments[1], kind, if (kind == CodeKind::Block) { "`replace` puts a `#block` in place of statements" } else { "`replace` puts an `#expression` in place of an expression" });
     }
 
     /// Check `subject`, which the question `name` is about: a trait written
@@ -261,6 +320,11 @@ implement struct BodyChecker {
     /// program that is known, about nothing that is not.
     private asks_what_is_known(&this, id: HirExpressionId, gives_code: boolean) -> boolean {
         const written: &HirExpressionKind = &this.owner.expression(id).kind;
+        const changes: boolean = match (this.results.asked.get(&id.index)) {
+            Option::Some(question) => { question.changes_what_is_asked() }
+            Option::None           => { false }
+        };
+        if (changes) { return false; }
         const asks: boolean = this.results.asked.contains_key(&id.index) || match (written) {
             HirExpressionKind::Index(row, _)    => { this.ctx.type_arena.holds_code(this.results.type_of(row)) }
             HirExpressionKind::MethodCall(call) => { !gives_code && this.ctx.type_arena.holds_code(this.results.type_of(call.receiver)) }

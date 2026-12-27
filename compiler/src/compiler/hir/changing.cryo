@@ -1,0 +1,154 @@
+/// Putting other code in place of a part of some.
+///
+/// Neither the tree nor the code that was given changes: what comes out is code
+/// of its own, whose place says what stands where the part was.  Where the part
+/// is in code that `$` pastes, what the insertion pastes there is changed
+/// instead, so that the same code pasted elsewhere stays as it is.
+
+namespace compiler::hir::changing;
+
+import compiler::ast::{ ExpressionNode, NodeId, PieceOfCode, Stmt, Walk };
+import compiler::hir::{ CodeLooking, HirChange, HirCode, HirGivenCode };
+
+implement struct CodeLooking {
+    /// `given` with `stands` wherever `part` is in it; none where `part` was never
+    /// in it.  One that something stands in place of already is gone, and nothing
+    /// changes.
+    changed(&this, given: &HirGivenCode, part: &HirGivenCode, stands: &HirGivenCode) -> Option<HirGivenCode> {
+        const parts: [HirCode] = this.pieces(part);
+        const written: [HirCode] = given.pieces();
+        mut made: [HirCode] = [];
+        mut is_met: boolean = false;
+        mut i: i64 = 0;
+        while (i < written.length()) {
+            if (CodeLooking::are_at(&written, i, &parts)) {
+                made.append(&stands.pieces());
+                is_met = true;
+                i += parts.length();
+                continue;
+            }
+            mut piece: HirCode = written[i];
+            if (parts.length() == 1) {
+                mut within: ChangeOfPart = ChangeOfPart { looking: &this, code: piece, part: parts[0], stands: *stands, changes: piece.place.changes, is_met: false, is_past: false };
+                within.walk_piece();
+                is_met = is_met || within.is_met;
+                piece.place.changes = within.changes;
+            }
+            made.push(piece);
+            i++;
+        }
+        if (!is_met) { return Option::None; }
+        mut whole: HirGivenCode = *given;
+        whole.code = made[0];
+        whole.added = null;
+        made.remove(0);
+        return Option::Some(whole.and(&made));
+    }
+
+    /// Whether `parts` are what stands from `at` on in `pieces`.
+    private static are_at(pieces: &[HirCode], at: i64, parts: &[HirCode]) -> boolean {
+        if (at + parts.length() > pieces.length()) { return false; }
+        for (mut i: i64 = 0; i < parts.length(); i++) { if (!pieces[at + i].is_same(&parts[i])) { return false; } }
+        return true;
+    }
+}
+
+/// Finds a part in one piece of code, and says what stands in its place there.
+type struct ChangeOfPart {
+    looking: &CodeLooking;
+    code:    HirCode;
+    part:    HirCode;
+    stands:  HirGivenCode;
+    /// The changes of the code, with those made here.
+    changes: HirChange*;
+    /// Whether the part is there, or was.
+    is_met:  boolean;
+    /// Whether what is walked is gone from the code already.
+    is_past: boolean;
+}
+
+implement struct ChangeOfPart {
+    walk_piece(mut &this) -> void {
+        match (this.code.piece) {
+            PieceOfCode::Block(block)      => { this.walk_stmt(block); }
+            PieceOfCode::Expression(value) => { this.walk_expr(value); }
+            PieceOfCode::Type(_)           => { }
+        }
+    }
+
+    /// Whether `piece`, a node of the code, is the part.
+    private is_part(&this, piece: PieceOfCode) -> boolean { return HirCode { piece: piece, place: this.code.place }.is_same(&this.part); }
+
+    /// The part is the node `id`: change it, where it is still there.
+    private meet(mut &this, id: NodeId) -> void {
+        this.is_met = true;
+        if (!this.is_past) { this.changes = new HirChange { part: id, stands: this.stands, before: this.changes }; }
+    }
+
+    /// Change the part in `standing`, which stands at the node `id`; whether it
+    /// is there, or was.
+    private change_within(mut &this, id: NodeId, standing: &HirGivenCode) -> boolean {
+        match (this.looking.changed(standing, &HirGivenCode { name: standing.name, taken: standing.taken, code: this.part, block: null }, &this.stands)) {
+            Option::Some(made) => {
+                this.is_met = true;
+                if (!this.is_past) { this.changes = new HirChange { part: id, stands: made, before: this.changes }; }
+                return true;
+            }
+            Option::None       => { return false; }
+        }
+    }
+
+    /// The same search of what was in the code before something stood in its
+    /// place.
+    private before_change(&this) -> ChangeOfPart {
+        return ChangeOfPart { looking: this.looking, code: this.code, part: this.part, stands: this.stands, changes: this.changes, is_met: false, is_past: true };
+    }
+}
+
+implement trait Walk for struct ChangeOfPart {
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        const inserted: Option<HirGivenCode> = this.looking.lowering.code_inserted_at(e, this.code.place.environment);
+        const changed: Option<HirGivenCode> = if (this.is_past) { Option::None } else { HirChange::at(this.code.place.changes, e.id) };
+        match (if (changed.is_some()) { changed } else { inserted }) {
+            Option::Some(standing) => {
+                if (!this.change_within(e.id, &standing) && changed.is_some()) {
+                    mut before: ChangeOfPart = this.before_change();
+                    before.walk_expr(e);
+                    this.is_met = this.is_met || before.is_met;
+                }
+                return false;
+            }
+            Option::None           => { }
+        }
+        if (this.is_part(PieceOfCode::Expression(e))) {
+            this.meet(e.id);
+            return false;
+        }
+        const read: ExpressionNode* = this.looking.as_read(e);
+        if (read != e) {
+            this.walk_expr(read);
+            return false;
+        }
+        return true;
+    }
+
+    visits_statement(mut &this, s: Stmt*) -> boolean {
+        const changed: Option<HirGivenCode> = if (this.is_past) { Option::None } else { HirChange::at(this.code.place.changes, s.id) };
+        match (changed) {
+            Option::Some(standing) => {
+                if (!this.change_within(s.id, &standing)) {
+                    mut before: ChangeOfPart = this.before_change();
+                    before.walk_stmt(s);
+                    this.is_met = this.is_met || before.is_met;
+                }
+                return false;
+            }
+            Option::None           => { }
+        }
+        if (this.is_part(PieceOfCode::Block(s))) {
+            this.meet(s.id);
+            return false;
+        }
+        return true;
+    }
+}

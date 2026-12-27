@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ NameContext, NameOwner, Namespace, Reading, Resolver, resolver, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility };
+import compiler::resolver::{ NameContext, NameOwner, Namespace, PlacedNames, Reading, Resolver, resolver, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::intrinsics;
 import std::core::pair::{ Pair };
@@ -135,6 +135,12 @@ type struct NameResolver {
     in_loop: boolean;
     /// What a `return` where the walk is would leave.
     returns: CodeReturns;
+    /// Whether the walk is in code written as a value, which is put somewhere
+    /// later.
+    in_placed: boolean;
+    /// Whether it is in that, or in what a macro is given: code any part of which
+    /// may be replaced.
+    in_code: boolean;
     /// The macro whose code is being walked; null outside of one.
     walked_macro: MacroDecl*;
     /// The parameters and the variables declared so far in that macro, and the
@@ -180,6 +186,8 @@ type struct NameResolver {
             handed_on:         null,
             in_loop:           false,
             returns:           CodeReturns::FromFunction,
+            in_placed:         false,
+            in_code:           false,
             walked_macro:      null,
             typed_in_macro:    [],
             macros_called:     [],
@@ -3368,6 +3376,11 @@ type struct NameResolver {
         return SourcePlace { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), this_means: this.this_means };
     }
 
+    /// The names seen where the walk is.
+    names_here(&this) -> PlacedNames {
+        return PlacedNames { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), end: this.resolver.last_declared() };
+    }
+
     /// Resolve the names of `body`, a function's, written at `place`: the
     /// function's own scope, which holds its parameters.
     resolve_body(mut &this, place: &SourcePlace, body: Stmt*) -> void {
@@ -4536,6 +4549,13 @@ implement trait Walk for struct NameResolver {
                 this.stamp_type_argument_list(&node.generic_args);
                 return;
             }
+            // What code that is put somewhere later names may be there.  A
+            // macro is known where its call is written.
+            if (this.in_placed && this.macro_callee != e) {
+                this.ctx.resolutions.read_as(e.id, Reading::WherePut(this.callee == e));
+                this.stamp_type_argument_list(&node.generic_args);
+                return;
+            }
             // No rib binds the name, the prelude included, and nothing
             // later in the pipeline can: this scope is the one the name was
             // written in, and it is the only place the answer is knowable.
@@ -4707,9 +4727,12 @@ implement trait Walk for struct NameResolver {
         const deferred: boolean = this.ctx.resolutions.defer(this.ctx.resolutions.is_deferred() || node.is_template());
         const returned: CodeReturns = this.returns;
         const repeated: boolean = this.in_loop;
+        const (placed, code): (boolean, boolean) = (this.in_placed, this.in_code);
+        this.in_code = true;
         if (node.is_template()) {
             this.returns = CodeReturns::FromPlaced;
             this.in_loop = false;
+            this.in_placed = true;
         }
         match (node.code) {
             PieceOfCode::Block(block)      => { this.walk_code_block(block, &node.parameters, e.span); }
@@ -4721,9 +4744,21 @@ implement trait Walk for struct NameResolver {
                 this.ctx.resolutions.hold_type(e.id, before);
             }
         }
+        this.in_placed = placed;
+        this.in_code = code;
         this.in_loop = repeated;
         this.returns = returned;
         this.ctx.resolutions.defer(deferred);
+    }
+
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        if (this.in_code || ExpressionNode::pasted_value(e) != null) { this.ctx.resolutions.place(e.id, this.names_here()); }
+        return true;
+    }
+
+    visits_statement(mut &this, s: Stmt*) -> boolean {
+        if (this.in_code) { this.ctx.resolutions.place(s.id, this.names_here()); }
+        return true;
     }
 
     /// Resolve the names of a macro where it is declared, like a function's:

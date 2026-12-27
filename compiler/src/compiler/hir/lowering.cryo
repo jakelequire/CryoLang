@@ -32,7 +32,7 @@ import compiler::ast::{
 };
 import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan, UsedVersion };
 import compiler::hir::{
-    HirAlias, HirArray, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
+    HirAlias, HirArray, HirAssembly, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirChange, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
     HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenPieces, HirGlobal,
     HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
     HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite,
@@ -156,6 +156,11 @@ type enum HirHeldValues {
 type struct HirLowering {
     ctx:      mut NameContext*;
     answers:  AnswersRead;
+    /// The expression that was lowered last for a member, a method or an element
+    /// of it; null before there is one.
+    object:   ExpressionNode*;
+    /// The names refused because nothing has them where their code is put, by node.
+    nowhere:  HashSet<u64>;
     defs:     DefTable*;
     /// The language items: what syntax built on one is lowered with.
     declared: Declared*;
@@ -198,7 +203,7 @@ type struct HirLowering {
         mut lambdas: [u32] = [];
         lambdas.resize(ctx.module_graph.module_count() as i64, 0);
         return HirLowering {
-            ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, declared: ctx.declared,
+            ctx: ctx, answers: AnswersRead::over(ctx.resolutions), object: null, nowhere: HashSet::<u64>::new(), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
             sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, parted: [], lambdas: lambdas, failures: [],
         };
@@ -222,10 +227,10 @@ type struct HirLowering {
         this.follow(owner, site);
         const root: HirExpressionId = match (code.piece) {
             PieceOfCode::Type(annotation) => {
-                this.enter(code, SourceSpan::none());
+                this.enter(code, SourceSpan::none(), this.place.put_at);
                 this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: this.lower_type(annotation), is_marked: true }), code.piece.span(), HirOrigin::Written)
             }
-            _                             => { this.lower_given(code, SourceSpan::none()) }
+            _                             => { this.lower_given(code, SourceSpan::none(), this.place.put_at) }
         };
         return this.piece(root);
     }
@@ -294,9 +299,9 @@ type struct HirLowering {
             parameters.push(this.hold_several(several, &values, site.span, &statements));
         }
         if (!is_gathered) { parameters.push(this.hold_several(several, &values, site.span, &statements)); }
-        this.lower_statements(called.body.as_block(), &statements);
+        const gives_value: boolean = this.lower_statements(called.body.as_block(), &statements);
         this.place = site.place;
-        const code: LoweredPiece = this.piece(this.pasted_block(statements, called.body.as_block(), site.span));
+        const code: LoweredPiece = this.piece(this.pasted_block(statements, gives_value, site.span));
         return PastedMacro { nodes: code.nodes, root: code.root, type_parameters: type_parameters, parameters: parameters };
     }
 
@@ -352,9 +357,14 @@ type struct HirLowering {
     /// What stands for `code`, written at `span`, until what decides it is
     /// known.
     choice(mut &this, code: HirChosenCode, gives_value: boolean, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        return this.add_expression(HirExpressionKind::Choice(HirChoice { id: this.choice_of(code), gives_value: gives_value }), span, origin);
+    }
+
+    /// `code`, which stands where lowering does, to be lowered there later.
+    choice_of(mut &this, code: HirChosenCode) -> HirChoiceId {
         const id: HirChoiceId = HirChoiceId { index: this.choices.length() as u32 };
         this.choices.push(HirWrittenChoice { code: code, place: this.place, within: this.pasted_at });
-        return this.add_expression(HirExpressionKind::Choice(HirChoice { id: id, gives_value: gives_value }), span, origin);
+        return id;
     }
 
     /// The first form or name that says what the choice `id` is and is not
@@ -405,18 +415,26 @@ type struct HirLowering {
 
     /// The code that `e`, written in `environment`, pastes there; none where
     /// `e` is no insertion, or inserts anything else.  Nothing counts as read.
-    code_standing_at(&this, e: ExpressionNode*, environment: HirEnvironmentId) -> Option<HirGivenCode> {
-        const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
-        if (insertion == null || this.answers.table().refused(e.id)) { return Option::None; }
+    code_inserted_at(&this, e: ExpressionNode*, environment: HirEnvironmentId) -> Option<HirGivenCode> {
+        const value: ExpressionNode* = ExpressionNode::pasted_value(e);
+        if (value == null || this.answers.table().refused(e.id)) { return Option::None; }
         match (this.environments.standing(environment, e)) {
             Option::Some(HirStanding::Code(given)) => { return Option::Some(given); }
             Option::Some(HirStanding::Text(_))     => { return Option::None; }
             Option::None                           => { }
         }
-        return match (this.answers.table().name(insertion.value.id)) {
+        return match (this.answers.table().name(value.id)) {
             ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(environment, name) }
             _                                   => { Option::None }
         };
+    }
+
+    /// The code that stands where `e`, written at `place`, is: what it was
+    /// changed to there, or what it pastes; none where `e` stands for itself.
+    code_standing_at(&this, e: ExpressionNode*, place: &HirPlace) -> Option<HirGivenCode> {
+        if (e == null) { return Option::None; }
+        const changed: Option<HirGivenCode> = HirChange::at(place.changes, e.id);
+        return if (changed.is_some()) { changed } else { this.code_inserted_at(e, place.environment) };
     }
 
     /// Whether one of the names among `deciding` was refused where it is
@@ -550,6 +568,22 @@ type struct HirLowering {
         match (undecided.code) {
             DecidesCode::Name(inserted) => { this.environments.stand(undecided.environment, inserted, HirStanding::Code(code)); }
             DecidesCode::Form(_)        => { }
+        }
+    }
+
+    /// What pasted the code that the choice `id` is written in; null for code
+    /// that stands where it is written.
+    pasted_around(&this, id: HirChoiceId) -> PastedFrom* {
+        const pasted: PastedFrom* = this.choices[id.index as i64].place.pasted;
+        return if (pasted != null && pasted.pass != null) { pasted.call.placed_by() } else { pasted };
+    }
+
+    /// Say that the run at the choice `id` gave `code`, which is put where it
+    /// stands.
+    put(mut &this, id: HirChoiceId, code: HirGivenCode) -> void {
+        match (this.choices[id.index as i64].code) {
+            HirChosenCode::Expression(run) => { this.environments.stand(this.choices[id.index as i64].place.environment, run, HirStanding::Code(code)); }
+            HirChosenCode::Statement(_)    => { }
         }
     }
 

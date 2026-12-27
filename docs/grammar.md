@@ -564,7 +564,8 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    stands for items, and what `#` begins except `#return`, `#const` among
    statements, `#if` and `#for` among statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
-   call of the program's own function where a value is, `#type T` as a value,
+   call of the program's own function where a value, a statement or a type of
+   a body is, `#type T` as a value,
    `#block { ... }` and `#expression ...` too, the types `#field`, `#variant`,
    `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop` of
    what code that runs while compiling holds, and the last four of a macro's parameters.  *)

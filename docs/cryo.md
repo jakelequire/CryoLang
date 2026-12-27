@@ -1580,21 +1580,89 @@ function row_of(kind: #type) -> #type { return #type [$kind; 2]; }
 
 function main() -> i32 {
     #const total = summed([times(3), #expression 12]);   // ((0 + (10 * 3)) + 12)
-    #const lines = announced("ready", 2);
-    #const pair = row_of(#type i32);
-    $lines;
-    const both: $pair = [$total, 0];
-    return both[0] - 42;
+    #announced("ready", 2);
+    const both: #row_of(#type i32) = [$total, #times(4)];
+    return both[0] + both[1] - 82;
 }
 ```
 
 The braces are a block's own; those of an expression or a type may be left out where the code ends with what follows, `#expression 12`. Such a value is used as any piece of code is: kept in a variable, a struct or an array, passed on, asked what it is made of, given to a macro and pasted, any number of times. Only code that runs while compiling has it (`E0653`), so the function that writes it is called for a `#const` or with `#`.
 
-The code remembers what it reads of the function that writes it. A variable or a parameter of that function, such as `factor`, is in the code the value it has when the code is written, whatever it becomes later, and a type parameter is the type it is then. What is remembered becomes a part of the program, so it is a value a constant may hold (`E0651`), and it has nowhere to be assigned (`E0232`). A variable that code written in the program's own function names, `#const more = #block { count += 1; };`, is that variable itself. What the code declares is its own: it is not seen where the code is put, and none of the names there are seen by it. Each other name means what it does where the code is written, in that module.
+`#` before the call of such a function puts the code it gives where the call stands: a block as a statement or as a value, an expression as a value, and a type wherever a body writes one. It is the same as naming the code with `#const` and pasting that with `$`, and what is wrong with the code is reported at the call. To have the code itself, in a function that runs while compiling, the function is called without `#` (`E0200`). A list of pieces is gone through with `#for` (`E0111`), and code that puts more of itself each time is refused (`E0323`). In the signature or the fields of a declaration a type is not written this way yet (`E0120`).
+
+The code remembers what it reads of the function that writes it. A variable or a parameter of that function, such as `factor`, is in the code the value it has when the code is written, whatever it becomes later, and a type parameter is the type it is then. What is remembered becomes a part of the program, so it is a value a constant may hold (`E0651`), and it has nowhere to be assigned (`E0232`). A variable that code written in the program's own function names, `#const more = #block { count += 1; };`, is that variable itself. What the code declares is its own, and is not seen where the code is put.
+
+Each other name means what it does where the code is written, in that module. A value or a function that nothing there has the name of is looked up where the code is put, as `this` and `other` are here:
+
+```cryo
+function all_equal<T>() -> #expression {
+    mut result = #expression true;
+    for (field in fields_of(T)) { result = #expression { $result && this.$field == other.$field }; }
+    return result;
+}
+
+type struct Point {
+    x: i32;
+    y: i32;
+
+    is_same(&this, other: &Point) -> boolean { return #all_equal::<Point>(); }   // this.x == other.x && this.y == other.y
+}
+
+function main() -> i32 {
+    const point: Point = Point { x: 1, y: 2 };
+    return if (point.is_same(&Point { x: 1, y: 2 })) { 0 } else { 1 };
+}
+```
+
+It is then the nearest one declared before that place. Where other code is around it there, that is what this code declares, and then what is around it in turn. A variable of a function that ran while compiling is over by then and is never meant. A name found in neither place is refused where the code is put, with a note at the name (`E0201`, `E0202`), so a misspelled name in code that is put nowhere is not reported. A type and a macro are always those where the code is written.
 
 `$name` in it puts other code in, and is one operand there: an `$result + $part` put before `* 2` is multiplied as a whole. `$` inserts code or a name and never a number or a text, which are written by their names (`E0111`). An `#if` or a `#for` in it is decided when the code is put somewhere, by the values the code remembers.
 
 `#return` in it returns from the function the code is put in, and a plain `return` is refused (`E0111`). `break` and `continue` are of a loop the code has itself, and never of one around the place it is written or put (`E0400`, `E0401`). An error in such code is reported where it is put, with a note that shows its line in the function that wrote it.
+
+**Building code piece by piece.** A variable that holds code is changed in place:
+
+| Written | Does |
+|---|---|
+| `code.add(more)` | puts the `#block` `more` at the end of the `#block` `code` |
+| `code.replace(part, new)` | puts `new` where `part` is in the `#block` or `#expression` `code` |
+
+```cryo
+import std::fmt;
+
+function check_slot(slot: i32) -> void { fmt::println(f"slot {slot}"); }
+
+function make_checks(count: i32) -> #block {
+    mut result = #block { };
+    for (slot in 0..count) { result.add(#block { check_slot(slot); }); }
+    return result;
+}
+
+function risky(n: i32) -> i32 { return n; }
+function calm(n: i32) -> i32 { return n * 10; }
+
+function calmer(body: #block) -> #block {
+    mut changed = body;
+    for (part in body.expressions) {
+        if (part.is_call() && part.called.text() == "risky") { changed.replace(part, #expression calm($part)); }
+    }
+    return changed;
+}
+
+macro calmly(body: #block) { #calmer(body); }
+
+function main() -> i32 {
+    #make_checks(3);                                   // check_slot(0); check_slot(1); check_slot(2);
+    calmly!({ fmt::println(f"{risky(1) + 1}"); });     // prints 11
+    return 0;
+}
+```
+
+A piece copies as a number does, so only that variable is changed, and the program is once the code is put in it. Both need a variable that may be changed: a `const` or a parameter is copied into a `mut` first (`E0250`), and what is no variable is refused (`E0232`).
+
+What a block declares is seen by the blocks added after it, as if they were one block. The value of the whole is that of the last of them that is not empty. A block that takes values is not added (`E0650`).
+
+A part is what the code was asked for: one of its `statements` or `expressions`, its `left`, or the code as a whole. Its place is what counts and not its text, so a piece that only reads the same is no part of it (`E0650`). A block takes the place of a statement, and an expression that of an expression (`E0200`). What stands there may hold the part itself, as `calm($part)` does. Once a part is gone, replacing it changes nothing. A name that a replaced statement declared is refused where the rest of the code still reads it (`E0201`).
 
 **Any number of arguments.** The last parameter of a macro may take every argument that is left. Its type is what each of them is, with `...` after it:
 

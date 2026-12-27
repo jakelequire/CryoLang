@@ -7,7 +7,7 @@
 namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{
-    CalledMacro, DeclaredInForm, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace,
+    CalledMacro, DeclaredInForm, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, Res, ResBase, ResSlot, SymbolID, SymbolStr, QualifiedName };
@@ -971,12 +971,15 @@ implement struct NameResolver {
         }
         this.declare_parameters(&named, "block");
         this.visit_block_contents(block);
+        this.ctx.resolutions.open_block(block.id, PlacedNames { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), end: SymbolID::invalid() });
         this.resolver.exit_scope();
     }
 
     /// Resolve the names in `value`, an argument read as `given` for a
     /// parameter that takes `code`, null where it takes a value.
     private walk_given(mut &this, value: ExpressionNode*, given: PieceOfCode, code: CodeAnnotation*) -> void {
+        const around: boolean = this.in_code;
+        this.in_code = around || code != null;
         match (given) {
             PieceOfCode::Type(annotation) => { this.stamp_annotation(annotation); }
             PieceOfCode::Expression(held) => {
@@ -995,6 +998,7 @@ implement struct NameResolver {
                 this.in_loop = outside;
             }
         }
+        this.in_code = around;
     }
 
     /// `value`, given for the parameter of `taken` at position
@@ -1316,6 +1320,86 @@ implement struct NameResolver {
         this.resolver.restore_scope(outside.module, outside.scope);
         this.this_means = outside.this_means;
         return meant;
+    }
+
+    /// What `bound`, the binding that `name` at `span` has where the code it is
+    /// written in is put, means there; `Err`, and refused, for a macro, or where
+    /// several imports bind the name.
+    placed_meaning(mut &this, bound: SymbolID, name: SymbolStr, at: &PlacedNames, span: SourceSpan) -> Res {
+        const outside: SourcePlace = this.place();
+        this.resolver.restore_scope(at.module, at.scope);
+        this.resolver.note_use(bound);
+        const is_ambiguous: boolean = this.refuse_ambiguous_import(bound, name, span);
+        const answer: ResSlot = this.bare_name_res(this.resolver.value_target(bound));
+        this.resolver.restore_scope(outside.module, outside.scope);
+        const meant: Res = match (answer) {
+            ResSlot::Answered(found) if (!is_ambiguous) => { found }
+            _                                           => { return Res::Err; }
+        };
+        if (!this.names_macro(meant.def_id())) { return meant; }
+        const written: string = this.resolver.intern_table.resolve(name);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{written}` is a macro where this code is put");
+        d = d.at_with_label(span, "a macro is known where its call is written");
+        d = d.with_note_at(f"`{written}` is declared here", this.ctx.declared.declaration_of(meant.def_id()).name_span);
+        this.ctx.diagnostics.emit(d.help(f"import the macro where the code is written, and call it with `{written}!(...)`"));
+        return Res::Err;
+    }
+
+    /// Refuse `name`, written at `span` in code that is a value and called there
+    /// where `is_called`: nothing around that code has it, and neither has what is
+    /// around `places`, where the code is put, one in another.  `gone` is a
+    /// variable of the name there that a function declares which was over by then;
+    /// invalid for none.
+    refuse_name_nowhere(&this, name: SymbolStr, is_called: boolean, span: SourceSpan, written_at: Option<PlacedNames>, places: &[PlacedNames], gone: SymbolID) -> void {
+        const written: string = this.resolver.intern_table.resolve(name);
+        const code: ErrorCode = if (is_called) { ErrorCode::E0202_UNDEFINED_FUNCTION } else { ErrorCode::E0201_UNDEFINED_VARIABLE };
+        mut d: Diagnostic = Diagnostic::error(code, f"cannot find {if (is_called) { "function" } else { "value" }} `{written}` where this code is written or where it is put");
+        d = d.at_with_label(span, "in neither scope");
+        if (gone.is_valid()) {
+            d = d.with_note_at(f"this `{written}` is a variable of a function that is over before the code runs", this.resolver.get_symbol(gone).declaring_span);
+            this.ctx.diagnostics.emit(d.help("give the function that writes the code the value, and insert it there: `$name` for code, `name` for any other value"));
+            return;
+        }
+        for (place in places.iterate_references()) {
+            const later: SymbolID = this.resolver.lookup_value(name, ScopeID::new(place.scope));
+            if (!later.is_valid()) { continue; }
+            d = d.with_note_at(f"`{written}` is declared here, after the code is put", this.resolver.get_symbol(later).declaring_span);
+            this.ctx.diagnostics.emit(d.help(f"put the code after `{written}` is declared"));
+            return;
+        }
+        mut seen: [string] = [];
+        match (written_at) {
+            Option::Some(around) => { seen.append(&this.names_seen(&around, is_called)); }
+            Option::None         => { }
+        }
+        const own: i64 = seen.length();
+        for (place in places.iterate_references()) { seen.append(&this.names_seen(place, is_called)); }
+        mut spellings: [Str] = [];
+        for (mut i: i64 = 0; i < seen.length(); i++) { spellings.push(seen[i]); }
+        const kind: string = if (is_called) { "function" } else { "local" };
+        this.ctx.diagnostics.emit(match (find_best_candidate(written, &spellings)) {
+            Option::Some(best) if (best < own) => { d.similar_name(seen[best], kind, span, true) }
+            Option::Some(best)                 => { d.help(f"where the code is put there is a {kind} with a similar name: `{seen[best]}`") }
+            Option::None                       => { d.help("a name in code written as a value means what it does there, and one that nothing there has, what it does where the code is put") }
+        });
+    }
+
+    /// The names of the locals seen at `at`, or of the functions where
+    /// `callable`.
+    private names_seen(&this, at: &PlacedNames, callable: boolean) -> [string] {
+        mut out: [string] = [];
+        const bound: [SymbolID] = this.resolver.visible_bindings(ScopeID::new(at.scope));
+        for (mut i: i64 = 0; i < bound.length(); i++) {
+            mut s: Symbol = this.resolver.get_symbol(bound[i]);
+            if (s.kind == SymbolKind::Import && callable) {
+                const target: SymbolID = this.resolver.value_target(bound[i]);
+                s = this.resolver.get_symbol(target);
+            }
+            const is_local: boolean = s.kind == SymbolKind::Variable || s.kind == SymbolKind::Parameter;
+            const is_function: boolean = s.kind == SymbolKind::Function || s.kind == SymbolKind::Intrinsic;
+            if (if (callable) { is_function } else { is_local }) { out.push(this.resolver.intern_table.resolve(s.name)); }
+        }
+        return out;
     }
 
     /// The value `name`, put together at `span`, names there, but for what is

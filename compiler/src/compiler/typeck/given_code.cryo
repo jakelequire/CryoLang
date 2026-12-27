@@ -7,10 +7,10 @@
 
 namespace compiler::typeck::given_code;
 
-import compiler::ast::{ CodeKind, CodeQuestion, ExpressionNode };
+import compiler::ast::{ CodeKind, CodeQuestion, ExpressionNode, PieceOfCode };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{
-    CodeLooking, HirCapturedId, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirMadeCode, HirNamedCode, HirStanding,
+    CodeLooking, HirCapturedId, HirCode, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirMadeCode, HirNamedCode, HirStanding,
     HirTemplate, HirTemplateId, HirTextPart, HirTypeId, HirUnsettled, NameRead, OwnerId,
 };
 import compiler::names::{ SymbolID };
@@ -197,6 +197,67 @@ implement struct CodeQuestions {
         };
     }
 
+    /// The code at `number`, all of it known; none where it holds none, or what
+    /// it inserts is refused.
+    private known_code(&this, number: u64) -> Result<GivenCode, CodeAnswer> {
+        const code: GivenCode = match (this.ctx.code_values.at(number)) {
+            Option::Some(CodeValue::Code(code)) => { code.beside(code.given) }
+            _                                   => { return Result::Err(CodeQuestions::never_given()); }
+        };
+        const checker: mut BodyChecker* = CodeQuestions::checker_of(&code);
+        return if (checker != null && !checker.settle(&code)) { Result::Err(CodeAnswer::Refused) } else { Result::Ok(code) };
+    }
+
+    /// The block `subject` with the block `more` at its end.
+    added(&this, subject: u64, more: u64) -> CodeAnswer {
+        const (whole, last): (GivenCode, GivenCode) = match (this.known_code(subject)) {
+            Result::Err(failed) => { return failed; }
+            Result::Ok(whole)   => {
+                match (this.known_code(more)) {
+                    Result::Err(failed) => { return failed; }
+                    Result::Ok(last)    => { (whole, last) }
+                }
+            }
+        };
+        const needed: i64 = last.given.taken.parameters.length();
+        if (needed > 0) {
+            return CodeAnswer::None(f"the code put at the end of a block is given no values, and this takes {needed}",
+                String::from("give it its values in a block of its own, as in `#block { $code(1); }`"));
+        }
+        return this.one_of_both(&whole, &last, whole.given.and(&last.given.pieces()));
+    }
+
+    /// The code `subject` with `stands` in place of `part`.
+    replaced(&this, subject: u64, part: u64, stands: u64) -> CodeAnswer {
+        const whole: GivenCode = match (this.known_code(subject)) { Result::Ok(code) => { code } Result::Err(failed) => { return failed; } };
+        const old: GivenCode = match (this.known_code(part)) { Result::Ok(code) => { code } Result::Err(failed) => { return failed; } };
+        const new_: GivenCode = match (this.known_code(stands)) { Result::Ok(code) => { code } Result::Err(failed) => { return failed; } };
+        const needed: i64 = new_.given.taken.parameters.length();
+        if (needed > 0) {
+            return CodeAnswer::None(f"the code put in place of a part is given no values, and this takes {needed}",
+                String::from("give it its values in a block of its own, as in `#block { $code(1); }`"));
+        }
+        const looking: CodeLooking = this.ctx.pasting.looking();
+        return match (looking.changed(&whole.given, &old.given, &new_.given)) {
+            Option::Some(made) => { this.one_of_both(&whole, &new_, made) }
+            Option::None       => {
+                CodeAnswer::None(f"`{CodeQuestions::shown(looking, &old.given, this.ctx)}` is no part of the code it is replaced in",
+                    String::from("a part is one of the code's own `expressions` or `statements`, or a part of one: code that is written the same is not the same part"))
+            }
+        };
+    }
+
+    /// The code `made` of parts of `first` and of `second`.
+    private one_of_both(&this, first: &GivenCode, second: &GivenCode, made: HirGivenCode) -> CodeAnswer {
+        mut whole: GivenCode = first.beside(made);
+        for (known in second.types.iterate_references()) {
+            mut is_known: boolean = false;
+            for (other in first.types.iterate_references()) { is_known = is_known || other.sym == known.sym; }
+            if (!is_known) { whole.types.push(*known); }
+        }
+        return CodeAnswer::One(this.values().held(CodeValue::Code(whole)));
+    }
+
     /// The check of the body `code` is written in, where that is what runs the
     /// code that asks; null for any other.
     private static checker_of(code: &GivenCode) -> mut BodyChecker* {
@@ -361,9 +422,34 @@ implement struct CodeQuestions {
     static text_of(code: &GivenCode) -> String { return CodeQuestions::text(code.ctx.pasting.looking(), &code.given, code.ctx); }
 
     private static text(looking: CodeLooking, given: &HirGivenCode, ctx: mut CompilationContext*) -> String {
+        const pieces: [HirCode] = looking.pieces(given);
+        return if (pieces.length() == 1) { CodeQuestions::text_of_piece(looking, &pieces[0], ctx) } else { f"{{\n{CodeQuestions::statements_text(looking, &pieces, ctx)}\n}}" };
+    }
+
+    /// The text of what the blocks `pieces` hold, one after another.
+    private static statements_text(looking: CodeLooking, pieces: &[HirCode], ctx: mut CompilationContext*) -> String {
         mut written: String = String::new();
-        for (part in looking.text(given)) {
+        for (piece in pieces.iterate_references()) {
+            const text: String = CodeQuestions::text_of_piece(looking, piece, ctx);
+            const whole: Str = text.as_str().trim();
+            // One statement of a block that was taken apart has no braces.
+            const is_braced: boolean = match (piece.piece) {
+                PieceOfCode::Block(block) => { !block.generated }
+                _                         => { false }
+            };
+            const inside: Str = if (is_braced) { whole.byte_substring(1, whole.length() - 1).trim() } else { whole };
+            if (inside.is_empty()) { continue; }
+            if (!written.is_empty()) { written.append("\n"); }
+            written.append(inside);
+        }
+        return written;
+    }
+
+    private static text_of_piece(looking: CodeLooking, piece: &HirCode, ctx: mut CompilationContext*) -> String {
+        mut written: String = String::new();
+        for (part in looking.text(piece)) {
             match (part) {
+                HirTextPart::Statements(stands)     => { written.append(CodeQuestions::statements_text(looking, &looking.pieces(&stands), ctx)); }
                 HirTextPart::Written(span)          => { written.append(ctx.written_text(span)); }
                 HirTextPart::Made(made)             => { written.append(made); }
                 HirTextPart::Code(inserted, is_open) => {

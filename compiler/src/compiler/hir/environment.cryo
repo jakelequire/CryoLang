@@ -10,11 +10,11 @@
 
 namespace compiler::hir::environment;
 
-import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeIf, ExpressionNode, PieceOfCode };
+import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeIf, ExpressionNode, NodeId, PieceOfCode };
 import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::hir::{ HirCapturedId, HirExpressionId, HirLocalId, HirLoopId };
-import compiler::names::{ SymbolID, SymbolKey, SymbolStr };
-import compiler::resolver::{ NameMeant };
+import compiler::names::{ Res, SymbolID, SymbolKey, SymbolStr };
+import compiler::resolver::{ NameMeant, PlacedNames };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
@@ -79,6 +79,12 @@ type struct HirPlace {
     /// around it, but for its names, is what is around the place it is pasted
     /// at.
     maker:        CodeMaker* = null;
+    /// What stands in place of parts of the code written there, the last change
+    /// first; null for code nothing changed.
+    changes:      HirChange* = null;
+    /// Where code that was made is put, which has the names nothing has where the
+    /// code is written; null for any other.
+    put_at:       HirPlacement* = null;
 
     /// That of code the program writes, in no body, whose names `environment`
     /// stands for.
@@ -90,11 +96,71 @@ type struct HirPlace {
     }
 }
 
+/// Where made code is put: in place of a node, or after other such code there.
+type struct HirPlacement {
+    /// What it is put in place of.
+    node:   NodeId;
+    /// The names seen there.
+    names:  PlacedNames;
+    /// Where lowering stood there.
+    place:  HirPlace;
+    /// Where a name is looked up that nothing there has; null for none.
+    around: HirPlacement*;
+}
+
+/// What a name that nothing has where it is written, in made code, is where that
+/// code is put.
+type struct HirPlacedName {
+    name: NodeId;
+    /// The node that the code with the name, or code around that, is in place of.
+    at:   NodeId;
+    res:  Res;
+}
+
 /// A piece of code and the place it was written at, which it means the same
 /// as wherever it is pasted.
 type struct HirCode {
     piece: PieceOfCode;
     place: HirPlace;
+
+    /// Whether this is the code `other` is: the same node, written in the same
+    /// environment.
+    is_same(&this, other: &HirCode) -> boolean {
+        if (this.place.environment != other.place.environment) { return false; }
+        return match (this.piece) {
+            PieceOfCode::Block(block)      => { match (other.piece) { PieceOfCode::Block(as_well) => { block.id == as_well.id } _ => { false } } }
+            PieceOfCode::Expression(value) => { match (other.piece) { PieceOfCode::Expression(as_well) => { value.id == as_well.id } _ => { false } } }
+            PieceOfCode::Type(_)           => { false }
+        };
+    }
+}
+
+/// What stands in place of a part of some code.  The code itself is as it was
+/// written: only what is lowered from a place that has the change differs.
+type struct HirChange {
+    /// The expression or the statement that was there.
+    part:   NodeId;
+    stands: HirGivenCode;
+    /// The change made before this one.
+    before: HirChange*;
+
+    /// What stands in place of `part` by the last of `changes`; none where
+    /// nothing does.
+    static at(changes: HirChange*, part: NodeId) -> Option<HirGivenCode> {
+        mut change: HirChange* = changes;
+        while (change != null) {
+            if (change.part == part) { return Option::Some(change.stands); }
+            change = change.before;
+        }
+        return Option::None;
+    }
+}
+
+/// Code put at the end of some.
+type struct HirAddedCode {
+    code:   HirCode;
+    /// What was put there before it.
+    before: HirAddedCode*;
 }
 
 /// The code a name stands for after `$`.
@@ -106,6 +172,28 @@ type struct HirGivenCode {
     /// The code as it is written where it is one in braces, which names the
     /// values it is pasted with; null for any other.
     block: CodeExpr*;
+    /// What was put at its end, the last of it first; null where nothing was.
+    added: HirAddedCode* = null;
+
+    /// All of it, one piece after another as they run.
+    pieces(&this) -> [HirCode] {
+        mut last_first: [HirCode] = [];
+        mut added: HirAddedCode* = this.added;
+        while (added != null) {
+            last_first.push(added.code);
+            added = added.before;
+        }
+        mut found: [HirCode] = [this.code];
+        for (mut i: i64 = last_first.length() - 1; i >= 0; i--) { found.push(last_first[i]); }
+        return found;
+    }
+
+    /// This, with `more` after it.
+    and(&this, more: &[HirCode]) -> HirGivenCode {
+        mut whole: HirGivenCode = *this;
+        for (mut i: i64 = 0; i < more.length(); i++) { whole.added = new HirAddedCode { code: more[i], before: whole.added }; }
+        return whole;
+    }
 }
 
 /// The code a name stands for where the macro takes any number of pieces, in
@@ -152,7 +240,8 @@ type enum HirStanding {
 }
 
 type struct HirInsertedCode {
-    /// What inserts it: an expression whose kind is `ExprKind::Insertion`.
+    /// What inserts it: an expression whose kind is `ExprKind::Insertion` or
+    /// `ExprKind::Run`.
     insertion: ExpressionNode*;
     stands:    HirStanding;
 }
@@ -190,6 +279,11 @@ type struct HirEnvironment {
     /// Each name that `$` inserts in the code and that is known.
     named:    [HirInsertedName];
     inserted: [HirInsertedCode];
+    /// In that of code made from a template that a function which is over made:
+    /// what that function declares is gone.
+    is_over:  boolean;
+    /// What each name is that nothing around the template has.
+    placed_names: [HirPlacedName];
 }
 
 type struct HirEnvironments {
@@ -207,7 +301,7 @@ type struct HirEnvironments {
         const id: HirEnvironmentId = HirEnvironmentId { index: this.held.length() as u32 };
         this.held.push(HirEnvironment {
             inside: inside, is_made: false, placed: null, pass: null, bound: HashMap::<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>::new(), given: [], several: [],
-            types: [], decided: [], repeated: [], named: [], inserted: [],
+            types: [], decided: [], repeated: [], named: [], inserted: [], is_over: false, placed_names: [],
         });
         return id;
     }
@@ -374,6 +468,34 @@ type struct HirEnvironments {
         const found: Option<HirMeaning> = environment.bound.get(&name.table_key());
         if (found.is_some()) { return found; }
         return this.meaning_of(environment.inside?, name);
+    }
+
+    /// What `name` is that the code around it declares, seen from the environment
+    /// `id`; none for what a function that is over declared, and for a name of
+    /// code.
+    declared_around(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirMeaning> {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        if (environment.is_over) { return Option::None; }
+        const found: Option<HirMeaning> = environment.bound.get(&name.table_key());
+        if (found.is_some()) { return found; }
+        return this.declared_around(environment.inside?, name);
+    }
+
+    /// Say that the code made in the environment `id` is of a function that is
+    /// over.
+    end_maker(mut &this, id: HirEnvironmentId) -> void { this.held[id.index as i64].is_over = true; }
+
+    /// Say what a name is that nothing has where it is written, in code made in the
+    /// environment `id`.
+    place_name(mut &this, id: HirEnvironmentId, placed: HirPlacedName) -> void { this.held[id.index as i64].placed_names.push(placed); }
+
+    /// What the name `name`, in code made in the environment `id`, is where
+    /// that code or some around it is in place of `at`.
+    placed_name(&this, id: HirEnvironmentId, name: NodeId, at: NodeId) -> Option<Res> {
+        for (placed in this.held[id.index as i64].placed_names.iterate_references()) {
+            if (placed.name == name && placed.at == at) { return Option::Some(placed.res); }
+        }
+        return Option::None;
     }
 
     /// The code `$name` pastes, seen from the environment `id`.
