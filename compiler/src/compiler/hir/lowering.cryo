@@ -113,10 +113,14 @@ type struct HirPlacedEntries {
     put_by:      HirEntriesOf = HirEntriesOf::Form;
 }
 
-/// The items that entries among a module's items left in place of their form.
+/// The items that entries among a module's items, or the members that entries
+/// among an item's, left in place of their form.
 type struct HirLeftItems {
-    placed: HirPlacedEntries;
-    items:  [Node];
+    placed:      HirPlacedEntries;
+    items:       [Node];
+    /// Whether they are members: what the forms among the entries left is not
+    /// with them.
+    are_members: boolean;
 }
 
 /// A place whose code `#if`, `#for` or an inserted name decides about.
@@ -175,6 +179,13 @@ type struct PastedMacro {
     parameters:      [HirHeldParameter];
 }
 
+/// Where lowering stood before it entered a member of an item that a form left
+/// there.
+type struct OutsideMember {
+    place:  HirPlace;
+    around: Option<HirEnvironmentId>;
+}
+
 /// The local that a parameter of a macro is, which holds what it is given as a
 /// value.
 type struct HirHeldParameter {
@@ -215,7 +226,13 @@ type struct HirLowering {
     around:   Option<HirEnvironmentId>;
     /// That pass of each owner that has one, by its number.
     declared_in: HashMap<u32, HirEnvironmentId, GlobalAllocator, FnvHasher>;
-    /// What each form among a module's items left in its place.
+    /// The pass that each member of an item stands in which a `#for` among the
+    /// members left there, by its node.
+    members_in: HashMap<u64, HirEnvironmentId, GlobalAllocator, FnvHasher>;
+    /// The members that a form left in their item, by their nodes.
+    left_members: HashSet<u64>;
+    /// What each form among a module's items, or an item's members, left in its
+    /// place.
     left:     [HirLeftItems];
     /// Every site met so far, and how many of them came before the owner
     /// being lowered.
@@ -249,7 +266,8 @@ type struct HirLowering {
         return HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), object: null, nowhere: HashSet::<u64>::new(), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
-            around: Option::None, declared_in: HashMap::<u32, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(), left: [],
+            around: Option::None, declared_in: HashMap::<u32, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(),
+            members_in: HashMap::<u64, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(), left_members: HashSet::<u64>::new(), left: [],
             sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, parted: [], lambdas: lambdas, failures: [],
         };
     }
@@ -489,11 +507,7 @@ type struct HirLowering {
             // What it leaves are items, whose own forms are decided as such.
             HirChosenCode::Declarations(form)   => {
                 match (*form) {
-                    CompileTimeForm::Named(items) => {
-                        mut names: [DecidesCode] = [];
-                        for (named in items.names.iter()) { names.push(DecidesCode::Name(named.inserted)); }
-                        return this.undecided_among(&names, choice.place.environment);
-                    }
+                    CompileTimeForm::Named(items) => { return this.undecided_among(&items.deciding_items(), choice.place.environment); }
                     CompileTimeForm::Code(given)  => { return this.undecided_put(form, given, choice.place.environment); }
                     _                             => { }
                 }
@@ -599,7 +613,7 @@ type struct HirLowering {
                 for (mut i: i64 = 0; i < passes.length(); i++) { placed.push(HirPlacedEntries { entries: &repeated.body, environment: passes[i] }); }
             }
             CompileTimeForm::Named(items)  => {
-                for (named in items.names.iter()) { if (this.is_unknown(named.inserted, environment)) { return Option::None; } }
+                if (this.undecided_among(&items.deciding_items(), environment).is_some()) { return Option::None; }
                 placed.push(HirPlacedEntries { entries: items, environment: environment });
             }
             CompileTimeForm::Code(_)       => { placed.append(this.environments.put_at(environment, form)?); }
@@ -1301,15 +1315,44 @@ type struct HirLowering {
         mut members: [OwnerId] = [];
         for (mut i: i64 = 0; i < methods.length(); i++) {
             if (methods[i] == null) { continue; }
+            const outside: Option<OutsideMember> = this.enter_member(methods[i].id);
             match (this.lower_item(methods[i])) {
                 Option::Some(owner) => { members.push(owner); }
                 Option::None        => { }
             }
+            this.leave_member(outside);
         }
         for (mut i: i64 = 0; i < constants.length(); i++) {
+            const outside: Option<OutsideMember> = this.enter_member(constants[i].id);
             members.push(this.lower_global(constants[i], DeclarationNode::var_of(constants[i]), false));
+            this.leave_member(outside);
         }
         return members;
+    }
+
+    /// Stand where the names are known that `member` of an item sees: in the pass
+    /// of the `#for` that left it there, or where the item is.  Gives where
+    /// lowering stood, for `leave_member`; none where it stands there still.
+    private enter_member(mut &this, member: NodeId) -> Option<OutsideMember> {
+        const pass: HirEnvironmentId = this.members_in.get(&member.position())?;
+        const outside: OutsideMember = OutsideMember { place: this.place, around: this.around };
+        this.around = Option::Some(pass);
+        this.stand_in(this.environments.open(this.around));
+        return Option::Some(outside);
+    }
+
+    /// Stand outside the member that `enter_member` entered again, in an
+    /// environment opened after the member's: closing the item drops those after
+    /// the one it stands in, and what is lowered later may need the member's.
+    private leave_member(mut &this, outside: Option<OutsideMember>) -> void {
+        match (outside) {
+            Option::Some(left) => {
+                this.place = left.place;
+                this.around = left.around;
+                this.place.environment = this.environments.open(this.around);
+            }
+            Option::None       => { }
+        }
     }
 
     /// The function or the method `d` declares.
@@ -1527,6 +1570,7 @@ type struct HirLowering {
         for (mut i: i64 = 0; i < fields.length(); i++) {
             const f: FieldDecl* = DeclarationNode::field_of(fields[i]);
             if (f == null) { continue; }
+            const outside: Option<OutsideMember> = this.enter_member(fields[i].id);
             mut default_value: Option<HirExpressionId> = Option::None;
             if (f.default_value != null) { default_value = Option::Some(this.lower_expression(f.default_value)); }
             lowered.push(HirField {
@@ -1534,6 +1578,7 @@ type struct HirLowering {
                 default_code: f.default_value, visibility: f.visibility, directives: Directive::all_of(&fields[i].attached_directives),
                 documentation: fields[i].documentation, span: fields[i].span,
             });
+            this.leave_member(outside);
         }
         return lowered;
     }
@@ -1545,6 +1590,7 @@ type struct HirLowering {
         for (mut i: i64 = 0; i < e.variants.length(); i++) {
             const v: EnumVariant* = DeclarationNode::variant_of(e.variants[i]);
             if (v == null) { continue; }
+            const outside: Option<OutsideMember> = this.enter_member(e.variants[i].id);
             mut discriminant: Option<HirExpressionId> = Option::None;
             if (v.discriminant != null) {
                 discriminant = Option::Some(this.lower_expression(v.discriminant));
@@ -1556,6 +1602,7 @@ type struct HirLowering {
                 directives: Directive::all_of(&e.variants[i].attached_directives), documentation: e.variants[i].documentation,
                 span: e.variants[i].span,
             });
+            this.leave_member(outside);
         }
         mut discriminant_type: Option<HirTypeId> = Option::None;
         if (e.discriminant_annotation != null) { discriminant_type = Option::Some(this.lower_type(e.discriminant_annotation)); }
@@ -1572,10 +1619,12 @@ type struct HirLowering {
         const definition: DefId = this.answers.definition(d.id);
         mut associated: [HirAssociatedType] = [];
         for (mut i: i64 = 0; i < t.assoc_types.length(); i++) {
+            const outside: Option<OutsideMember> = this.enter_member(t.assoc_types[i].id);
             associated.push(HirAssociatedType {
                 name: t.assoc_types[i].name.spelling(), bounds: this.lower_trait_references(&t.assoc_types[i].bounds),
                 span: t.assoc_types[i].span,
             });
+            this.leave_member(outside);
         }
         const lowered: HirTrait = HirTrait {
             symbol: this.answers.binding(d.id), generics: this.lower_generics(&t.generic_params),
@@ -1611,10 +1660,10 @@ type struct HirLowering {
             Option::None => { }
         }
         mut associated: [HirAssociatedBinding] = [];
-        for (mut i: i64 = 0; i < b.assoc_binding_names.length(); i++) {
-            associated.push(HirAssociatedBinding {
-                name: b.assoc_binding_names[i].spelling(), bound_type: this.lower_type(b.assoc_binding_annotations[i]),
-            });
+        for (binding in b.assoc_bindings.iter()) {
+            const outside: Option<OutsideMember> = this.enter_member(binding.id);
+            associated.push(HirAssociatedBinding { name: binding.name.spelling(), bound_type: this.lower_type(binding.annotation) });
+            this.leave_member(outside);
         }
         const lowered: HirImplementation = HirImplementation {
             generics: generics, kind_keyword: kind_keyword, target: target, implemented: implemented,

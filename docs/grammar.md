@@ -564,10 +564,10 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    names in it are resolved where it is declared.  What nothing expands yet is refused where it is written (E0120):
    a macro declared in a function, an insertion that names a declaration, a
    macro or what a struct literal makes where neither a piece of code nor a
-   `#for` around the declarations of a file holds it, one that is a pattern
+   `#for` around declarations or members holds it, one that is a pattern
    alone or stands for members, and what `#` begins except `#return`, `#const`
    among statements, `#if` and `#for` among the declarations of a file,
-   `import` apart, among statements, the arms of a `match`, the
+   `import` apart, the members of what a file declares, statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's,
    `#error` and `#warning` in a body and among the declarations of a file, a
    call of the program's own function where a value, a statement, a type or a

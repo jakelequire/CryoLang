@@ -7,11 +7,12 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, BlockStmt, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, Pattern,
+    annotation_span, BlockStmt, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, NodeId, Pattern,
     PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Token };
+import compiler::names::{ SymbolStr };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
@@ -403,8 +404,10 @@ type enum CompileTimeForm {
     Return(ExpressionNode*);
     /// `#replace target { ... }`.
     Replace(Replacement*);
-    /// Items that a form chose, whose own names `$` inserts: nothing declares
-    /// them before those are known.  The list is that form's.
+    /// Items that are read again before anything declares them: those a form
+    /// chose, whose own names `$` inserts, once these are known, and the list is
+    /// that form's; or one item with forms among its members, once these are
+    /// decided.
     Named(FormEntries*);
 }
 
@@ -599,6 +602,14 @@ type struct InsertedInItems {
     part:     InsertedPart;
 }
 
+/// What `$` inserts in items that are read again, where a name or a type stands.
+type struct KnownName with [Clone] {
+    /// Where the `$` is written, or the parenthesis before it.
+    inserted: SourceSpan;
+    /// The name it is; none for a type, which stands there itself.
+    name:     Option<SymbolStr>;
+}
+
 /// What the braces of a form hold: entries of the list the form stands in.
 type struct FormEntries {
     entries:       [Node];
@@ -608,13 +619,15 @@ type struct FormEntries {
     /// Whether the last of them is an expression among statements, written
     /// without its `;`, which makes it a value.
     ends_in_value: boolean;
-    /// What is written in the braces where that is items, which are read again
-    /// each time they are declared; nothing for any other list.
+    /// What is written in the braces where that is items or members, which are
+    /// read again each time they are declared; nothing for any other list.
     tokens:        [Token] = [];
     /// What `$` inserts in those items where a name or a type stands, but for
     /// the forms among them and for the types in a body: each is known before
     /// the items are read again.
     names:         [InsertedInItems] = [];
+    /// What `$` inserts in them that was known already where they were read.
+    known:         [KnownName] = [];
 
     /// What `$` inserts in those items, in the forms among them too.
     inserted_within(&this) -> [InsertedInItems] {
@@ -634,12 +647,25 @@ type struct FormEntries {
         return last != null && last.ends_as_value();
     }
 
-    /// What among them decides what the list around them is.  What does so
-    /// among statements says it of its own place alone.
+    /// What among them, which are no items, decides what the list around them is.
+    /// What does so among statements says it of its own place alone.
     deciding(&this) -> [DecidesCode] {
         mut found: [DecidesCode] = [];
         if (this.are_statements()) { return found; }
-        for (mut i: i64 = 0; i < this.entries.length(); i++) { DecidesCode::add_entry(this.entries[i], &found); }
+        for (each in this.names.iterate_references()) { found.push(DecidesCode::Name(each.inserted)); }
+        for (entry in this.entries.iter()) { DecidesCode::add_entry(entry, &found); }
+        return found;
+    }
+
+    /// What decides what they are once they are read again, where they are items:
+    /// what `$` inserts in them, and the forms among the members of each.  A form
+    /// among the items themselves is decided in its place once they are read.
+    deciding_items(&this) -> [DecidesCode] {
+        mut found: [DecidesCode] = [];
+        for (each in this.names.iterate_references()) { found.push(DecidesCode::Name(each.inserted)); }
+        for (entry in this.entries.iter()) {
+            for (form in DeclarationNode::member_forms(entry.as_decl()).iter()) { DecidesCode::add_entry(Node::Decl(form), &found); }
+        }
         return found;
     }
 
@@ -759,6 +785,8 @@ type struct Replacement {
 
 /// `type Name = T;` in an implementation.
 type struct AssociatedTypeBinding {
+    /// The node's identity in its module's tree (`NodeNumbering`).
+    id:         NodeId;
     name:       WrittenName;
     annotation: TypeAnnotation*;
     span:       SourceSpan;

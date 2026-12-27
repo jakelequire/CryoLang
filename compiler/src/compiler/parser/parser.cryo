@@ -90,6 +90,7 @@ implement struct Parser {
         sub.reads_text = this.reads_text;
         sub.pasted = this.pasted;
         sub.known_names.append(&this.known_names);
+        sub.has_only_stand_ins = this.has_only_stand_ins;
         return sub;
     }
 
@@ -364,6 +365,7 @@ implement struct Parser {
                 this.synchronize();
                 if (this.items_end(in_braces)) { break; }
             }
+            const (opens_at, inserted_before): (i64, i64) = (this.pos, this.inserted_names.length());
 
             // Collect doc comments before each top-level item
             this.collect_doc_comments();
@@ -411,6 +413,11 @@ implement struct Parser {
                 continue;
             }
 
+            if (this.at_unmarked_form()) {
+                if (previous_item_failed) { this.parse_statement(); } else { this.refuse_unmarked_form(ListKind::Items); }
+                continue;
+            }
+
             const errors_before: int = this.error_count;
             const first: Token = this.current();
             const runs_before: i64 = this.runs_outside_bodies;
@@ -430,21 +437,7 @@ implement struct Parser {
                 Node::Stmt(statement) => {
                     const parsed: boolean = this.error_count == errors_before;
                     if (parsed && !previous_item_failed && statement != null) {
-                        this.error_count += 1;
-                        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0101_UNEXPECTED_TOKEN,
-                            "expected a declaration, found a statement");
-                        diag = diag.at_with_label(statement.span, "a statement outside every function");
-                        diag = match (statement.kind) {
-                            StmtKind::If(_) => {
-                                diag.suggest(Suggestion::machine_applicable(statement.span.start_point(), "#", "to choose while compiling which declarations the file has, write `#if`"))
-                            }
-                            StmtKind::ForIn(_) => { diag.help("to declare something for each item while compiling, write `#for`; what runs in the program goes into the body of a function") }
-                            StmtKind::Expr(value) if (ExpressionNode::call_of(value.expression) != null) => {
-                                diag.help("a call in the program goes into the body of `main` or of another function; what declares something is called here with `!` where it is a macro, `name!(...);`, and with `#` where it is a function that gives code, `#name(...);`")
-                            }
-                            _               => { diag.help("a file holds declarations only: move the statement into the body of `main` or of another function") }
-                        };
-                        this.ctx.diagnostics.emit(diag);
+                        this.refuse_statement(statement, ListKind::Items);
                     } else if (!parsed) {
                         previous_item_failed = true;
                     }
@@ -453,6 +446,11 @@ implement struct Parser {
                 _ => { }
             }
             previous_item_failed = this.error_count != errors_before;
+            if (this.waits_for_members && !previous_item_failed && !node.is_null()) {
+                items.push(this.item_that_waits(node.as_decl(), opens_at, inserted_before));
+                continue;
+            }
+            this.waits_for_members = false;
             if (!node.is_null()) {
                 const decl: DeclarationNode* = node.as_decl();
                 if (decl == null) {
@@ -1296,7 +1294,7 @@ implement struct Parser {
             };
             inner = new TypeAnnotation::Tuple(tup_ann);
         } else {
-            const tt_ann: ThisTypeAnnotation* = new ThisTypeAnnotation { span: span };
+            const tt_ann: ThisTypeAnnotation* = new ThisTypeAnnotation { id: NodeNumbering::take(), span: span };
             inner = new TypeAnnotation::ThisType(tt_ann);
         }
         const ref_ann: ReferenceAnnotation* = new ReferenceAnnotation {
@@ -1632,7 +1630,11 @@ implement struct Parser {
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
 
             if (this.at_declaration_form()) {
-                members.push(Node::Decl(this.parse_declaration_form(ListKind::Members(current_visibility), &pending_dirs, doc)));
+                this.parse_member_form(ListKind::Members(current_visibility), &pending_dirs, doc, &members);
+                continue;
+            }
+            if (this.at_statement_member()) {
+                this.refuse_among_members(ListKind::Members(current_visibility));
                 continue;
             }
 
@@ -1767,8 +1769,7 @@ implement struct Parser {
             }
 
             // Unknown token in type body
-            this.error_unexpected();
-            this.advance();
+            this.refuse_among_members(ListKind::Members(current_visibility));
         }
 
         this.require_receivers(&members);
@@ -1972,6 +1973,7 @@ implement struct Parser {
 
         mut method: mut MethodDecl* = MethodDecl::new(func_decl);
         const method_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Method(method), this.span_from_token(start));
+        method_decl.set_name_span(func_decl.name_span);
         method.set_visibility(visibility);
 
         // Body or semicolon
@@ -2080,7 +2082,11 @@ implement struct Parser {
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
 
             if (this.at_declaration_form()) {
-                variants.push(Node::Decl(this.parse_declaration_form(ListKind::Variants, &pending_dirs, doc)));
+                this.parse_member_form(ListKind::Variants, &pending_dirs, doc, &variants);
+                continue;
+            }
+            if (this.at_statement_member()) {
+                this.refuse_among_members(ListKind::Variants);
                 continue;
             }
 
@@ -2245,7 +2251,11 @@ implement struct Parser {
             }
 
             if (this.at_declaration_form()) {
-                members.push(Node::Decl(this.parse_declaration_form(ListKind::TraitMembers, &pending_dirs, doc)));
+                this.parse_member_form(ListKind::TraitMembers, &pending_dirs, doc, &members);
+                continue;
+            }
+            if (this.at_statement_member()) {
+                this.refuse_among_members(ListKind::TraitMembers);
                 continue;
             }
 
@@ -2274,8 +2284,7 @@ implement struct Parser {
                     members.push(Node::Decl(func_decl));
                 }
             } else {
-                this.error_unexpected();
-                this.advance();
+                this.refuse_among_members(ListKind::TraitMembers);
             }
         }
         return members;
@@ -2301,6 +2310,7 @@ implement struct Parser {
 
         mut node: mut AssocTypeDeclNode* = libc::malloc(sizeof(AssocTypeDeclNode)) as mut AssocTypeDeclNode*;
         *node = AssocTypeDeclNode {
+            id:     NodeNumbering::take(),
             name:   name.name,
             bounds: bounds,
             span:   this.span_from(start),
@@ -2888,7 +2898,7 @@ implement struct Parser {
         const members: [Node] = this.parse_implementation_members(node.trait_annotation != null);
         for (mut i: i64 = 0; i < members.length(); i++) {
             match (members[i]) {
-                Node::AssociatedTypeBinding(binding) => { node.add_assoc_binding(binding.name, binding.annotation); }
+                Node::AssociatedTypeBinding(binding) => { node.assoc_bindings.push(binding); }
                 _ => {
                     const member: DeclarationNode* = members[i].as_decl();
                     if (DeclarationNode::var_of(member) != null) { node.constants.push(member); } else { node.methods.push(member); }
@@ -2947,7 +2957,7 @@ implement struct Parser {
                 this.consume(TokenType::Semicolon, "`;`");
                 if (bound_ann != null) {
                     members.push(Node::AssociatedTypeBinding(new AssociatedTypeBinding {
-                        name: name.name, annotation: bound_ann, span: this.span_from(keyword),
+                        id: NodeNumbering::take(), name: name.name, annotation: bound_ann, span: this.span_from(keyword),
                     }));
                 }
                 continue;
@@ -2978,7 +2988,11 @@ implement struct Parser {
             if (this.refuse_macro_member()) { continue; }
 
             if (this.at_declaration_form()) {
-                members.push(Node::Decl(this.parse_declaration_form(ListKind::ImplementationMembers(is_of_trait), &pending_dirs, doc)));
+                this.parse_member_form(ListKind::ImplementationMembers(is_of_trait), &pending_dirs, doc, &members);
+                continue;
+            }
+            if (this.at_statement_member()) {
+                this.refuse_among_members(ListKind::ImplementationMembers(is_of_trait));
                 continue;
             }
 
@@ -3024,8 +3038,7 @@ implement struct Parser {
                     members.push(Node::Decl(method_decl));
                 }
             } else {
-                this.error_unexpected();
-                this.advance();
+                this.refuse_among_members(ListKind::ImplementationMembers(is_of_trait));
             }
         }
         this.require_receivers(&members);
@@ -3090,7 +3103,7 @@ implement struct Parser {
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
 
             if (this.at_declaration_form()) {
-                members.push(Node::Decl(this.parse_declaration_form(ListKind::ExternMembers(block_visibility), &pending_dirs, "")));
+                this.parse_member_form(ListKind::ExternMembers(block_visibility), &pending_dirs, "", &members);
                 continue;
             }
 
@@ -3128,8 +3141,7 @@ implement struct Parser {
                     members.push(Node::Decl(gvar));
                 }
             } else {
-                this.error_unexpected();
-                this.advance();
+                this.refuse_among_members(ListKind::ExternMembers(block_visibility));
             }
         }
         return members;

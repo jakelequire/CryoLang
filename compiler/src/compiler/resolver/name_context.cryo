@@ -75,16 +75,50 @@ type struct BoundImport {
     offered: SymbolID;
 }
 
-/// A declaration in the braces of an `#if` that is not among its module's.
+/// Why a declaration in the braces of a form is not among its module's, or its
+/// type's.
+type enum LeftOutBy {
+    /// The `#if` around it chose another branch, or none.
+    NotChosen;
+    /// The form was never decided.
+    Undecided(CompileTimeForm*);
+}
+
+/// A declaration in the braces of a form that is not among its module's, or its
+/// type's.
 type struct LeftOut {
     name:    SymbolStr;
     module_: ModulePath;
+    /// The type it would be a member of; empty for a module's own.
+    owner:   SymbolStr;
     /// Where the name is written.
     written: SourceSpan;
-    /// The `#if` around it.
+    /// The form around it.
     form:    SourceSpan;
-    /// Whether that chose another branch, rather than none so far.
-    is_decided: boolean;
+    by:      LeftOutBy;
+
+    /// `refusal`, of the name `shown`, written at `span`, with where the form is
+    /// that would declare it.
+    noted_on(&this, refusal: &Diagnostic, shown: string, span: SourceSpan) -> Diagnostic {
+        const undecided: CompileTimeForm* = match (this.by) {
+            LeftOutBy::NotChosen       => { return refusal.with_note_at(f"`{shown}` is declared here, in a branch of an `#if` that was not chosen", this.written); }
+            LeftOutBy::Undecided(form) => { form }
+        };
+        const word: string = match (*undecided) {
+            CompileTimeForm::For(_)   => { "a `#for`" }
+            CompileTimeForm::Named(_) => {
+                return refusal.with_note_at(f"`{shown}` is declared here, and what it holds is never decided", this.written)
+                    .help("what a declaration holds cannot depend on the declaration itself, directly or through another one");
+            }
+            _                         => { "an `#if`" }
+        };
+        if (span.within(&this.form)) {
+            return refusal.with_note_at(f"`{shown}` is declared here, by {word} that asks for it", this.written)
+                .help(f"{word} is decided before what is in its braces is declared: declare `{shown}` outside of it");
+        }
+        return refusal.with_note_at(f"`{shown}` is declared here, by {word} that is never decided", this.written)
+            .help(f"{word} cannot wait for what it declares itself, directly or through another form: declare `{shown}` outside of it");
+    }
 }
 
 type struct NameContext {
@@ -312,19 +346,19 @@ type struct NameContext {
     }
 
     /// Keep what `list`, in the braces of the form at `form`, declares, as left out
-    /// of the module stood in.
-    leave_out(mut &this, list: FormEntries*, form: SourceSpan, is_decided: boolean) -> void {
+    /// of the module stood in, or of its type `owner` where that is not empty.
+    leave_out(mut &this, list: FormEntries*, owner: SymbolStr, form: SourceSpan, by: LeftOutBy) -> void {
         for (entry in list.entries.iter()) {
             const inside: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
             if (inside != null) {
-                for (each in inside.lists().iter()) { this.leave_out(each, form, is_decided); }
+                for (each in inside.lists().iter()) { this.leave_out(each, owner, form, by); }
                 continue;
             }
             const declaration: DeclarationNode* = entry.as_decl();
             if (declaration == null) { continue; }
             match (DeclarationNode::name_of(declaration)) {
                 Option::Some(WrittenName::Spelling(name)) => {
-                    this.left_out.push(LeftOut { name: name, module_: this.resolver.current_module, written: declaration.name_span, form: form, is_decided: is_decided });
+                    this.left_out.push(LeftOut { name: name, module_: this.resolver.current_module, owner: owner, written: declaration.name_span, form: form, by: by });
                 }
                 _                                         => { }
             }
@@ -338,25 +372,30 @@ type struct NameContext {
         mut is_follow_up: boolean = false;
         const shown: string = this.intern_table.resolve(name);
         for (left in this.left_out.iterate_references()) {
-            if (left.name != name || left.module_ != module_) { continue; }
-            const before: Diagnostic = match (&noted) {
-                Option::Some(so_far) => { so_far.clone() }
-                Option::None         => { refusal.clone() }
-            };
-            is_follow_up = is_follow_up || !left.is_decided;
-            noted = Option::Some(if (left.is_decided) {
-                before.with_note_at(f"`{shown}` is declared here, in a branch of an `#if` that was not chosen", left.written)
-            } else {
-                if (span.within(&left.form)) {
-                    before.with_note_at(f"`{shown}` is declared here, by the `#if` that asks for it", left.written)
-                        .help(f"an `#if` is decided before what is in its braces is declared: declare `{shown}` outside of it")
-                } else {
-                    before.with_note_at(f"`{shown}` is declared here, by an `#if` that is never decided", left.written)
-                        .help(f"an `#if` cannot wait for what it declares itself, directly or through another `#if`: declare `{shown}` outside of it")
-                }
+            if (left.name != name || left.module_ != module_ || !left.owner.is_empty()) { continue; }
+            match (left.by) {
+                LeftOutBy::Undecided(_) => { is_follow_up = true; }
+                LeftOutBy::NotChosen    => { }
+            }
+            noted = Option::Some(match (&noted) {
+                Option::Some(so_far) => { left.noted_on(so_far, shown, span) }
+                Option::None         => { left.noted_on(refusal, shown, span) }
             });
         }
         if (is_follow_up) { this.follow_ups += 1; }
+        return noted;
+    }
+
+    /// `refusal`, of the member `name`, written at `span`, which the type `owner`
+    /// does not have, with where a form left it out.
+    with_left_out_member(&this, refusal: &Diagnostic, name: SymbolStr, owner: DefId, span: SourceSpan) -> Diagnostic {
+        mut noted: Diagnostic = refusal.clone();
+        if (this.left_out.is_empty() || !owner.is_valid()) { return noted; }
+        const leaf: SymbolStr = this.defs.leaf_of(owner).spelling();
+        const module_: ModulePath = this.declaring_module(owner);
+        for (left in this.left_out.iterate_references()) {
+            if (left.name == name && left.owner == leaf && left.module_ == module_) { noted = left.noted_on(&noted, this.intern_table.resolve(name), span); }
+        }
         return noted;
     }
 

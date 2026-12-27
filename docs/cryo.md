@@ -1448,9 +1448,9 @@ const SIZES: [i32; 3] = [1, #if (POINTER_BITS == 64) { 8, 16 } #else { 4, 8 }];
 function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i32 - 5; }
 ```
 
-An `#if` stands among the declarations of a file, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
+An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
 
-`#const` stands among statements, and is refused among the declarations of a file (`E0120`). Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. Among the members of a type, a trait or an implementation, in a `static match` and among a macro's arguments these forms are refused (`E0120`).
+`#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0120`). Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
 
 **Among the declarations of a file.** An `#if` around declarations says which of them the file has:
 
@@ -1476,6 +1476,42 @@ function main() -> i32 {
 What is chosen is declared as though it were written there without the braces: the whole file may use it, above and below, and so may every file that imports it. A global is computed in its place among the others ([section 3](#3-variables-and-constants)), whichever way it was chosen. What is not chosen is not declared, and none of its names are looked up, so it may name what only the other case has. A name that only a branch which was not chosen declares is refused where it is used, with a note at that branch. The braces hold declarations of a file, and an `#if` in them is decided once the one around it is; `import` in them is refused (`E0120`).
 
 The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
+
+**Among members.** An `#if` in the braces of a type says which fields, variants, methods and constants the type has; in those of a trait, an `implement` block or an `extern` block, which functions and types stand there:
+
+```cryo
+const KEEPS_NAMES: boolean = true;
+
+type struct Token {
+    kind: i32;
+    #if KEEPS_NAMES {
+        name: string;
+        length(&this) -> i64 { return this.name.length(); }
+    } #else {
+        length(&this) -> i64 { return 1; }
+    }
+}
+
+type enum Step {
+    Next;
+    #if KEEPS_NAMES { Named(string); }
+}
+
+implement enum Step {
+    #if KEEPS_NAMES {
+        is_named(&this) -> boolean { return match (this) { Step::Named(_) => { true } _ => { false } }; }
+    }
+}
+
+function main() -> i32 {
+    const token: Token = Token { kind: 1, name: "plus" };
+    return if (Step::Named(token.name).is_named()) { token.length() as i32 - 4 } else { 1 };
+}
+```
+
+What is chosen is a member as though it were written there without the braces: fields and variants have the place they are written in, and `private:` and the like hold for the members in the braces too, while one that is written in the braces ends with them. A member that was not chosen is not there, and where it is used the error has a note at the `#if`.
+
+The type is declared once all that its members ask is known, so the condition cannot ask about the type itself: `sizeof(Token)`, `fields_of(This)` or a constant of the type is refused in its own braces (`E0203`). An `implement` block is no part of the type it is for: what it asks about `This` is answered. The members of a generic type cannot ask about its type parameters, and those of a type that is declared in a function are all written out (`E0120`).
 
 **In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
 
@@ -1937,6 +1973,37 @@ function main() -> i32 {
 A name that is put together stands wherever a declaration writes one: as the name of a function, a constant, a global, a type, a trait or a macro, of a parameter's or a field's type, of what an `implement` block is for, and of a trait. In a declaration a type may be named by a text too, as `($name + "_left")` is one. `$T` is the type itself, and an `implement` block for it is written as one for that type is, with `struct`, `enum` or `union` before one that is declared so.
 
 All that a pass declares may be used by the whole file, above and below, by the other passes and by every file that imports it, and what is written in the declaration, the bodies of its functions included, reads the item of its pass. A name that is the same in two passes is declared twice, and is refused as two such declarations are (`E0205`, `E0206`, `E0207`, `E0308`). The items may be other `#for`s and `#if`s, decided in each pass; `import` among them is refused (`E0120`). What a `#for` goes through may call the program's own functions and read its constants, as the condition of an `#if` there may, and not what the `#for` itself declares. An error in what a pass declares says which pass it is.
+
+**Repeating members.** A `#for` stands among the members of a type, a trait, an `implement` block or an `extern` block too, and leaves there what its braces hold once for each item:
+
+```cryo
+type struct Color {
+    #for (name in ["red", "green", "blue"]) {
+        ($name): i32;
+        ($"twice_" + name)(&this) -> i32 { return this.$name * 2; }
+    }
+}
+
+type struct Point { x: i32; y: i32; }
+
+implement struct Point {
+    #for (field in fields_of(This)) {
+        ($"with_" + field.name)(&this, value: ($field.type)) -> Point {
+            mut changed: Point = Point { x: this.x, y: this.y };
+            changed.$field = value;
+            return changed;
+        }
+    }
+}
+
+function main() -> i32 {
+    const color: Color = Color { red: 1, green: 2, blue: 3 };
+    const point: Point = Point { x: 0, y: 0 }.with_x(4).with_y(2);
+    return color.twice_blue() - point.x - point.y;
+}
+```
+
+The fields, variants, methods and constants of the passes are those of one type, so each needs a name of its own (`E0356` for a field, `E0205` for a variant). What the `#for` goes through may ask what the condition of an `#if` among members may ([section 3.2](#32-choosing-code)).
 
 ## 4. Functions
 

@@ -14,7 +14,7 @@
 namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
-    annotation_span, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, DeclStmt,
+    AssociatedTypeBinding, annotation_span, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, DeclStmt,
     DestructureBinding, DestructureDecl, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, IdentifierExpr, IfExpr, IfStmt, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement,
     PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr, ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, VarDecl, Walk,
@@ -426,11 +426,14 @@ type struct CodeFiller {
     /// Whether the code is one that is written as a value, `#block { ... }`:
     /// nothing in it is filled in, since that is done where it is put.
     is_template: boolean;
+    /// The member being filled in where the form is written that left it in its
+    /// item; elsewhere such a member is passed over.
+    left_member: NodeId;
 
     static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
         return CodeFiller {
             program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], shorthand: "",
-            declares_at: -1, is_unnamed: false, is_template: false,
+            declares_at: -1, is_unnamed: false, is_template: false, left_member: NodeId::none(),
         };
     }
 
@@ -1599,26 +1602,34 @@ type struct CodeFiller {
         this.put(end, this.end(span), if (is_scope) { [TextPiece::ScopeEnd] } else { [] });
     }
 
-    /// Fill in the entries `placed`: what they left among a module's items, or
-    /// they themselves.
+    /// Fill in the members `members` that the entries `placed` left in their item,
+    /// and the forms among the entries.
+    private fill_members(mut &this, placed: &HirPlacedEntries, members: &[Node]) -> void {
+        const entries: FormEntries* = placed.entries;
+        this.program.read_again.push(entries);
+        for (member in members.iter()) {
+            this.left_member = member.member_id();
+            this.walk_node(member);
+            this.left_member = NodeId::none();
+        }
+        for (entry in entries.entries.iter()) { if (CompileTimeForm::in_place_of(entry) != null) { this.walk_node(entry); } }
+        this.write_names(this.start(&entries.span), this.end(&entries.span));
+        this.program.read_again.pop();
+    }
+
+    /// Whether the member `member` is filled in elsewhere: where the form is that
+    /// left it in its item.
+    private is_left_elsewhere(&this, member: NodeId) -> boolean { return this.left_member != member && this.lowering().is_left_member(member); }
+
+    /// Fill in the entries `placed`: what they left among a module's items or an
+    /// item's members, or they themselves.
     private fill_entries(mut &this, placed: &HirPlacedEntries) -> void {
         const items: &[Node] = match (this.lowering().items_left(placed)) {
-            Option::Some(left) => { left }
-            Option::None       => { &placed.entries.entries }
+            Option::Some(left) if (left.are_members) => { return this.fill_members(placed, &left.items); }
+            Option::Some(left)                       => { &left.items }
+            Option::None                             => { &placed.entries.entries }
         };
-        for (item in items.iter()) {
-            const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
-            if (form != null) {
-                match (*form) {
-                    CompileTimeForm::Named(entries) => {
-                        this.fill_named(form, entries);
-                        continue;
-                    }
-                    _                               => { }
-                }
-            }
-            this.walk_node(item);
-        }
+        for (item in items.iter()) { this.walk_node(item); }
     }
 
     /// Fill in the items `entries`, which `form` stands for until the names that
@@ -1633,6 +1644,9 @@ type struct CodeFiller {
         };
         this.program.read_again.push(entries);
         this.fill_entries(&placed[0]);
+        for (entry in entries.entries.iter()) {
+            for (form in DeclarationNode::member_forms(entry.as_decl()).iter()) { this.walk_decl(form); }
+        }
         this.write_names(this.start(&entries.span), this.end(&entries.span));
         this.program.read_again.pop();
     }
@@ -1722,6 +1736,15 @@ type struct CodeFiller {
 }
 
 implement trait Walk for CodeFiller {
+    /// A member that a form left in its item is written where the form is.
+    visits_declaration(mut &this, d: DeclarationNode*) -> boolean { return !this.is_left_elsewhere(d.id); }
+
+    walk_associated_type_binding(mut &this, n: AssociatedTypeBinding*) -> void {
+        if (this.is_left_elsewhere(n.id)) { return; }
+        this.walk_name(&n.name);
+        this.walk_annotation(n.annotation);
+    }
+
     /// What a statement was changed to is written among those around it.
     visits_statement(mut &this, s: Stmt*) -> boolean {
         if (this.is_template) { return true; }
@@ -1788,9 +1811,13 @@ implement trait Walk for CodeFiller {
         this.close(&d.span);
     }
 
-    /// A method a `with` clause stands for is written nowhere.
+    /// A method a `with` clause stands for is written nowhere.  The function of
+    /// one that is written is only where its name is.
     walk_method(mut &this, d: DeclarationNode*, n: MethodDecl*) -> void {
-        if (!d.generated) { MethodDecl::walk_children(n, this); }
+        if (d.generated) { return; }
+        this.open(&d.span);
+        FunctionDecl::walk_children(DeclarationNode::fn_of(n.func), this);
+        this.close(&d.span);
     }
 
     // ---- Calls and what is pasted ----
@@ -1912,6 +1939,10 @@ implement trait Walk for CodeFiller {
             }
             CompileTimeForm::If(_) | CompileTimeForm::For(_) | CompileTimeForm::Code(_) => {
                 this.leave_listed(&span, n);
+                return;
+            }
+            CompileTimeForm::Named(entries) => {
+                this.fill_named(n, entries);
                 return;
             }
             CompileTimeForm::Const(declared) if (this.loses(declared)) => {

@@ -14,7 +14,7 @@ namespace compiler::ast::declaration;
 
 import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::ast::{
-    CodeAnnotation, CodeKind, CompileTimeForm, cryo_ast_arena_alloc, DirectiveNode, ExpressionNode, ImportStyle, MacroDecl, NodeId, NodeNumbering, Stmt,
+    AssociatedTypeBinding, CodeAnnotation, CodeKind, CompileTimeForm, cryo_ast_arena_alloc, DirectiveNode, ExpressionNode, ImportStyle, MacroDecl, Node, NodeId, NodeNumbering, Stmt,
     TraitBound, TraitRef, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import std::collections::str::{ Str };
@@ -94,6 +94,27 @@ type struct DeclarationNode {
             DeclKind::Field(f) => { f }
             _                  => { null }
         };
+    }
+
+    /// The forms among the members of `d`, in the order they are written: those
+    /// of a type, a trait, an implementation or an `extern` block that is read
+    /// again once they are decided.  None for a null slot.
+    static member_forms(d: DeclarationNode*) -> [DeclarationNode*] {
+        if (d == null) { return []; }
+        const members: &[DeclarationNode*] = match (&d.kind) {
+            DeclKind::Struct(s) => { &s.fields }
+            DeclKind::Union(u)  => { &u.fields }
+            DeclKind::Enum(e)   => { &e.variants }
+            DeclKind::Trait(t)  => { &t.methods }
+            DeclKind::Impl(b)   => { &b.methods }
+            DeclKind::Extern(b) => { &b.functions }
+            _                   => { return []; }
+        };
+        mut forms: [DeclarationNode*] = [];
+        for (member in members.iter()) {
+            if (CompileTimeForm::in_place_of(Node::Decl(member)) != null) { forms.push(member); }
+        }
+        return forms;
     }
 
     /// The generic parameter `d` is; null for a null slot.  A declaration's
@@ -1092,6 +1113,8 @@ implement trait Allocate for struct UnionDecl {
 /// `TraitDecl.assoc_types`; bound concretely per-impl (see ImplBlock's
 /// assoc bindings) and projected via `TypeAnnotation::Projection`.
 type struct AssocTypeDeclNode {
+    /// The node's identity in its module's tree (`NodeNumbering`).
+    id:     NodeId;
     name:   WrittenName;
     bounds: [TraitRef];
     span:   SourceSpan;
@@ -1339,15 +1362,9 @@ type struct ImplBlock {
     /// Whether those references are the mutable ones, `for mut &T`.
     target_reference_mutable: boolean;
 
-    /// Associated-type bindings this impl provides for the trait, as written
-    /// (parallel arrays: name -> annotation). Two sources feed these:
-    ///   * the explicit body form `type Item = T;`
-    ///   * positional-sugar desugaring of the impl header: for a trait with 0
-    ///     generic params and 1 associated type, `implement Iterator<A> for X`
-    ///     binds `Item := A`.
+    /// The associated types the body binds, `type Item = T;`.
     /// `TypeAnnotation::Projection(This::Item)` resolves through these.
-    assoc_binding_names:       [WrittenName];
-    assoc_binding_annotations: [TypeAnnotation*];
+    assoc_bindings: [AssociatedTypeBinding*];
 
     /// The standard trait a `with [...]` clause generated this block for,
     /// chosen by the spelling written in the clause; the head names the
@@ -1385,8 +1402,7 @@ type struct ImplBlock {
             target_type_span:          SourceSpan::none(),
             target_reference:          false,
             target_reference_mutable:  false,
-            assoc_binding_names:       [],
-            assoc_binding_annotations: [],
+            assoc_bindings:            [],
             derived_trait:             Option::None,
             derived_for:               null,
             derived_removal:           SourceSpan::none(),
@@ -1408,11 +1424,6 @@ type struct ImplBlock {
         }
     }
 
-    /// Record an associated-type binding written `type Item = T;`.
-    add_assoc_binding(mut &this, name: WrittenName, ann: TypeAnnotation*) -> void {
-        this.assoc_binding_names.push(name);
-        this.assoc_binding_annotations.push(ann);
-    }
 
     static walk_children<V>(n: ImplBlock*, v: mut &V) -> void where V: Walk {
         v.walk_name(&n.target_type);
@@ -1421,8 +1432,7 @@ type struct ImplBlock {
         v.walk_annotation(n.trait_annotation);
         v.walk_annotation(n.derived_entry);
         v.walk_bounds(&n.where_bounds);
-        for (mut i: i64 = 0; i < n.assoc_binding_names.length(); i++) { v.walk_name(&n.assoc_binding_names[i]); }
-        v.walk_annotations(&n.assoc_binding_annotations);
+        for (binding in n.assoc_bindings.iter()) { v.walk_associated_type_binding(binding); }
         for (mut i: i64 = 0; i < n.methods.length(); i++) { v.walk_decl(n.methods[i] as DeclarationNode*); }
     }
 }
