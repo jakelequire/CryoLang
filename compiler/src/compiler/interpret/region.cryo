@@ -7,11 +7,19 @@ namespace compiler::interpret::region;
 import compiler::interpret::{ ByteRun };
 import std::core::drop::{ Drop };
 import std::ffi::libc;
+import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::sys::syscall;
+
+/// The range of a run that has ended, for the next one to take; 0 where there
+/// is none.  The host takes longer to give a range of this size back than most
+/// code that runs while compiling takes to run.
+private const g_left: Atomic<u64> = Atomic::<u64>::new(0);
 
 type struct Region {
     /// The range's first address; 0 when the host had no such range.
     start: u64;
+    /// How many of its bytes, from the first on, have been given memory.
+    private given: u64;
 
     /// How much storage a program can have at once.
     const SPAN: u64 = 1 << 40;
@@ -27,11 +35,15 @@ type struct Region {
     /// The marks and the origins stand after the bytes they are about.
     private const TAKEN: u64 = 3 * Region::SPAN;
 
-    static reserve() -> Region { return Region { start: reserve_addresses(Region::ASKED_FOR, Region::TAKEN) }; }
+    static reserve() -> Region {
+        const left: u64 = g_left.swap(0, MemoryOrder::AcqRel);
+        return Region { start: if (left != 0) { left } else { reserve_addresses(Region::ASKED_FOR, Region::TAKEN) }, given: 0 };
+    }
 
     /// Give memory to `count` bytes from `at`, both of whole pages: whether
     /// the host had it.  None of the bytes holds anything.
-    commit(&this, at: u64, count: u64) -> boolean {
+    commit(mut &this, at: u64, count: u64) -> boolean {
+        if (this.start != 0 && at + count - this.start > this.given) { this.given = at + count - this.start; }
         return this.start != 0 && give_memory(at, count) && give_memory(at + Region::SPAN, count) && give_memory(at + 2 * Region::SPAN, count);
     }
 
@@ -57,9 +69,12 @@ type struct Region {
         };
     }
 
-    /// Give the whole range back.
+    /// End the use of the range: it is as it was reserved, and left for the
+    /// next run, or given back where one is left already.
     release(mut &this) -> void {
-        if (this.start != 0) { release_addresses(this.start, Region::TAKEN); }
+        if (this.start == 0) { return; }
+        if (this.given > 0) { this.withdraw(this.start, this.given); }
+        if (g_left.compare_exchange(0, this.start, MemoryOrder::AcqRel, MemoryOrder::Relaxed).is_err()) { release_addresses(this.start, Region::TAKEN); }
         this.start = 0;
     }
 }
