@@ -10,14 +10,14 @@ import compiler::mir::{
     SharedMir, UsedCallee,
 };
 import compiler::ast::{ Directive, ReceiverForm };
-import compiler::declarations::{ InstanceTypes, LinkNames, NamedDefinition, TypeBounds, UnmetClause };
+import compiler::declarations::{ InstanceTypes, ItemScope, LinkNames, NamedDefinition, TypeBounds, UnmetClause };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CalledFunction, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
-import compiler::hir::{ HirItem, HirItemKind, HirProgram, HirSignature, OwnerId };
+import compiler::hir::{ HirItem, HirItemKind, HirOwner, HirProgram, HirSignature, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::types::{
-    AsyncFuture, DeclarationIndex, EntryCopy, MethodRegistration, OverloadId, ReceiverKind, RefMutability, TypeArena, TypeKind, TypeRef,
-    TypeSubstitution,
+    AsyncFuture, DeclarationIndex, EntryCopy, MethodRegistration, OverloadId, ReceiverKind, RefMutability, ResolutionContext, TypeArena, TypeKind,
+    TypeRef, TypeSubstitution,
 };
 import compiler::names::{ DefId, DefKey, DefKind, InternTable, LangItem, SymbolStr };
 import compiler::thir::{
@@ -678,16 +678,42 @@ private:
         return InstanceSignature { written: written, parameters: parameters, result: result };
     }
 
-    /// The signature of a function with no body.
-    declared_signature(&this, found: &FunctionInstance) -> InstanceSignature {
+    /// The signature of a function whose body is not there: one that is only
+    /// declared, or one that is made for each type it is used with, where no
+    /// code runs while compiling.
+    private declared_signature(&this, found: &FunctionInstance) -> InstanceSignature {
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(this.program.program.owner(found.function).item.definition);
-        const as_written: TypeRef = this.ctx.decl_index.entry_signature(declared);
+        const as_written: TypeRef = if (declared.is_valid()) { this.ctx.decl_index.entry_signature(declared) } else { this.signature_in_trait(found.function) };
         const signature: TypeRef = this.ctx.type_resolver.apply_reduced(&found.bindings, as_written);
         mut written: [TypeRef] = [];
         written.append(&this.ctx.type_arena.lookup(as_written).as_function().param_types);
         mut parameters: [TypeRef] = [];
         parameters.append(&this.ctx.type_arena.lookup(signature).as_function().param_types);
         return InstanceSignature { written: written, parameters: parameters, result: this.ctx.type_arena.lookup(signature).as_function().return_type };
+    }
+
+    /// The signature of the method `method` as its trait writes it, which has no
+    /// entry of its own.
+    private signature_in_trait(&this, method: OwnerId) -> TypeRef {
+        const program: &HirProgram = this.program.program;
+        const owner: &HirOwner = program.owner(method);
+        const written: &HirSignature = match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { &signature }
+            _                                => { return TypeRef::invalid(); }
+        };
+        const scope: ResolutionContext = ItemScope::of(this.ctx, program, method);
+        mut parameters: [TypeRef] = [];
+        for (parameter in written.parameters.iterate_references()) {
+            parameters.push(match (parameter.parameter_type) {
+                Option::Some(type_) => { this.ctx.type_resolver.resolve_written(program, owner, type_, &scope) }
+                Option::None        => { scope.this_type }
+            });
+        }
+        const result: TypeRef = match (written.result) {
+            Option::Some(type_) => { this.ctx.type_resolver.resolve_written(program, owner, type_, &scope) }
+            Option::None        => { this.ctx.type_arena.get_void() }
+        };
+        return this.ctx.type_arena.get_function(result, parameters, written.is_variadic);
     }
 
     // ---- Entries ----
