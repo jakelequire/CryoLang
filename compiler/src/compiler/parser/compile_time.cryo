@@ -10,7 +10,7 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Sugge
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf,
     DeclarationNode, DeclKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl, MatchArmNode,
-    NamedArgumentExpr, Node, PastedAnnotation, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, TraitBound,
+    NamedArgumentExpr, Node, PastedAnnotation, Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, TraitBound,
     TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
 import compiler::names::{ SymbolStr };
@@ -153,6 +153,18 @@ implement struct Parser {
         this.ctx.diagnostics.emit(diag.help(f"take `&Slice<{each}>`, which a call gives as `&[..]`, or write a macro"));
     }
 
+    /// Refuse the `async` at the cursor, written before a macro.
+    refuse_async_macro(mut &this) -> void {
+        const word: SourceSpan = this.span_from_token(this.advance());
+        const next: SourceSpan = this.current_span();
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro is not `async`");
+        diag = diag.at_with_label(word, "a macro's code runs in the function that calls it");
+        diag = diag.with_note("its code may `await` where that function is `async`");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::machine_applicable(
+            word.part(word.start_line, word.start_col, next.start_line, next.start_col), "", "remove the `async`")));
+    }
+
     /// Refuse the macro written here among the members of a type, a trait or an
     /// implementation; whether there is one.
     refuse_macro_member(mut &this) -> boolean {
@@ -265,6 +277,7 @@ implement struct Parser {
             parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
             declaration.span = this.span_from(start);
         }
+        this.refuse_default_value(parameter, "write a second macro of this name without the parameter, which calls this one with the value");
         if (parameter.is_mutable && parameter.code_kind().is_some()) {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
         }
@@ -839,10 +852,48 @@ implement struct Parser {
                 continue;
             }
             const argument: ExpressionNode* = this.parse_argument();
-            if (argument != null) { arguments.push(Node::Expr(argument)); }
+            if (argument != null) {
+                arguments.push(Node::Expr(argument));
+                this.refuse_several_given(argument);
+            }
             if (!this.match_tok(TokenType::Comma)) { break; }
         }
         return arguments;
+    }
+
+    /// Refuse the `...` after `given`, an argument: only a parameter is written
+    /// with it.
+    private refuse_several_given(mut &this, given: ExpressionNode*) -> void {
+        if (!this.check(TokenType::Ellipsis)) { return; }
+        const written: SourceSpan = SourceSpan::covering(given.span, this.span_from_token(this.advance()));
+        const insertion: InsertionExpr* = ExpressionNode::insertion_of(given);
+        const list: string = this.written_text_of(if (insertion == null) { given.span } else { insertion.value.span });
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a list is not given as several arguments");
+        diag = diag.at_with_label(written, "one argument is written here");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(if (insertion == null) { diag.help("`...` is written after the type of a parameter") } else {
+            diag.help(f"make a call for each of them: `#for (part in {list}) {{ ... }}`, with `$part` in the call")
+        });
+    }
+
+    /// Refuse the declaration at the cursor, which is written as an argument,
+    /// and pass over it.
+    private refuse_declared_argument(mut &this) -> void {
+        const start: Token = this.current();
+        mut depth: i64 = 0;
+        while (!this.is_at_end()) {
+            const kind: TokenType = this.current().kind;
+            const closes: boolean = kind == TokenType::RParen || kind == TokenType::RSquare || kind == TokenType::RBrace;
+            if (depth == 0 && (closes || kind == TokenType::Comma || kind == TokenType::Semicolon)) { break; }
+            if (closes) { depth -= 1; }
+            if (kind == TokenType::LParen || kind == TokenType::LSquare || kind == TokenType::LBrace) { depth += 1; }
+            this.advance();
+        }
+        const written: SourceSpan = this.span_from(start);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, "expected expression, found a declaration");
+        diag = diag.at_with_label(written, "gives no value");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.help(f"give the value alone; to give a macro the declaration itself as a block, write braces around it: `{{ {this.written_text_of(written)}; }}`"));
     }
 
     /// Parse one argument: a value, or `name: value`.
@@ -861,6 +912,12 @@ implement struct Parser {
     /// names the values it is given, or a type no expression is spelled like.
     private parse_argument_value(mut &this) -> ExpressionNode* {
         const start: Token = this.current();
+        const name_length: i64 = if (this.check(TokenType::KwConst) || this.check(TokenType::KwMut)) { this.member_name_length(1) } else { 0 };
+        const after_name: TokenType = this.peek_at(1 + name_length).kind;
+        if (name_length > 0 && (after_name == TokenType::Colon || after_name == TokenType::Equal)) {
+            this.refuse_declared_argument();
+            return null;
+        }
         if (this.check(TokenType::LBrace)) {
             if (this.refuse_unnamed_literal()) { return null; }
             // A block that more of a value follows is no argument by itself.
@@ -1139,12 +1196,20 @@ implement struct Parser {
             this.error_count += 1;
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected expression, found `#{word.lexeme}`");
             diag = diag.at_with_label(SourceSpan::covering(this.current_span(), this.span_from_token(word)), "gives no value");
-            this.ctx.diagnostics.emit(diag.help("it stands where a statement, a declaration, a match arm, an array element or an argument does"));
+            diag = diag.help("it stands where a statement, a declaration, a match arm, an array element or an argument does");
+            this.ctx.diagnostics.emit(if (word.kind == TokenType::KwIf) {
+                diag.help_with_example("a block may give the value it chooses", "const value = { #if (condition) { 1 } #else { 2 } };")
+            } else { diag });
             const form: CompileTimeForm* = this.parse_form(ListKind::Statements(false));
+            // The refusal shows how the rest is written.
+            if (this.check(TokenType::KwElse)) { this.pass_over_else(ListKind::Statements(false)); }
             return ExpressionNode::of(ExprKind::Form(form), this.span_from(start));
         }
         if (this.peek_at(2).kind == TokenType::ColonColon) { return this.parse_run(true); }
+        const is_part: boolean = this.peek_at(2).kind == TokenType::Period;
         return match (CodeKind::named(word.lexeme)) {
+            // A name that is a kind's too, as that of a `#for` may be.
+            Option::Some(kind) if (is_part && !kind.is_written()) => { this.parse_run(true) }
             Option::Some(kind) => { this.parse_code_value(kind) }
             Option::None       => { this.parse_run(true) }
         };
@@ -1243,8 +1308,8 @@ implement struct Parser {
         else if (this.check(TokenType::LParen) && ExpressionNode::call_of(called) == null) { called = this.parse_call_args(called); }
         const call: CallExpr* = ExpressionNode::call_of(called);
         if (call == null) {
+            if (this.check(TokenType::Period) || this.check(TokenType::LSquare)) { return this.refuse_run_of_part(called); }
             this.refuse_no_call("`(` and the arguments of the function `#` runs");
-            if (this.check(TokenType::Period) || this.check(TokenType::LSquare)) { return this.parse_postfix(called); }
             this.panic_mode = true;
             return null;
         }
@@ -1265,8 +1330,49 @@ implement struct Parser {
         const message: String = f"expected {expected}, found {this.found(this.current())}";
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message);
         refusal = refusal.help_with_example("`#` runs the call of a function, `#name(...)`; to work out anything else while compiling, name its value", "#const value = 2 * 1024;");
-        if (this.check(TokenType::Period)) { refusal = refusal.help("what is asked of a piece of the program is answered while compiling without a `#`"); }
         this.ctx.diagnostics.emit(refusal);
+    }
+
+    /// Refuse the member, the method or the element written at the cursor after
+    /// `whole`, which a `#` is written before: it runs the call of a function by
+    /// its name.  What is written is read, and given back.
+    private refuse_run_of_part(mut &this, whole: mut ExpressionNode*) -> mut ExpressionNode* {
+        const at: SourceSpan = this.current_span();
+        const message: String = f"expected `(` and the arguments of the function `#` runs, found {this.found(this.current())}";
+        const object: string = this.written_text_of(whole.span);
+        const part: mut ExpressionNode* = this.parse_postfix(whole);
+        if (part == null) { return null; }
+        const called: CallExpr* = ExpressionNode::call_of(part);
+        const written: string = this.written_text_of(part.span);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(at, message);
+        const without_mark: String = f"what is asked of a piece of the program is answered while compiling without a `#`: `{written}`";
+        refusal = if (called == null) { refusal.help(without_mark) } else {
+            match (called.callee.kind) {
+                ExprKind::MemberAccess(method) => {
+                    refusal.help(f"`#` runs a function by its name, and a method's begins with its type: `#Type::{method.member.text(this.ctx.intern_table)}(...)`, with `{object}` as the first argument")
+                }
+                _                              => { refusal.help(without_mark) }
+            }
+        };
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(if (called == null) { refusal } else {
+            refusal.help_with_example("to work out anything else while compiling, name its value", f"#const value = {written};".into_raw())
+        });
+        return part;
+    }
+
+    /// Refuse the code that runs while compiling at the cursor, which is written as
+    /// a pattern.  What stands for it matches anything.
+    refuse_run_pattern(mut &this) -> mut Pattern* {
+        const start: Token = this.current();
+        const value: ExpressionNode* = this.parse_compile_time_value();
+        if (value == null) { return null; }
+        const written: SourceSpan = this.span_from(start);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, "expected pattern, found code that runs while compiling");
+        refusal = refusal.at_with_label(written, "a value is worked out here");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(refusal.help_with_example("name its value outside the function, and match the name", f"const VALUE: i32 = {this.written_text_of(written)};".into_raw()));
+        return Pattern::wildcard(written);
     }
 
     /// Refuse the statement at the cursor, which the `#` at `start` marks and
@@ -1390,6 +1496,11 @@ implement struct Parser {
     /// without a `#`, and read what it holds.
     private refuse_unmarked_else(mut &this, list: ListKind) -> void {
         this.refuse_unmarked("`#else`", "write `#else`");
+        this.pass_over_else(list);
+    }
+
+    /// Read the `else` at the cursor, which is refused, and what it holds.
+    private pass_over_else(mut &this, list: ListKind) -> void {
         const start: Token = this.advance(); // consume 'else'
         this.match_tok(TokenType::Hash);
         if (this.check(TokenType::KwIf)) { this.parse_compile_time_if(list, start); } else { this.parse_form_entries(list, start); }

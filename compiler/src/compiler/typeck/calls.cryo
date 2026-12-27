@@ -13,7 +13,7 @@ import compiler::diag::{ DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{
     HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirPatternKind, HirSignature, HirStatementKind,
 };
-import compiler::types::{ DeclarationIndex, FunctionType, OverloadId, RefMutability, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ AssociatedType, DeclarationIndex, FunctionType, OverloadId, RefMutability, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem, ResBase };
 import compiler::typeck::{
     Adjustment, AdjustmentStep, ArgumentFit, ArgumentPlace, BodyChecker, BorrowOrigin, CalledFunction, CallRefusals, Coercion, ConstantReading, FormatArgument,
@@ -418,7 +418,7 @@ implement struct BodyChecker {
         }
         const selected: i64 = rules.selected(&named.signatures, &this.called_types(&given));
         if (selected < 0) {
-            this.calls().no_overload(&call, name, &named.signatures, &given, this.any_literal(arguments));
+            this.calls().no_overload(&call, name, &named.signatures, &given, &this.are_literals(arguments));
             return TypeRef::invalid();
         }
         const chosen: FunctionType* = rules.function(named.signatures[selected]);
@@ -446,15 +446,33 @@ implement struct BodyChecker {
         return this.signature_rules().function(signature).return_type;
     }
 
-    /// Whether a number's literal is among `arguments`.
-    any_literal(&this, arguments: &[HirExpressionId]) -> boolean {
+    /// Whether each of `arguments` is a number's literal.
+    are_literals(&this, arguments: &[HirExpressionId]) -> [boolean] {
+        mut literals: [boolean] = [];
         for (mut i: i64 = 0; i < arguments.length(); i++) {
-            match (this.constant_of(arguments[i])) {
-                Option::Some(constant) => { if (constant.read_as_literal().is_literal()) { return true; } }
-                Option::None           => { }
-            }
+            literals.push(match (this.constant_of(arguments[i])) {
+                Option::Some(constant) => { constant.read_as_literal().is_literal() }
+                Option::None           => { false }
+            });
         }
-        return false;
+        return literals;
+    }
+
+    /// Why the argument `id` for `place`, of type `given`, is refused where that
+    /// is simply another type than `wanted`.
+    unlike_reason(&this, place: &ArgumentPlace, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> string {
+        const dereferences: DefId = this.ctx.declared.wellknown(LangItem::Deref);
+        match (place) {
+            ArgumentPlace::CalledOn(name, _) if (dereferences.is_valid() && this.ctx.type_arena.kind_of(wanted) == TypeKind::Reference) => {
+                const held: TypeRef = this.ctx.type_resolver.recorded_member(given, AssociatedType { declared_in: dereferences, slot: 0 }, &[]);
+                if (held.is_valid() && held == this.checker.behind_indirections(wanted)) {
+                    const value: string = this.ctx.source_text(this.owner.expression(id).span);
+                    return f"a macro is called on the value that is written, not on what it leads to: write `(*{value}).{name}!(...)`".into_raw();
+                }
+            }
+            _ => { }
+        }
+        return place.not_as_declared();
     }
 
     /// Check the format of a call of `callee`, where that is a function
@@ -664,7 +682,7 @@ implement struct BodyChecker {
                     Coercion::Mismatch => { }
                     made               => { return made; }
                 }
-                place.not_as_declared()
+                this.unlike_reason(place, id, own, declared)
             }
         };
         this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(id).span, declared,
