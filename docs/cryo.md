@@ -7564,9 +7564,17 @@ function total(count: i32) -> i32 { return count * 5; }
 function totals_are_added_up() -> Result<(), TestError> {
     check!(total(0) == 0)?;
     check!(total(5) > 20 && total(5) < 30)?;
-    check!(total(5) == 30)?;   // `total(5) == 30` does not hold
-    return Result::Ok(());     //   left:  25
-}                              //   right: 30
+    check!(total(5) == 25)?;
+    return Result::Ok(());
+}
+```
+
+Were the last of them `total(5) == 30`, the test would fail with
+
+```text
+`total(5) == 30` does not hold
+  left:  25
+  right: 30
 ```
 
 Each side of a comparison is worked out once and is only looked at, so a value that is compared is still there afterwards. The sides are shown as `Debug` writes them; one whose type does not implement `Debug` is compared all the same, and its type is shown.
