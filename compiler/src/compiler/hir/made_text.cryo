@@ -6,16 +6,17 @@
 /// any other.  The text is held as a file of its own, so whatever is wrong in it
 /// is shown on its own lines.
 ///
-/// The items in the braces of a `#for` are read again for each pass, and so are
-/// those whose names `$` inserts once these are known: what each declares is a
-/// declaration of its own, as any other of a file.  Code that is put among a
-/// file's declarations is read there in the same way.
+/// The items in the braces of a `#for` are there once, whatever the number of its
+/// passes, and so are those of code that is put among a file's declarations: each
+/// pass over them says which nodes they are in it, and what each name is that `$`
+/// inserts, so what they declare in it is its own.  Those with a form among their
+/// members are read again for each.
 
 namespace compiler::hir::made_text;
 
 import compiler::ast::{
-    BlockStmt, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, ImplBlock, InsertedPart,
-    ItemsOfCode, KnownName, ListKind, Node, NodeId, NodeInPass, NodeNumbering, PieceOfCode, Stmt,
+    BlockStmt, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, ExpressionNode, FormEntries, ImplBlock, InsertedInItems, InsertedPart,
+    ItemsOfCode, KnownName, ListKind, NameOfPass, Node, NodeInPass, NodeNumbering, PieceOfCode, Stmt,
 };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan, UsedVersion };
 import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGenerated, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirPutPlace, HirRunPlace, HirStanding, HirVaryingItem, HirWrittenSite };
@@ -72,8 +73,10 @@ implement struct HirLowering {
         this.end_tree();
         const piece: PieceOfCode = read?;
         ConfigGatingPasses::gate(piece, this.ctx.source);
-        mut resolver: NameResolver = NameResolver::new(this.ctx.resolver, this.ctx);
+        const outside: CodePass = this.ctx.read(CodePass::as_written());
+        mut resolver: NameResolver = NameResolver::new(this.ctx);
         resolver.resolve_text(piece, names);
+        this.ctx.read(outside);
         return if (this.ctx.diagnostics.errors_since(before) == 0) { Option::Some(piece) } else { Option::None };
     }
 
@@ -112,12 +115,48 @@ implement struct HirLowering {
                     Option::None       => { }
                 }
             }
-            this.left.push(HirLeftItems { placed: places[i].placed, items: members, are_members: true });
+            this.left.push(HirLeftItems { placed: places[i].placed, items: members, environment: places[i].placed.environment, are_members: true });
         }
         const items: [Node] = ConfigGatingPasses::gate_items(&read.items, this.ctx.source);
         // What is wrong with items as they are written was said of them there.
-        if (is_changed) { ASTValidationPass::check_items(&items, this.ctx.source); }
+        if (is_changed) { ASTValidationPass::check_items(&items, this.environments.pass_over(environment), this.ctx.source); }
         return items;
+    }
+
+    /// The items of `entries`, which `placed` leaves, as they are in a pass of
+    /// their own over them.
+    private items_passed(mut &this, entries: &FormEntries, environment: HirEnvironmentId) -> HirLeftItems {
+        mut names: [NameOfPass] = [];
+        for (each in entries.names.iterate_references()) {
+            match (this.name_known(each, environment)) {
+                Option::Some(name) => { names.push(NameOfPass { insertion: each.inserted.id, name: name }); }
+                Option::None       => { }
+            }
+        }
+        const is_named: boolean = !names.is_empty();
+        const within: HirEnvironmentId = this.open_pass_over(entries, names, environment);
+        const pass: CodePass = this.environments.pass_over(within);
+        mut items: [Node] = [];
+        for (entry in entries.entries.iter()) {
+            items.push(entry);
+            if (entries.awaited.is_empty()) { continue; }
+            NodeNumbering::go_on(this.ctx.resolutions.node_count());
+            for (generated in Parser::implementations_awaited(entries, entry.as_decl(), pass, this.ctx.source).iter()) { items.push(Node::Decl(generated)); }
+            this.end_tree();
+        }
+        // What is wrong with items as they are written was said of them there.
+        if (is_named) { ASTValidationPass::check_items(&items, pass, this.ctx.source); }
+        return HirLeftItems { placed: HirPlacedEntries { entries: entries, environment: environment }, items: items, environment: within, are_members: false };
+    }
+
+    /// An environment in `environment` for one more pass over `entries`, in which
+    /// `$` inserts `names`.
+    private open_pass_over(mut &this, entries: &FormEntries, names: [NameOfPass], environment: HirEnvironmentId) -> HirEnvironmentId {
+        const numbered_from: u64 = this.ctx.resolutions.node_count();
+        this.ctx.resolutions.reserve_nodes(numbered_from + entries.nodes.length());
+        this.answers.make_room();
+        return this.environments.open_over(environment, CodePass::over(entries.nodes, numbered_from, names, entries.span,
+            this.environments.pass_around(environment), this.environments.pass_over(environment)));
     }
 
     /// Whether `item` is `entry` read again.
@@ -128,9 +167,10 @@ implement struct HirLowering {
     /// The form stands where `names` are seen, in the module at `module_index`.
     keep_varying(mut &this, form: DeclarationNode*, entries: &FormEntries, items: &[Node], names: Option<PlacedNames>, environment: Option<HirEnvironmentId>,
                  put: PutCode*, module_index: u32) -> void {
+        const pass: CodePass = this.environments.pass_within(environment);
         for (entry in entries.entries.iter()) {
             const written: DeclarationNode* = entry.as_decl();
-            if (written == null || this.answers.table().parameters_asked(this.node(written.id)).is_none()) { continue; }
+            if (written == null || this.answers.table().parameters_asked(pass.of(written.id)).is_none()) { continue; }
             for (item in items.iter()) {
                 if (!HirLowering::is_read_from(item, entry)) { continue; }
                 const open: DeclarationNode* = item.as_decl();
@@ -139,10 +179,10 @@ implement struct HirLowering {
                 };
                 // The type a block is for is known once its names are.
                 if (DeclarationNode::impl_of(open) != null) {
-                    this.read_blocks.insert(this.node(open.id).position(), kept);
+                    this.read_blocks.insert(pass.of(open.id).position(), kept);
                     continue;
                 }
-                const definition: DefId = this.answers.definition(this.node(open.id));
+                const definition: DefId = this.answers.definition(pass.of(open.id));
                 if (definition.is_valid()) { this.varying.insert(this.defs.table_key(definition), kept); }
             }
         }
@@ -151,8 +191,8 @@ implement struct HirLowering {
     /// The item `varying` as `placed`, which its form leaves for one set of types,
     /// declares it: a type with the definition `definition`, its names resolved.
     instance_item(mut &this, varying: &HirVaryingItem, placed: &HirPlacedEntries, definition: DefId) -> DeclarationNode* {
-        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(varying.form));
-        const items: &[Node] = this.left_by(form, placed, varying.form.span);
+        const nothing_above: [DirectiveNode*] = [];
+        const items: &[Node] = &this.left_by(varying.form, &nothing_above, placed).items;
         for (item in items.iter()) {
             if (!HirLowering::is_read_from(item, Node::Decl(varying.item))) { continue; }
             Parser::as_instance(item.as_decl(), varying.open);
@@ -168,7 +208,7 @@ implement struct HirLowering {
             }
             if (!generated.is_empty()) { this.derived_for.insert(this.defs.table_key(definition), generated); }
             mut open: [OpenItem] = OpenItem::each_of(&declared);
-            NameResolutionPass::resolve_items(this.ctx, &open, this.answers.table().placed_at(this.node(varying.item.id)), varying.put, UnknownName::Refused);
+            NameResolutionPass::resolve_items(this.ctx, &open, this.answers.table().placed_at(this.environments.pass_within(varying.environment).of(varying.item.id)), this.environments.pass_over(placed.environment), varying.put, UnknownName::Refused);
             return item.as_decl();
         }
         panic("a generic item is not among what its form leaves", intrinsics::location());
@@ -178,16 +218,22 @@ implement struct HirLowering {
     private known_in(&this, entries: &FormEntries, environment: HirEnvironmentId) -> [KnownName] {
         mut names: [KnownName] = entries.known.clone();
         for (each in entries.names.iterate_references()) {
-            const name: Option<SymbolStr> = match (this.environments.name_of(environment, each.inserted)) {
-                Option::Some(named)                                     => { Option::Some(named.name) }
-                Option::None if (each.part == InsertedPart::Implemented) => { Option::Some(this.name_of_type(each.inserted)) }
-                // Code, which is put there.
-                Option::None if (each.part == InsertedPart::Variant)     => { continue; }
-                Option::None                                            => { Option::None }
-            };
+            const name: Option<SymbolStr> = this.name_known(each, environment);
+            // Code is put where a variant stands.
+            if (name.is_none() && each.part == InsertedPart::Variant) { continue; }
             names.push(KnownName { inserted: each.inserted.span, name: name });
         }
         return names;
+    }
+
+    /// The name `each` is, where `environment` says what is inserted; none for what
+    /// is no name.
+    private name_known(&this, each: &InsertedInItems, environment: HirEnvironmentId) -> Option<SymbolStr> {
+        return match (this.environments.name_of(environment, each.inserted)) {
+            Option::Some(named)                                      => { Option::Some(named.name) }
+            Option::None if (each.part == InsertedPart::Implemented) => { Option::Some(this.name_of_type(each.inserted)) }
+            Option::None                                             => { Option::None }
+        };
     }
 
     /// Keep the members that `forms`, which are decided in `environment`, do not
@@ -209,7 +255,7 @@ implement struct HirLowering {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
         const placed: [HirPlacedEntries] = this.placed_by(form, environment).unwrap();
         if (this.is_left_open(form, environment)) {
-            for (list in form.lists().iter()) { this.ctx.leave_out(list, owner, written.span, LeftOutBy::OfEachType(form)); }
+            for (list in form.lists().iter()) { this.ctx.leave_out(list, this.environments.pass_over(environment), owner, written.span, LeftOutBy::OfEachType(form)); }
             return;
         }
         match (*form) {
@@ -217,7 +263,7 @@ implement struct HirLowering {
                 const version: UsedVersion* = written.span.pasted_by(this.environments.pass_around(environment)).in_version();
                 const chosen_for: LeftOutBy = LeftOutBy::NotChosen(if (version == null) { "" } else { version.shown });
                 for (list in form.lists().iter()) {
-                    if (placed.is_empty() || placed[0].entries != list) { this.ctx.leave_out(list, owner, written.span, chosen_for); }
+                    if (placed.is_empty() || placed[0].entries != list) { this.ctx.leave_out(list, this.environments.pass_over(environment), owner, written.span, chosen_for); }
                 }
             }
             _                      => { }
@@ -235,7 +281,7 @@ implement struct HirLowering {
     private decided_form(&this, written: DeclarationNode*, environment: HirEnvironmentId, names: Option<PlacedNames>, places: mut &[MemberPlace]) -> DecidedForm* {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
         const around: Option<PlacedNames> = match (*form) {
-            CompileTimeForm::For(_) => { this.answers.table().placed_at(this.node(written.id)) }
+            CompileTimeForm::For(_) => { this.answers.table().placed_at(this.environments.pass_over(environment).of(written.id)) }
             _                       => { names }
         };
         mut lists: [DecidedList*] = [];
@@ -286,13 +332,18 @@ implement struct HirLowering {
         return types;
     }
 
-    /// The items that `placed` leaves in place of `form`, written at `span`:
-    /// where `$` inserts a name in them, a form of its own first, which stands
-    /// for them until the name is known.
-    left_by(mut &this, form: CompileTimeForm*, placed: &HirPlacedEntries, span: SourceSpan) -> &[Node] {
-        const items: [Node] = this.items_in_place(form, placed, span);
-        this.left.push(HirLeftItems { placed: *placed, items: items, are_members: false });
-        return &this.left[this.left.length() - 1].items;
+    /// The items that `placed` leaves in place of the form `written`, under the
+    /// `directives` written above it: where `$` inserts a name in them, a form of
+    /// its own first, which stands for them until the name is known.
+    left_by(mut &this, written: DeclarationNode*, directives: &[DirectiveNode*], placed: &HirPlacedEntries) -> &HirLeftItems {
+        mut left: HirLeftItems = this.items_in_place(written, placed, !directives.is_empty());
+        left.placed = *placed;
+        if (!directives.is_empty()) {
+            mut pass: CodePass = this.environments.pass_over(left.environment);
+            pass.give_directives(DeclarationNode::under_directives(&left.items), directives);
+        }
+        this.left.push(left);
+        return &this.left[this.left.length() - 1];
     }
 
     /// What `placed` left in place of its form; none where that is no item of a
@@ -306,31 +357,40 @@ implement struct HirLowering {
 
     /// Where `member`, which a form left in its item, is written; none for any
     /// other.
-    environment_of_member(&this, member: NodeId) -> Option<HirEnvironmentId> {
-        return if (member.is_valid()) { this.members_in.get(&this.node(member).position()) } else { Option::None };
+    environment_of_member(&this, member: NodeInPass) -> Option<HirEnvironmentId> {
+        return if (member.is_valid()) { this.members_in.get(&member.position()) } else { Option::None };
     }
 
     /// Whether the node `member` is a member that a form left in its item.
-    is_left_member(&this, member: NodeId) -> boolean { return this.left_members.contains(&this.node(member).position()); }
+    is_left_member(&this, member: NodeInPass) -> boolean { return this.left_members.contains(&member.position()); }
 
-    private items_in_place(mut &this, form: CompileTimeForm*, placed: &HirPlacedEntries, span: SourceSpan) -> [Node] {
-        match (*form) {
-            CompileTimeForm::Named(_) => { return this.items_of(placed.entries, placed.environment); }
-            _                         => { }
+    /// `needs_pass` says that the items are not in this place as they are written,
+    /// whatever the form.
+    private items_in_place(mut &this, written: DeclarationNode*, placed: &HirPlacedEntries, needs_pass: boolean) -> HirLeftItems {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
+        const (is_named, is_repeated): (boolean, boolean) = match (*form) {
+            CompileTimeForm::Named(_)                             => { (true, false) }
+            CompileTimeForm::For(_) | CompileTimeForm::Code(_, _) => { (false, true) }
+            _                                                     => { (false, false) }
+        };
+        const entries: FormEntries* = placed.entries;
+        // An item with a form among its members, which stands for it alone.
+        if (is_named && entries.nodes.is_empty()) {
+            const items: [Node] = this.items_of(entries, placed.environment);
+            const within: HirEnvironmentId = if (needs_pass) { this.open_pass_over(entries, [], placed.environment) } else { placed.environment };
+            return HirLeftItems { placed: *placed, items: items, environment: within, are_members: false };
         }
-        if (!placed.entries.names.is_empty()) {
+        if (!is_named && !entries.names.is_empty()) {
+            const within: HirEnvironmentId = this.open_pass_over(entries, [], placed.environment);
             NodeNumbering::go_on(this.ctx.resolutions.node_count());
-            const named: DeclarationNode* = DeclarationNode::of(DeclKind::Form(new CompileTimeForm::Named(placed.entries)), span);
+            const named: DeclarationNode* = DeclarationNode::of(DeclKind::Form(new CompileTimeForm::Named(entries)), written.span);
             this.end_tree();
-            return [Node::Decl(named)];
+            return HirLeftItems { placed: *placed, items: [Node::Decl(named)], environment: within, are_members: false };
         }
-        match (*form) {
-            CompileTimeForm::For(_) | CompileTimeForm::Code(_, _) => { return this.items_of(placed.entries, placed.environment); }
-            _                                                     => { }
-        }
+        if (is_named || is_repeated || needs_pass) { return this.items_passed(entries, placed.environment); }
         mut items: [Node] = [];
-        items.append(&placed.entries.entries);
-        return items;
+        items.append(&entries.entries);
+        return HirLeftItems { placed: *placed, items: items, environment: placed.environment, are_members: false };
     }
 
     /// The pieces of code that `given`, written where lowering stands, puts at
@@ -446,6 +506,7 @@ implement struct HirLowering {
         NodeNumbering::go_on(this.ctx.resolutions.node_count());
         Parser::read_items_in(items, this.place.pasted, this.ctx.source);
         this.end_tree();
+        ConfigGatingPasses::gate_items_put(&items.list, this.ctx.source);
     }
 
     /// Refuse `written`, which stands at `at` in `list`, a list of declarations, and

@@ -15,10 +15,10 @@ namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
     annotation_span, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
-    CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
+    CompileTimeForm, DeclarationNode, DeclStmt, DestructureBinding, DestructureDecl, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl,
     MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
-    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, VarDecl, Walk, WhileStmt, WrittenPath,
+    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, VarDecl, Walk, WhileStmt, WrittenName, WrittenPath,
 };
 import compiler::analysis::{
     BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, TextPiece,
@@ -28,9 +28,8 @@ import compiler::hir::{
     HirChange, HirCode, HirDecidedPlace, HirEntriesOf, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirSite,
     HirSiteId, HirStanding, HirWrittenSite, NamesRead,
 };
-import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
-import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, Resolutions };
+import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall };
 import compiler::typeck::{ Adjustment, AdjustmentStep, CapturedValue, CodeValue, CompilationContext, PastedPiece, TypeckResults };
 import compiler::types::{ CompileTimeValue, ResolutionContext, TypeArena, TypeKind, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -49,18 +48,21 @@ type struct CodePlace {
     loops: LoopsAround;
     /// The pass of a `#for` it is in, the innermost; null outside every one.
     pass:  PastedFrom*;
+    /// The pass over declarations that the code written there is of.
+    nodes: CodePass;
     /// What stands in place of parts of the code written there; null for code
     /// nothing changed.
     changes: HirChange* = null;
 
     /// That of a file's own code, in no loop.
-    static of_file() -> CodePlace { return CodePlace { code: 0, loops: LoopsAround::none(), pass: null }; }
+    static of_file() -> CodePlace { return CodePlace { code: 0, loops: LoopsAround::none(), pass: null, nodes: CodePass::as_written() }; }
 
-    /// Where the macro's code `code` starts.
-    static of_macro(code: i64) -> CodePlace { return CodePlace { code: code, loops: LoopsAround::none(), pass: null }; }
+    /// Where the code `code`, which is of the pass `nodes`, starts.
+    static of_code(code: i64, nodes: CodePass) -> CodePlace { return CodePlace { code: code, loops: LoopsAround::none(), pass: null, nodes: nodes }; }
 
-    /// This place, in the pass `pass` of a `#for` written here.
-    in_pass(&this, pass: PastedFrom*) -> CodePlace { return CodePlace { code: this.code, loops: this.loops, pass: pass, changes: this.changes }; }
+    /// This place, in the pass `pass` of a `#for` written here, where the code is
+    /// of the pass `nodes`.
+    in_pass(&this, pass: PastedFrom*, nodes: CodePass) -> CodePlace { return CodePlace { code: this.code, loops: this.loops, pass: pass, nodes: nodes, changes: this.changes }; }
 }
 
 /// The code a macro is given for one parameter, or that a run gave.
@@ -643,12 +645,12 @@ type struct CodeFiller {
     }
 
     /// The statement that has a local hold `value`, given for the parameter
-    /// `declared` of the macro whose code is `code`, its type `written`.
-    private parameter(&this, declared: DeclarationNode*, written: TypeAnnotation*, code: i64, value: &[TextPiece]) -> [TextPiece] {
+    /// `declared` of the macro whose code starts at `inside`, its type `written`.
+    private parameter(&this, declared: DeclarationNode*, written: TypeAnnotation*, inside: &CodePlace, value: &[TextPiece]) -> [TextPiece] {
         const parameter: VarDecl* = DeclarationNode::var_of(declared);
         // `this` is a method's own.
-        const name: string = if (parameter.is_receiver()) { "receiver" } else { parameter.name.text(this.program.ctx.intern_table, CodePass::as_written()) };
-        return this.declaration(if (parameter.is_mutable) { "mut" } else { "const" }, code, this.program.ctx.resolutions.binding(CodePass::as_written().of(declared.id)), name, written, CodePlace::of_macro(code), value);
+        const name: string = if (parameter.is_receiver()) { "receiver" } else { parameter.name.text(this.program.ctx.intern_table, inside.nodes) };
+        return this.declaration(if (parameter.is_mutable) { "mut" } else { "const" }, inside.code, this.program.ctx.resolutions.binding(inside.nodes.of(declared.id)), name, written, *inside, value);
     }
 
     /// What lies between the braces at the two ends of `span`, and the spaces next
@@ -706,9 +708,9 @@ type struct CodeFiller {
         if (pasted.argument.block != null) {
             for (mut i: i64 = 0; i < values.length(); i++) {
                 const parameter: DeclarationNode* = pasted.argument.block.parameters[i];
-                const name: string = DeclarationNode::var_of(parameter).name.text(this.program.ctx.intern_table, CodePass::as_written());
+                const name: string = DeclarationNode::var_of(parameter).name.text(this.program.ctx.intern_table, place.nodes);
                 const typed: TypeAnnotation* = pasted.taken.parameters[i];
-                lines.append(&this.declaration("const", place.code, this.program.ctx.resolutions.binding(CodePass::as_written().of(parameter.id)), name, typed, this.place, &values[i]));
+                lines.append(&this.declaration("const", place.code, this.program.ctx.resolutions.binding(place.nodes.of(parameter.id)), name, typed, this.place, &values[i]));
             }
         }
         mut made: FilledPiece = this.statements_in(pasted.argument.given, place, values);
@@ -880,7 +882,7 @@ type struct CodeFiller {
     /// Name what the pattern element `id`, `name` at `span`, binds; nothing for
     /// a constant it is compared with.
     private bind_in_pattern(mut &this, id: NodeId, name: string, span: &SourceSpan) -> void {
-        const symbol: SymbolID = this.program.ctx.resolutions.binding(CodePass::as_written().of(id));
+        const symbol: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(id));
         if (!symbol.is_valid()) { return; }
         this.mark(this.end(span), TextPiece::Declares(this.name_local(symbol, name, span, "")));
     }
@@ -914,7 +916,7 @@ type struct CodeFiller {
 
     /// The macro's call `e` is; none for any other expression.
     private macro_call(&this, e: ExpressionNode*) -> Option<&MacroCall> {
-        return this.program.ctx.resolutions.macro_call(CodePass::as_written().of(e.id));
+        return this.program.ctx.resolutions.macro_call(this.place.nodes.of(e.id));
     }
 
     /// The site of the call `call`, where this code is pasted.
@@ -944,11 +946,16 @@ type struct CodeFiller {
         };
     }
 
+    /// Whether `decided` is this code, in the pass `pass` of a `#for` written in it.
+    private is_here(&this, decided: &HirDecidedPlace, pass: PastedFrom*) -> boolean {
+        return decided.pass == pass && decided.made == this.made() && this.lowering().environments.pass_over(decided.environment).is_same(&this.place.nodes);
+    }
+
     /// What `form`, written in the pass `pass`, puts in its place where this code
     /// is pasted; none where nothing decided it.
     private placed_by(&this, form: CompileTimeForm*, pass: PastedFrom*) -> Option<[HirPlacedEntries]> {
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != pass || decided.made != this.made()) { continue; }
+            if (!this.is_here(decided, pass)) { continue; }
             const placed: Option<[HirPlacedEntries]> = this.lowering().placed_by(form, decided.environment);
             if (placed.is_some()) { return placed; }
         }
@@ -959,7 +966,7 @@ type struct CodeFiller {
     /// type that is given: no one text says what it leaves.
     private is_left_open(&this, form: CompileTimeForm*) -> boolean {
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != this.place.pass || decided.made != this.made()) { continue; }
+            if (!this.is_here(decided, this.place.pass)) { continue; }
             if (this.lowering().is_left_open(form, decided.environment)) { return true; }
         }
         return false;
@@ -968,7 +975,7 @@ type struct CodeFiller {
     /// The name that `insertion` inserts; none where it inserts none.
     private name_inserted(&this, insertion: ExpressionNode*) -> Option<&HirInsertedName> {
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != this.place.pass || decided.made != this.made()) { continue; }
+            if (!this.is_here(decided, this.place.pass)) { continue; }
             const named: Option<&HirInsertedName> = this.lowering().environments.name_of(decided.environment, insertion);
             if (named.is_some()) { return named; }
         }
@@ -979,7 +986,7 @@ type struct CodeFiller {
     /// so.
     private standing(&this, insertion: ExpressionNode*) -> Option<&HirStanding> {
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != this.place.pass || decided.made != this.made()) { continue; }
+            if (!this.is_here(decided, this.place.pass)) { continue; }
             const stands: Option<&HirStanding> = this.lowering().environments.standing(decided.environment, insertion);
             if (stands.is_some()) { return stands; }
         }
@@ -998,7 +1005,7 @@ type struct CodeFiller {
             Option::Some(HirStanding::Code(given)) => { return Option::Some(this.given_by_run(&given, e.id)); }
             _                                      => { }
         }
-        const name: SymbolID = match (this.program.ctx.resolutions.name(CodePass::as_written().of(value.id))) {
+        const name: SymbolID = match (this.program.ctx.resolutions.name(this.place.nodes.of(value.id))) {
             ResSlot::Answered(Res::Local(local)) => { local }
             _                                    => { return Option::None; }
         };
@@ -1029,15 +1036,16 @@ type struct CodeFiller {
     /// macro around it, or was made while compiling.
     private place_of(&this, written: &HirPlace) -> CodePlace {
         const pass: PastedFrom* = this.lowering().environments.pass_around(written.environment);
+        const nodes: CodePass = this.lowering().environments.pass_over(written.environment);
         match (this.lowering().environments.made_around(written.environment)) {
-            Option::Some(made) => { return this.place_made(made, written).in_pass(pass); }
+            Option::Some(made) => { return this.place_made(made, written).in_pass(pass, nodes); }
             Option::None       => { }
         }
         mut pasted: PastedFrom* = written.pasted;
         while (pasted != null && pasted.pass != null) { pasted = pasted.call.pasted; }
         mut place: CodePlace = this.place;
         while (place.code != 0 && this.program.codes[place.code].pasted != pasted) { place = this.program.codes[place.code].called_at; }
-        return place.in_pass(pass);
+        return place.in_pass(pass, nodes);
     }
 
     /// The place of the code that was made in the environment `made`, some of
@@ -1060,7 +1068,7 @@ type struct CodeFiller {
             code.around = this.place_of(&around).code;
         }
         this.program.codes.push(code);
-        return CodePlace::of_macro(this.program.codes.length() - 1);
+        return CodePlace::of_code(this.program.codes.length() - 1, environments.pass_over(made));
     }
 
     /// What `name` is, which nothing has where it is written: what it is where
@@ -1129,9 +1137,9 @@ type struct CodeFiller {
     /// stand for its value there, which is worked out once, where it is read first.
     private remember_read(mut &this, code: PieceOfCode) -> void {
         const pasted: PastedFrom* = this.pasted_by();
-        for (read in NamesRead::in_code(code, this.program.ctx.resolutions, CodePass::as_written()).iterate_references()) {
+        for (read in NamesRead::in_code(code, this.program.ctx.resolutions, this.place.nodes).iterate_references()) {
             if (this.is_lost(read.symbol) && this.program.values.at(&read.first.span, pasted).is_some()) {
-                this.lose(read.symbol, KnownName { value: read.first, pasted: pasted, path: [] });
+                this.lose(read.symbol, KnownName { value: read.first, pasted: pasted, nodes: this.place.nodes, path: [] });
             }
         }
     }
@@ -1141,14 +1149,18 @@ type struct CodeFiller {
     /// Whether `e` reads a name that the text does not declare.
     private reads_lost(&this, e: ExpressionNode*) -> boolean {
         if (this.read_in().is_none() && this.program.codes[this.place.code].lost.is_empty()) { return false; }
-        for (name in BindingsRead::in_expression(e, this.program.ctx.resolutions).iter()) { if (this.is_lost(name)) { return true; } }
+        for (name in BindingsRead::in_expression(e, this.program.ctx.resolutions, this.place.nodes).iter()) { if (this.is_lost(name)) { return true; } }
         return false;
     }
 
-    /// What `e` gave while compiling where `pasted` pasted it; none where nothing
+    /// What `e`, which is of this code, gave while compiling; none where nothing
     /// worked it out.
-    private known_at(&this, e: ExpressionNode*, pasted: PastedFrom*) -> Option<KnownValue> {
-        const named: Option<SymbolID> = BindingsRead::binding_named(e, this.program.ctx.resolutions);
+    private known_here(&this, e: ExpressionNode*) -> Option<KnownValue> { return this.known_at(e, this.pasted_by(), this.place.nodes); }
+
+    /// What `e`, which is of the pass `nodes`, gave while compiling where `pasted`
+    /// pasted it; none where nothing worked it out.
+    private known_at(&this, e: ExpressionNode*, pasted: PastedFrom*, nodes: CodePass) -> Option<KnownValue> {
+        const named: Option<SymbolID> = BindingsRead::binding_named(e, this.program.ctx.resolutions, nodes);
         match (named) {
             Option::Some(name) => {
                 match (this.captured(name)) {
@@ -1163,15 +1175,15 @@ type struct CodeFiller {
             Option::None        => { }
         }
         match (e.kind) {
-            ExprKind::MemberAccess(member) if (member.member.inserted(CodePass::as_written()) == null) => {
-                mut known: KnownValue = this.known_at(member.object, pasted)?;
-                known.path.push(this.program.texts.field_named(&known, member.member.spelling(CodePass::as_written()))?);
+            ExprKind::MemberAccess(member) if (member.member.inserted(nodes) == null) => {
+                mut known: KnownValue = this.known_at(member.object, pasted, nodes)?;
+                known.path.push(this.program.texts.field_named(&known, member.member.spelling(nodes))?);
                 return Option::Some(known);
             }
             ExprKind::Identifier(_) => {
                 const name: &KnownName = this.lost(named?, this.place.code)?;
                 if (name.value == null) { return Option::None; }
-                mut known: KnownValue = this.known_at(name.value, name.pasted)?;
+                mut known: KnownValue = this.known_at(name.value, name.pasted, name.nodes)?;
                 known.path.append(&name.path);
                 return Option::Some(known);
             }
@@ -1188,7 +1200,7 @@ type struct CodeFiller {
             _                                          => { }
         }
         if (!this.reads_lost(e)) { return Option::None; }
-        return this.program.texts.of(&this.known_at(e, this.pasted_by())?);
+        return this.program.texts.of(&this.known_here(e)?);
     }
 
     /// Whether the text cannot declare what `d` does: it holds code, or another
@@ -1199,21 +1211,21 @@ type struct CodeFiller {
         const value: ExpressionNode* = if (variable != null) { variable.initializer } else { if (parts != null) { parts.initializer } else { null } };
         // An insertion is written as the code or the name it gives.
         if (value == null || (variable != null && variable.is_mutable) || ExpressionNode::insertion_of(value) != null || !this.reads_lost(value)) { return false; }
-        if (this.known_at(value, this.pasted_by()).is_none() || this.value_text(value).is_some()) { return false; }
+        if (this.known_here(value).is_none() || this.value_text(value).is_some()) { return false; }
         if (variable != null) {
-            this.lose(this.program.ctx.resolutions.binding(CodePass::as_written().of(d.id)), KnownName { value: value, pasted: this.pasted_by(), path: [] });
+            this.lose(this.program.ctx.resolutions.binding(this.place.nodes.of(d.id)), KnownName { value: value, pasted: this.pasted_by(), nodes: this.place.nodes, path: [] });
             return true;
         }
         for (mut i: i64 = 0; i < parts.bindings.length(); i++) {
             if (parts.bindings[i].discards) { continue; }
-            this.lose(this.program.ctx.resolutions.binding(CodePass::as_written().of(parts.bindings[i].id)), KnownName { value: value, pasted: this.pasted_by(), path: parts.element_path(i) });
+            this.lose(this.program.ctx.resolutions.binding(this.place.nodes.of(parts.bindings[i].id)), KnownName { value: value, pasted: this.pasted_by(), nodes: this.place.nodes, path: parts.element_path(i) });
         }
         return true;
     }
 
     /// The type that `inserted` gave while compiling; none where it gave none.
     private type_given(&this, inserted: ExpressionNode*) -> Option<TypeRef> {
-        const number: u64 = match (this.known_at(inserted, this.pasted_by())?.constant.value) {
+        const number: u64 = match (this.known_here(inserted)?.constant.value) {
             CompileTimeValue::Integer(held) => { held.bits as u64 }
             _                               => { return Option::None; }
         };
@@ -1250,10 +1262,11 @@ type struct CodeFiller {
         };
     }
 
-    /// The code of the macro `called`, called at `call`, whose parameters at the positions
-    /// `parameters` are given `arguments` by the code this one is, where its type
-    /// parameters are what `pasted` says, by its position.
-    private enter(&this, call: NodeId, called: MacroDecl*, parameters: &[i64], arguments: &[MacroArgument], pasted: Option<&FilledSite>) -> i64 {
+    /// Where the code of the macro `called`, called at `call`, starts, whose
+    /// parameters at the positions `parameters` are given `arguments` by the code
+    /// this one is, where its type parameters are what `pasted` says.  The macro
+    /// is of the pass `nodes`.
+    private enter(&this, call: NodeId, called: MacroDecl*, nodes: CodePass, parameters: &[i64], arguments: &[MacroArgument], pasted: Option<&FilledSite>) -> CodePlace {
         const ctx: CompilationContext* = this.program.ctx;
         const by: PastedFrom* = match (this.site_of(call)) {
             Option::Some(site) => { this.lowering().sites[site.index as i64].pasted }
@@ -1261,17 +1274,17 @@ type struct CodeFiller {
         };
         mut code: FilledCode = FilledCode::pasted_by(by, this.place);
         for (parameter in called.parameters.iter()) {
-            if (DeclarationNode::var_of(parameter).code_taken() != null) { code.lost.add(ctx.resolutions.binding(CodePass::as_written().of(parameter.id)), KnownName { value: null, pasted: null, path: [] }); }
+            if (DeclarationNode::var_of(parameter).code_taken() != null) { code.lost.add(ctx.resolutions.binding(nodes.of(parameter.id)), KnownName { value: null, pasted: null, path: [] }); }
         }
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             const parameter: DeclarationNode* = called.parameters[parameters[i]];
             const taken: CodeAnnotation* = DeclarationNode::var_of(parameter).code_taken();
             // What takes any number is inserted nowhere by its own name.
             if (taken == null || DeclarationNode::var_of(parameter).is_several()) { continue; }
-            code.given.push(GivenCode { name: ctx.resolutions.binding(CodePass::as_written().of(parameter.id)), argument: arguments[i], taken: taken, place: this.place });
+            code.given.push(GivenCode { name: ctx.resolutions.binding(nodes.of(parameter.id)), argument: arguments[i], taken: taken, place: this.place });
         }
         for (mut i: i64 = 0; i < called.generic_params.length(); i++) {
-            code.type_parameters.push(ctx.resolutions.binding(CodePass::as_written().of(called.generic_params[i].id)));
+            code.type_parameters.push(ctx.resolutions.binding(nodes.of(called.generic_params[i].id)));
         }
         match (pasted) {
             Option::Some(filled) => {
@@ -1281,11 +1294,11 @@ type struct CodeFiller {
             Option::None => { }
         }
         this.program.codes.push(code);
-        return this.program.codes.length() - 1;
+        return CodePlace::of_code(this.program.codes.length() - 1, nodes);
     }
 
     /// What an f-string says for `e`, where that is known.
-    private said_in_text(&this, e: ExpressionNode*) -> Option<string> { return this.program.texts.in_text(&this.known_at(e, this.pasted_by())?); }
+    private said_in_text(&this, e: ExpressionNode*) -> Option<string> { return this.program.texts.in_text(&this.known_here(e)?); }
 
     /// Write the name `named` in place of the insertion `n` that `e` is.
     private write_name(mut &this, e: ExpressionNode*, n: InsertionExpr*, named: &HirInsertedName) -> void {
@@ -1343,7 +1356,7 @@ type struct CodeFiller {
         }];
         const called: MacroDecl* = DeclarationNode::macro_of(this.program.ctx.declared.declaration_of(chosen.definition));
         if (pasted.is_none() && !called.generic_params.is_empty()) { this.program.undecided += 1; }
-        const code: i64 = this.enter(e.id, called, &chosen.parameters, &call.arguments, pasted);
+        const inside: CodePlace = this.enter(e.id, called, this.program.ctx.declared.pass_of(chosen.definition), &chosen.parameters, &call.arguments, pasted);
         mut lines: [TextPiece] = [];
         mut values: i64 = 0;
         // What a last parameter that takes any number of values holds, and
@@ -1381,7 +1394,7 @@ type struct CodeFiller {
                         continue;
                     }
                     lines.append(&before);
-                    lines.append(&this.parameter(declared, if (is_capturing) { null } else { parameter.type_annotation }, code, &given));
+                    lines.append(&this.parameter(declared, if (is_capturing) { null } else { parameter.type_annotation }, &inside, &given));
                 }
                 _ => { }
             }
@@ -1391,16 +1404,16 @@ type struct CodeFiller {
             array.append(&several);
             array.push(TextPiece::Text("]"));
             mut line: [TextPiece] = before_several;
-            line.append(&this.parameter(last, DeclarationNode::var_of(last).type_annotation, code, &array));
+            line.append(&this.parameter(last, DeclarationNode::var_of(last).type_annotation, &inside, &array));
             const at: i64 = if (several_at < 0) { lines.length() } else { several_at };
             for (mut i: i64 = 0; i < line.length(); i++) { lines.insert(at + i, line[i]); }
         }
         const only: ExpressionNode* = called.body.as_block().only_value();
         if (lines.is_empty() && only != null) {
-            const inside: CodeFiller = CodeFiller::over(this.program, called.body.span.file, CodePlace::of_macro(code), site);
-            return FilledPiece { pieces: inside.expression(only, CodePlace::of_macro(code), this.stands_alone(e)), is_block: false, gives_value: true };
+            const filler: CodeFiller = CodeFiller::over(this.program, called.body.span.file, inside, site);
+            return FilledPiece { pieces: filler.expression(only, inside, this.stands_alone(e)), is_block: false, gives_value: true };
         }
-        return CodeFiller::in_braces(&lines, &this.held_by(called.body, CodePlace::of_macro(code), site));
+        return CodeFiller::in_braces(&lines, &this.held_by(called.body, inside, site));
     }
 
     /// What `pasted`, which is given `values`, becomes; none for a type that has no
@@ -1456,11 +1469,11 @@ type struct CodeFiller {
                 const header: ForInStmt* = repeated.header.as_for_in();
                 const lost: mut &KnownNames = &this.program.codes[this.place.code].lost;
                 if (header.pattern == null) {
-                    lost.add(this.program.ctx.resolutions.binding(CodePass::as_written().of(header.binding)), KnownName { value: null, pasted: null, path: [] });
+                    lost.add(this.program.ctx.resolutions.binding(this.place.nodes.of(header.binding)), KnownName { value: null, pasted: null, path: [] });
                     return;
                 }
                 for (part in DeclarationNode::destructure_of(header.pattern).bindings.iterate_references()) {
-                    if (!part.discards) { lost.add(this.program.ctx.resolutions.binding(CodePass::as_written().of(part.id)), KnownName { value: null, pasted: null, path: [] }); }
+                    if (!part.discards) { lost.add(this.program.ctx.resolutions.binding(this.place.nodes.of(part.id)), KnownName { value: null, pasted: null, path: [] }); }
                 }
             }
             _ => { }
@@ -1474,7 +1487,7 @@ type struct CodeFiller {
         mut texts: [[TextPiece]] = [];
         match (this.listed(&entries, this.place.pass)) {
             Option::Some(found) => {
-                for (mut i: i64 = 0; i < found.length(); i++) { texts.push(this.expression(found[i].node.as_expr(), this.place.in_pass(found[i].pass), true)); }
+                for (mut i: i64 = 0; i < found.length(); i++) { texts.push(this.expression(found[i].node.as_expr(), this.place.in_pass(found[i].pass, this.place.nodes), true)); }
             }
             Option::None        => { this.program.undecided += 1; }
         }
@@ -1581,12 +1594,13 @@ type struct CodeFiller {
     private place_of_entries(&this, placed: &HirPlacedEntries) -> CodePlace {
         mut written: HirPlace = HirPlace::outside(placed.environment);
         written.pasted = this.lowering().environments.pass_around(placed.environment);
+        const nodes: CodePass = this.lowering().environments.pass_over(placed.environment);
         match (placed.put_by) {
-            HirEntriesOf::Form                              => { return this.place.in_pass(written.pasted); }
+            HirEntriesOf::Form                              => { return this.place.in_pass(written.pasted, nodes); }
             HirEntriesOf::Made(_) | HirEntriesOf::Given(_) => { return this.place_of(&written); }
             HirEntriesOf::Macro(_)                          => {
                 this.program.codes.push(FilledCode::pasted_by(written.pasted, this.place));
-                return CodePlace::of_macro(this.program.codes.length() - 1).in_pass(written.pasted);
+                return CodePlace::of_code(this.program.codes.length() - 1, nodes).in_pass(written.pasted, nodes);
             }
         }
     }
@@ -1640,20 +1654,25 @@ type struct CodeFiller {
 
     /// Whether the member `member` is filled in elsewhere: where the form is that
     /// left it in its item.
-    private is_left_elsewhere(&this, member: NodeId) -> boolean { return this.left_member != member && this.lowering().is_left_member(member); }
+    private is_left_elsewhere(&this, member: NodeId) -> boolean { return this.left_member != member && this.lowering().is_left_member(this.place.nodes.of(member)); }
 
     /// Fill in the entries `placed`: what they left among a module's items or an
     /// item's members, or they themselves.
     private fill_entries(mut &this, placed: &HirPlacedEntries) -> void {
+        const outside: CodePass = this.place.nodes;
         const items: &[Node] = match (this.lowering().items_left(placed)) {
             Option::Some(left) if (left.are_members) => { return this.fill_members(placed, &left.items); }
-            Option::Some(left)                       => { &left.items }
+            Option::Some(left)                       => {
+                this.place.nodes = this.lowering().environments.pass_over(left.environment);
+                &left.items
+            }
             Option::None                             => { &placed.entries.entries }
         };
         for (item in items.iter()) {
             this.write_given_directives(item, &placed.entries.span);
             this.walk_node(item);
         }
+        this.place.nodes = outside;
     }
 
     /// Write above `item`, which a form left out of the entries at `written`, the
@@ -1662,7 +1681,7 @@ type struct CodeFiller {
         const declaration: DeclarationNode* = item.as_decl();
         if (declaration == null || CompileTimeForm::in_place_of(item) != null) { return; }
         const at: SourceSpan = SourceSpan::covering(declaration.span, declaration.modifier_span);
-        for (directive in declaration.attached_directives.iter()) {
+        for (directive in declaration.directives_in(this.place.nodes).iter()) {
             const is_own: boolean = directive.span.file == written.file && this.start(&directive.span) >= this.start(written) && this.end(&directive.span) <= this.end(written);
             if (!is_own) { this.mark(this.start(&at), TextPiece::Text(f"![{directive.to_text()}] ".into_raw())); }
         }
@@ -1772,6 +1791,10 @@ type struct CodeFiller {
 }
 
 implement trait Walk for CodeFiller {
+    /// A name that the pass over the declarations it is in knows is written with the
+    /// others of its entries.
+    walk_name(mut &this, name: &WrittenName) -> void { this.walk_expr(name.inserted(this.place.nodes)); }
+
     /// A member that a form left in its item is written where the form is.
     visits_declaration(mut &this, d: DeclarationNode*) -> boolean {
         if (this.is_left_elsewhere(d.id)) { return false; }
@@ -2112,12 +2135,12 @@ implement trait Walk for CodeFiller {
         if (this.is_in_parentheses(this.start(&n.binding_span))) { this.alone.push(n.collection.id); }
         this.walk_expr(n.collection);
         const body: i64 = this.start(&n.body.span);
-        const item: SymbolID = this.program.ctx.resolutions.binding(CodePass::as_written().of(n.binding));
+        const item: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(n.binding));
         if (n.pattern != null) {
             this.declares_at = body;
             this.walk_decl(n.pattern);
         } else if (item.is_valid()) {
-            const local: i64 = this.name_local(item, n.binding_name.text(this.program.ctx.intern_table, CodePass::as_written()), &n.binding_span, "");
+            const local: i64 = this.name_local(item, n.binding_name.text(this.program.ctx.intern_table, this.place.nodes), &n.binding_span, "");
             this.mark(body, TextPiece::Declares(local));
         }
         this.walk_stmt(n.body);
@@ -2155,8 +2178,12 @@ implement trait Walk for CodeFiller {
 
     walk_block(mut &this, s: Stmt*, n: BlockStmt*) -> void {
         this.open(&s.span);
+        const outside: CodePass = this.place.nodes;
+        const is_put: boolean = this.is_template && n.items != null;
+        if (is_put) { this.place.nodes = n.items.where_written(outside); }
         BlockStmt::walk_children(n, this);
-        if (this.is_template && n.items != null) {
+        this.place.nodes = outside;
+        if (is_put) {
             for (each in n.items.list.inserted_within().iterate_references()) { this.walk_expr(each.inserted); }
         }
         this.close(&s.span);
@@ -2180,9 +2207,9 @@ implement trait Walk for CodeFiller {
     }
 
     walk_var(mut &this, d: DeclarationNode*, n: VarDecl*) -> void {
-        const symbol: SymbolID = this.program.ctx.resolutions.binding(CodePass::as_written().of(d.id));
+        const symbol: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(d.id));
         const is_local: boolean = !n.is_global && !n.is_receiver() && symbol.is_valid();
-        const local: i64 = if (is_local) { this.name_local(symbol, n.name.text(this.program.ctx.intern_table, CodePass::as_written()), &d.name_span, "") } else { -1 };
+        const local: i64 = if (is_local) { this.name_local(symbol, n.name.text(this.program.ctx.intern_table, this.place.nodes), &d.name_span, "") } else { -1 };
         if (n.type_annotation != null && this.pasted_by() != null) {
             const span: SourceSpan = annotation_span(n.type_annotation);
             match (this.annotation(n.type_annotation, this.place)) {
@@ -2204,9 +2231,9 @@ implement trait Walk for CodeFiller {
         mut declared: [i64] = [];
         for (mut i: i64 = 0; i < n.bindings.length(); i++) {
             const binding: &DestructureBinding = &n.bindings[i];
-            const symbol: SymbolID = this.program.ctx.resolutions.binding(CodePass::as_written().of(binding.id));
+            const symbol: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(binding.id));
             if (binding.discards || !symbol.is_valid()) { continue; }
-            const name: string = binding.local_name.text(this.program.ctx.intern_table, CodePass::as_written());
+            const name: string = binding.local_name.text(this.program.ctx.intern_table, this.place.nodes);
             declared.push(this.name_local(symbol, name, &binding.name_span, if (n.is_tuple() || binding.renamed) { "" } else { name }));
         }
         this.walk_annotation(n.type_annotation);
@@ -2215,12 +2242,12 @@ implement trait Walk for CodeFiller {
         for (mut i: i64 = 0; i < declared.length(); i++) { this.mark(at, TextPiece::Declares(declared[i])); }
     }
 
-    walk_binding_pattern(mut &this, p: Pattern*, n: BindingPattern*) -> void { this.bind_in_pattern(p.id, this.name_text(n.name), &p.span); }
+    walk_binding_pattern(mut &this, p: Pattern*, n: BindingPattern*) -> void { this.bind_in_pattern(p.id, n.name.text(this.program.ctx.intern_table, this.place.nodes), &p.span); }
 
     walk_elements(mut &this, elements: &[PatternElement]) -> void {
         for (mut i: i64 = 0; i < elements.length(); i++) {
             match (elements[i]) {
-                PatternElement::Binding(b) => { this.bind_in_pattern(b.id, b.name.text(this.program.ctx.intern_table, CodePass::as_written()), &b.span); }
+                PatternElement::Binding(b) => { this.bind_in_pattern(b.id, b.name.text(this.program.ctx.intern_table, this.place.nodes), &b.span); }
                 PatternElement::Sub(s)     => { this.walk_node(Node::Pattern(s.pattern)); }
                 _                          => { }
             }
@@ -2228,7 +2255,7 @@ implement trait Walk for CodeFiller {
     }
 
     walk_enum_pattern(mut &this, p: Pattern*, n: EnumPattern*) -> void {
-        match (this.program.ctx.resolutions.name(CodePass::as_written().of(p.id))) {
+        match (this.program.ctx.resolutions.name(this.place.nodes.of(p.id))) {
             ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_type(symbol, &n.enum_path.segments[0].span); }
             ResSlot::Answered(Res::Def(d))               => { this.rename_type(&n.enum_path, d); }
             _                                            => { }
@@ -2240,14 +2267,14 @@ implement trait Walk for CodeFiller {
     // ---- Names ----
 
     walk_struct_literal(mut &this, e: ExpressionNode*, n: StructExpr*) -> void {
-        match (this.program.ctx.resolutions.name(CodePass::as_written().of(e.id))) {
+        match (this.program.ctx.resolutions.name(this.place.nodes.of(e.id))) {
             ResSlot::Answered(Res::Def(d)) => { this.rename_type(&n.type_path, d); }
             _                              => { }
         }
         this.walk_annotations(&n.generic_args);
         for (mut i: i64 = 0; i < n.field_inits.length(); i++) {
             const field: &FieldInit = &n.field_inits[i];
-            if (this.start(&field.value.span) == this.start(&field.span)) { this.shorthand = field.field_name.text(this.program.ctx.intern_table, CodePass::as_written()); }
+            if (this.start(&field.value.span) == this.start(&field.span)) { this.shorthand = field.field_name.text(this.program.ctx.intern_table, this.place.nodes); }
             this.alone.push(field.value.id);
             this.walk_expr(field.value);
             this.shorthand = "";
@@ -2258,8 +2285,8 @@ implement trait Walk for CodeFiller {
         const name: string = this.name_text(n.name);
         const written: i64 = this.start(&e.span);
         const (start, end): (i64, i64) = this.name_place(&e.span, written, written + Str::new(name).length());
-        const is_open: boolean = this.program.ctx.resolutions.left_open(CodePass::as_written().of(e.id)).is_some();
-        match (if (is_open) { this.placed_name(e.id) } else { this.program.ctx.resolutions.name(CodePass::as_written().of(e.id)) }) {
+        const is_open: boolean = this.program.ctx.resolutions.left_open(this.place.nodes.of(e.id)).is_some();
+        match (if (is_open) { this.placed_name(e.id) } else { this.program.ctx.resolutions.name(this.place.nodes.of(e.id)) }) {
             ResSlot::Answered(Res::Local(symbol)) => {
                 match (if (is_open) { this.program.local_around(this.place.code, symbol) } else { this.program.local_of(this.place.code, symbol) }) {
                     Option::Some(local)                         => { this.put(start, end, [TextPiece::Local(LocalUse { local: local, shorthand: this.shorthand })]); }
@@ -2280,18 +2307,18 @@ implement trait Walk for CodeFiller {
     }
 
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
-        const inserted: ExpressionNode* = n.member_name.inserted(CodePass::as_written());
+        const inserted: ExpressionNode* = n.member_name.inserted(this.place.nodes);
         const named: Option<&HirInsertedName> = if (inserted == null) { Option::None } else { this.name_inserted(inserted) };
         const member: DefId = match (named) {
             Option::Some(name) => { name.meant.member }
-            Option::None       => { this.program.ctx.resolutions.member(CodePass::as_written().of(e.id)) }
+            Option::None       => { this.program.ctx.resolutions.member(this.place.nodes.of(e.id)) }
         };
         if (member.is_valid() && this.is_from_elsewhere()) {
             this.put(this.start(&n.scope.segments[0].span), this.end(&n.member_span), [TextPiece::Text(this.program.names.value(member))]);
             this.walk_annotations(&n.generic_args);
             return;
         }
-        match (this.program.ctx.resolutions.name(CodePass::as_written().of(e.id))) {
+        match (this.program.ctx.resolutions.name(this.place.nodes.of(e.id))) {
             ResSlot::Answered(Res::GenericParam(symbol)) | ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), _)) => {
                 this.write_type(symbol, &n.scope.segments[0].span);
             }
@@ -2303,12 +2330,17 @@ implement trait Walk for CodeFiller {
 
     walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
         if (ann == null) { return; }
+        const given: ExpressionNode* = TypeAnnotation::given_by(ann, this.place.nodes);
         match (*ann) {
-            TypeAnnotation::Named(named) => {
-                match (this.program.ctx.resolutions.name(CodePass::as_written().of(named.id))) {
+            _ if (given != null && !this.is_template) => {
+                const whole: SourceSpan = annotation_span(ann);
+                this.write_inserted_type(given, &whole);
+            }
+            TypeAnnotation::Named(named) if (given == null) => {
+                match (this.program.ctx.resolutions.name(this.place.nodes.of(named.id))) {
                     ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_type(symbol, &named.span); }
                     ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), 1)) => {
-                        this.write_member_type(symbol, named.path.segments[1].name.spelling(CodePass::as_written()), &named.span);
+                        this.write_member_type(symbol, named.path.segments[1].name.spelling(this.place.nodes), &named.span);
                     }
                     ResSlot::Answered(Res::Def(d)) => { this.rename_type(&named.path, d); }
                     _                              => { }
@@ -2322,7 +2354,6 @@ implement trait Walk for CodeFiller {
                 this.walk_annotation(several.each);
                 this.put(this.end(&each), this.end(&whole), [TextPiece::Text("]")]);
             }
-            TypeAnnotation::Pasted(pasted) if (!this.is_template) => { this.write_inserted_type(pasted.inserted, &pasted.span); }
             _ => { TypeAnnotation::walk_children(ann, this); }
         }
     }

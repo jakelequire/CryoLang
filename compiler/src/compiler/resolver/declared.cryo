@@ -7,6 +7,7 @@
 namespace compiler::resolver::declared;
 
 import compiler::ast::{ CodePass, DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::diag::{ SourceSpan };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefTable, InternTable, LangItem, ResBase, SymbolStr };
 import compiler::resolver::{ Resolutions };
@@ -61,6 +62,8 @@ type struct Declared {
     // for a slot registered with no node (a module, a primitive, an
     // instance).
     private declarations:   [DeclarationNode*];
+    // The pass each is declared in, at the same position.
+    private passes:         [CodePass];
 
     // The modules `std::prelude` re-exports (those whose public types - Rc,
     // Box, Option, Range, ... - are auto-in-scope in every module).  A LOCAL
@@ -80,7 +83,7 @@ type struct Declared {
     static new(defs: mut DefTable*, names: Resolutions*) -> Declared {
         return Declared {
             defs: defs, names: names, trait_decl_slots: [], trait_decl_nodes: [], trait_decl_keys: [], wellknown_claims: [],
-            declarations: [], prelude_modules: [], type_constant_owners: [], type_constant_leaves: [], type_constant_defs: [],
+            declarations: [], passes: [], prelude_modules: [], type_constant_owners: [], type_constant_leaves: [], type_constant_defs: [],
         };
     }
 
@@ -134,7 +137,7 @@ type struct Declared {
         for (mut i: i64 = 0; i < decl.methods.length(); i++) {
             const m_decl: DeclarationNode* = decl.methods[i];
             const m: FunctionDecl* = DeclarationNode::fn_of(m_decl);
-            if (m != null && m.name.spelling(CodePass::as_written()) == leaf) { return i; }
+            if (m != null && m.name.spelling(this.pass_of(trait_def)) == leaf) { return i; }
         }
         return -1;
     }
@@ -144,7 +147,7 @@ type struct Declared {
     trait_item_definition(&this, trait_def: DefId, slot: i64) -> DefId {
         const decl: TraitDecl* = this.get_trait_decl(trait_def);
         if (decl == null || slot < 0 || slot >= decl.methods.length() || decl.methods[slot] == null) { return DefId::invalid(); }
-        return this.names.definition(CodePass::as_written().of(decl.methods[slot].id));
+        return this.names.definition(this.pass_of(trait_def).of(decl.methods[slot].id));
     }
 
     /// The position of the trait method definition `d` among its trait's
@@ -155,8 +158,9 @@ type struct Declared {
         if (!d.is_valid()) { return -1; }
         const decl: TraitDecl* = this.get_trait_decl(this.defs.parent_of(d));
         if (decl == null) { return -1; }
+        const pass: CodePass = this.pass_of(this.defs.parent_of(d));
         for (mut i: i64 = 0; i < decl.methods.length(); i++) {
-            if (decl.methods[i] != null && this.names.definition(CodePass::as_written().of(decl.methods[i].id)) == d) { return i; }
+            if (decl.methods[i] != null && this.names.definition(pass.of(decl.methods[i].id)) == d) { return i; }
         }
         return -1;
     }
@@ -173,10 +177,11 @@ type struct Declared {
         mut next: i64 = 0;
         while (next < out.length()) {
             const decl: TraitDecl* = this.get_trait_decl(out[next]);
+            const pass: CodePass = this.pass_of(out[next]);
             next += 1;
             if (decl == null) { continue; }
             for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
-                const sup: DefId = this.names.trait_of(&decl.base_traits[i], CodePass::as_written());
+                const sup: DefId = this.names.trait_of(&decl.base_traits[i], pass);
                 if (!sup.is_valid()) { continue; }
                 mut seen: boolean = false;
                 for (mut j: i64 = 0; j < out.length(); j++) {
@@ -214,7 +219,7 @@ type struct Declared {
         if (decl == null) { return; }
         open.push(trait_def);
         for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
-            this.lay_out_object_table(this.names.trait_of(&decl.base_traits[i], CodePass::as_written()), out, open);
+            this.lay_out_object_table(this.names.trait_of(&decl.base_traits[i], this.pass_of(trait_def)), out, open);
         }
         out.push(trait_def);
     }
@@ -302,13 +307,27 @@ type struct Declared {
     }
 
     /// Keep `decl` as the declaration the definition `d` was registered
-    /// for, by the registrar holding both.
-    keep_declaration(mut &this, d: DefId, decl: DeclarationNode*) -> void {
+    /// for in `pass`, by the registrar holding both.
+    keep_declaration(mut &this, d: DefId, decl: DeclarationNode*, pass: CodePass) -> void {
         if (!d.is_valid()) { return; }
         const slot: i64 = this.defs.slot(d);
-        while (this.declarations.length() <= slot) { this.declarations.push(null); }
+        while (this.declarations.length() <= slot) {
+            this.declarations.push(null);
+            this.passes.push(CodePass::as_written());
+        }
         this.declarations[slot] = decl;
+        this.passes[slot] = pass;
     }
+
+    /// The pass over the code its declaration is in that declares `d`: what says
+    /// what each node and name in the declaration is for `d`.
+    pass_of(&this, d: DefId) -> CodePass {
+        const slot: i64 = if (d.is_valid()) { this.defs.slot(d) } else { this.passes.length() };
+        return if (slot < this.passes.length()) { this.passes[slot] } else { CodePass::as_written() };
+    }
+
+    /// Where the declaration of `d`, which has one, writes its name.
+    name_span_of(&this, d: DefId) -> SourceSpan { return this.pass_of(d).at(this.declaration_of(d).name_span); }
 
     /// The declaration the definition `d` was registered for, or null when
     /// `d` is invalid or was registered with no node.

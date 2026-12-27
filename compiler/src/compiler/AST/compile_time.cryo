@@ -7,12 +7,12 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, BlockStmt, CallExpr, CodePass, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr,
-    Node, NodeId, Pattern, PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
+    annotation_span, BlockStmt, CodePass, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, NameOfPass,
+    Node, NodeId, NodeRun, Pattern, PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Token, TokenType };
-import compiler::names::{ SymbolStr };
+import compiler::names::{ LangItem, SymbolStr };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
@@ -208,7 +208,8 @@ type struct InsertionExpr {
     }
 }
 
-/// `$name` or `#name(...)` where a type is written.
+/// `#name(...)` where a type is written, or `$name` in an argument that is read as
+/// a type.  Where only a type may stand, `$name` is a name (`NamedAnnotation`).
 type struct PastedAnnotation {
     /// An expression whose kind is `ExprKind::Insertion` or `ExprKind::Run`.
     inserted: ExpressionNode*;
@@ -713,6 +714,27 @@ type struct KnownName with [Clone] {
     name:     Option<SymbolStr>;
 }
 
+/// One trait a `with [...]` clause lists, as written.
+type struct DerivedTrait {
+    annotation: TypeAnnotation*;
+    span:       SourceSpan;
+    /// The spelling as written (`Eq`, `cmp::Eq`): what the generated head
+    /// and bounds name the trait by.
+    text:       string;
+    /// The text deleting this entry from its clause leaves well formed: the
+    /// entry with the separator before it, or after it for the first, or
+    /// the whole clause for the only one.
+    removal:    SourceSpan;
+}
+
+/// An implementation that `entry`, in the `with` clause of `declared`, asks for as
+/// `asked`, and that is written once the names `$` inserts in the type are known.
+type struct AwaitedImplementation {
+    declared: DeclarationNode*;
+    entry:    DerivedTrait;
+    asked:    LangItem;
+}
+
 /// What the braces of a form hold: entries of the list the form stands in.
 type struct FormEntries {
     entries:       [Node];
@@ -731,6 +753,11 @@ type struct FormEntries {
     names:         [InsertedInItems] = [];
     /// What `$` inserts in them that was known already where they were read.
     known:         [KnownName] = [];
+    /// The nodes of them, where they are items.
+    nodes:         NodeRun = NodeRun::none();
+    /// What the `with` clauses of the types among them ask for, where the names
+    /// in the type are not known.
+    awaited:       [AwaitedImplementation] = [];
 
     /// What `$` inserts in those items, in the forms among them too.
     inserted_within(&this) -> [InsertedInItems] {
@@ -775,11 +802,14 @@ type struct FormEntries {
 /// The braces of code that may be put among the declarations of a file, or the
 /// members of an item.
 type struct ItemsOfCode {
-    /// Read from its tokens each time it is put somewhere.  Its entries are
-    /// what is read where the code is written, with each name that `$` inserts
-    /// standing for itself: the declarations of a file, or an item that holds the
-    /// members.  There are none where nothing in it is either.
+    /// What is read where the code is written: the declarations of a file, which
+    /// are there once wherever it is put, or an item that holds the members, which
+    /// are read from its tokens each time.  There are none where nothing in it is
+    /// either.
     list:        FormEntries;
+    /// What stands for each name that `$` inserts in those declarations where the
+    /// code is written, which is how it is written there.
+    stand_ins:   [NameOfPass] = [];
     /// The list whose members they are; none for what no item alone holds.
     members:     Option<ListKind>;
     /// The first declaration in it; nowhere where what is in it may stand among
@@ -793,6 +823,12 @@ type struct ItemsOfCode {
     /// Whether what `$` inserts in it is known, where nothing in it is a
     /// declaration: it is read for that when it is first put among a file's.
     is_read:     boolean = false;
+
+    /// The pass over it where it is written, in code of the pass `around`: each name
+    /// that `$` inserts stands for itself.
+    where_written(&this, around: CodePass) -> CodePass {
+        return CodePass::standing_in(this.list.nodes, this.stand_ins.clone(), this.list.span, around);
+    }
 
     /// Whether it stands in no body.
     declares(&this) -> boolean { return this.declaration.has_location(); }

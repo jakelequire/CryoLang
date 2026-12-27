@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasPathRef, BoundImport, DeclaredSoFar, GivenBlock, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, BoundImport, DeclaredMacro, DeclaredSoFar, GivenBlock, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::intrinsics;
 import std::core::pair::{ Pair };
@@ -21,11 +21,11 @@ import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSnapshot, ErrorCode,
 import compiler::ast::{
     AlignofExpr, annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
     CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl,
-    DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
+    DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemsOfCode,
     KindKeyword, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
     NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
-    RangeExpr, ReportedAs, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt,
+    RangeExpr, ReportedAs, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt,
     StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, Walk, WhileStmt, WrittenName, WrittenPath,
 };
@@ -164,7 +164,7 @@ type struct NameResolver {
     /// type each is written with, null for none.
     typed_in_macro: [Pair<SymbolID, TypeAnnotation*>];
     /// The macros called so far in the body being walked.
-    macros_called: [MacroDecl*];
+    macros_called: [DeclaredMacro];
     /// The code being walked that is put among a file's declarations; null
     /// elsewhere.
     put_here:      ExpressionNode*;
@@ -203,11 +203,12 @@ type struct NameResolver {
     /// first alternative declared.
     in_alternative: boolean;
 
-    static new(resolver: mut Resolver*, ctx: mut NameContext*) -> NameResolver {
+    /// One for code in the pass that `ctx` reads.
+    static new(ctx: mut NameContext*) -> NameResolver {
         return NameResolver {
-            resolver:          resolver,
+            resolver:          ctx.resolver,
             ctx:               ctx,
-            pass:              CodePass::as_written(),
+            pass:              ctx.reading(),
             unknown:           UnknownName::Refused,
             callee:            null,
             macro_callee:      null,
@@ -232,7 +233,7 @@ type struct NameResolver {
             naming_trait:      false,
             in_body:           false,
             part:              Option::None,
-            this_sym:          resolver.intern_table.intern("this"),
+            this_sym:          ctx.resolver.intern_table.intern("this"),
             this_means:        ThisMeaning::nothing(),
             param_projections: [],
             in_alternative:    false,
@@ -436,7 +437,7 @@ type struct NameResolver {
     stamp_function_def(&this, fn_node_decl: DeclarationNode*, sym_id: SymbolID) -> void {
         const def: DefId = this.resolver.get_symbol(sym_id).def;
         this.ctx.resolutions.define(this.pass.of(fn_node_decl.id), def);
-        this.ctx.declared.keep_declaration(def, fn_node_decl);
+        this.ctx.declared.keep_declaration(def, fn_node_decl, this.pass);
         this.ctx.claim_language_item(def, fn_node_decl);
     }
 
@@ -520,7 +521,7 @@ type struct NameResolver {
             const def: DefId = this.ctx.defs.register(owner, this.defining_module(),
                 constant.name.spelling(this.pass), DefKind::Value, decl.span);
             this.ctx.resolutions.define(this.pass.of(decl.id), def);
-            this.ctx.declared.keep_declaration(def, decl);
+            this.ctx.declared.keep_declaration(def, decl, this.pass);
             if (!this.ctx.declared.declare_type_constant(owner, constant.name.spelling(this.pass), def)) {
                 this.ctx.diagnostics.error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the constant `%s` is declared twice on this type", leaf),
@@ -873,7 +874,7 @@ type struct NameResolver {
         match (node.kind) {
             DeclKind::Variable(_) | DeclKind::Intrinsic(_) | DeclKind::Trait(_) | DeclKind::TypeAlias(_)
             | DeclKind::Enum(_) | DeclKind::Union(_) | DeclKind::Struct(_) | DeclKind::Macro(_) => {
-                this.ctx.declared.keep_declaration(this.ctx.resolutions.definition(this.pass.of(node.id)), node);
+                this.ctx.declared.keep_declaration(this.ctx.resolutions.definition(this.pass.of(node.id)), node, this.pass);
             }
             DeclKind::Extern(_) | DeclKind::Import(_) | DeclKind::Module(_)
             | DeclKind::Variant(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
@@ -1159,10 +1160,13 @@ type struct NameResolver {
         }
     }
 
+    /// What a message calls the definition `d`: the name it is declared with.
+    private name_shown(&this, d: DefId) -> string { return this.resolver.intern_table.resolve(this.ctx.defs.leaf_of(d).spelling()); }
+
     /// Where the declaration of `sym` writes its name.
     private name_declared(&this, sym: &Symbol) -> SourceSpan {
         const declaration: DeclarationNode* = this.ctx.declared.declaration_of(sym.def);
-        return if (declaration != null && declaration.name_span.has_location()) { declaration.name_span } else { sym.declaring_span };
+        return if (declaration != null && declaration.name_span.has_location()) { this.ctx.declared.name_span_of(sym.def) } else { sym.declaring_span };
     }
 
     /// Whether a bound symbol names a TYPE: declared as one, or an import
@@ -1325,10 +1329,10 @@ type struct NameResolver {
 
 
     /// Whether `parameters[i]` repeats the name of an earlier one.
-    static repeats_parameter(parameters: &[DeclarationNode*], i: i64) -> boolean {
+    repeats_parameter(&this, parameters: &[DeclarationNode*], i: i64) -> boolean {
         for (mut j: i64 = 0; j < i; j++) {
-            if (DeclarationNode::var_of(parameters[j]).name.spelling(CodePass::as_written()).id
-                    == DeclarationNode::var_of(parameters[i]).name.spelling(CodePass::as_written()).id) {
+            if (DeclarationNode::var_of(parameters[j]).name.spelling(this.pass).id
+                    == DeclarationNode::var_of(parameters[i]).name.spelling(this.pass).id) {
                 return true;
             }
         }
@@ -1337,10 +1341,10 @@ type struct NameResolver {
 
     /// Whether binding `i` of a destructuring repeats an earlier binding's
     /// local name.  `_` binds no name, so it repeats none.
-    static repeats_binding(node: DestructureDecl*, i: i64) -> boolean {
+    repeats_binding(&this, node: DestructureDecl*, i: i64) -> boolean {
         for (mut j: i64 = 0; j < i; j++) {
             if (node.bindings[j].discards) { continue; }
-            if (node.bindings[j].local_name.spelling(CodePass::as_written()).id == node.bindings[i].local_name.spelling(CodePass::as_written()).id) { return true; }
+            if (node.bindings[j].local_name.spelling(this.pass).id == node.bindings[i].local_name.spelling(this.pass).id) { return true; }
         }
         return false;
     }
@@ -1672,18 +1676,18 @@ type struct NameResolver {
     /// where none does.
     private declared_by_called(&this, name: SymbolStr) -> DeclarationNode* {
         for (mut i: i64 = 0; i < this.macros_called.length(); i++) {
-            const body: BlockStmt* = this.macros_called[i].body.as_block();
+            const called: &DeclaredMacro = &this.macros_called[i];
+            const body: BlockStmt* = called.declaration.body.as_block();
             if (body.declares()) {
                 for (item in body.items.list.entries.iter()) {
                     const declared: DeclarationNode* = item.as_decl();
-                    if (declared != null && DeclarationNode::named_in(declared, this.pass) == Option::Some(name)) { return declared; }
+                    if (declared != null && DeclarationNode::named_in(declared, called.pass) == Option::Some(name)) { return declared; }
                 }
             }
             for (mut k: i64 = 0; k < body.statements.length(); k++) {
                 match (body.statements[k].kind) {
                     StmtKind::Decl(held) => {
-                        const variable: VarDecl* = DeclarationNode::var_of(held.declaration);
-                        if (variable != null && variable.name.spelling(this.pass) == name) { return held.declaration; }
+                        if (DeclarationNode::var_of(held.declaration) != null && DeclarationNode::named_in(held.declaration, called.pass) == Option::Some(name)) { return held.declaration; }
                     }
                     _ => { }
                 }
@@ -2661,7 +2665,8 @@ type struct NameResolver {
     stamp_annotation_tree(mut &this, ann: TypeAnnotation*) -> void {
         if (ann == null) { return; }
         match (*ann) {
-            TypeAnnotation::Named(n)       => { this.stamp_named_annotation(n); }
+            TypeAnnotation::Named(n) if (n.inserted(this.pass) == null) => { this.stamp_named_annotation(n); }
+            TypeAnnotation::Named(_) | TypeAnnotation::Pasted(_)        => { this.stamp_type_given(TypeAnnotation::given_by(ann, this.pass)); }
             TypeAnnotation::Inferred(placeholder) => { this.refuse_misplaced_placeholder(placeholder.span); }
             TypeAnnotation::Pointer(p)     => {
                 this.stamp_annotation_tree(p.inner);
@@ -2755,12 +2760,6 @@ type struct NameResolver {
                                                "take the code of each instead, `#expression...`, and paste it in a `#for`");
                 }
             }
-            TypeAnnotation::Pasted(pasted) if (this.naming_trait) => { this.refuse_trait_given(pasted.inserted); }
-            TypeAnnotation::Pasted(pasted) => {
-                const count: i64 = this.ctx.resolutions.given_in_trial();
-                this.walk_pasted(pasted.inserted, true);
-                if (!this.is_in_body()) { this.ctx.resolutions.made_of(count, MadeOf::Run); }
-            }
             TypeAnnotation::ThisType(this_type) => {
                 this.ctx.resolutions.name_this(this.this_means.owner);
                 if (this.members_decided != null) {
@@ -2775,6 +2774,17 @@ type struct NameResolver {
             }
             TypeAnnotation::Primitive(_)   => { }
         }
+    }
+
+    /// Resolve `given`, which gives the type that stands where it is.
+    private stamp_type_given(mut &this, given: ExpressionNode*) -> void {
+        if (this.naming_trait) {
+            this.refuse_trait_given(given);
+            return;
+        }
+        const count: i64 = this.ctx.resolutions.given_in_trial();
+        this.walk_pasted(given, true);
+        if (!this.is_in_body()) { this.ctx.resolutions.made_of(count, MadeOf::Run); }
     }
 
     /// Refuse `run`, code that is run where a trait is named.
@@ -3265,12 +3275,11 @@ type struct NameResolver {
         if (declared == null) { return; }
         const none: [DeclarationNode*] = [];
         mut params: &[DeclarationNode*] = &none;
-        mut name: SymbolStr = SymbolStr::empty();
         match (declared.kind) {
-            DeclKind::Struct(s)    => { params = &s.generic_params; name = s.name.spelling(this.pass); }
-            DeclKind::Union(u)     => { params = &u.generic_params; name = u.name.spelling(this.pass); }
-            DeclKind::Enum(e)      => { params = &e.generic_params; name = e.name.spelling(this.pass); }
-            DeclKind::TypeAlias(a) => { params = &a.generic_params; name = a.alias_name.spelling(this.pass); }
+            DeclKind::Struct(s)    => { params = &s.generic_params; }
+            DeclKind::Union(u)     => { params = &u.generic_params; }
+            DeclKind::Enum(e)      => { params = &e.generic_params; }
+            DeclKind::TypeAlias(a) => { params = &a.generic_params; }
             _                      => { return; }
         }
         if (params.length() == 0) { return; }
@@ -3285,7 +3294,7 @@ type struct NameResolver {
         this.ctx.resolutions.refuse(this.pass.of(g.id));
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
             fmt::format("`%s` has %lld type parameter%s, and %lld type argument%s %s written",
-                this.resolver.intern_table.resolve(name), parameters, if (parameters == 1) { "" } else { "s" },
+                this.name_shown(def), parameters, if (parameters == 1) { "" } else { "s" },
                 written, if (written == 1) { "" } else { "s" }, if (written == 1) { "is" } else { "are" }));
         d = d.at_with_label(g.span, if (written > parameters) { "too many type arguments" } else { "too few type arguments" });
         this.ctx.diagnostics.emit(d);
@@ -3344,8 +3353,8 @@ type struct NameResolver {
         const expected: i64 = decl.generic_params.length() + decl.assoc_types.length();
         if (written == expected) { return; }
         this.ctx.resolutions.refuse(this.pass.of(o.id));
-        const names: string = this.trait_positions_shown(decl);
-        const shown: string = decl.name.text(this.resolver.intern_table, this.pass);
+        const names: string = this.trait_positions_shown(trait_def);
+        const shown: string = this.name_shown(trait_def);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0317_WRONG_TRAIT_ARGUMENT_COUNT,
             fmt::format("`%s` takes %lld type argument%s in an object type, and %lld %s written",
                 shown, expected, if (expected == 1) { "" } else { "s" }, written,
@@ -3365,13 +3374,14 @@ type struct NameResolver {
     /// associated types are not positions of the trait's.  The bound is
     /// refused, so a call it is unmet at does not report it again.
     refuse_bound_argument_count(&this, tref: TraitRef*) -> void {
-        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(this.ctx.resolutions.trait_of(tref, this.pass));
+        const trait_def: DefId = this.ctx.resolutions.trait_of(tref, this.pass);
+        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
         if (decl == null) { return; }
         const most: i64 = decl.generic_params.length() + decl.assoc_types.length();
         const written: i64 = tref.type_args.length();
         if (written <= most) { return; }
         this.ctx.resolutions.refuse(this.pass.of(tref.id));
-        const shown: string = decl.name.text(this.resolver.intern_table, this.pass);
+        const shown: string = this.name_shown(trait_def);
         const counted: string = if (most == 0) {
             "no type arguments"
         } else {
@@ -3383,7 +3393,7 @@ type struct NameResolver {
         d = d.at_with_label(tref.span, "too many type arguments");
         if (most > 0) {
             d = d.with_note(fmt::format("a bound writes the trait's type parameters, then its own associated types, in the order they are declared: %s",
-                this.trait_positions_shown(decl)));
+                this.trait_positions_shown(trait_def)));
         }
         this.ctx.diagnostics.emit(d);
     }
@@ -3410,7 +3420,7 @@ type struct NameResolver {
             _                          => { 0 }
         };
         if (written >= required) { return; }
-        const shown: string = decl.name.text(this.resolver.intern_table, this.pass);
+        const shown: string = this.name_shown(trait_def);
         const parameters: i64 = decl.generic_params.length();
         const counted: string = if (required == parameters) {
             fmt::format("%lld type argument%s", required, if (required == 1) { "" } else { "s" }).into_raw()
@@ -3433,15 +3443,17 @@ type struct NameResolver {
 
     /// The trait's type parameters, then its associated types, as a
     /// diagnostic lists them: "`Idx`, `Output`".
-    trait_positions_shown(&this, decl: TraitDecl*) -> string {
+    trait_positions_shown(&this, trait_def: DefId) -> string {
+        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
+        const pass: CodePass = this.ctx.declared.pass_of(trait_def);
         const intern: InternTable* = this.resolver.intern_table;
         mut names: string = "";
         for (mut i: i64 = 0; i < decl.generic_params.length(); i++) {
             const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[i]);
-            names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + gp.name.text(intern, this.pass) + "`";
+            names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + gp.name.text(intern, pass) + "`";
         }
         for (mut i: i64 = 0; i < decl.assoc_types.length(); i++) {
-            names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + decl.assoc_types[i].name.text(intern, this.pass) + "`";
+            names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + decl.assoc_types[i].name.text(intern, pass) + "`";
         }
         return names;
     }
@@ -3491,7 +3503,7 @@ type struct NameResolver {
                     _                                     => { false }
                 };
                 if (this.names_generic_alias(r)) {
-                    NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span);
+                    NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span, this.pass);
                     this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
                 } else if (of_member) {
                     // A member of a type is no type a literal builds.
@@ -3567,7 +3579,7 @@ type struct NameResolver {
             const traits: [DefId] = this.ctx.declared.trait_and_supertraits(owner_trait);
             for (mut t: i64 = 0; t < traits.length(); t++) {
                 const td: TraitDecl* = this.ctx.declared.get_trait_decl(traits[t]);
-                if (td == null || td.assoc_type_index(pj.member.spelling(this.pass)) < 0) { continue; }
+                if (td == null || td.assoc_type_index(pj.member.spelling(this.pass), this.ctx.declared.pass_of(traits[t])) < 0) { continue; }
                 if (found.is_valid() && found != traits[t]) { ambiguous = true; }
                 found = traits[t];
             }
@@ -3585,10 +3597,10 @@ type struct NameResolver {
         } else {
             if (ambiguous) {
                 fmt::format("more than one of `%s` and the traits it inherits declares `%s`",
-                    tdecl.name.text(this.resolver.intern_table, this.pass), member)
+                    this.name_shown(owner_trait), member)
             } else {
                 fmt::format("trait `%s` declares no associated type `%s`",
-                    tdecl.name.text(this.resolver.intern_table, this.pass), member)
+                    this.name_shown(owner_trait), member)
             }
         });
         this.ctx.diagnostics.emit(d);
@@ -3624,7 +3636,7 @@ type struct NameResolver {
                 const traits: [DefId] = this.ctx.declared.trait_and_supertraits(bounds[b]);
                 for (mut t: i64 = 0; t < traits.length(); t++) {
                     const tdecl: TraitDecl* = this.ctx.declared.get_trait_decl(traits[t]);
-                    if (tdecl == null || tdecl.assoc_type_index(member_sym) < 0) { continue; }
+                    if (tdecl == null || tdecl.assoc_type_index(member_sym, this.ctx.declared.pass_of(traits[t])) < 0) { continue; }
                     if (found.is_valid() && found != traits[t]) { ambiguous = true; }
                     if (this.resolver.bounds_of_param_by(pp.param, bounds[b]).length() > 1) { ambiguous = true; }
                     found = traits[t];
@@ -3726,7 +3738,7 @@ type struct NameResolver {
             // Scan only prior parameters (rather than `current_scope_has`) so a
             // value parameter sharing a generic param's name is not falsely
             // flagged.
-            if (NameResolver::repeats_parameter(parameters, i)) {
+            if (this.repeats_parameter(parameters, i)) {
                 this.ctx.diagnostics.error_at(
                     ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the parameter `%s` is already declared in this %s",
@@ -3834,7 +3846,8 @@ type struct NameResolver {
     /// put, so nothing is declared here; and where more may be declared there
     /// than can be seen here, what is wrong is said there.
     private walk_items_of_code(mut &this, code: ItemsOfCode*) -> void {
-        mut inside: NameResolver = NameResolver::new(this.resolver, this.ctx);
+        const outside: CodePass = this.ctx.read(code.where_written(this.pass));
+        mut inside: NameResolver = NameResolver::new(this.ctx);
         inside.in_placed = this.in_placed;
         inside.in_macro = this.in_macro;
         inside.typed_in_macro.append(&this.typed_in_macro);
@@ -3857,6 +3870,7 @@ type struct NameResolver {
             Option::None         => { }
         }
         this.ctx.take_back_to(&before);
+        this.ctx.read(outside);
     }
 
     /// Resolve the names in `block`, a piece of code, in the current scope, and
@@ -4939,7 +4953,7 @@ implement trait Walk for struct NameResolver {
             const b: DestructureBinding = node.bindings[i];
             // Reject two bindings that introduce the same local name (E0205):
             // `const {x, x} = ...` would otherwise drop the duplicate silently.
-            if (NameResolver::repeats_binding(node, i)) {
+            if (this.repeats_binding(node, i)) {
                 this.ctx.diagnostics.error_at(
                     ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the name `%s` is bound more than once in this destructuring",
@@ -5156,7 +5170,7 @@ implement trait Walk for struct NameResolver {
         // The trait of an impl-qualified path, `(Beta for P)::make`, is a
         // written type name like the arguments beside it.
         this.stamp_annotation_tree(node.impl_trait);
-        this.walk_inserted_name(&node.member_name, match (this.ctx.resolutions.name(this.pass.of(e.id))) {
+        this.walk_inserted_name(node.member_name.inserted(this.pass), match (this.ctx.resolutions.name(this.pass.of(e.id))) {
             ResSlot::Answered(Res::Def(owner)) if (this.resolver.defs.kind_of(owner) == DefKind::Module) => { NameOwner::Module(owner) }
             _                                                                                           => { NameOwner::BeforeIt }
         });
@@ -5191,7 +5205,7 @@ implement trait Walk for struct NameResolver {
         const name: string = ExpressionNode::spell(callee, this.resolver.intern_table);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`#` runs a function, and `{name}` is a macro");
         d = d.at_with_label(callee.span, "a macro, whose code is pasted here");
-        d = d.with_note_at(f"`{name}` is declared here", this.ctx.declared.declaration_of(called).name_span);
+        d = d.with_note_at(f"`{name}` is declared here", this.ctx.declared.name_span_of(called));
         d = d.help(if (this.put_here == e) { f"write `{name}!(...);` to put its declarations here" } else { f"write `{name}!(...)` to paste its code; to run that while compiling, name its value: `#const value = {name}!(...);`" });
         this.ctx.diagnostics.emit(d);
     }
@@ -5269,7 +5283,7 @@ implement trait Walk for struct NameResolver {
     /// Resolve the names of a macro where it is declared, like a function's:
     /// whoever calls it, and whether anyone does, they mean the same.
     walk_macro(mut &this, d: DeclarationNode*, node: MacroDecl*) -> void {
-        this.refuse_unlike_macro(d, node);
+        this.refuse_unlike_macro(d);
         this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
         this.declare_generics(node.generic_params);
         this.declare_parameters(&node.parameters, "macro");
@@ -5296,6 +5310,12 @@ implement trait Walk for struct NameResolver {
         this.ctx.resolutions.defer(outside);
         this.typed_in_macro.clear();
         this.resolver.exit_scope();
+    }
+
+    /// What `$` inserts as a name that the pass knows was resolved where it was
+    /// decided.
+    walk_name(mut &this, name: &WrittenName) -> void {
+        if (name.inserted(this.pass) != null) { WrittenName::walk_children(name, this); }
     }
 
     walk_insertion(mut &this, e: ExpressionNode*, node: InsertionExpr*) -> void {
@@ -5334,7 +5354,7 @@ implement trait Walk for struct NameResolver {
         }
         const outside: boolean = this.defer_for(&DecidesCode::written_in(e));
         this.walk_expr(node.object);
-        this.walk_inserted_name(&node.member, NameOwner::BeforeIt);
+        this.walk_inserted_name(node.member.inserted(this.pass), NameOwner::BeforeIt);
         this.stamp_type_argument_list(&node.generic_args);
         this.ctx.resolutions.defer(outside);
     }
@@ -5734,9 +5754,16 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_binding_pattern(mut &this, p: Pattern*, node: BindingPattern*) -> void {
-        match (this.pattern_constant(node.name, p.span)) {
+        const name: SymbolStr = match (node.name.in_pass(this.pass)) {
+            NameInPass::Spelling(name)      => { name }
+            NameInPass::Insertion(inserted) => {
+                this.walk_expr(inserted);
+                return;
+            }
+        };
+        match (this.pattern_constant(name, p.span)) {
             ResSlot::Answered(r) => { this.ctx.resolutions.read_as(this.pass.of(p.id), Reading::ConstantPattern(r)); }
-            _ => { this.ctx.resolutions.bind(this.pass.of(p.id), this.declare_pattern_binding(node.name, p.span)); }
+            _ => { this.ctx.resolutions.bind(this.pass.of(p.id), this.declare_pattern_binding(name, p.span)); }
         }
     }
 
@@ -5796,7 +5823,7 @@ implement trait Walk for struct NameResolver {
             }
         }
         // A path that holds nothing is walked as the value it is written as.
-        if (!is_named) { this.walk_inserted_name(&node.variant_name, NameOwner::BeforeIt); }
+        if (!is_named) { this.walk_inserted_name(node.variant_name.inserted(this.pass), NameOwner::BeforeIt); }
 
         this.walk_pattern_elements(p);
     }
@@ -5844,7 +5871,7 @@ type struct NameDeclarationPass {
             ctx.resolver.set_module(ctx.current_module());
         }
 
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         resolver.forward_declare(root);
         NameDeclarationPass::record_entry_fn(ctx);
         NameDeclarationPass::settle_c_refs(ctx);
@@ -5942,7 +5969,7 @@ type struct NameResolutionPass {
             const mod_info: ModuleInfo* = &ctx.module_graph.modules[ctx.source.active_module_index];
             if (mod_info.declares_namespace()) { ctx.resolver.set_module(mod_info.path()); }
         }
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         resolver.unknown = unknown;
         for (mut i: i64 = 0; i < root.statements.length(); i++) {
             const exported: Option<(DeclarationNode*, ImportDecl*)> = NameResolutionPass::export_line(root.statements[i]);
@@ -6028,9 +6055,10 @@ type struct NameResolutionPass {
                 continue;
             }
             mut alias: TypeAliasDecl* = NameResolutionPass::alias_decl(ctx, claimed);
+            mut declared_in: CodePass = ctx.declared.pass_of(claimed);
             mut answer: Res = Res::TypeRelative(ResBase::Def(claimed), 1);
             if (alias != null && alias.generic_params.length() == 0 && node.scope.leaf_argument_count() > 0) {
-                NameResolutionPass::refuse_alias_type_args(ctx, node_e, node);
+                NameResolutionPass::refuse_alias_type_args(ctx, node_e, node, pass);
                 ctx.resolutions.settle_alias(pass.of(node_e.id), Res::Err);
                 continue;
             }
@@ -6052,7 +6080,7 @@ type struct NameResolutionPass {
                         answer = Res::TypeRelative(ResBase::PrimTy(p.name), 1);
                     }
                     TypeAnnotation::Named(n) => {
-                        match (ctx.resolutions.name(pass.of(n.id))) {
+                        match (ctx.resolutions.name(declared_in.of(n.id))) {
                             ResSlot::Answered(r) => {
                                 match (r) {
                                     Res::Def(d)    => { next = d; answer = Res::TypeRelative(ResBase::Def(d), 1); }
@@ -6064,7 +6092,7 @@ type struct NameResolutionPass {
                         }
                     }
                     TypeAnnotation::Optional(o) => {
-                        match (ctx.resolutions.name(pass.of(o.id))) {
+                        match (ctx.resolutions.name(declared_in.of(o.id))) {
                             ResSlot::Answered(Res::Def(d)) => { next = d; answer = Res::TypeRelative(ResBase::Def(d), 1); }
                             _                              => { }
                         }
@@ -6078,9 +6106,10 @@ type struct NameResolutionPass {
                 }
                 if (with_arguments || !next.is_valid()) { break; }
                 alias = NameResolutionPass::alias_decl(ctx, next);
+                declared_in = ctx.declared.pass_of(next);
             }
             if (alias != null && alias.generic_params.length() > 0) {
-                NameResolutionPass::refuse_generic_alias_path(ctx, node_e, node);
+                NameResolutionPass::refuse_generic_alias_path(ctx, node_e, node, pass);
                 answer = Res::Err;
             }
             ctx.resolutions.settle_alias(pass.of(node_e.id), answer);
@@ -6093,14 +6122,14 @@ type struct NameResolutionPass {
     /// alias's arguments, which nothing substitutes yet, so it is refused
     /// where it is written rather than answered with the alias, which owns
     /// no member.
-    static refuse_generic_alias_path(ctx: mut NameContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
-        const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table, CodePass::as_written()));
-        const member: string = node.member_name.text(ctx.resolver.intern_table, CodePass::as_written());
+    static refuse_generic_alias_path(ctx: mut NameContext*, e: ExpressionNode*, node: ScopeResolutionExpr*, pass: CodePass) -> void {
+        const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table, pass));
+        const member: string = node.member_name.text(ctx.resolver.intern_table, pass);
         const span: SourceSpan = if (node.scope.span().has_location()) { node.scope.span() } else { e.span };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
             fmt::format("cannot find `%s::%s`: `%s` is a generic type alias, and a path through one is not supported",
                 written, member, written));
-        d = d.at_with_label(span, "a generic alias used as a path");
+        d = d.at_with_label(pass.at(span), "a generic alias used as a path");
         d = d.help("write the path through the type the alias names, with its type arguments");
         ctx.diagnostics.emit(d);
     }
@@ -6109,8 +6138,8 @@ type struct NameResolutionPass {
     /// ... }` with `type Keyed<T> = Pair<T, i64>;`: like a path through one,
     /// the literal would name the target over the alias's arguments, which
     /// nothing substitutes, so it is refused where it is written.
-    static refuse_generic_alias_literal(ctx: mut NameContext*, node: StructExpr*, span: SourceSpan) -> void {
-        const written: string = node.type_path.text(ctx.resolver.intern_table, CodePass::as_written());
+    static refuse_generic_alias_literal(ctx: mut NameContext*, node: StructExpr*, span: SourceSpan, pass: CodePass) -> void {
+        const written: string = node.type_path.text(ctx.resolver.intern_table, pass);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
             fmt::format("cannot build a `%s` literal: `%s` is a generic type alias, and a struct literal through one is not supported",
                 written, written));
@@ -6123,15 +6152,15 @@ type struct NameResolutionPass {
     /// `PI::<u8>::size()` with `type PI = Pl<i32>;`: the alias fixes its
     /// target's arguments, so arguments written on it are too many rather
     /// than a second choice of the target's.
-    static refuse_alias_type_args(ctx: mut NameContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
-        const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table, CodePass::as_written()));
+    static refuse_alias_type_args(ctx: mut NameContext*, e: ExpressionNode*, node: ScopeResolutionExpr*, pass: CodePass) -> void {
+        const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table, pass));
         const n: i64 = node.scope.leaf_argument_count();
         const plural: string = if (n == 1) { "" } else { "s" };
         const span: SourceSpan = if (node.scope.span().has_location()) { node.scope.span() } else { e.span };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
             fmt::format("`%s` is a type alias with no type parameters, and %lld type argument%s %s written",
                 written, n, plural, if (n == 1) { "is" } else { "are" }));
-        d = d.at_with_label(span, "too many type arguments");
+        d = d.at_with_label(pass.at(span), "too many type arguments");
         d = d.help("the alias fixes its target's type arguments; to choose others, write the path through the target type");
         ctx.diagnostics.emit(d);
     }
@@ -6140,8 +6169,8 @@ type struct NameResolutionPass {
     static alias_decl(ctx: NameContext*, d: DefId) -> TypeAliasDecl* {
         if (!d.is_valid()) { return null; }
         for (mut i: i64 = 0; i < ctx.alias_decls.length(); i++) {
-            const declared: DeclarationNode* = ctx.alias_decls[i].decl;
-            if (ctx.resolutions.definition(CodePass::as_written().of(declared.id)) == d) { return DeclarationNode::alias_of(declared); }
+            const declared: &AliasDeclRef = &ctx.alias_decls[i];
+            if (ctx.resolutions.definition(declared.pass.of(declared.decl.id)) == d) { return DeclarationNode::alias_of(declared.decl); }
         }
         return null;
     }
@@ -6155,9 +6184,11 @@ type struct NameResolutionPass {
 
     /// Declare the names of `items`, which were chosen for the file of the
     /// module stood in.
-    /// `put` is the code they are in; that, and all code around it, sees them.
-    static declare_items(ctx: mut NameContext*, items: &[Node], put: PutCode*) -> void {
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+    /// `pass` is the one that leaves them there, and `put` the code they are in;
+    /// that, and all code around it, sees them.
+    static declare_items(ctx: mut NameContext*, items: &[Node], pass: CodePass, put: PutCode*) -> void {
+        const outside: CodePass = ctx.read(pass);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         const before: i64 = ctx.resolver.symbol_count();
         for (item in items.iter()) { resolver.forward_declare_item(item); }
         mut code: PutCode* = put;
@@ -6166,6 +6197,7 @@ type struct NameResolutionPass {
             code = code.around;
         }
         NameDeclarationPass::record_entry_fn(ctx);
+        ctx.read(outside);
     }
 
     /// Declare what `item`, a generic type read again for one set of types, holds of
@@ -6173,8 +6205,8 @@ type struct NameResolutionPass {
     /// read so declares what it holds as its names are resolved.
     static declare_instance(ctx: mut NameContext*, item: DeclarationNode*, definition: DefId) -> void {
         if (DeclarationNode::impl_of(item) != null) { return; }
-        const resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
-        ctx.resolutions.define(CodePass::as_written().of(item.id), definition);
+        const resolver: NameResolver = NameResolver::new(ctx);
+        ctx.resolutions.define(ctx.reading().of(item.id), definition);
         resolver.define_body_methods(definition, &DeclarationNode::methods_of(item));
         match (item.kind) {
             DeclKind::Enum(declared) => { resolver.define_variants(definition, declared); }
@@ -6185,7 +6217,7 @@ type struct NameResolutionPass {
     /// The names of code written where `written` are seen, with a scope of its own
     /// for what it declares.
     static names_of_code(ctx: mut NameContext*, written: &PlacedNames, span: SourceSpan) -> PlacedNames {
-        const resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        const resolver: NameResolver = NameResolver::new(ctx);
         const outside: SourcePlace = resolver.place();
         ctx.resolver.restore_scope(written.module, written.scope);
         ctx.resolver.enter_scope(ScopeKind::Block, "<code>", span);
@@ -6195,13 +6227,13 @@ type struct NameResolutionPass {
     }
 
     /// The names seen among the items of the module stood in.
-    static names_of_module(ctx: mut NameContext*) -> PlacedNames { return NameResolver::new(ctx.resolver, ctx).names_here(); }
+    static names_of_module(ctx: mut NameContext*) -> PlacedNames { return NameResolver::new(ctx).names_here(); }
 
     /// The names at `place`, or those of the module stood in where that is none,
     /// and with them each of `types`, which stands for the name of a type.
     static with_types(ctx: mut NameContext*, place: Option<PlacedNames>, types: &[NamedType]) -> Option<PlacedNames> {
         if (types.is_empty()) { return place; }
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         const outside: SourcePlace = resolver.place();
         match (place) {
             Option::Some(seen) => { ctx.resolver.restore_scope(seen.module, seen.scope); }
@@ -6224,7 +6256,7 @@ type struct NameResolutionPass {
     /// `item`: the names in them are those at `written`.  The item stands at
     /// `around`.
     static resolve_members_put(ctx: mut NameContext*, members: FormEntries*, item: DeclarationNode*, written: &PlacedNames, put: PutCode*, around: Option<PlacedNames>) -> void {
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         const outside: SourcePlace = resolver.place();
         resolver.items_of = outside.module;
         resolver.put = put;
@@ -6239,9 +6271,11 @@ type struct NameResolutionPass {
     /// not, in order; one that names what is not declared is `unknown`, and is
     /// left as though it had not been met unless that is refused.  An import is
     /// read again as long as anything waits.  The items see the names at `place`,
-    /// and those of the module where that is none; `put` is the code they are in.
-    static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, put: PutCode*, unknown: UnknownName) -> void {
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+    /// and those of the module where that is none; `pass` is the one over the code
+    /// that holds them, and `put` the code they are in.
+    static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName) -> void {
+        const around: CodePass = ctx.read(pass);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         resolver.unknown = unknown;
         resolver.put = put;
         const outside: SourcePlace = resolver.place();
@@ -6263,7 +6297,7 @@ type struct NameResolutionPass {
             const constant: VarDecl* = DeclarationNode::var_of(open.item.as_decl());
             if (constant != null && constant.owner != null) {
                 open.is_resolved = true;
-                open.named.all.push(ctx.resolutions.definition(CodePass::as_written().of(constant.owner.id)));
+                open.named.all.push(ctx.resolutions.definition(pass.of(constant.owner.id)));
                 continue;
             }
             if (unknown == UnknownName::Refused || (unknown == UnknownName::Circular && open.is_wanted)) {
@@ -6284,7 +6318,7 @@ type struct NameResolutionPass {
                     open.named = named;
                     // What it declares itself is known with it.
                     if (!open.named.by_values.is_empty()) {
-                        const own: [DefId] = NameResolutionPass::declared_by(ctx, open.item);
+                        const own: [DefId] = NameResolutionPass::declared_by(ctx, open.item, pass);
                         open.named.by_values.retain((each: &DefId) -> boolean { return !own.contains(each) && !own.contains(&ctx.defs.parent_of(*each)); });
                     }
                 }
@@ -6297,12 +6331,14 @@ type struct NameResolutionPass {
         }
         resolver.check_param_projections();
         ctx.resolver.restore_scope(outside.module, outside.scope);
+        ctx.read(around);
     }
 
     /// Resolve again the names in `given`, one of which was missing, and is
     /// `unknown`: what they name.
     static resolve_given(ctx: mut NameContext*, given: &GivenBlock, unknown: UnknownName) -> NamedDefinitions {
-        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        const around: CodePass = ctx.read(given.pass);
+        mut resolver: NameResolver = NameResolver::new(ctx);
         const outside: SourcePlace = resolver.place();
         resolver.unknown = unknown;
         resolver.put = given.put;
@@ -6323,7 +6359,7 @@ type struct NameResolutionPass {
             match (ctx.end_trial(trial)) {
                 Option::Some(found) => { named = found; }
                 Option::None        => {
-                    ctx.resolutions.lack_names(CodePass::as_written().of(given.block.id));
+                    ctx.resolutions.lack_names(given.pass.of(given.block.id));
                     is_said = unknown == UnknownName::Unsaid && !only_follows;
                 }
             }
@@ -6331,11 +6367,12 @@ type struct NameResolutionPass {
         if (is_said) { resolver.walk_given_block(given); }
         ctx.resolutions.defer(deferred);
         ctx.resolver.restore_scope(outside.module, outside.scope);
+        ctx.read(around);
         return named;
     }
 
-    /// The definitions `item`, of the module stood in, declares.
-    static declared_by(ctx: NameContext*, item: Node) -> [DefId] {
+    /// The definitions `item`, of the module stood in, declares in `pass`.
+    static declared_by(ctx: NameContext*, item: Node, pass: CodePass) -> [DefId] {
         mut declared: [DefId] = [];
         const declaration: DeclarationNode* = item.as_decl();
         if (declaration == null) { return declared; }
@@ -6346,15 +6383,15 @@ type struct NameResolutionPass {
             _                       => { }
         }
         for (each in written.iter()) {
-            const definition: DefId = ctx.resolutions.definition(CodePass::as_written().of(each.id));
+            const definition: DefId = ctx.resolutions.definition(pass.of(each.id));
             if (definition.is_valid()) { declared.push(definition); }
         }
         return declared;
     }
 
-    /// The type that `item`, of the module stood in, gives methods to; invalid for
-    /// an item that is no implementation.
-    static implements_for(ctx: NameContext*, item: Node, place: Option<PlacedNames>) -> DefId {
+    /// The type that `item`, of the module stood in, gives methods to in `pass`;
+    /// invalid for an item that is no implementation.
+    static implements_for(ctx: NameContext*, item: Node, place: Option<PlacedNames>, pass: CodePass) -> DefId {
         const declaration: DeclarationNode* = item.as_decl();
         const block: ImplBlock* = if (declaration == null) { null } else { DeclarationNode::impl_of(declaration) };
         if (block == null) { return DefId::invalid(); }
@@ -6362,14 +6399,14 @@ type struct NameResolutionPass {
             Option::Some(seen) => { ScopeID { id: seen.scope } }
             Option::None       => { ctx.resolver.current_scope }
         };
-        const target: SymbolID = ctx.resolver.type_binding(block.target_type.spelling(CodePass::as_written()), from);
+        const target: SymbolID = ctx.resolver.type_binding(block.target_type.spelling(pass), from);
         return if (target.is_valid()) { ctx.resolver.get_symbol(ctx.resolver.declaration_of(target)).def } else { DefId::invalid() };
     }
 
     /// Refuse what the names of the module stood in may not be together, once
     /// all of them are declared.
     static judge_module(ctx: mut NameContext*) -> void {
-        const resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        const resolver: NameResolver = NameResolver::new(ctx);
         resolver.refuse_module_type_collisions();
         resolver.refuse_import_redeclarations();
         resolver.refuse_value_redeclarations();

@@ -10,7 +10,7 @@ import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, Sour
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction,
     CompileTimeIf, DeclarationNode, DeclKind, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems,
-    InsertedPart, InsertionExpr, ItemsOfCode, KnownName, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, Node, PastedAnnotation,
+    InsertedPart, InsertionExpr, ItemsOfCode, KnownName, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, NameOfPass, Node, NodeId, NodeNumbering, NodeRun, PastedAnnotation,
     Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl,
     TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
@@ -685,7 +685,12 @@ implement struct Parser {
                 this.code_outside_bodies.truncate(code);
                 for (chosen in decided.lists.iter()) {
                     const left: [Node] = this.read_members_of(chosen, list);
-                    form.give_directives(&left);
+                    const under: [NodeId] = DeclarationNode::under_directives(&left);
+                    for (member in left.iter()) {
+                        const declaration: mut DeclarationNode* = Expansion::writable(member.as_decl());
+                        if (declaration == null || !under.contains(&declaration.id)) { continue; }
+                        for (directive in form.attached_directives.iter()) { declaration.add_directive(directive); }
+                    }
                     const holds_type: boolean = left.iterate_references().any((member: &Node) -> boolean {
                         return match (member) { Node::AssociatedTypeBinding(_) | Node::AssociatedType(_) => { true } _ => { false } };
                     });
@@ -1023,20 +1028,28 @@ implement struct Parser {
             return;
         }
         if (shape.only_in_body.has_location()) { return; }
-        mut list: FormEntries = this.code_from(first, block.span);
-        if (shape.declaration.has_location()) {
-            this.unavailable_forms.truncate(unavailable);
-            this.read_code_of(&list, ListKind::Items);
-            while (!body.statements.is_empty()) { body.statements.pop(); }
+        const items: mut ItemsOfCode* = new ItemsOfCode {
+            list: this.code_from(first, block.span), members: Option::None, declaration: shape.declaration, of_file: shape.of_file, statement: shape.statement,
+        };
+        body.items = items;
+        if (!shape.declaration.has_location()) { return; }
+        this.unavailable_forms.truncate(unavailable);
+        this.read_code_with(&items.list, ListKind::Items, []);
+        body.statements.clear();
+        for (each in items.list.inserted_within().iterate_references()) {
+            items.stand_ins.push(NameOfPass { insertion: each.inserted.id, name: this.stand_in(each.inserted) });
         }
-        body.items = new ItemsOfCode { list: list, members: Option::None, declaration: shape.declaration, of_file: shape.of_file, statement: shape.statement };
     }
+
+    /// What stands for the name that `inserted` gives in code where that is
+    /// written: how it is written, which is the name of nothing else.
+    private stand_in(&this, inserted: ExpressionNode*) -> SymbolStr { return this.ctx.intern_table.intern(ExpressionNode::spell(inserted, this.ctx.intern_table)); }
 
     /// Say that `block`, code whose tokens begin at the position `first`, holds
     /// `members`, which an item is to have.
     read_as_members(mut &this, block: Stmt*, first: i64, members: &MembersOfCode) -> void {
         mut list: FormEntries = this.code_from(first, block.span);
-        if (!this.is_read_again) { this.read_code_of(&list, members.list); }
+        if (!this.is_read_again) { this.read_members_of_code(&list, members.list); }
         Expansion::writable(block.as_block()).items = new ItemsOfCode {
             list: list, members: Option::Some(members.list), declaration: members.first, of_file: SourceSpan::none(), statement: SourceSpan::none(),
         };
@@ -1051,9 +1064,9 @@ implement struct Parser {
         return list;
     }
 
-    /// Read `code` as entries of `list` where it is written: each name that `$`
+    /// Read `code` as members of `list` where it is written: each name that `$`
     /// inserts in it, which a first reading finds, stands for itself.
-    private read_code_of(mut &this, code: mut &FormEntries, list: ListKind) -> void {
+    private read_members_of_code(mut &this, code: mut &FormEntries, list: ListKind) -> void {
         const errors: int = this.error_count;
         this.read_code_with(code, list, []);
         if (this.error_count > errors) { return; }
@@ -1062,8 +1075,7 @@ implement struct Parser {
         if (inserted.is_empty()) { return; }
         mut named: [KnownName] = [];
         for (each in inserted.iterate_references()) {
-            const spelled: SymbolStr = this.ctx.intern_table.intern(ExpressionNode::spell(each.inserted, this.ctx.intern_table));
-            named.push(KnownName { inserted: each.inserted.span, name: Option::Some(spelled) });
+            named.push(KnownName { inserted: each.inserted.span, name: Option::Some(this.stand_in(each.inserted)) });
         }
         this.read_code_with(code, list, named);
         // The first reading has them.
@@ -1080,9 +1092,12 @@ implement struct Parser {
         sub.has_only_stand_ins = !known.is_empty();
         sub.known_names.append(&known);
         sub.in_form_items = true;
+        const numbered_from: NodeRun = NodeNumbering::here();
         const read: [Node] = sub.parse_members(list);
         code.entries = if (list.is_items()) { read } else { sub.item_holding(list, &read, code.span) };
+        code.nodes = NodeNumbering::since(numbered_from);
         mem::swap(&code.names, &sub.inserted_names);
+        mem::swap(&code.awaited, &sub.awaited_implementations);
         this.end_beside(&sub);
     }
 
@@ -2209,7 +2224,9 @@ implement struct Parser {
         const first: i64 = this.last_consumed_index() + 1;
         const around: boolean = this.in_form_items;
         this.in_form_items = list.is_items() || list.is_members();
+        const numbered_from: NodeRun = NodeNumbering::here();
         mem::swap(&held.names, &this.inserted_names);
+        mem::swap(&held.awaited, &this.awaited_implementations);
         held.entries = match (list) {
             ListKind::Statements(_) => { [] }
             ListKind::Items         => { this.parse_items(true) }
@@ -2222,6 +2239,8 @@ implement struct Parser {
         if (this.in_form_items) { held.tokens.append(this.tokens[first..this.pos]); }
         this.in_form_items = around;
         mem::swap(&held.names, &this.inserted_names);
+        mem::swap(&held.awaited, &this.awaited_implementations);
+        held.nodes = NodeNumbering::since(numbered_from);
         this.consume(TokenType::RBrace, "`}`");
         held.span = this.span_from(brace);
         return held;

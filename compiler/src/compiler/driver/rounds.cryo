@@ -18,10 +18,10 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, Node, NodeInPass, ProgramNode };
+import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, Node, NodeInPass, ProgramNode };
 import compiler::diag::{ ErrorCode };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns };
-import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemGroup, HirItemList, HirModule, HirPlacedEntries, HirProgram, OwnerId };
+import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::names::{ DefId, DefKey, SymbolStr };
 import compiler::resolver::{ GivenNames, LeftOutBy, NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
@@ -43,6 +43,8 @@ type struct ItemPlace {
     /// their module's alone.
     names:        Option<PlacedNames>;
     environment:  Option<HirEnvironmentId>;
+    /// The pass over the code they are written in that leaves them there.
+    pass:         CodePass;
     /// The code they are in that a call put there; null outside all of it.
     put:          PutCode*;
 }
@@ -154,7 +156,7 @@ type struct Rounds {
         for (module_index in this.ctx.module_graph.topo_order.iter()) {
             const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
             if (written != null) {
-                const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, put: null };
+                const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, pass: CodePass::as_written(), put: null };
                 this.next.push(RoundItems { place: place, within: [], items: OpenItem::each_of(&written.items()) });
             }
         }
@@ -253,7 +255,7 @@ type struct Rounds {
                 NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
                 for (open in this.next[m].items.iterate_references()) {
                     const is_made: boolean = Rounds::runs_code(open) || this.names_any(&open.named.all, &this.made_by_run);
-                    for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item).iter()) {
+                    for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, this.next[m].place.pass).iter()) {
                         const key: DefKey = this.ctx.defs.table_key(declared);
                         this.undeclared.insert(key);
                         if (is_made) { this.made_by_run.insert(key); }
@@ -286,9 +288,9 @@ type struct Rounds {
                     const open: mut OpenItem* = &this.next[m].items[i];
                     const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
                     if (is_first && form != null) {
-                        for (list in form.lists().iter()) { this.ctx.names.leave_out(list, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
+                        for (list in form.lists().iter()) { this.ctx.names.leave_out(list, this.next[m].place.pass, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
                     }
-                    if (this.has_undecided || open.is_wanted || (form == null && !this.is_named(open.item, this.next[m].place.names))) { continue; }
+                    if (this.has_undecided || open.is_wanted || (form == null && !this.is_named(open.item, &this.next[m].place))) { continue; }
                     open.is_wanted = true;
                     has_changed = true;
                     for (named in open.named.all.iter()) { this.wait_for(named); }
@@ -303,11 +305,11 @@ type struct Rounds {
         if (definition.is_valid()) { this.ctx.names.waiting.insert(this.ctx.defs.table_key(definition)); }
     }
 
-    /// Whether what `item`, which sees `names`, declares, or the type it gives
+    /// Whether what `item`, which stands at `place`, declares, or the type it gives
     /// methods to, is among the names that wait.
-    private is_named(&this, item: Node, names: Option<PlacedNames>) -> boolean {
-        for (declared in NameResolutionPass::declared_by(this.ctx.names, item).iter()) { if (this.ctx.names.is_waiting(declared)) { return true; } }
-        return this.ctx.names.is_waiting(NameResolutionPass::implements_for(this.ctx.names, item, names));
+    private is_named(&this, item: Node, place: &ItemPlace) -> boolean {
+        for (declared in NameResolutionPass::declared_by(this.ctx.names, item, place.pass).iter()) { if (this.ctx.names.is_waiting(declared)) { return true; } }
+        return this.ctx.names.is_waiting(NameResolutionPass::implements_for(this.ctx.names, item, place.names, place.pass));
     }
 
     /// Take the items that can be lowered in a round of `kind` out of those that
@@ -331,8 +333,8 @@ type struct Rounds {
                 for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
                     if (!this.is_held(&this.next[m].items[i], kind)) { continue; }
                     const item: Node = this.next[m].items[i].item;
-                    for (declared in NameResolutionPass::declared_by(this.ctx.names, item).iter()) { this.wait_for(declared); }
-                    if (kind == RoundKind::Strict) { this.wait_for(NameResolutionPass::implements_for(this.ctx.names, item, this.next[m].place.names)); }
+                    for (declared in NameResolutionPass::declared_by(this.ctx.names, item, this.next[m].place.pass).iter()) { this.wait_for(declared); }
+                    if (kind == RoundKind::Strict) { this.wait_for(NameResolutionPass::implements_for(this.ctx.names, item, this.next[m].place.names, this.next[m].place.pass)); }
                 }
             }
             has_changed = this.ctx.names.waiting.length() + this.unready.length() > before;
@@ -391,7 +393,7 @@ type struct Rounds {
         for (mut m: i64 = 0; m < this.next.length(); m++) {
             this.ctx.options.yield_between_modules();
             NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
-            NameResolutionPass::resolve_items(this.ctx.names, &this.next[m].items, this.next[m].place.names, this.next[m].place.put, unknown);
+            NameResolutionPass::resolve_items(this.ctx.names, &this.next[m].items, this.next[m].place.names, this.next[m].place.pass, this.next[m].place.put, unknown);
         }
     }
 
@@ -405,7 +407,7 @@ type struct Rounds {
             const open: mut OpenItem* = &held.items[i];
             if (!open.is_resolved) { continue; }
             for (given in open.given.iterate_references()) {
-                if (!this.ctx.resolutions.is_lacking(CodePass::as_written().of(given.block.id)) || (unknown == UnknownName::Waits && given.block.as_block().declares())) { continue; }
+                if (!this.ctx.resolutions.is_lacking(given.pass.of(given.block.id)) || (unknown == UnknownName::Waits && given.block.as_block().declares())) { continue; }
                 NameResolutionPass::enter(this.ctx.names, held.place.module_index);
                 open.named.all.append(&NameResolutionPass::resolve_given(this.ctx.names, given, unknown).all);
             }
@@ -434,7 +436,8 @@ type struct Rounds {
         for (open in held.items.iterate_references()) {
             const waits: boolean = this.is_held(open, kind);
             for (given in open.given.iterate_references()) {
-                if (waits || this.ctx.resolutions.is_lacking(CodePass::as_written().of(given.block.id))) { this.unready.insert(CodePass::as_written().of(given.block.id).position()); }
+                const block: NodeInPass = given.pass.of(given.block.id);
+                if (waits || this.ctx.resolutions.is_lacking(block)) { this.unready.insert(block.position()); }
             }
         }
     }
@@ -462,7 +465,7 @@ type struct Rounds {
         NameResolutionPass::settle_alias_paths(this.ctx.names);
         TimeTrace::span("stage", Str::new("resolve names of items"), Str::new(""), stage_start);
         if (!this.ctx.diagnostics.has_errors()) {
-            for (held in known.iterate_references()) { this.stamps.check_items(&held.items); }
+            for (held in known.iterate_references()) { this.stamps.check_items(&held.items, held.place.pass); }
         }
         stage_start = TimeTrace::now();
         const lowered: i64 = this.program.written_owners().length();
@@ -571,7 +574,7 @@ type struct Rounds {
             // What stands in a `#for` sees its names, and each pass says what they are.
             HirEntriesOf::Form         => {
                 match (*CompileTimeForm::in_place_of(Node::Decl(found.form))) {
-                    CompileTimeForm::For(_) => { place.names = this.ctx.names.resolutions.placed_at(CodePass::as_written().of(found.form.id)); }
+                    CompileTimeForm::For(_) => { place.names = this.ctx.names.resolutions.placed_at(found.place.pass.of(found.form.id)); }
                     _                       => { }
                 }
                 return place;
@@ -602,16 +605,18 @@ type struct Rounds {
                         for (mut k: i64 = 0; k < declared.length(); k++) {
                             const placed: &HirPlacedEntries = &declared[k];
                             for (list in form.lists().iter()) {
-                                if (list != placed.entries) { this.ctx.names.leave_out(list, SymbolStr::empty(), found.form.span, LeftOutBy::NotChosen("")); }
+                                if (list != placed.entries) { this.ctx.names.leave_out(list, found.place.pass, SymbolStr::empty(), found.form.span, LeftOutBy::NotChosen("")); }
                             }
-                            const items: &[Node] = this.ctx.pasting.lowering.left_by(form, placed, found.form.span);
+                            const directives: [DirectiveNode*] = found.form.directives_in(found.place.pass);
+                            const left: &HirLeftItems = this.ctx.pasting.lowering.left_by(found.form, &directives, placed);
+                            const items: &[Node] = &left.items;
                             mut place: ItemPlace = this.place_of(placed, found);
-                            found.form.give_directives(items);
-                            NameResolutionPass::declare_items(this.ctx.names, items, place.put);
+                            place.pass = this.ctx.pasting.lowering.environments.pass_over(left.environment);
+                            NameResolutionPass::declare_items(this.ctx.names, items, place.pass, place.put);
                             this.ctx.pasting.lowering.keep_varying(found.form, placed.entries, items, found.place.names, found.place.environment, found.place.put, found.place.module_index);
                             const types: [NamedType] = this.ctx.pasting.lowering.types_named(form, placed);
                             place.names = NameResolutionPass::with_types(this.ctx.names, place.names, &types);
-                            place.environment = if (place.names.is_some()) { Option::Some(placed.environment) } else { Option::None };
+                            place.environment = Option::Some(left.environment);
                             this.next.push(RoundItems { place: place, within: Rounds::position_in(&found.position, k), items: OpenItem::each_of(items) });
                         }
                     }

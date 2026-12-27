@@ -28,6 +28,7 @@ type struct LangClaim {
 /// A type alias's declaration, which the list refers to without owning it.
 type struct AliasDeclRef {
     decl: DeclarationNode*;
+    pass: CodePass;
 }
 
 /// A path whose scope segment names a type alias, which the list refers to
@@ -73,6 +74,8 @@ type enum GivenNames with [Eq] {
 /// names in it to be resolved again.
 type struct GivenBlock {
     block: Stmt*;
+    /// The pass over the code it is in that it is given in.
+    pass:  CodePass;
     /// The argument the block is, and the parameter it is for.
     value: ExpressionNode*;
     code:  CodeAnnotation*;
@@ -194,6 +197,9 @@ type struct NameContext {
     declared:     mut Declared*;
     resolver:     mut Resolver*;
 
+    /// The pass over the program's code whose names are being resolved.
+    private pass: CodePass;
+
     /// The program's entry point: the entry file's module-level `main`,
     /// recorded once by the name layer when that module is declared;
     /// invalid when it declares none.
@@ -235,12 +241,26 @@ type struct NameContext {
         return NameContext {
             source: source, diagnostics: source.diagnostics, module_graph: source.module_graph, intern_table: source.intern_table, defs: source.defs,
             resolutions: resolutions, declared: new Declared::new(source.defs, resolutions),
-            resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph),
+            resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph), pass: CodePass::as_written(),
             entry_fn: DefId::invalid(), written_main: DefId::invalid(), test_starts: HashMap::<DefKey, DefId>::new(), lang_claims: [], alias_decls: [], alias_paths: [],
             open_imports: HashMap::<u64, [BoundImport]>::new(), left_out: [], follow_ups: 0, code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
             given_names: GivenNames::Known, blocks_given: [], waiting: HashSet::<DefKey>::new(),
         };
     }
+
+    /// Resolve names in `pass` from now on: what is declared, and what is said of
+    /// the code, is where that pass has it.  The pass before.
+    read(mut &this, pass: CodePass) -> CodePass {
+        const before: CodePass = this.pass;
+        this.pass = pass;
+        this.diagnostics.read(pass.code());
+        this.resolver.reading = pass.code();
+        this.defs.reading = pass.code();
+        return before;
+    }
+
+    /// The pass that names are being resolved in.
+    reading(&this) -> CodePass { return this.pass; }
 
     /// The scope of what `module_` declares and imports.
     scope_of(&this, module_: ModulePath) -> ScopeID { return ScopeID { id: this.resolver.find_module_scope(module_) }; }
@@ -251,7 +271,8 @@ type struct NameContext {
     /// The refusal of the declaration of `declared`, named at `again`, which was
     /// declared at `before` already.  What each pass of a `#for` declares is
     /// written once: what makes it differ is what to say of it.
-    declared_again(&this, code: ErrorCode, message: String, declared: SymbolStr, again: SourceSpan, before: SourceSpan) -> Diagnostic {
+    declared_again(&this, code: ErrorCode, message: String, declared: SymbolStr, written: SourceSpan, before: SourceSpan) -> Diagnostic {
+        const again: SourceSpan = this.pass.at(written);
         const refusal: Diagnostic = Diagnostic::error(code, message).at_with_label(again, "declared again");
         const pass: ForPass* = if (again.pasted == null) { null } else { again.pasted.pass };
         if (pass == null || !again.pasted_by(null).is_at(&before.pasted_by(null))) { return refusal.also_at(before, "first declared here"); }
@@ -334,7 +355,7 @@ type struct NameContext {
         const held: DefId = this.declared.wellknown(item);
         if (!held.is_valid()) {
             this.declared.record_lang_item(item, def);
-            this.lang_claims.push(LangClaim { item: item, span: d.span });
+            this.lang_claims.push(LangClaim { item: item, span: this.pass.at(d.span) });
             return;
         }
         if (held == def) { return; }
@@ -415,18 +436,20 @@ type struct NameContext {
 
     /// Keep what `list`, in the braces of the form at `form`, declares, as left out
     /// of the module stood in, or of its type `owner` where that is not empty.
-    leave_out(mut &this, list: FormEntries*, owner: SymbolStr, form: SourceSpan, by: LeftOutBy) -> void {
+    leave_out(mut &this, list: FormEntries*, pass: CodePass, owner: SymbolStr, form: SourceSpan, by: LeftOutBy) -> void {
         for (entry in list.entries.iter()) {
             const inside: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
             if (inside != null) {
-                for (each in inside.lists().iter()) { this.leave_out(each, owner, form, by); }
+                for (each in inside.lists().iter()) { this.leave_out(each, pass, owner, form, by); }
                 continue;
             }
             const declaration: DeclarationNode* = entry.as_decl();
             if (declaration == null) { continue; }
-            match (DeclarationNode::named_in(declaration, CodePass::as_written())) {
+            match (DeclarationNode::named_in(declaration, pass)) {
                 Option::Some(name) => {
-                    this.left_out.push(LeftOut { name: name, module_: this.resolver.current_module, owner: owner, written: declaration.name_span, form: form, by: by });
+                    this.left_out.push(LeftOut {
+                        name: name, module_: this.resolver.current_module, owner: owner, written: pass.at(declaration.name_span), form: pass.at(form), by: by,
+                    });
                 }
                 _                                         => { }
             }
@@ -493,7 +516,7 @@ type struct NameContext {
     }
 
     note_alias_decl(mut &this, decl: DeclarationNode*) -> void {
-        this.alias_decls.push(AliasDeclRef { decl: decl });
+        this.alias_decls.push(AliasDeclRef { decl: decl, pass: this.pass });
     }
 
     note_alias_path(mut &this, path: ExpressionNode*, pass: CodePass) -> void {
@@ -564,7 +587,7 @@ type struct NameContext {
     define_method(mut &this, owner: DefId, declared_in: DefId, leaf: SymbolStr, span: SourceSpan,
                   decl: DeclarationNode*) -> DefId {
         const d: DefId = this.defs.register(owner, declared_in, leaf, DefKind::Method, span);
-        this.declared.keep_declaration(d, decl);
+        this.declared.keep_declaration(d, decl, this.pass);
         this.claim_language_item(d, decl);
         return d;
     }

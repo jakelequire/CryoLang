@@ -23,7 +23,7 @@ namespace compiler::resolver::stamp_check;
 import compiler::ast::{
     BinaryExpr, BindingPattern, BlockStmt, CoalesceExpr, CodePass, CompileTimeForm, DeclarationNode, DeclStmt, EnumPattern, ExpressionNode, ForInStmt,
     FormatStringExpr, IdentifierExpr, ImplBlock, NewExpr, Node, NodeId, Pattern, PatternBinding, RangeExpr, ScopeResolutionExpr, Stmt, StructExpr,
-    ThreeWayComparisonExpr, TraitBound, TraitRef, TuplePattern, TypeAnnotation, Walk,
+    ThreeWayComparisonExpr, TraitBound, TraitRef, TuplePattern, TypeAnnotation, Walk, WrittenName,
 };
 import compiler::resolver::{ Reading, Resolutions };
 import std::core::option::{ Option };
@@ -75,6 +75,8 @@ implement enum StampSite {
 type struct StampCheck {
     /// What the name layer recorded.
     table: Resolutions*;
+    /// The pass over the code checked that is checked now.
+    private pass: CodePass;
     /// Name-bearing slots found unanswered.
     unanswered: u64;
     /// Where the first one was written, and what it is.
@@ -87,7 +89,7 @@ type struct StampCheck {
     plant: string;
 
     static new(plant: string, table: Resolutions*) -> StampCheck {
-        return StampCheck { table: table, unanswered: 0, first_site: "", plant: plant };
+        return StampCheck { table: table, pass: CodePass::as_written(), unanswered: 0, first_site: "", plant: plant };
     }
 
     /// A slot no resolver answered.  `Lang` is a claimed language item,
@@ -102,7 +104,7 @@ type struct StampCheck {
     /// The name-bearing node `id`: answered when the table recorded an
     /// answer for it.
     note(mut &this, id: NodeId, what: StampSite, span: SourceSpan) -> void {
-        this.note_slot(this.table.name(CodePass::as_written().of(id)), what, span);
+        this.note_slot(this.table.name(this.pass.of(id)), what, span);
     }
 
     note_slot(mut &this, slot: ResSlot, what: StampSite, span: SourceSpan) -> void {
@@ -117,7 +119,7 @@ type struct StampCheck {
 
     /// How the node `id` is read, when the name layer recorded a reading.
     reading_of(&this, id: NodeId) -> Option<Reading> {
-        return match (this.table.reading(CodePass::as_written().of(id))) {
+        return match (this.table.reading(this.pass.of(id))) {
             Option::Some(r) => { Option::Some(*r) }
             Option::None    => { Option::None }
         };
@@ -151,9 +153,10 @@ type struct StampCheck {
         this.unanswered = this.unanswered + 1;
     }
 
-    /// Check `items`, those of a file or those chosen in it.  Of a form among
-    /// them only what decides it is resolved yet.
-    check_items(mut &this, items: &[Node]) -> void {
+    /// Check `items`, those of a file or those chosen in it, as they are in `pass`.
+    /// Of a form among them only what decides it is resolved yet.
+    check_items(mut &this, items: &[Node], pass: CodePass) -> void {
+        this.pass = pass;
         for (mut i: i64 = 0; i < items.length(); i++) {
             const form: CompileTimeForm* = CompileTimeForm::in_place_of(items[i]);
             if (form == null) {
@@ -174,6 +177,11 @@ type struct StampCheck {
 }
 
 implement trait Walk for struct StampCheck {
+    /// What `$` inserts as a name that the pass knows was read where it was decided.
+    walk_name(mut &this, name: &WrittenName) -> void {
+        if (name.inserted(this.pass) != null) { WrittenName::walk_children(name, this); }
+    }
+
     walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
         match (this.reading_of(e.id)) {
             // No declaration is its answer.
@@ -194,7 +202,11 @@ implement trait Walk for struct StampCheck {
     walk_block(mut &this, s: Stmt*, n: BlockStmt*) -> void {
         // Variants are read as such where they are put, and what a block lacks is
         // looked up again.
-        if (!this.table.are_variants(n, CodePass::as_written()) && !this.table.is_lacking(CodePass::as_written().of(s.id))) { BlockStmt::walk_children(n, this); }
+        if (this.table.are_variants(n, this.pass) || this.table.is_lacking(this.pass.of(s.id))) { return; }
+        const around: CodePass = this.pass;
+        if (n.items != null) { this.pass = n.items.where_written(around); }
+        BlockStmt::walk_children(n, this);
+        this.pass = around;
     }
 
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
@@ -296,7 +308,7 @@ implement trait Walk for struct StampCheck {
     walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
         if (ann == null) { return; }
         match (*ann) {
-            TypeAnnotation::Named(n)    => { this.note(n.id, StampSite::TypeName, n.span); }
+            TypeAnnotation::Named(n)    => { if (n.inserted(this.pass) == null) { this.note(n.id, StampSite::TypeName, n.span); } }
             TypeAnnotation::Optional(o) => { this.note(o.id, StampSite::OptionalType, o.question); }
             _                           => { }
         }
@@ -312,8 +324,8 @@ implement trait Walk for struct StampCheck {
     walk_trait_ref(mut &this, r: &TraitRef) -> void {
         // A language item compiler-written code names, which no scope
         // answers, is answered where the item is claimed.
-        const named: ResSlot = this.table.name(CodePass::as_written().of(r.id));
-        const answered: boolean = this.table.refused(CodePass::as_written().of(r.id))
+        const named: ResSlot = this.table.name(this.pass.of(r.id));
+        const answered: boolean = this.table.refused(this.pass.of(r.id))
             || !StampCheck::unanswered_slot(&named);
         if (!answered && r.language_item.is_none()) {
             this.note_missing(StampSite::TraitInBound, r.span);
