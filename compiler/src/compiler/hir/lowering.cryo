@@ -36,7 +36,8 @@ import compiler::hir::{
     HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenPieces, HirGlobal,
     HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMethodCall, HirModule, HirNodes,
     HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirSegment, HirSignature, HirSite,
-    HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirUnsettled, HirVariant, OwnerId,
+    HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirTypeValue,
+    HirUnsettled, HirVariant, HirWrittenTemplate, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
@@ -68,6 +69,9 @@ type struct HirDecidedPlace {
     within:      Option<HirSiteId>;
     /// The pass of a `#for` it is in; null outside every one.
     pass:        PastedFrom*;
+    /// The environment of the code made from a template it is in; none outside
+    /// all such code.
+    made:        Option<HirEnvironmentId>;
 }
 
 /// Code that is lowered once what decides what it is is known.
@@ -175,6 +179,10 @@ type struct HirLowering {
     pasted_at: Option<HirSiteId>;
     /// The code named as a value so far.
     codes:    [HirGivenCode];
+    /// Every template met so far, and how many came before the owner being
+    /// lowered.
+    templates: [HirWrittenTemplate];
+    templates_before: i64;
     /// The locals that a part of some code uses and another declares, each
     /// refused once.
     parted:   [SymbolID];
@@ -192,7 +200,7 @@ type struct HirLowering {
         return HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
-            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], parted: [], lambdas: lambdas, failures: [],
+            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, parted: [], lambdas: lambdas, failures: [],
         };
     }
 
@@ -212,7 +220,14 @@ type struct HirLowering {
     /// follow those `owner` has.
     lower_piece(mut &this, owner: &HirOwner, code: &HirCode, site: &HirPlace) -> LoweredPiece {
         this.follow(owner, site);
-        return this.piece(this.lower_given(code, SourceSpan::none()));
+        const root: HirExpressionId = match (code.piece) {
+            PieceOfCode::Type(annotation) => {
+                this.enter(code, SourceSpan::none());
+                this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: this.lower_type(annotation), is_marked: true }), code.piece.span(), HirOrigin::Written)
+            }
+            _                             => { this.lower_given(code, SourceSpan::none()) }
+        };
+        return this.piece(root);
     }
 
     /// Lower the body of the macro that `written` in the body of `owner`
@@ -453,7 +468,7 @@ type struct HirLowering {
     /// once.
     private add_decided(&this, id: HirEnvironmentId, within: Option<HirSiteId>, met: mut &HashSet<u32>, places: mut &[HirDecidedPlace]) -> void {
         if (!met.insert(id.index)) { return; }
-        places.push(HirDecidedPlace { environment: id, within: within, pass: this.environments.pass_around(id) });
+        places.push(HirDecidedPlace { environment: id, within: within, pass: this.environments.pass_around(id), made: this.environments.made_around(id) });
         for (repeated in this.environments.repeated_in(id).iterate_references()) {
             for (pass in repeated.passes.iter()) { this.add_decided(pass, within, met, places); }
         }
@@ -720,13 +735,14 @@ type struct HirLowering {
         // The owner takes its nodes, and the next one starts with none.
         const nodes: HirNodes = pointer::read(&this.nodes);
         pointer::write(&this.nodes, HirNodes::new());
-        // What a site in it is given is lowered later, where this one's names
-        // are what they are now.
-        if (this.sites.length() == this.sites_before && this.choices.length() == this.choices_before) {
+        // What a site in it is given, and what a template in it is written with,
+        // is lowered later, where this one's names are what they are now.
+        if (this.sites.length() == this.sites_before && this.choices.length() == this.choices_before && this.templates.length() == this.templates_before) {
             this.environments.keep_first(this.place.environment.index as i64);
         }
         this.sites_before = this.sites.length();
         this.choices_before = this.choices.length();
+        this.templates_before = this.templates.length();
         this.place.environment = this.environments.open(Option::None);
         mut key: Option<DefKey> = Option::None;
         if (item.definition.is_valid()) { key = Option::Some(this.defs.table_key(item.definition)); }
@@ -782,7 +798,7 @@ type struct HirLowering {
             name: name, symbol: symbol, kind: kind, mutable: mutable, span: this.here(span), keyword: this.here(keyword),
             lambda_depth: this.place.lambda_depth,
         });
-        if (symbol.is_valid()) { this.environments.bind(this.place.environment, symbol, local); }
+        if (symbol.is_valid()) { this.environments.bind(this.place.environment, symbol, local, this.place.runs); }
         return local;
     }
 

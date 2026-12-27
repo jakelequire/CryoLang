@@ -100,6 +100,16 @@ type struct DeclaredInForm {
     written:     SourceSpan;
 }
 
+/// What the code a `return` is written in is.
+type enum CodeReturns with [Eq] {
+    /// A function's, or a lambda's.
+    FromFunction;
+    /// A macro's own.
+    FromMacro;
+    /// A piece of code that is a value, and is placed somewhere later.
+    FromPlaced;
+}
+
 type struct NameResolver {
     resolver: mut Resolver*;
     ctx:      mut NameContext*;
@@ -123,9 +133,8 @@ type struct NameResolver {
     /// Whether a loop the macro being walked writes, or one it hands code to
     /// as a `#loop`, is around the walk.
     in_loop: boolean;
-    /// Whether a `return` where the walk is would be a macro's own: it is
-    /// written in one, and in no lambda there.
-    returns_from_macro: boolean;
+    /// What a `return` where the walk is would leave.
+    returns: CodeReturns;
     /// The macro whose code is being walked; null outside of one.
     walked_macro: MacroDecl*;
     /// The parameters and the variables declared so far in that macro, and the
@@ -170,7 +179,7 @@ type struct NameResolver {
             code_parameters:   [],
             handed_on:         null,
             in_loop:           false,
-            returns_from_macro: false,
+            returns:           CodeReturns::FromFunction,
             walked_macro:      null,
             typed_in_macro:    [],
             macros_called:     [],
@@ -4690,27 +4699,31 @@ implement trait Walk for struct NameResolver {
         this.ctx.resolutions.defer(outside);
     }
 
-    /// A piece of code: a block's names are its own, those of the values it
-    /// is given among them.
+    /// The code `node` where a value stands.  A block or an expression that is
+    /// one is pasted later, in another function than it is written in or in the
+    /// same one: no loop around it is around what it is pasted into, and it has
+    /// nothing to return from.
     walk_code(mut &this, e: ExpressionNode*, node: CodeExpr*) -> void {
+        const deferred: boolean = this.ctx.resolutions.defer(this.ctx.resolutions.is_deferred() || node.is_template());
+        const returned: CodeReturns = this.returns;
+        const repeated: boolean = this.in_loop;
+        if (node.is_template()) {
+            this.returns = CodeReturns::FromPlaced;
+            this.in_loop = false;
+        }
         match (node.code) {
-            PieceOfCode::Block(block) => {
-                this.resolver.enter_scope(ScopeKind::Block, "<block>", e.span);
-                // `_` names nothing, however many values the block leaves unread.
-                mut named: [DeclarationNode*] = [];
-                for (mut i: i64 = 0; i < node.parameters.length(); i++) {
-                    if (DeclarationNode::var_of(node.parameters[i]).name.text(this.resolver.intern_table) != "_") { named.push(node.parameters[i]); }
-                }
-                this.declare_parameters(&named, "block");
-                this.visit_block_contents(block);
-                this.resolver.exit_scope();
-            }
+            PieceOfCode::Block(block)      => { this.walk_code_block(block, &node.parameters, e.span); }
             PieceOfCode::Expression(value) => { this.walk_expr(value); }
             PieceOfCode::Type(annotation)  => {
                 this.ctx.resolutions.note_run();
+                const before: u64 = this.ctx.resolutions.answers_recorded();
                 this.stamp_annotation(annotation);
+                this.ctx.resolutions.hold_type(e.id, before);
             }
         }
+        this.in_loop = repeated;
+        this.returns = returned;
+        this.ctx.resolutions.defer(deferred);
     }
 
     /// Resolve the names of a macro where it is declared, like a function's:
@@ -4729,7 +4742,7 @@ implement trait Walk for struct NameResolver {
         }
         this.stamp_trait_bounds(&node.trait_bounds);
         const outside: boolean = this.ctx.resolutions.defer(true);
-        this.returns_from_macro = true;
+        this.returns = CodeReturns::FromMacro;
         this.walked_macro = node;
         this.ctx.resolutions.open_body();
         this.visit_block_contents(node.body);
@@ -4737,7 +4750,7 @@ implement trait Walk for struct NameResolver {
         this.walked_macro = null;
         this.macros_called.clear();
         this.declared_in_forms.clear();
-        this.returns_from_macro = false;
+        this.returns = CodeReturns::FromFunction;
         this.ctx.resolutions.defer(outside);
         this.code_parameters.clear();
         this.typed_in_macro.clear();
@@ -4917,25 +4930,34 @@ implement trait Walk for struct NameResolver {
         this.stamp_annotation(node.return_type_ann);
 
         // Visit body
-        const outside: boolean = this.returns_from_macro;
+        const outside: CodeReturns = this.returns;
         const repeated: boolean = this.in_loop;
-        this.returns_from_macro = false;
+        this.returns = CodeReturns::FromFunction;
         this.in_loop = false;
         if (node.body != null) {
             this.walk_stmt(node.body);
         }
-        this.returns_from_macro = outside;
+        this.returns = outside;
         this.in_loop = repeated;
 
         this.resolver.exit_scope();
     }
 
     /// A macro is no function to return from: its value is its last line's.
+    /// Nor is code that is a value.
     walk_return(mut &this, s: Stmt*, node: ReturnStmt*) -> void {
-        if (this.returns_from_macro) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro has no `return` of its own");
-            d = d.at_with_label(s.span, "in a macro's code");
-            this.ctx.diagnostics.emit(d.help("write the macro's value as its last line, without `;`; `#return` returns from the function the macro is called in"));
+        match (this.returns) {
+            CodeReturns::FromFunction => { }
+            CodeReturns::FromMacro    => {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro has no `return` of its own");
+                d = d.at_with_label(s.span, "in a macro's code");
+                this.ctx.diagnostics.emit(d.help("write the macro's value as its last line, without `;`; `#return` returns from the function the macro is called in"));
+            }
+            CodeReturns::FromPlaced   => {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a piece of code has no `return` of its own");
+                d = d.at_with_label(s.span, "in code that is placed somewhere later");
+                this.ctx.diagnostics.emit(d.help("write `#return` to return from the function the code is placed in; to give the code back from this function, write `return` outside its braces"));
+            }
         }
         ReturnStmt::walk_children(node, this);
     }
@@ -4944,7 +4966,7 @@ implement trait Walk for struct NameResolver {
     walk_form(mut &this, span: SourceSpan, node: CompileTimeForm*) -> void {
         this.ctx.resolutions.note_run();
         match (*node) {
-            CompileTimeForm::Return(_) if (!this.returns_from_macro) => {
+            CompileTimeForm::Return(_) if (this.returns == CodeReturns::FromFunction) => {
                 mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#return` stands only in a macro's own code");
                 d = d.at_with_label(span, "not a macro's own code");
                 this.ctx.diagnostics.emit(d.help("it returns from the function the macro is called in; everywhere else, write `return`"));

@@ -21,17 +21,17 @@ import compiler::ast::{
     WhileStmt, WrittenPath,
 };
 import compiler::analysis::{
-    BracketPairs, ConstantText, FilledText, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, ReadsKnown, TextPiece,
+    BracketPairs, ConstantText, FilledText, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, TextPiece,
 };
 import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
 import compiler::hir::{
-    HirDecidedPlace, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLowering, HirOwner, HirPlace, HirPlacedEntries, HirSite, HirSiteId,
+    HirDecidedPlace, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirSite, HirSiteId,
     HirStanding, HirWrittenSite, OwnerId,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall, Resolutions };
-import compiler::typeck::{ Adjustment, AdjustmentStep, CodeValue, CompilationContext, PastedPiece, TypeckResults };
+import compiler::typeck::{ Adjustment, AdjustmentStep, CapturedValue, CodeValue, CompilationContext, PastedPiece, TypeckResults };
 import compiler::types::{ CompileTimeValue, ResolutionContext, TypeArena, TypeKind, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
@@ -71,8 +71,8 @@ type struct GivenCode {
     place:      CodePlace;
 }
 
-/// Code whose names are read together: a file's own, or a macro's at one of
-/// its calls.
+/// Code whose names are read together: a file's own, a macro's at one of its
+/// calls, or some that a function made, at a place it is put.
 type struct FilledCode {
     given:           [GivenCode];
     type_parameters: [SymbolID];
@@ -85,10 +85,16 @@ type struct FilledCode {
     locals:          HashMap<SymbolKey, i64, GlobalAllocator, FnvHasher>;
     /// The names in it that the text does not declare.
     lost:            KnownNames;
-    /// What says of a macro's code where it is pasted, and where that is; null
-    /// and the start for a file's own.
+    /// What says of a macro's code, or of some that was made, where it is pasted,
+    /// and where that is; null and the start for a file's own.
     pasted:          PastedFrom*;
     called_at:       CodePlace;
+    /// The environment of code that was made, which says what the names it reads
+    /// were then; none for any other.
+    made:            Option<HirEnvironmentId>;
+    /// The code whose locals are there in code that was made, since it is made
+    /// and put in one body; -1 for any other.
+    around:          i64;
 
     static of_file() -> FilledCode { return FilledCode::pasted_by(null, CodePlace::of_file()); }
 
@@ -96,7 +102,7 @@ type struct FilledCode {
     static pasted_by(pasted: PastedFrom*, called_at: CodePlace) -> FilledCode {
         return FilledCode {
             given: [], type_parameters: [], types: [], arguments: [], locals: HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new(),
-            lost: KnownNames::new(), pasted: pasted, called_at: called_at,
+            lost: KnownNames::new(), pasted: pasted, called_at: called_at, made: Option::None, around: -1,
         };
     }
 }
@@ -325,7 +331,10 @@ type struct ExpandedSource {
         return local;
     }
 
-    local_of(&this, code: i64, symbol: SymbolID) -> Option<i64> { return this.codes[code].locals.get(&symbol.table_key()); }
+    local_of(&this, code: i64, symbol: SymbolID) -> Option<i64> {
+        const declared: Option<i64> = this.codes[code].locals.get(&symbol.table_key());
+        return if (declared.is_some() || this.codes[code].around < 0) { declared } else { this.local_of(this.codes[code].around, symbol) };
+    }
 
     next_loop(mut &this) -> i64 {
         this.loops += 1;
@@ -356,11 +365,14 @@ type struct CodeFiller {
     declares_at: i64;
     /// Whether the code names a type that has no name.
     is_unnamed:  boolean;
+    /// Whether the code is one that is written as a value, `#block { ... }`:
+    /// nothing in it is filled in, since that is done where it is put.
+    is_template: boolean;
 
     static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
         return CodeFiller {
             program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], shorthand: "",
-            declares_at: -1, is_unnamed: false,
+            declares_at: -1, is_unnamed: false, is_template: false,
         };
     }
 
@@ -626,6 +638,10 @@ type struct CodeFiller {
         const ctx: CompilationContext* = this.program.ctx;
         mut bound: ResolutionContext = ResolutionContext::new();
         for (mut i: i64 = 0; i < code.arguments.length(); i++) { bound.add_binding(code.type_parameters[i], code.arguments[i]); }
+        match (this.type_made(symbol)) {
+            Option::Some(known) => { bound.add_binding(symbol, known); }
+            Option::None        => { }
+        }
         const found: TypeRef = ctx.type_resolver.reduce_projections(ctx.type_resolver.resolve_written_member(&ctx.program, symbol, member, &bound), false);
         match (this.program.names.type_text(found)) {
             Option::Some(written) => { this.replace(span, written); }
@@ -703,12 +719,18 @@ type struct CodeFiller {
         for (mut i: i64 = 0; i < sites.length(); i++) {
             const written: &HirWrittenSite = &sites[i];
             if (written.call != call || written.within != this.site || PastedFrom::is_in_version(written.place.pasted)) { continue; }
-            if (this.lowering().environments.pass_around(written.place.environment) == this.place.pass) { return Option::Some(HirSiteId { index: i as u32 }); }
+            const environments: &HirEnvironments = &this.lowering().environments;
+            if (environments.pass_around(written.place.environment) == this.place.pass && environments.made_around(written.place.environment) == this.made()) {
+                return Option::Some(HirSiteId { index: i as u32 });
+            }
         }
         return Option::None;
     }
 
     private lowering(&this) -> &HirLowering { return &this.program.ctx.pasting.lowering; }
+
+    /// The environment of this code, where it was made while compiling.
+    private made(&this) -> Option<HirEnvironmentId> { return this.program.codes[this.place.code].made; }
 
     /// Every place where something of this code was decided.
     private decided_here(&this) -> &[HirDecidedPlace] {
@@ -722,7 +744,7 @@ type struct CodeFiller {
     /// is pasted; none where nothing decided it.
     private placed_by(&this, form: CompileTimeForm*, pass: PastedFrom*) -> Option<[HirPlacedEntries]> {
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != pass) { continue; }
+            if (decided.pass != pass || decided.made != this.made()) { continue; }
             const placed: Option<[HirPlacedEntries]> = this.lowering().placed_by(form, decided.environment);
             if (placed.is_some()) { return placed; }
         }
@@ -732,7 +754,7 @@ type struct CodeFiller {
     /// The name that `insertion` inserts; none where it inserts none.
     private name_inserted(&this, insertion: ExpressionNode*) -> Option<&HirInsertedName> {
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != this.place.pass) { continue; }
+            if (decided.pass != this.place.pass || decided.made != this.made()) { continue; }
             const named: Option<&HirInsertedName> = this.lowering().environments.name_of(decided.environment, insertion);
             if (named.is_some()) { return named; }
         }
@@ -744,7 +766,7 @@ type struct CodeFiller {
         const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
         if (insertion == null) { return Option::None; }
         for (decided in this.decided_here().iterate_references()) {
-            if (decided.pass != this.place.pass) { continue; }
+            if (decided.pass != this.place.pass || decided.made != this.made()) { continue; }
             match (this.lowering().environments.standing(decided.environment, e)) {
                 Option::Some(HirStanding::Code(given)) => { return Option::Some(this.given_by_run(&given)); }
                 _                                      => { }
@@ -754,6 +776,10 @@ type struct CodeFiller {
             ResSlot::Answered(Res::Local(local)) => { local }
             _                                    => { return Option::None; }
         };
+        match (this.made()) {
+            Option::Some(made) => { return Option::Some(this.given_by_run(&this.lowering().environments.code_of(made, name)?)); }
+            Option::None       => { }
+        }
         const given: &[GivenCode] = &this.program.codes[this.place.code].given;
         for (mut i: i64 = 0; i < given.length(); i++) { if (given[i].name == name) { return Option::Some(given[i]); } }
         return Option::None;
@@ -765,14 +791,42 @@ type struct CodeFiller {
         };
     }
 
-    /// The place `written` is, where the code there is this code or was given to a
-    /// macro around it.
+    /// The place `written` is, where the code there is this code, was given to a
+    /// macro around it, or was made while compiling.
     private place_of(&this, written: &HirPlace) -> CodePlace {
+        const pass: PastedFrom* = this.lowering().environments.pass_around(written.environment);
+        match (this.lowering().environments.made_around(written.environment)) {
+            Option::Some(made) => { return this.place_made(made, written).in_pass(pass); }
+            Option::None       => { }
+        }
         mut pasted: PastedFrom* = written.pasted;
         while (pasted != null && pasted.pass != null) { pasted = pasted.call.pasted; }
         mut place: CodePlace = this.place;
         while (place.code != 0 && this.program.codes[place.code].pasted != pasted) { place = this.program.codes[place.code].called_at; }
-        return place.in_pass(this.lowering().environments.pass_around(written.environment));
+        return place.in_pass(pass);
+    }
+
+    /// The place of the code that was made in the environment `made`, some of
+    /// which is `written`: that of what is around this code where it is a part of
+    /// it, and otherwise one of its own, here.
+    private place_made(&this, made: HirEnvironmentId, written: &HirPlace) -> CodePlace {
+        mut place: CodePlace = this.place;
+        loop {
+            const code: &FilledCode = &this.program.codes[place.code];
+            if (code.made == Option::Some(made)) { return place; }
+            if (place.code == 0) { break; }
+            place = code.called_at;
+        }
+        const environments: &HirEnvironments = &this.lowering().environments;
+        mut code: FilledCode = FilledCode::pasted_by(environments.placed_first(made), this.place);
+        code.made = Option::Some(made);
+        if (written.maker != null && written.maker.name == "") {
+            mut around: HirPlace = *written;
+            around.environment = environments.around(made).unwrap();
+            code.around = this.place_of(&around).code;
+        }
+        this.program.codes.push(code);
+        return CodePlace::of_macro(this.program.codes.length() - 1);
     }
 
     // ---- Names the text does not have ----
@@ -781,16 +835,54 @@ type struct CodeFiller {
     /// and every `#for`.
     private pasted_by(&this) -> PastedFrom* { return if (this.place.pass != null) { this.place.pass } else { this.program.codes[this.place.code].pasted }; }
 
-    private lost(&this) -> &KnownNames { return &this.program.codes[this.place.code].lost; }
+    /// What the text lost of `name`, which the code `code` reads, or the code
+    /// around that; none for a name it has.
+    private lost(&this, name: SymbolID, code: i64) -> Option<&KnownName> {
+        const read_in: &FilledCode = &this.program.codes[code];
+        const found: Option<&KnownName> = read_in.lost.of(name);
+        return if (found.is_some() || read_in.around < 0) { found } else { this.lost(name, read_in.around) };
+    }
+
+    /// What `name` was when this code was made; none where it remembers nothing of
+    /// it.
+    private captured(&this, name: SymbolID) -> Option<&CapturedValue> {
+        return match (this.lowering().environments.meaning_of(this.made()?, name)) {
+            Option::Some(HirMeaning::Captured(value)) => { Option::Some(&this.program.ctx.code_values.captured[value.index as i64]) }
+            _                                         => { Option::None }
+        };
+    }
+
+    /// Whether the text does not declare `name`.
+    private is_lost(&this, name: SymbolID) -> boolean {
+        if (this.lost(name, this.place.code).is_some() || this.captured(name).is_some()) { return true; }
+        return match (this.made()) {
+            Option::Some(made) => { this.lowering().environments.code_of(made, name).is_some() }
+            Option::None       => { false }
+        };
+    }
 
     private lose(mut &this, name: SymbolID, known: KnownName) -> void { this.program.codes[this.place.code].lost.add(name, known); }
 
     /// Whether `e` reads a name that the text does not declare.
-    private reads_lost(&this, e: ExpressionNode*) -> boolean { return ReadsKnown::in_expression(e, this.lost(), this.program.ctx.resolutions); }
+    private reads_lost(&this, e: ExpressionNode*) -> boolean {
+        if (this.made().is_none() && this.program.codes[this.place.code].lost.is_empty()) { return false; }
+        for (name in BindingsRead::in_expression(e, this.program.ctx.resolutions).iter()) { if (this.is_lost(name)) { return true; } }
+        return false;
+    }
 
     /// What `e` gave while compiling where `pasted` pasted it; none where nothing
     /// worked it out.
     private known_at(&this, e: ExpressionNode*, pasted: PastedFrom*) -> Option<KnownValue> {
+        const named: Option<SymbolID> = BindingsRead::binding_named(e, this.program.ctx.resolutions);
+        match (named) {
+            Option::Some(name) => {
+                match (this.captured(name)) {
+                    Option::Some(value) => { return Option::Some(KnownValue { constant: value.constant, held: value.held, path: [] }); }
+                    Option::None        => { }
+                }
+            }
+            Option::None       => { }
+        }
         match (this.program.values.at(&e.span, pasted)) {
             Option::Some(known) => { return Option::Some(KnownValue { constant: known.constant, held: known.held, path: known.path.clone() }); }
             Option::None        => { }
@@ -802,7 +894,7 @@ type struct CodeFiller {
                 return Option::Some(known);
             }
             ExprKind::Identifier(_) => {
-                const name: &KnownName = this.lost().of(ReadsKnown::binding_named(e, this.program.ctx.resolutions)?)?;
+                const name: &KnownName = this.lost(named?, this.place.code)?;
                 if (name.value == null) { return Option::None; }
                 mut known: KnownValue = this.known_at(name.value, name.pasted)?;
                 known.path.append(&name.path);
@@ -859,9 +951,19 @@ type struct CodeFiller {
     /// How the type parameter `symbol` of the macro is written, none where its
     /// type has no name; none for a parameter of anything else.
     private type_named(&this, symbol: SymbolID) -> Option<Option<string>> {
+        match (this.type_made(symbol)) {
+            Option::Some(known) => { return Option::Some(this.program.names.type_text(known)); }
+            Option::None        => { }
+        }
         const code: &FilledCode = &this.program.codes[this.place.code];
         for (mut i: i64 = 0; i < code.types.length(); i++) { if (code.type_parameters[i] == symbol) { return Option::Some(code.types[i]); } }
         return Option::None;
+    }
+
+    /// The type that the type parameter `symbol` was when this code was made; none
+    /// for any other.
+    private type_made(&this, symbol: SymbolID) -> Option<TypeRef> {
+        return this.program.ctx.code_values.parameter_made(this.lowering().environments.parameter_of(this.made()?, symbol));
     }
 
     /// What the site `site` became; none where no body that has it was
@@ -1196,9 +1298,19 @@ type struct CodeFiller {
         this.put(this.end(&chosen.span) - inside, this.end(span), if (is_scope) { [TextPiece::ScopeEnd] } else { [] });
     }
 
+    /// Whether what `$` inserts in the file's own code stays as it is written,
+    /// since what was filled in since there were `before` things undecided has
+    /// one more: the `#const` that gives the code is there to say what it is.
+    private stays_inserted(&this, before: i64) -> boolean {
+        if (this.place.code != 0 || this.place.pass != null || this.program.undecided == before) { return false; }
+        this.program.undecided = before;
+        return true;
+    }
+
     /// What `e` becomes where it is a macro's call or pastes code; none for
     /// any other expression.
     private filled_in(&this, e: ExpressionNode*) -> Option<FilledPiece> {
+        if (this.is_template) { return Option::None; }
         match (e.kind) {
             ExprKind::Insertion(_)  => { return this.inserted(e, &[], this.stands_alone(e)); }
             ExprKind::Call(call) => {
@@ -1235,6 +1347,13 @@ implement trait Walk for CodeFiller {
         const (start, end): (i64, i64) = this.extent(e);
         this.put(start, end, [TextPiece::Text(if (is_apart) { f"{field}({written})" } else { f"{field}{written}" }.into_raw())]);
         return false;
+    }
+
+    walk_code(mut &this, e: ExpressionNode*, n: CodeExpr*) -> void {
+        const around: boolean = this.is_template;
+        this.is_template = around || n.is_template() || this.lowering().is_template(n.code);
+        CodeExpr::walk_children(n, this);
+        this.is_template = around;
     }
 
     /// A macro is printed as it is declared.
@@ -1291,8 +1410,11 @@ implement trait Walk for CodeFiller {
     }
 
     walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void {
+        const before: i64 = this.program.undecided;
         match (this.filled_in(e)) {
+            Option::Some(_) if (this.stays_inserted(before)) => { }
             Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
+            Option::None if (this.is_template) => { InsertionExpr::walk_children(n, this); }
             Option::None        => {
                 match (this.name_inserted(e)) {
                     Option::Some(named) => { this.write_name(e, n, named); }
@@ -1321,7 +1443,9 @@ implement trait Walk for CodeFiller {
             _ => { }
         }
         const is_dropped: boolean = this.byte_at(this.statement_end(&e.span) - 1) == ';' as u8;
+        const before: i64 = this.program.undecided;
         match (this.filled_in(e)) {
+            Option::Some(_) if (this.stays_inserted(before)) => { }
             Option::Some(piece) => {
                 if (piece.is_block && !(is_dropped && piece.gives_value)) {
                     this.replace_statement(&s.span, &piece.pieces);
@@ -1337,6 +1461,10 @@ implement trait Walk for CodeFiller {
     /// there, of an `#if` the code it chose is left, and of a `#for` that of each
     /// pass.
     walk_form(mut &this, span: SourceSpan, n: CompileTimeForm*) -> void {
+        if (this.is_template) {
+            CompileTimeForm::walk_children(n, this);
+            return;
+        }
         match (n) {
             CompileTimeForm::Return(value) => {
                 const at: i64 = this.start(&span);
@@ -1617,7 +1745,7 @@ implement trait Walk for CodeFiller {
                 match (this.program.local_of(this.place.code, symbol)) {
                     Option::Some(local)                         => { this.put(start, end, [TextPiece::Local(LocalUse { local: local, shorthand: this.shorthand })]); }
                     // What it gives differs between the types of a function.
-                    Option::None if (this.lost().of(symbol).is_some()) => { this.program.undecided += 1; }
+                    Option::None if (this.is_lost(symbol))      => { this.program.undecided += 1; }
                     Option::None                                => { }
                 }
             }
@@ -1673,7 +1801,7 @@ implement trait Walk for CodeFiller {
                 this.walk_annotation(several.each);
                 this.put(this.end(&each), this.end(&whole), [TextPiece::Text("]")]);
             }
-            TypeAnnotation::Pasted(pasted) => { this.write_inserted_type(pasted.inserted, &pasted.span); }
+            TypeAnnotation::Pasted(pasted) if (!this.is_template) => { this.write_inserted_type(pasted.inserted, &pasted.span); }
             _ => { TypeAnnotation::walk_children(ann, this); }
         }
     }

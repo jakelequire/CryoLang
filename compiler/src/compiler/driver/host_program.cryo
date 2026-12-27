@@ -13,13 +13,13 @@ import compiler::ast::node_arena::{ cryo_alloc_arena_is_active, cryo_alloc_arena
 import compiler::compile_time::{ Crossing, Difference, NotCarried };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns, ProjectBuild };
-import compiler::hir::{ HirExpressionKind, HirOwner, OwnerId };
+import compiler::hir::{ HirExpressionKind, HirOwner, HirTemplateId, OwnerId };
 import compiler::link::{ LinkerConfig };
 import compiler::mir::{ MirProgram, MissingPart };
 import compiler::names::{ DefId, ResBase };
 import compiler::project::{ InputKind, OutsideReads, ProjectConfig };
 import compiler::thir::{ BodyOwner, ThirBody };
-import compiler::typeck::{ AskedProgram, CalledFunction, CheckedItems, CodeAnswer, CodeQuestions, CodeValue, CompilationContext };
+import compiler::typeck::{ AskedProgram, CalledFunction, CapturedValue, CheckedItems, CodeAnswer, CodeQuestions, CodeValue, CompilationContext };
 import compiler::types::{ StaticData, TypeRef };
 import std::alloc::box::{ Box };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -75,6 +75,14 @@ type struct HostCrossings {
     value(mut &this, data: &StaticData, held: TypeRef) -> Result<StaticData, NotCarried> {
         this.outward.returns(&this.inward);
         return this.outward.value(data, this.inward.carried_type(held)?);
+    }
+
+    /// The value `data`, of the type `held` of this machine's program, that code
+    /// made for the one being built remembers.
+    captured(mut &this, data: &StaticData, held: TypeRef) -> Result<CapturedValue, NotCarried> {
+        this.outward.returns(&this.inward);
+        const there: TypeRef = this.outward.carried_type(held)?;
+        return Result::Ok(CapturedValue { held: there, constant: this.outward.to.constant_of(this.outward.value(data, held)?, there) });
     }
 }
 
@@ -192,6 +200,15 @@ type struct HostProgram {
             Difference::Absent if (is_used) => { "declare it for this machine too, or run this code when the program runs, without `#`" }
             _                               => { "declare it alike for both machines, or run this code when the program runs, without `#`" }
         }));
+    }
+
+    /// Report `failed`, which is a part of the code that the one at `span`
+    /// makes.
+    private refuse(&this, failed: &NotCarried, span: SourceSpan) -> void {
+        match (this.refusal(failed, span, false)) {
+            Option::Some(refusal) => { this.target.emit_diagnostic(refusal); }
+            Option::None          => { }
+        }
     }
 
     /// Report the code at `span`, which comes to `part`, that this program
@@ -325,6 +342,34 @@ implement trait AskedProgram for struct HostProgram {
         };
         this.pieces.insert(number, here);
         return here;
+    }
+
+    template_there(mut &this, id: HirTemplateId, span: SourceSpan) -> Option<HirTemplateId> {
+        const carried: Result<HirTemplateId, NotCarried> = match (&this.crossings) {
+            Option::Some(crossings) => { crossings.outward.template(id) }
+            Option::None            => { return Option::None; }
+        };
+        return match (carried) {
+            Result::Ok(found)   => { Option::Some(found) }
+            Result::Err(failed) => {
+                this.refuse(&failed, span);
+                Option::None
+            }
+        };
+    }
+
+    value_there(mut &this, data: &StaticData, held: TypeRef, span: SourceSpan) -> Option<CapturedValue> {
+        const carried: Result<CapturedValue, NotCarried> = match (&this.crossings) {
+            Option::Some(crossings) => { crossings.captured(data, held) }
+            Option::None            => { return Option::None; }
+        };
+        return match (carried) {
+            Result::Ok(found)   => { Option::Some(found) }
+            Result::Err(failed) => {
+                this.refuse(&failed, span);
+                Option::None
+            }
+        };
     }
 
     type_named(mut &this, held: TypeRef) -> CodeAnswer {

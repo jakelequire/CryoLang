@@ -9,20 +9,81 @@ namespace compiler::typeck::given_code;
 
 import compiler::ast::{ CodeKind, CodeQuestion, ExpressionNode };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
-import compiler::hir::{ CodeLooking, HirCodeId, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirStanding, HirTextPart, HirTypeId, HirUnsettled, OwnerId };
-import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, GivenCode };
-import compiler::types::{ CompileTimeValue, FoldedInteger, StaticData, TypeRef, TypeSubstitution };
+import compiler::hir::{
+    CodeLooking, HirCapturedId, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirMadeCode, HirNamedCode, HirStanding,
+    HirTemplate, HirTemplateId, HirTextPart, HirTypeId, HirUnsettled, NameRead, OwnerId,
+};
+import compiler::names::{ SymbolID };
+import compiler::typeck::{ BodyChecker, CapturedValue, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, GivenCode };
+import compiler::types::{ CompileTimeValue, FoldedInteger, GenericBinding, StaticData, TypeKind, TypeRef, TypeSubstitution };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
 implement struct BodyChecker {
-    /// Check `id`, which names the code `code` that a macro is given.
-    code_value(mut &this, id: HirExpressionId, code: HirCodeId) -> TypeRef {
-        const given: &HirGivenCode = this.ctx.pasting.lowering.code_at(code);
-        const number: u64 = CodeQuestions::asked_in(this.ctx).values().held(CodeValue::Code(GivenCode { ctx: this.ctx, owner: this.owner.id, given: *given }));
+    /// Check `id`, which names the code `named` that a macro is given.
+    code_value(mut &this, id: HirExpressionId, named: &HirNamedCode) -> TypeRef {
+        match (&named.template) {
+            Option::Some(template) => { this.note_template(id, &template); }
+            Option::None           => { }
+        }
+        const given: &HirGivenCode = this.ctx.pasting.lowering.code_at(named.code);
+        const number: u64 = CodeQuestions::asked_in(this.ctx).values().held(CodeValue::Code(GivenCode { ctx: this.ctx, owner: this.owner.id, given: *given, types: [] }));
         const held: TypeRef = this.ctx.type_arena.get_code(given.taken.kind, false);
         this.record_run(id, held, StaticData::Integer(FoldedInteger::unsigned(number as u128)));
         return held;
+    }
+
+    /// Check `id`, where code is written as a value.
+    template_value(mut &this, id: HirExpressionId, template: &HirTemplate) -> TypeRef {
+        this.note_template(id, template);
+        this.check_inserted(template);
+        return this.ctx.type_arena.get_code(this.ctx.pasting.lowering.template_at(template.id).code.taken.kind, false);
+    }
+
+    /// Refuse each variable that `$` inserts in `template` and that holds what it
+    /// never inserts, wherever the code is put.
+    private check_inserted(&this, template: &HirTemplate) -> void {
+        const read: &[NameRead] = &this.ctx.pasting.lowering.template_at(template.id).read;
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            const at: SourceSpan = read[i].inserted;
+            const held: TypeRef = this.ctx.type_arena.pointee_of(this.results.type_of(template.captured[i]));
+            // What a parameter of the function is, each of its versions says.
+            const kind: TypeKind = this.ctx.type_arena.kind_of(held);
+            if (!at.has_location() || !held.is_valid() || kind.is_error() || kind == TypeKind::GenericParam) { continue; }
+            if (!this.is_inserted(held)) { this.refuse_inserted(held, this.ctx.resolve_str(read[i].name), at); }
+        }
+    }
+
+    /// Check what `template`, which `id` makes code from, remembers.
+    private note_template(mut &this, id: HirExpressionId, template: &HirTemplate) -> void {
+        const held: i64 = this.code_held.length();
+        for (mut i: i64 = 0; i < template.captured.length(); i++) { this.expression(template.captured[i], TypeRef::invalid()); }
+        // It is `id` that holds what it remembers.
+        this.code_held.truncate(held);
+        mut parameters: [SymbolID] = [];
+        mut types: [TypeRef] = [];
+        for (known in this.scope.in_force()) {
+            parameters.push(known.sym);
+            types.push(known.ty);
+        }
+        this.ctx.pasting.lowering.stands_in(template.id, &this.owner.item, parameters);
+        this.results.templates.insert(id.index, types);
+    }
+
+    /// Check `id`, which reads what the code it is in remembers as `value`.
+    captured_value(&this, id: HirExpressionId, value: HirCapturedId) -> TypeRef {
+        const known: &CapturedValue = &this.ctx.code_values.captured[value.index as i64];
+        this.ctx.const_table.record_constant(this.owner.id, id, known.constant);
+        return known.held;
+    }
+
+    /// The code `made`, which is pasted in this body: what its type parameters
+    /// are is said here.
+    placed(mut &this, made: &GivenCode) -> HirGivenCode {
+        for (known in made.types.iterate_references()) {
+            if (!this.scope.lookup_binding(known.sym).is_valid()) { this.scope.add_binding(known.sym, known.ty); }
+        }
+        return made.given;
     }
 
     /// Check `id`, which names `pieces`, all the code of `kind` that a parameter of
@@ -69,9 +130,10 @@ implement struct BodyChecker {
 
     /// Run what says what `$` inserts in `given`, so that all of it is known;
     /// whether none of it was refused.
-    settle(mut &this, given: &HirGivenCode) -> boolean {
+    settle(mut &this, code: &GivenCode) -> boolean {
+        const given: HirGivenCode = this.placed(code);
         loop {
-            const unsettled: HirUnsettled = match (this.ctx.pasting.looking().unsettled(given)) {
+            const unsettled: HirUnsettled = match (this.ctx.pasting.looking().unsettled(&given)) {
                 Option::Some(found) => { found }
                 Option::None        => { return true; }
             };
@@ -85,8 +147,22 @@ implement struct BodyChecker {
         }
     }
 
-    /// The type of the expression `given` where it is written.
-    type_of_code(mut &this, given: &HirGivenCode) -> CodeAnswer {
+    /// The number of the type that `code` is where it is made; none for one that
+    /// is refused.
+    type_made(mut &this, code: &GivenCode) -> Option<u64> {
+        if (!this.settle(code)) { return Option::None; }
+        const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const before: HirExtent = this.owner.extent();
+        const root: HirExpressionId = this.ctx.pasting.paste(this.owner.id, &code.given.code, &code.given.code.place);
+        this.make_room(&before);
+        this.expression(root, TypeRef::invalid());
+        this.release_code(root);
+        return if (this.ctx.diagnostics.errors_since(said) > 0) { Option::None } else { this.number_of(root) };
+    }
+
+    /// The type of the expression `code` where it is written.
+    type_of_code(mut &this, code: &GivenCode) -> CodeAnswer {
+        const given: HirGivenCode = this.placed(code);
         const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const before: HirExtent = this.owner.extent();
         const root: HirExpressionId = this.ctx.pasting.paste(this.owner.id, &given.code, &given.code.place);
@@ -100,7 +176,7 @@ implement struct BodyChecker {
         this.make_room(&before);
         if (this.ctx.diagnostics.errors_since(said) > 0 || within.has_refused_run) { return CodeAnswer::Refused; }
         if (!found.is_valid() || !within.results.waiting.is_empty()) {
-            return CodeAnswer::None(f"the type of `{CodeQuestions::shown(this.ctx.pasting.looking(), given, this.ctx)}` is not known here", String::new());
+            return CodeAnswer::None(f"the type of `{CodeQuestions::shown(this.ctx.pasting.looking(), &given, this.ctx)}` is not known here", String::new());
         }
         return CodeAnswer::One(CodeQuestions { ctx: this.ctx }.values().held(CodeValue::Type(found)));
     }
@@ -110,7 +186,7 @@ implement struct CodeQuestions {
     /// What `question` comes to of `code`.
     of_code(&this, question: CodeQuestion, code: &GivenCode) -> CodeAnswer {
         const checker: mut BodyChecker* = CodeQuestions::checker_of(code);
-        if (checker != null && !checker.settle(&code.given)) { return CodeAnswer::Refused; }
+        if (checker != null && !checker.settle(code)) { return CodeAnswer::Refused; }
         const looking: CodeLooking = code.ctx.pasting.looking();
         return match (question) {
             CodeQuestion::Text        => { CodeAnswer::Text(CodeQuestions::text_of(code).into_raw()) }
@@ -128,18 +204,68 @@ implement struct CodeQuestions {
         return if (running != null && running.owner.id == code.owner) { running } else { null };
     }
 
+    /// The names whose values the template `id` reads from around it.
+    names_read(&this, id: HirTemplateId) -> [string] {
+        mut names: [string] = [];
+        for (read in this.ctx.pasting.lowering.template_at(id).read.iterate_references()) { names.push(this.ctx.resolve_str(read.name)); }
+        return names;
+    }
+
+    /// The code that `value` is; none for any other value.
+    private code_in(&this, value: &CapturedValue) -> Option<GivenCode> {
+        return match (value.constant.value) {
+            CompileTimeValue::Integer(held) if (this.ctx.type_arena.holds_code(value.held)) => {
+                match (this.ctx.code_values.at(held.bits as u64)) {
+                    Option::Some(CodeValue::Code(code)) => { Option::Some(code.beside(code.given)) }
+                    _                                   => { Option::None }
+                }
+            }
+            _                                                                               => { Option::None }
+        };
+    }
+
+    /// The number of the code or the type that the template `id` makes, where
+    /// `types` are what the type parameters in force at it are, and `captured`
+    /// what it reads from around it; none where that is refused.
+    make(&this, id: HirTemplateId, types: &[TypeRef], captured: &[CapturedValue]) -> Option<u64> {
+        const remembered: mut &[CapturedValue] = &this.ctx.code_values.captured;
+        const first: HirCapturedId = HirCapturedId { index: remembered.length() as u32 };
+        remembered.append(captured);
+        mut known: [GenericBinding] = [];
+        mut codes: [Option<HirGivenCode>] = [];
+        for (value in captured.iterate_references()) {
+            match (this.code_in(value)) {
+                Option::Some(code) => {
+                    codes.push(Option::Some(code.given));
+                    known.append(&code.types);
+                }
+                Option::None       => { codes.push(Option::None); }
+            }
+        }
+        const made: HirMadeCode = this.ctx.pasting.lowering.make_code(id, first, &codes);
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            const parameter: GenericBinding = GenericBinding { sym: made.parameters[i], ty: types[i] };
+            known.push(parameter);
+            this.ctx.code_values.parameters.push(parameter);
+        }
+        const running: mut BodyChecker* = this.ctx.running_in;
+        const code: GivenCode = GivenCode { ctx: this.ctx, owner: running.owner.id, given: made.code, types: known };
+        if (made.code.taken.kind == CodeKind::Type) { return running.type_made(&code); }
+        return Option::Some(CodeQuestions::asked_in(this.ctx).values().held(CodeValue::Code(code)));
+    }
+
     /// The code `written` of the declaration `declared`, which reads nothing
     /// of the body that asks.
     on_its_own(&this, written: ExpressionNode*, declared: OwnerId) -> GivenCode {
         const running: mut BodyChecker* = this.ctx.running_in;
         return GivenCode {
             ctx: this.ctx, owner: if (running != null) { running.owner.id } else { declared },
-            given: this.ctx.pasting.looking().on_its_own(written),
+            given: this.ctx.pasting.looking().on_its_own(written), types: [],
         };
     }
 
     private part(&this, code: &GivenCode, part: HirGivenCode) -> u64 {
-        return this.values().held(CodeValue::Code(GivenCode { ctx: code.ctx, owner: code.owner, given: part }));
+        return this.values().held(CodeValue::Code(code.beside(part)));
     }
 
     private several(&this, code: &GivenCode, parts: &[HirGivenCode]) -> CodeAnswer {
@@ -153,7 +279,7 @@ implement struct CodeQuestions {
             return CodeAnswer::None(f"`{CodeQuestions::shown(code.ctx.pasting.looking(), &code.given, code.ctx)}` has no type here: it is asked outside the code it is written in",
                 String::new());
         }
-        const given: CodeAnswer = checker.type_of_code(&code.given);
+        const given: CodeAnswer = checker.type_of_code(code);
         return match (given) {
             // Another program's, for this one to have.
             CodeAnswer::One(number) if (code.ctx != this.ctx) => {

@@ -1,0 +1,118 @@
+/// What code that runs while compiling gives the compiler as it goes, read
+/// from the run as it comes to it: what the names of a `#for` are in each pass
+/// over its items, and what each piece of code it makes remembers.
+
+namespace compiler::compile_time::received_values;
+
+import compiler::compile_time::{ ResultReader, UnfitResult };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ CodeTemplate, HirTemplateId };
+import compiler::interpret::{ Address, KeptTypes, Machine, MachineArgument, RunReceiver, Scalar, Stop };
+import compiler::typeck::{ CapturedValue, CodeQuestions, CompilationContext };
+import compiler::types::{ StaticData, TypeRef };
+import std::collections::string::{ String };
+import std::core::mem;
+
+type struct ReceivedValues {
+    private ctx:    mut CompilationContext*;
+    private passes: [[StaticData]];
+    /// The types whose values are made ready.
+    ready:          KeptTypes*;
+    /// Why what was given cannot be a constant, which ended the run, and what
+    /// it is, for a message.
+    unfit:          Option<UnfitResult>;
+    subject:        String;
+
+    static new(ctx: mut CompilationContext*, ready: KeptTypes*) -> ReceivedValues {
+        return ReceivedValues { ctx: ctx, passes: [], ready: ready, unfit: Option::None, subject: String::new() };
+    }
+
+    /// The values of each pass, in order, which are taken out of it.
+    into_passes(mut &this) -> [[StaticData]] {
+        mut taken: [[StaticData]] = [];
+        mem::swap(&taken, &this.passes);
+        return taken;
+    }
+
+    /// The constant that `value`, of type `held` and named `subject`, is.
+    private constant(mut &this, machine: &Machine, value: Scalar, held: TypeRef, subject: String, span: SourceSpan) -> Result<StaticData, Stop> {
+        return match (ResultReader::read(this.ctx, machine, &Option::Some(value), held, this.ready, span)) {
+            Result::Ok(constant) => { Result::Ok(constant) }
+            Result::Err(unfit)   => {
+                this.unfit = Option::Some(unfit);
+                this.subject = subject;
+                Result::Err(Machine::violation("a value that is no constant", span))
+            }
+        };
+    }
+
+    /// The value behind the borrow `lent`, named `name`, as one of the program
+    /// that what is made is pasted in.
+    private captured(mut &this, machine: &Machine, lent: &MachineArgument, name: string, span: SourceSpan) -> Result<CapturedValue, Stop> {
+        const held: TypeRef = this.ctx.type_arena.concrete(machine.layout.pointee(lent.argument_type));
+        const place: Address = match (lent.value) {
+            Scalar::Pointer(address) => { address }
+            _                        => { return Result::Err(Machine::violation("a borrow that is no address", span)); }
+        };
+        const value: Scalar = match (machine.layout.form(held)) {
+            Option::Some(form) => { machine.load(place, form, span)? }
+            Option::None       => { lent.value }
+        };
+        const data: StaticData = this.constant(machine, value, held, f"`{name}`, which this code reads,", span)?;
+        return match (this.ctx.asked_program) {
+            Option::Some(other) if (!this.is_for_own_body()) => {
+                match (other.value_there(&data, held, span)) {
+                    Option::Some(found) => { Result::Ok(found) }
+                    Option::None        => { Result::Err(Stop::refused(span)) }
+                }
+            }
+            _                                                => { Result::Ok(CapturedValue { held: held, constant: this.ctx.constant_of(data, held) }) }
+        };
+    }
+
+    /// Whether the code that runs is a body's of the program it runs in, which
+    /// what it makes is pasted in, and not one's of a program it asks about.
+    private is_for_own_body(&this) -> boolean { return this.ctx.running_in != null; }
+}
+
+implement trait RunReceiver for struct ReceivedValues {
+    made_ready(&this) -> KeptTypes* { return this.ready; }
+
+    keep(mut &this, machine: &Machine, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+        mut held: [StaticData] = [];
+        for (value in values.iterate_references()) { held.push(this.constant(machine, value.value, value.argument_type, String::from("an item of this"), span)?); }
+        this.passes.push(held);
+        return Result::Ok(());
+    }
+
+    make(mut &this, machine: &Machine, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<u64, Stop> {
+        const id: HirTemplateId = match (this.ctx.asked_program) {
+            Option::Some(other) if (!this.is_for_own_body() && !template.is_asked) => {
+                match (other.template_there(template.id, span)) {
+                    Option::Some(found) => { found }
+                    Option::None        => { return Result::Err(Stop::refused(span)); }
+                }
+            }
+            _ => { template.id }
+        };
+        const asked: CodeQuestions = if (this.is_for_own_body()) { CodeQuestions { ctx: this.ctx } } else { CodeQuestions::asked_in(this.ctx) };
+        mut types: [TypeRef] = [];
+        mut captured: [CapturedValue] = [];
+        const names: [string] = asked.names_read(id);
+        const parameters: i64 = values.length() - names.length();
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            if (i < parameters) {
+                match (values[i].value) {
+                    Scalar::Integer(number, _) => { types.push(asked.ctx.code_values.type_at(asked.ctx.piece_numbered(number as u64, span).unwrap_or(0))); }
+                    _                          => { return Result::Err(Machine::violation("a type that is no piece of the program", span)); }
+                }
+                continue;
+            }
+            captured.push(this.captured(machine, &values[i], names[i - parameters], span)?);
+        }
+        return match (asked.make(id, &types, &captured)) {
+            Option::Some(number) => { Result::Ok(number) }
+            Option::None         => { Result::Err(Stop::refused(span)) }
+        };
+    }
+}

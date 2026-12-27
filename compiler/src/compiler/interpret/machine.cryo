@@ -14,6 +14,7 @@ namespace compiler::interpret::machine;
 
 import compiler::diag::{ SourceSpan };
 import compiler::ast::{ CodeQuestion };
+import compiler::hir::{ CodeTemplate };
 import compiler::typeck::{ CodeAnswer, CodeQuestions, CompilationContext };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
 import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, HostProcess, KeptTypes, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
@@ -79,10 +80,15 @@ type trait RunWatcher {
     runs_on(mut &this) -> void;
 }
 
-/// Given what each pass over the items of a `#for` holds.
-type trait PassKeeper {
+/// Takes what code that runs while compiling gives the compiler as it goes.
+type trait RunReceiver {
     /// The types whose values are made ready before they are given.
     made_ready(&this) -> KeptTypes*;
+
+    /// The number of the piece of code that `template` makes: `values` are the
+    /// type each of its type parameters is, and then a borrow of each value it
+    /// reads, which are read at once.
+    make(mut &this, machine: &Machine, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<u64, Stop>;
 
     /// The names of the `#for` are `values` in the next pass.  They are read at
     /// once: the program may release what they lead to.
@@ -102,8 +108,8 @@ type struct Machine {
     /// the limit passed.
     pause_at:     u64;
     watcher:      Option<virtual mut &RunWatcher>;
-    /// Who is given the items of a `#for`; none for any other program.
-    keeper:       Option<virtual mut &PassKeeper>;
+    /// None for a program that does not run while another is compiled.
+    receiver:     Option<virtual mut &RunReceiver>;
     threads:      Threads;
     /// What the program's handles and descriptors name, by number.
     objects:      [SystemObject];
@@ -147,7 +153,7 @@ type struct Machine {
         mut made: Machine = Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, error_stream: Address::null(),
-            steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, keeper: Option::None, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
+            steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, receiver: Option::None, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
             literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
             lists: [], c: Foreign::none(), signals: Signals::new(), process: HostProcess::new(),
@@ -177,9 +183,17 @@ type struct Machine {
 
     /// Give `values` to who goes through the items of a `#for`.
     keep(&this, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
-        return match (&this.keeper) {
-            Option::Some(keeper) => { keeper.keep(&this, values, span) }
-            Option::None         => { Result::Err(Machine::violation("items that nothing goes through", span)) }
+        return match (&this.receiver) {
+            Option::Some(receiver) => { receiver.keep(&this, values, span) }
+            Option::None           => { Result::Err(Machine::violation("items that nothing goes through", span)) }
+        };
+    }
+
+    /// The piece of code that `template` makes of `values`.
+    make(&this, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<Scalar, Stop> {
+        return match (&this.receiver) {
+            Option::Some(receiver) => { Result::Ok(Machine::code(receiver.make(&this, template, values, span)?)) }
+            Option::None           => { Result::Err(Machine::violation("code written as a value in a program that is not being compiled", span)) }
         };
     }
 
@@ -231,6 +245,11 @@ type struct Machine {
 
     /// What `question` comes to of the piece the first of `values` holds.
     answer(mut &this, question: CodeQuestion, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        if (question == CodeQuestion::Together) {
+            mut pieces: [u64] = [];
+            for (mut i: i64 = 0; i < values.length(); i++) { pieces.push(this.count_argument(values, i, span)? as u64); }
+            return this.answered(CodeAnswer::Several(pieces), result, span);
+        }
         const about: u64 = if (values.length() > 1) { this.count_argument(values, 1, span)? as u64 } else { 0 };
         const subject: u64 = this.count_argument(values, 0, span)? as u64;
         return this.answered(this.questions().answer(question, subject, about), result, span);
