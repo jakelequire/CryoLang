@@ -566,7 +566,8 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    with `...`, an insertion that names a declaration, a macro or what a struct
    literal makes, one in a type outside a body, one that is a pattern alone or
    stands for items, and what `#` begins except `#return`, `#const` among
-   statements, `#if` and `#for` among statements, the arms of a `match`, the
+   statements, `#if` among the declarations of a file, `import` apart, `#if`
+   and `#for` among statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
    call of the program's own function where a value, a statement or a type of
    a body is, `#type T` as a value,

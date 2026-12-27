@@ -1431,9 +1431,34 @@ const SIZES: [i32; 3] = [1, #if (POINTER_BITS == 64) { 8, 16 } #else { 4, 8 }];
 function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i32 - 5; }
 ```
 
-An `#if` stands among the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
+An `#if` stands among the declarations of a file, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
 
-`#const` stands among statements. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. Among declarations and members, in a `static match` and among a macro's arguments these forms are refused (`E0120`).
+`#const` stands among statements. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. Among the members of a type, a trait or an implementation, in a `static match` and among a macro's arguments these forms are refused (`E0120`), and so are `#const` and `#for` among the declarations of a file.
+
+**Among the declarations of a file.** An `#if` around declarations says which of them the file has:
+
+```cryo
+const SMALL_BUFFERS: boolean = false;
+
+function room_for(items: i64) -> i64 { return items * 16; }
+
+#if (SMALL_BUFFERS) {
+    type Size = u16;
+    const ROOM: i64 = room_for(8);
+} #else {
+    type Size = u64;
+    const ROOM: i64 = room_for(1024);
+}
+
+function main() -> i32 {
+    const size: Size = ROOM as Size;
+    return (size / 1024) as i32 - 16;
+}
+```
+
+What is chosen is declared as though it were written there without the braces: the whole file may use it, above and below, and so may every file that imports it. What is not chosen is not declared, and none of its names are looked up, so it may name what only the other case has. A name that only a branch which was not chosen declares is refused where it is used, with a note at that branch. The braces hold declarations of a file, and an `#if` in them is decided once the one around it is; `import` in them is refused (`E0120`).
+
+The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
 
 **In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
 

@@ -37,13 +37,12 @@
 namespace compiler::passes::config_gating;
 
 import compiler::ast::{
-    BlockStmt, DeclarationNode, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ImplBlock, MethodDecl, Node, PieceOfCode, ProgramNode, Stmt, StmtKind,
+    BlockStmt, CompileTimeForm, DeclarationNode, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ImplBlock, MethodDecl, Node, PieceOfCode, ProgramNode, Stmt, StmtKind,
     StructDecl, UnionDecl, Walk,
 };
 import compiler::diag::{ ErrorCode, PassResult };
 import compiler::modules::{ SourceContext };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
-import std::core::mem;
 
 
 // Active-target resolution
@@ -389,11 +388,22 @@ type struct ConfigGatingPasses {
         }
 
         mut blocks: GatedBlocks = GatedBlocks { env: env, ctx: ctx };
-        mut kept: [Node] = [];
-        mut stripped: i64 = 0;
+        const written: i64 = root.statements.length();
+        root.statements = ConfigGatingPasses::active_items(&root.statements, &blocks);
+        if (Log::enabled(LogArea::Expand, LogLevel::Debug) && root.statements.length() < written) {
+            Log::debug(LogArea::Expand, f"config gating stripped {written - root.statements.length()} declarations; {root.statements.length()} remain");
+        }
+        return PassResult::ok();
+    }
 
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const item: Node = root.statements[i];
+    /// Those of `items`, a file's or those a form holds in place of some, whose
+    /// gates hold, with nothing below them that is compiled out.
+    private static active_items(items: &[Node], blocks: mut &GatedBlocks) -> [Node] {
+        const env: CfgEnv = blocks.env;
+        const ctx: mut SourceContext* = blocks.ctx;
+        mut kept: [Node] = [];
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const item: Node = items[i];
             if (item.is_null()) { continue; }
 
             // Declarations and module-level `asm { ... }` blocks carry
@@ -402,7 +412,6 @@ type struct ConfigGatingPasses {
             if (decl == null) {
                 const stmt: Stmt* = item.as_stmt();
                 if (stmt != null && !ConfigGatingPasses::statement_active(stmt, env)) {
-                    stripped += 1;
                     ctx.note_inactive(stmt.outer_span());
                     continue;
                 }
@@ -410,7 +419,6 @@ type struct ConfigGatingPasses {
                 continue;
             }
             if (!ConfigGatingPasses::directives_active(&decl.attached_directives, env)) {
-                stripped += 1;
                 // Remember where it was before it's dropped from the AST, so
                 // the LSP can dim this compiled-out declaration.  `outer_span`
                 // covers what the user WROTE - the `![target(...)]` line above
@@ -436,24 +444,13 @@ type struct ConfigGatingPasses {
                 ib.methods = ConfigGatingPasses::active_methods(&ib.methods, env, ctx);
             }
             blocks.walk_node(item);
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
+            if (form != null) {
+                for (held in form.lists()) { Expansion::writable(held).entries = ConfigGatingPasses::active_items(&held.entries, blocks); }
+            }
             kept.push(item);
         }
-
-        if (stripped > 0) {
-            root.statements = kept;
-            // `kept` was moved into `root.statements` above; read the
-            // remaining count back through its new owner.
-            if (Log::enabled(LogArea::Expand, LogLevel::Debug)) {
-                Log::debug(LogArea::Expand, f"config gating stripped {stripped} declarations; {root.statements.length()} remain");
-            }
-        } else {
-            // Nothing stripped: `root.statements` keeps its original array and
-            // the freshly-built `kept` copy is discarded.  Release its array
-            // spine (the nodes it holds are arena-owned and unaffected).
-            mem::drop(kept);
-        }
-
-        return PassResult::ok();
+        return kept;
     }
 
     /// Drop from `code`, which no module's tree has, what `run` drops from one.

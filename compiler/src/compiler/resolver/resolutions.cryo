@@ -145,6 +145,30 @@ type struct ImportedDefinitions {
     definitions: [DefId];
 }
 
+/// An answer the table was given, by its kind and the position of its node.
+type enum GivenAnswer {
+    Definition(u64);
+    Binding(u64);
+    Name(u64);
+    Member(u64);
+    Refusal(u64);
+    Reading(u64);
+    MacroCall(u64);
+    Argument(u64);
+    Sought(u64);
+    Placed(u64);
+    Block(u64);
+    Runs(u64);
+    InType(u64);
+}
+
+/// The names of one piece of the program being resolved to see whether each is
+/// known yet: what the table was given since, and what it counted before.
+type struct AnswerTrial {
+    given:    [GivenAnswer];
+    recorded: u64;
+}
+
 type struct Resolutions {
 private:
     /// The definition each declaration node declares, by node.
@@ -206,6 +230,35 @@ private:
     /// the code a call gives one, and what `#if` decides.  Such answers are not
     /// counted.
     deferred:    boolean;
+    /// None while every answer is given for good.
+    trial:       Option<AnswerTrial>;
+
+    /// Say that `given` was no answer before, for a trial to take back.
+    note(mut &this, given: GivenAnswer) -> void {
+        match (&this.trial) {
+            Option::Some(trial) => { trial.given.push(given); }
+            Option::None        => { }
+        }
+    }
+
+    /// Leave the node of `given` without that answer.
+    take_back(mut &this, given: GivenAnswer) -> void {
+        match (given) {
+            GivenAnswer::Definition(at) => { this.definitions[at as i64] = DefId::invalid(); }
+            GivenAnswer::Binding(at)    => { this.bindings[at as i64] = SymbolID::invalid(); }
+            GivenAnswer::Name(at)       => { this.names[at as i64] = ResSlot::Pending; }
+            GivenAnswer::Member(at)     => { this.members[at as i64] = DefId::invalid(); }
+            GivenAnswer::Refusal(at)    => { this.refusals[at as i64] = false; }
+            GivenAnswer::Reading(at)    => { this.readings.remove(&at); }
+            GivenAnswer::MacroCall(at)  => { this.macro_calls.remove(&at); }
+            GivenAnswer::Argument(at)   => { this.given_to.remove(&at); }
+            GivenAnswer::Sought(at)     => { this.sought.remove(&at); }
+            GivenAnswer::Placed(at)     => { this.placed.remove(&at); }
+            GivenAnswer::Block(at)      => { this.block_scopes.remove(&at); }
+            GivenAnswer::Runs(at)       => { this.runs.remove(&at); }
+            GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
+        }
+    }
 
     count(mut &this) -> void {
         if (!this.deferred) { this.recorded = this.recorded + 1; }
@@ -216,7 +269,10 @@ private:
     record_name(mut &this, node: NodeId, slot: ResSlot) -> void {
         const at: i64 = Resolutions::slot(node, this.names.length(), "a name");
         match (this.names[at]) {
-            ResSlot::Pending => { this.count(); }
+            ResSlot::Pending => {
+                this.count();
+                this.note(GivenAnswer::Name(at as u64));
+            }
             _                => { }
         }
         this.names[at] = slot;
@@ -248,8 +304,57 @@ public:
             block_scopes: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
             in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), runs_here: WrittenRuns::none(),
-            recorded: 0, deferred: false,
+            recorded: 0, deferred: false, trial: Option::None,
         };
+    }
+
+    /// Resolve the names of one piece of the program from here on to see whether
+    /// each is known yet.  The imports of a file are never tried: they are
+    /// bound before anything that names what they bring in.
+    begin_trial(mut &this) -> void {
+        this.trial = Option::Some(AnswerTrial { given: [], recorded: this.recorded });
+    }
+
+    /// End the trial, its answers given for good where `is_kept` and else taken
+    /// back, as though the piece had not been met.
+    end_trial(mut &this, is_kept: boolean) -> void {
+        mut ended: Option<AnswerTrial> = Option::None;
+        mem::swap(&ended, &this.trial);
+        if (is_kept) { return; }
+        match (&ended) {
+            Option::Some(trial) => {
+                for (given in trial.given.iter()) { this.take_back(given); }
+                this.recorded = trial.recorded;
+            }
+            Option::None        => { }
+        }
+    }
+
+    /// The definitions the piece tried since `begin_trial` names.
+    named_in_trial(&this) -> [DefId] {
+        mut named: [DefId] = [];
+        const trial: &AnswerTrial = match (this.trial.as_reference()) {
+            Option::Some(found) => { found }
+            Option::None        => { return named; }
+        };
+        for (given in trial.given.iter()) {
+            match (given) {
+                GivenAnswer::Name(at)      => {
+                    match (this.names[at as i64]) {
+                        ResSlot::Answered(Res::Def(d))                             => { named.push(d); }
+                        ResSlot::Answered(Res::TypeRelative(ResBase::Def(d), _))   => { named.push(d); }
+                        ResSlot::Alias(d)                                          => { named.push(d); }
+                        _                                                          => { }
+                    }
+                }
+                GivenAnswer::Member(at)    => { named.push(this.members[at as i64]); }
+                GivenAnswer::MacroCall(at) => {
+                    for (called in this.macro_calls.get_reference(&at).unwrap().macros.iterate_references()) { named.push(called.definition); }
+                }
+                _                          => { }
+            }
+        }
+        return named;
     }
 
     /// Room for every node of the compilation, once every module's tree is
@@ -272,6 +377,7 @@ public:
                 intrinsics::location());
         }
         this.definitions[at] = d;
+        this.note(GivenAnswer::Definition(at as u64));
         this.count();
     }
 
@@ -292,6 +398,7 @@ public:
                 intrinsics::location());
         }
         this.bindings[at] = s;
+        this.note(GivenAnswer::Binding(at as u64));
         this.count();
     }
 
@@ -416,6 +523,7 @@ public:
         const at: i64 = Resolutions::slot(node, this.members.length(), "a member");
         if (this.members[at].is_valid()) { return; }
         this.members[at] = d;
+        this.note(GivenAnswer::Member(at as u64));
         this.count();
     }
 
@@ -432,6 +540,7 @@ public:
         const at: i64 = Resolutions::slot(node, this.refusals.length(), "a refusal");
         if (this.refusals[at]) { return; }
         this.refusals[at] = true;
+        this.note(GivenAnswer::Refusal(at as u64));
         this.count();
     }
 
@@ -445,6 +554,7 @@ public:
     /// `sought` says.
     seek(mut &this, node: NodeId, sought: SoughtName) -> void {
         this.sought.insert(Resolutions::slot(node, this.names.length(), "a name to look up") as u64, sought);
+        this.note(GivenAnswer::Sought(node.position()));
     }
 
     /// Where the name that `$` inserts at `node` is looked up; none where it
@@ -466,6 +576,7 @@ public:
     /// Record where the names are looked up in code put in place of `node`.
     place(mut &this, node: NodeId, names: PlacedNames) -> void {
         this.placed.insert(Resolutions::slot(node, this.names.length(), "a place for code") as u64, names);
+        this.note(GivenAnswer::Placed(node.position()));
     }
 
     placed_at(&this, node: NodeId) -> Option<PlacedNames> {
@@ -476,6 +587,7 @@ public:
     /// Record the scope the block of code `node` opens.
     open_block(mut &this, node: NodeId, names: PlacedNames) -> void {
         this.block_scopes.insert(Resolutions::slot(node, this.names.length(), "a block of code") as u64, names);
+        this.note(GivenAnswer::Block(node.position()));
     }
 
     in_block(&this, node: NodeId) -> Option<PlacedNames> {
@@ -542,6 +654,7 @@ public:
             _                                                => { }
         }
         this.readings.insert(at, reading);
+        this.note(GivenAnswer::Reading(at));
         this.count();
     }
 
@@ -560,6 +673,7 @@ public:
         }
         for (called in call.macros.iterate_references()) { this.runs_here.macros.push(called.definition); }
         this.macro_calls.insert(at, call);
+        this.note(GivenAnswer::MacroCall(at));
         this.count();
     }
 
@@ -583,7 +697,10 @@ public:
     close_body(mut &this, declaration: NodeId) -> void {
         mut found: WrittenRuns = WrittenRuns::none();
         mem::swap(&found, &this.runs_here);
-        if (found.holds_one || !found.macros.is_empty()) { this.runs.insert(declaration.position(), found); }
+        if (found.holds_one || !found.macros.is_empty()) {
+            this.runs.insert(declaration.position(), found);
+            this.note(GivenAnswer::Runs(declaration.position()));
+        }
     }
 
     /// What the function or the macro `declaration` is written with that runs
@@ -592,7 +709,10 @@ public:
 
     /// Record that `argument` of a macro's call is for the parameter
     /// `parameter` declares.
-    give(mut &this, argument: NodeId, parameter: NodeId) -> void { this.given_to.insert(argument.position(), parameter); }
+    give(mut &this, argument: NodeId, parameter: NodeId) -> void {
+        this.given_to.insert(argument.position(), parameter);
+        this.note(GivenAnswer::Argument(argument.position()));
+    }
 
     /// The declaration of the parameter `argument` of a macro's call is for;
     /// none for one that is for no parameter, for a function's, and where the
@@ -608,7 +728,10 @@ public:
     /// Say that the answers counted since there were `before` of them are for
     /// the names in `node`, a `#type T` that is a value.
     hold_type(mut &this, node: NodeId, before: u64) -> void {
-        if (this.recorded > before) { this.in_types.insert(node.position(), this.recorded - before); }
+        if (this.recorded > before) {
+            this.in_types.insert(node.position(), this.recorded - before);
+            this.note(GivenAnswer::InType(node.position()));
+        }
     }
 
     /// How many answers were counted for the names in `node`.
@@ -648,6 +771,9 @@ type struct AnswersRead {
 private:
     table:    Resolutions*;
     read:     u64;
+    /// Whether what is read now is about code that is lowered when the type check
+    /// asks for it, whose answers the table does not count either.
+    deferred: boolean;
     defined:  [boolean];
     bound:    [boolean];
     named:    [boolean];
@@ -659,11 +785,11 @@ private:
 
     /// Count the answer of kind `marks` for the node `id` the first time it
     /// is read.
-    static count(marks: mut [boolean]*, id: NodeId, read: mut u64*) -> void {
+    count(mut &this, marks: mut [boolean]*, id: NodeId) -> void {
         const at: i64 = id.position() as i64;
-        if ((*marks)[at]) { return; }
+        if (this.deferred || (*marks)[at]) { return; }
         (*marks)[at] = true;
-        *read = *read + 1;
+        this.read = this.read + 1;
     }
 
     static unmarked(count: u64) -> [boolean] {
@@ -676,13 +802,17 @@ public:
     static over(table: Resolutions*) -> AnswersRead {
         const count: u64 = table.node_count();
         return AnswersRead {
-            table: table, read: 0,
+            table: table, read: 0, deferred: false,
             defined: AnswersRead::unmarked(count), bound: AnswersRead::unmarked(count),
             named: AnswersRead::unmarked(count), membered: AnswersRead::unmarked(count),
             refused: AnswersRead::unmarked(count), readings: AnswersRead::unmarked(count),
             imported: AnswersRead::unmarked(count), expanded: AnswersRead::unmarked(count),
         };
     }
+
+    /// Say whether what is read from here on is about code that is lowered when
+    /// the type check asks for it.
+    defer(mut &this, deferred: boolean) -> void { this.deferred = deferred; }
 
     /// Make room for the nodes the table was given since.
     make_room(mut &this) -> void {
@@ -704,14 +834,14 @@ public:
     /// The definition recorded for the declaration `id`.
     definition(mut &this, id: NodeId) -> DefId {
         const d: DefId = this.table.definition(id);
-        if (d.is_valid()) { AnswersRead::count(&this.defined, id, &this.read); }
+        if (d.is_valid()) { this.count(&this.defined, id); }
         return d;
     }
 
     /// The binding recorded for the node `id`.
     binding(mut &this, id: NodeId) -> SymbolID {
         const s: SymbolID = this.table.binding(id);
-        if (s.is_valid()) { AnswersRead::count(&this.bound, id, &this.read); }
+        if (s.is_valid()) { this.count(&this.bound, id); }
         return s;
     }
 
@@ -721,7 +851,7 @@ public:
         const slot: ResSlot = this.table.name(id);
         match (slot) {
             ResSlot::Pending => { }
-            _                => { AnswersRead::count(&this.named, id, &this.read); }
+            _                => { this.count(&this.named, id); }
         }
         return slot;
     }
@@ -730,14 +860,14 @@ public:
     /// naming.
     member(mut &this, id: NodeId) -> DefId {
         const d: DefId = this.table.member(id);
-        if (d.is_valid()) { AnswersRead::count(&this.membered, id, &this.read); }
+        if (d.is_valid()) { this.count(&this.membered, id); }
         return d;
     }
 
     /// Whether the node `id` was refused where it is written.
     refused(mut &this, id: NodeId) -> boolean {
         if (!this.table.refused(id)) { return false; }
-        AnswersRead::count(&this.refused, id, &this.read);
+        this.count(&this.refused, id);
         return true;
     }
 
@@ -745,7 +875,7 @@ public:
     reading(mut &this, id: NodeId) -> Option<Reading> {
         return match (this.table.reading(id)) {
             Option::Some(r) => {
-                AnswersRead::count(&this.readings, id, &this.read);
+                this.count(&this.readings, id);
                 Option::Some(*r)
             }
             Option::None => { Option::None }
@@ -756,7 +886,7 @@ public:
     imported(mut &this, id: NodeId) -> Option<&ImportedDefinitions> {
         const entries: Option<&ImportedDefinitions> = this.table.imported(id);
         match (entries) {
-            Option::Some(_) => { AnswersRead::count(&this.imported, id, &this.read); }
+            Option::Some(_) => { this.count(&this.imported, id); }
             Option::None    => { }
         }
         return entries;
@@ -766,7 +896,7 @@ public:
     macro_call(mut &this, id: NodeId) -> Option<&MacroCall> {
         const call: Option<&MacroCall> = this.table.macro_call(id);
         match (call) {
-            Option::Some(_) => { AnswersRead::count(&this.expanded, id, &this.read); }
+            Option::Some(_) => { this.count(&this.expanded, id); }
             Option::None    => { }
         }
         return call;
@@ -774,7 +904,9 @@ public:
 
     /// Leave the names in `id`, a `#type T` that is a value, to be read each
     /// time the type is made.
-    leave_type(mut &this, id: NodeId) -> void { this.read = this.read + this.table.held_in_type(id); }
+    leave_type(mut &this, id: NodeId) -> void {
+        if (!this.deferred) { this.read = this.read + this.table.held_in_type(id); }
+    }
 
     /// Stop the compiler where `reader` read fewer answers than the table
     /// holds: its walk missed a node.

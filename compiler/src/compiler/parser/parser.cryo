@@ -310,8 +310,6 @@ implement struct Parser {
                 _ => { }
             }
             program.add_statement(items[i]);
-            Parser::hoist_extern_globals(program, items[i].as_decl());
-            Parser::hoist_type_constants(program, items[i].as_decl());
         }
 
         program.span = this.span_from(start);
@@ -385,7 +383,9 @@ implement struct Parser {
             // declarations of; each carries the directives above it.
             if (this.at_module_declaration()) {
                 const doc: string = this.take_documentation();
+                const first: Token = this.current();
                 const modules: [DeclarationNode*] = this.parse_module_declarations();
+                if (in_braces) { this.note_unavailable("`module` in an `#if`", this.span_from(first), this.span_from_token(first)); }
                 for (mut m: i64 = 0; m < modules.length(); m++) {
                     if (doc != "") { Expansion::writable(modules[m]).set_documentation(doc); }
                     for (mut i: i64 = 0; i < pending.length(); i++) {
@@ -397,7 +397,11 @@ implement struct Parser {
             }
 
             const errors_before: int = this.error_count;
+            const first: Token = this.current();
             const node: Node = this.parse_top_level(&pending);
+            if (in_braces && DeclarationNode::import_of(node.as_decl()) != null) {
+                this.note_unavailable("`import` in an `#if`", this.span_from(first), this.span_from_token(first));
+            }
             // A file holds declarations; a statement runs only in a
             // function's body, and one kept here would reach code
             // generation with no function to run it.  It is refused at
@@ -413,7 +417,12 @@ implement struct Parser {
                         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0101_UNEXPECTED_TOKEN,
                             "expected a declaration, found a statement");
                         diag = diag.at_with_label(statement.span, "a statement outside every function");
-                        diag = diag.help("a file holds declarations only: move the statement into the body of `main` or of another function");
+                        diag = match (statement.kind) {
+                            StmtKind::If(_) => {
+                                diag.suggest(Suggestion::machine_applicable(statement.span.start_point(), "#", "to choose while compiling which declarations the file has, write `#if`"))
+                            }
+                            _               => { diag.help("a file holds declarations only: move the statement into the body of `main` or of another function") }
+                        };
                         this.ctx.diagnostics.emit(diag);
                     } else if (!parsed) {
                         previous_item_failed = true;
@@ -431,6 +440,8 @@ implement struct Parser {
                     }
                 }
                 items.push(node);
+                Parser::hoist_extern_globals(&items, decl);
+                Parser::hoist_type_constants(&items, decl);
                 for (mut d: i64 = 0; d < this.derived_implementations.length(); d++) {
                     items.push(Node::Decl(this.derived_implementations[d]));
                 }
@@ -3220,41 +3231,35 @@ implement struct Parser {
         return decl;
     }
 
-    /// Move an `extern "C"` block's imported globals into the top-level
-    /// statement stream.  They ARE top-level globals - only their storage lives
-    /// elsewhere - so hoisting lets the declaration index, name resolution, type
-    /// resolution and codegen reach them through the paths that already handle
-    /// globals, instead of each learning to look inside an extern block.
     /// List a struct's, union's or inherent `implement` block's constants
     /// among the module's items, each marked with the declaration that owns
     /// it: a type's constant is a global like any other, so every pass that
     /// handles the module's globals handles it, while its `owner` keeps any
     /// module scope from binding its name.
-    static hoist_type_constants(program: mut ProgramNode*, node: DeclarationNode*) -> void {
-        if (program == null || node == null) { return; }
+    static hoist_type_constants(items: mut &[Node], node: DeclarationNode*) -> void {
+        if (node == null) { return; }
         match (&node.kind) {
-            DeclKind::Struct(s) => { Parser::hoist_owned_constants(program, node, &s.constants); }
-            DeclKind::Union(u)  => { Parser::hoist_owned_constants(program, node, &u.constants); }
-            DeclKind::Impl(b)   => { Parser::hoist_owned_constants(program, node, &b.constants); }
+            DeclKind::Struct(s) => { Parser::hoist_owned_constants(items, node, &s.constants); }
+            DeclKind::Union(u)  => { Parser::hoist_owned_constants(items, node, &u.constants); }
+            DeclKind::Impl(b)   => { Parser::hoist_owned_constants(items, node, &b.constants); }
             _                   => { }
         }
     }
 
-    static hoist_owned_constants(program: mut ProgramNode*, owner: DeclarationNode*,
-                                 constants: &[DeclarationNode*]) -> void {
+    static hoist_owned_constants(items: mut &[Node], owner: DeclarationNode*, constants: &[DeclarationNode*]) -> void {
         for (mut i: i64 = 0; i < constants.length(); i++) {
             Expansion::writable(DeclarationNode::var_of(constants[i])).owner = owner;
-            program.add_statement(Node::Decl(constants[i]));
+            items.push(Node::Decl(constants[i]));
         }
     }
 
-    static hoist_extern_globals(program: mut ProgramNode*, node: DeclarationNode*) -> void {
-        if (program == null || node == null) { return; }
+    /// List an `extern "C"` block's globals among the module's items.  Only
+    /// their storage is elsewhere, so every pass that handles the module's
+    /// globals handles them, and none looks inside the block for them.
+    static hoist_extern_globals(items: mut &[Node], node: DeclarationNode*) -> void {
         const blk: ExternBlock* = DeclarationNode::extern_of(node);
         if (blk == null) { return; }
-        for (mut i: i64 = 0; i < blk.globals.length(); i++) {
-            program.add_statement(Node::Decl(blk.globals[i]));
-        }
+        for (mut i: i64 = 0; i < blk.globals.length(); i++) { items.push(Node::Decl(blk.globals[i])); }
     }
 
     /// Parse an intrinsic declaration:

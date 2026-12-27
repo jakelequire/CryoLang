@@ -27,7 +27,7 @@ import compiler::resolver::{ AnswersRead, CalledMacro, Declared, MacroCall, Name
 import compiler::ast::{
     CallExpr, CodeAnnotation, CompileTimeFor, CompileTimeForm, CompileTimeIf, DecidesCode, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, EnumVariant, ExpressionNode,
     ExternBlock, ForInStmt, FormEntries, InsertionExpr, MacroDecl, MemberAccessExpr, NodeId, PieceOfCode, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, Node,
-    ProgramNode, ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
+    ReceiverForm, StaticAssertItem, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl, TraitRef, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, WrittenName,
 };
 import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan, UsedVersion };
@@ -80,6 +80,9 @@ type enum HirChosenCode {
     /// arms, or with a name that `$` inserts in one of their patterns.
     Statement(Stmt*);
     Expression(ExpressionNode*);
+    /// A form among a module's items.  One in what it leaves there is decided
+    /// after it: nothing in code that is not chosen is looked up.
+    Declarations(CompileTimeForm*);
 }
 
 /// What is not decided, and the environment it is written in.
@@ -107,6 +110,13 @@ type struct LoweredPiece {
     nodes: HirNodes;
     /// What the code is.
     root:  HirExpressionId;
+}
+
+/// What a choice is once it is decided.
+type enum ChosenCode {
+    Code(LoweredPiece);
+    /// Declarations, which are items of their own.
+    Declarations([HirPlacedEntries]);
 }
 
 /// A function whose nodes were lowered last.
@@ -209,18 +219,29 @@ type struct HirLowering {
         };
     }
 
-    /// Lower every module.
-    lower_program(mut &this) -> void {
-        const count: u32 = this.ctx.module_graph.module_count();
-        for (mut i: u32 = 0; i < count; i++) {
-            const written: ProgramNode* = this.ctx.module_graph.get_module_ast(i);
-            if (written == null) { continue; }
-            this.program.open_module(i, this.ctx.module_graph.get_module(i as i64).def);
-            this.lower_items(i, &written.items());
-        }
-        this.start_async_main();
-        this.start_async_tests();
-        if (!this.report_failures()) { this.answers.require_all_read("HIR lowering"); }
+    /// Lower `items` of the module at `index`, outside every body.
+    lower_placed(mut &this, index: u32, items: &[Node]) -> void {
+        this.answers.defer(false);
+        this.nodes = HirNodes::new();
+        this.pasted_at = Option::None;
+        this.place = HirPlace::outside(this.environments.open(Option::None));
+        this.lower_items(index, items);
+    }
+
+    /// Make what starts each `async` function that is called from outside the
+    /// program, of those lowered since there were `lowered` owners.
+    start_async_functions(mut &this, lowered: i64) -> void {
+        const written: &[OwnerId] = this.program.written_owners();
+        if (lowered >= written.length()) { return; }
+        this.start_async_main(written[lowered]);
+        this.start_async_tests(lowered);
+    }
+
+    /// Hold lowering to what the whole program gave it, once nothing is left to
+    /// lower.  Where it `leaves_items`, those a refused program is resolved
+    /// without, what they were given is not read.
+    end_program(mut &this, leaves_items: boolean) -> void {
+        if (!this.report_failures() && !leaves_items) { this.answers.require_all_read("HIR lowering"); }
     }
 
     /// Lower `code`, pasted at `site` in the body of `owner`, into nodes that
@@ -377,6 +398,10 @@ type struct HirLowering {
         return match (choice.code) {
             HirChosenCode::Statement(statement) => { this.undecided_among(&DecidesCode::deciding(statement), choice.place.environment) }
             HirChosenCode::Expression(value)    => { this.undecided_among(&DecidesCode::written_in(value), choice.place.environment) }
+            HirChosenCode::Declarations(form)   => {
+                if (this.placed_by(form, choice.place.environment).is_some()) { Option::None }
+                else { Option::Some(HirUndecided { code: DecidesCode::Form(form), environment: choice.place.environment }) }
+            }
         };
     }
 
@@ -472,6 +497,24 @@ type struct HirLowering {
     /// What `form`, which stands where lowering does and is decided, puts in
     /// its place.
     entries_of(&this, form: CompileTimeForm*) -> [HirPlacedEntries] { return this.placed_by(form, this.place.environment).unwrap(); }
+
+    /// The form among a module's items that `owner` is; null for any other item.
+    form_of(&this, owner: &HirOwner) -> CompileTimeForm* {
+        return match (&owner.item.kind) {
+            HirItemKind::Form(id) => {
+                match (&owner.expression(id).kind) {
+                    HirExpressionKind::Choice(choice) => {
+                        match (this.choices[choice.id.index as i64].code) {
+                            HirChosenCode::Declarations(form) => { form }
+                            _                                 => { null }
+                        }
+                    }
+                    _                                 => { null }
+                }
+            }
+            _                     => { null }
+        };
+    }
 
     /// Every place where something that decides code may have been decided, but
     /// for those in a function made for some types.
@@ -587,7 +630,7 @@ type struct HirLowering {
     put(mut &this, id: HirChoiceId, code: HirGivenCode) -> void {
         match (this.choices[id.index as i64].code) {
             HirChosenCode::Expression(run) => { this.environments.stand(this.choices[id.index as i64].place.environment, run, HirStanding::Code(code)); }
-            HirChosenCode::Statement(_)    => { }
+            HirChosenCode::Statement(_) | HirChosenCode::Declarations(_) => { }
         }
     }
 
@@ -688,12 +731,14 @@ type struct HirLowering {
 
     /// Lower what the choice `id` in the body of `owner` is, all that says so
     /// decided, into nodes that follow those `owner` has.
-    lower_chosen(mut &this, owner: &HirOwner, id: HirChoiceId) -> LoweredPiece {
+    lower_chosen(mut &this, owner: &HirOwner, id: HirChoiceId) -> ChosenCode {
         this.stand_at(owner, id);
-        return this.piece(match (this.choices[id.index as i64].code) {
+        const root: HirExpressionId = match (this.choices[id.index as i64].code) {
             HirChosenCode::Statement(statement) => { this.lower_deciding(statement, HirLowering::origin_of_statement(statement)) }
             HirChosenCode::Expression(value)    => { this.lower_expression(value) }
-        });
+            HirChosenCode::Declarations(form)   => { return ChosenCode::Declarations(this.entries_of(form)); }
+        };
+        return ChosenCode::Code(this.piece(root));
     }
 
     /// Start a piece of code where the choice `id` in the body of `owner` is.
@@ -707,6 +752,7 @@ type struct HirLowering {
         this.module_index = owner.module_index;
         this.nodes = HirNodes::after(owner);
         this.place = *place;
+        this.answers.defer(true);
     }
 
     /// The nodes lowered last, whose last is `root`.
@@ -886,6 +932,7 @@ type struct HirLowering {
                 items.push(this.lower_global(d, v, v.is_extern_import));
             }
             DeclKind::Extern(block) => { this.lower_extern_block(d, block, items); }
+            DeclKind::Form(form)    => { items.push(this.lower_form(d, form)); }
             _ => {
                 const lowered: Option<OwnerId> = this.lower_item(d);
                 match (lowered) {
@@ -906,13 +953,13 @@ type struct HirLowering {
     /// wait on.  They end where the executor is released, once what `main`
     /// gives is read.  One the process could not call is refused after this,
     /// and nothing is made for it.
-    private start_async_main(mut &this) -> void {
+    private start_async_main(mut &this, first: OwnerId) -> void {
         const written: DefId = this.ctx.written_main;
         const executor: DefId = this.declared.wellknown(LangItem::Executor);
         if (!written.is_valid()) { return; }
         const main: OwnerId = match (this.program.owner_of(this.defs.table_key(written))) {
-            Option::Some(lowered) => { lowered }
-            Option::None          => { return; }
+            Option::Some(found) if (found.index >= first.index) => { found }
+            _                                               => { return; }
         };
         const result: Option<SymbolStr> = match (&this.program.owner(main).item.kind) {
             HirItemKind::Function(signature) if (signature.is_async && signature.generics.is_empty() && signature.parameters.is_empty()) => {
@@ -951,11 +998,12 @@ type struct HirLowering {
     /// child, that is `async`, as for an `async` `main`: a call of the test
     /// itself only makes a future.  One the runner could not call is refused
     /// after this, and nothing is made for it.
-    private start_async_tests(mut &this) -> void {
+    private start_async_tests(mut &this, lowered: i64) -> void {
         const executor: DefId = this.declared.wellknown(LangItem::Executor);
         // Each function made here is added to them, and is no test itself.
         const written: [OwnerId] = this.program.written_owners().clone();
-        for (test in written) {
+        for (mut i: i64 = lowered; i < written.length(); i++) {
+            const test: OwnerId = written[i];
             const owner: &HirOwner = this.program.owner(test);
             const item: &HirItem = &owner.item;
             const is_started: boolean = match (&item.kind) {
@@ -1481,6 +1529,16 @@ type struct HirLowering {
             }
             _ => { this.fail("a statement among a module's items", s.span); }
         }
+    }
+
+    /// The form `d` among a module's items: what it leaves there is lowered
+    /// once it is decided.
+    private lower_form(mut &this, d: DeclarationNode*, form: CompileTimeForm*) -> OwnerId {
+        const choice: HirExpressionId = this.choice(HirChosenCode::Declarations(form), false, d.span, HirOrigin::Written);
+        return this.finish(HirItem {
+            definition: DefId::invalid(), name: SymbolStr::empty(), kind: HirItemKind::Form(choice), directives: [], documentation: "",
+            span: d.span, name_span: SourceSpan::none(),
+        }, HirOrigin::Written, Option::None);
     }
 
     lower_static_assertion(mut &this, assertion: StaticAssertItem*) -> OwnerId {
