@@ -14,8 +14,9 @@ import compiler::names::{ DefId, DefKind, Res, ResBase, ResSlot, SymbolID, Symbo
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    AskedOfCode, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl,
-    MemberAccessExpr, Node, PieceOfCode, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenName, WrittenPath,
+    AskedOfCode, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode,
+    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, PieceOfCode,
+    ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenName, WrittenPath,
 };
 import compiler::lex::{ TokenType };
 import std::collections::str::{ Str };
@@ -118,13 +119,13 @@ implement struct NameResolver {
         const may_ask: boolean = this.may_ask(member);
         // A callee refused where it is written may be a macro's name mistyped,
         // so only its own report is made.
-        const reported: boolean = match (this.ctx.resolutions.name(node.callee.id)) {
+        const reported: boolean = match (this.ctx.resolutions.name(this.pass.of(node.callee.id))) {
             ResSlot::Answered(Res::Err) => { true }
             _                           => { false }
         };
         const is_refused: boolean = !reported && !node.calls_macro() && this.refuse_given_to_function(node, arguments, may_ask);
         if (!reported && node.calls_macro()) { this.refuse_mark(node); }
-        if (is_refused) { this.ctx.resolutions.refuse(e.id); }
+        if (is_refused) { this.ctx.resolutions.refuse(this.pass.of(e.id)); }
         const outside: boolean = this.ctx.resolutions.defer(is_refused || this.ctx.resolutions.is_deferred());
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             if (may_ask && !reported && !is_refused && this.refuse_unknown_type_asked(member, arguments[i])) { continue; }
@@ -164,7 +165,7 @@ implement struct NameResolver {
         if (annotation == null) { return false; }
         const outer: boolean = this.naming_trait;
         this.naming_trait = is_of_trait;
-        this.ctx.resolutions.read_as(argument.id, Reading::TypeValue(annotation));
+        this.ctx.resolutions.read_as(this.pass.of(argument.id), Reading::TypeValue(annotation));
         this.stamp_annotation_tree(annotation);
         this.naming_trait = outer;
         return true;
@@ -202,7 +203,7 @@ implement struct NameResolver {
         this.walk_expr(ExpressionNode::insertion_of(made).value);
         for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_unplaced_argument(ExpressionNode::argument_value(arguments[i])); }
         this.ctx.resolutions.defer(outside);
-        this.ctx.resolutions.refuse(e.id);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
         return true;
     }
 
@@ -225,10 +226,10 @@ implement struct NameResolver {
     private refuse_mark(&this, node: CallExpr*) -> void {
         const written: string = ExpressionNode::spell(node.callee, this.resolver.intern_table);
         const member: DefId = match (node.callee.kind) {
-            ExprKind::ScopeResolution(_) => { this.ctx.resolutions.member(node.callee.id) }
+            ExprKind::ScopeResolution(_) => { this.ctx.resolutions.member(this.pass.of(node.callee.id)) }
             _                            => { DefId::invalid() }
         };
-        const named: Res = match (this.ctx.resolutions.name(node.callee.id)) {
+        const named: Res = match (this.ctx.resolutions.name(this.pass.of(node.callee.id))) {
             ResSlot::Answered(answer) => { answer }
             _                         => { Res::Err }
         };
@@ -265,7 +266,7 @@ implement struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION, f"cannot find macro `{name}` in `{shown}`");
         d = d.at_with_label(ExpressionNode::name_called(callee), "not found in this module");
         this.ctx.diagnostics.emit(d);
-        this.ctx.resolutions.restate(callee.id, Res::Err);
+        this.ctx.resolutions.restate(this.pass.of(callee.id), Res::Err);
     }
 
     /// Refuse what the call `node` of what is no macro, given `arguments`, is
@@ -350,7 +351,7 @@ implement struct NameResolver {
         match (question) {
             // The parser has counted what it is given.
             CodeQuestion::Parse(_) => {
-                this.ctx.resolutions.read_as(node.callee.id, Reading::CodeFunction(question));
+                this.ctx.resolutions.read_as(this.pass.of(node.callee.id), Reading::CodeFunction(question));
                 this.refuse_given_to_function(node, arguments, false);
                 for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_function_argument(arguments[i], false); }
                 return;
@@ -360,7 +361,7 @@ implement struct NameResolver {
         const name: string = ExpressionNode::spell(node.callee, this.resolver.intern_table);
         const count: i64 = arguments.length() + node.generic_args.length();
         if (arguments.length() == 1 && count == 1) {
-            this.ctx.resolutions.read_as(node.callee.id, Reading::CodeFunction(question));
+            this.ctx.resolutions.read_as(this.pass.of(node.callee.id), Reading::CodeFunction(question));
             if (this.walk_as_type(arguments[0], true)) { return; }
             this.refuse_given_to_function(node, arguments, true);
             this.walk_function_argument(arguments[0], false);
@@ -370,8 +371,8 @@ implement struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(code, f"`{name}` takes one type but {count} were supplied");
         d = d.at_with_label(e.span, if (count == 0) { "the type is missing" } else { "more than one type" });
         this.ctx.diagnostics.emit(d.help(f"write the type in the parentheses: `{name}(Player)`"));
-        this.ctx.resolutions.refuse(e.id);
-        this.ctx.resolutions.answer(node.callee.id, Res::Err);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
+        this.ctx.resolutions.answer(this.pass.of(node.callee.id), Res::Err);
         // What a refused call is given is never read.
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.stamp_type_argument_list(&node.generic_args);
@@ -399,7 +400,7 @@ implement struct NameResolver {
         if (!this.spells_type(value, is_type)) { return false; }
         const annotation: TypeAnnotation* = TypeAnnotation::spelled_by(value);
         if (annotation == null) { return false; }
-        this.ctx.resolutions.read_as(value.id, Reading::TypeValue(annotation));
+        this.ctx.resolutions.read_as(this.pass.of(value.id), Reading::TypeValue(annotation));
         this.stamp_annotation_tree(annotation);
         return true;
     }
@@ -514,7 +515,7 @@ implement struct NameResolver {
     private code_pasted(&this, e: ExpressionNode*) -> CodeAnnotation* {
         const insertion: InsertionExpr* = ExpressionNode::insertion_of(e);
         if (insertion == null) { return null; }
-        return match (this.ctx.resolutions.name(insertion.value.id)) {
+        return match (this.ctx.resolutions.name(this.pass.of(insertion.value.id))) {
             ResSlot::Answered(answer) => { this.code_named(answer) }
             _                         => { null }
         };
@@ -526,7 +527,7 @@ implement struct NameResolver {
         match (NameResolver::wrong_values_given(ExpressionNode::spell(inserted, this.resolver.intern_table), taken, count, span)) {
             Option::Some(refusal) => {
                 this.ctx.diagnostics.emit(refusal);
-                this.ctx.resolutions.refuse(inserted.id);
+                this.ctx.resolutions.refuse(this.pass.of(inserted.id));
             }
             Option::None          => { }
         }
@@ -548,12 +549,12 @@ implement struct NameResolver {
     macro_called(&this, callee: ExpressionNode*) -> DefId {
         const named: DefId = match (callee.kind) {
             ExprKind::Identifier(_) => {
-                match (this.ctx.resolutions.name(callee.id)) {
+                match (this.ctx.resolutions.name(this.pass.of(callee.id))) {
                     ResSlot::Answered(r) => { r.def_id() }
                     _                    => { DefId::invalid() }
                 }
             }
-            ExprKind::ScopeResolution(_) => { this.ctx.resolutions.member(callee.id) }
+            ExprKind::ScopeResolution(_) => { this.ctx.resolutions.member(this.pass.of(callee.id)) }
             _                            => { DefId::invalid() }
         };
         return if (this.names_macro(named)) { named } else { DefId::invalid() };
@@ -629,10 +630,10 @@ implement struct NameResolver {
         }
         this.ctx.resolutions.defer(outside);
         match (this.macro_call_read(&read)) {
-            Option::Some(recorded) => { this.ctx.resolutions.call_macro(e.id, recorded); }
+            Option::Some(recorded) => { this.ctx.resolutions.call_macro(this.pass.of(e.id), recorded); }
             Option::None           => {
-                if (!call.is_on_value) { this.ctx.resolutions.restate(node.callee.id, Res::Err); }
-                this.ctx.resolutions.refuse(e.id);
+                if (!call.is_on_value) { this.ctx.resolutions.restate(this.pass.of(node.callee.id), Res::Err); }
+                this.ctx.resolutions.refuse(this.pass.of(e.id));
             }
         }
         this.made_by_code(count);
@@ -665,7 +666,7 @@ implement struct NameResolver {
                 Option::Some(parameter) => {
                     giving[parameter] = i;
                     placed[i] = parameter;
-                    if (meant.length() == 1) { this.ctx.resolutions.give(written[i].id, taken.parameters[parameter].id); }
+                    if (meant.length() == 1) { this.ctx.resolutions.give(this.pass.of(written[i].id), CodePass::as_written().of(taken.parameters[parameter].id)); }
                     read[i] = this.given_as(ExpressionNode::argument_value(written[i]), taken, parameter);
                 }
                 Option::None => { }
@@ -756,9 +757,9 @@ implement struct NameResolver {
         for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_unplaced_argument(ExpressionNode::argument_value(arguments[i])); }
         this.ctx.resolutions.defer(outside);
         if (is_ambiguous) {
-            this.ctx.resolutions.refuse(e.id);
+            this.ctx.resolutions.refuse(this.pass.of(e.id));
         } else {
-            this.ctx.resolutions.call_macro(e.id, MacroCall { macros: [], arguments: [MacroArgument { given: PieceOfCode::Expression(member.object), block: null }] });
+            this.ctx.resolutions.call_macro(this.pass.of(e.id), MacroCall { macros: [], arguments: [MacroArgument { given: PieceOfCode::Expression(member.object), block: null }] });
         }
     }
 
@@ -899,7 +900,7 @@ implement struct NameResolver {
     /// argument of a call is read as would be for its type to say, which code
     /// has none of.
     refuse_unlike_macro(&this, d: DeclarationNode*, declared: MacroDecl*) -> void {
-        const here: DefId = this.ctx.resolutions.definition(d.id);
+        const here: DefId = this.ctx.resolutions.definition(this.pass.of(d.id));
         const beside: [DefId] = this.resolver.macros_beside(here);
         for (mut i: i64 = 0; i < beside.length() && beside[i] != here; i++) {
             const before: MacroDecl* = this.macro_declared(beside[i]);
@@ -1073,7 +1074,7 @@ implement struct NameResolver {
     /// name alone is a type where it names one and no value.
     private walk_unplaced_argument(mut &this, value: ExpressionNode*) -> void {
         match (this.type_and_no_value(value)) {
-            Option::Some(named) => { this.ctx.resolutions.answer(value.id, named); }
+            Option::Some(named) => { this.ctx.resolutions.answer(this.pass.of(value.id), named); }
             Option::None        => {
                 // The call is refused: the values code here is pasted without
                 // are not missed too.
@@ -1193,14 +1194,14 @@ implement struct NameResolver {
     /// declarations.  `answered` is how many answers there were before it.
     private judge_given(mut &this, given: &GivenBlock, found: [Diagnostic], answered: i64) -> void {
         const block: Stmt* = given.block;
-        this.ctx.resolutions.settle_given(block);
+        this.ctx.resolutions.settle_given(block, this.pass);
         if (found.is_empty()) { return; }
-        if (this.ctx.given_names != GivenNames::Judged || this.ctx.resolutions.is_put_among_items(block.id)) {
-            this.ctx.resolutions.leave_given(block, answered);
-            if (!block.as_block().declares()) { this.ctx.resolutions.refuse_in_body(block.as_block().statements[0].id, found); }
+        if (this.ctx.given_names != GivenNames::Judged || this.ctx.resolutions.is_put_among_items(this.pass.of(block.id))) {
+            this.ctx.resolutions.leave_given(block, answered, this.pass);
+            if (!block.as_block().declares()) { this.ctx.resolutions.refuse_in_body(this.pass.of(block.as_block().statements[0].id), found); }
             return;
         }
-        const is_in_body: boolean = this.ctx.resolutions.is_put_in_body(block.id);
+        const is_in_body: boolean = this.ctx.resolutions.is_put_in_body(this.pass.of(block.id));
         for (wrong in found.iterate_references()) {
             this.ctx.diagnostics.emit(if (is_in_body) {
                 wrong.clone().with_note_at("this call puts the code in a body, where it sees only what is around the call", given.call.span)
@@ -1382,11 +1383,11 @@ implement struct NameResolver {
     walk_function_argument(mut &this, argument: ExpressionNode*, reported: boolean) -> void {
         match (argument.kind) {
             ExprKind::NamedArgument(named) => {
-                this.ctx.resolutions.refuse(argument.id);
+                this.ctx.resolutions.refuse(this.pass.of(argument.id));
                 this.walk_function_argument(named.value, true);
             }
             ExprKind::Code(code) if (NameResolver::is_only_a_macros(code, false)) => {
-                this.ctx.resolutions.refuse(argument.id);
+                this.ctx.resolutions.refuse(this.pass.of(argument.id));
                 const outside: boolean = this.ctx.resolutions.defer(true);
                 this.walk_expr(argument);
                 this.ctx.resolutions.defer(outside);
@@ -1428,14 +1429,14 @@ implement struct NameResolver {
         this.inserted = value;
         this.walk_expr(value);
         this.inserted = outer;
-        const answer: ResSlot = this.ctx.resolutions.name(value.id);
+        const answer: ResSlot = this.ctx.resolutions.name(this.pass.of(value.id));
         const is_refused: boolean = match (answer) {
             ResSlot::Answered(Res::Err) => { true }
             ResSlot::Answered(named)    => { this.code_named(named) == null && this.refuse_plain_value(e, value, named) }
             _                           => { false }
         };
         if (!is_refused) { return Option::Some(answer); }
-        this.ctx.resolutions.refuse(e.id);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
         return Option::None;
     }
 
@@ -1484,7 +1485,7 @@ implement struct NameResolver {
         };
         if (taken == null) {
             this.ctx.resolutions.note_run();
-            this.ctx.resolutions.seek(e.id, SoughtName { owner: owner, place: this.place(), is_called: false });
+            this.ctx.resolutions.seek(this.pass.of(e.id), SoughtName { owner: owner, place: this.place(), is_called: false });
             return;
         }
         match (owner) {
@@ -1496,7 +1497,7 @@ implement struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{written}` pastes {taken.kind.named_as_one()}, and a name stands here");
         d = d.at_with_label(e.span, "not a name").also_at(taken.span, "what it takes is said here");
         this.ctx.diagnostics.emit(d.help("a name is a text, or a piece of the program such as what `fields_of` gives"));
-        this.ctx.resolutions.refuse(e.id);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
     }
 
     /// Refuse `value`, which `e` inserts where a type stands, where it names
@@ -1507,7 +1508,7 @@ implement struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{written}` is a type");
         d = d.at_with_label(e.span, "a type, which is written by its name");
         this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(e.span, written, "write it without `$`")));
-        this.ctx.resolutions.refuse(e.id);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
         return true;
     }
 
@@ -1711,7 +1712,7 @@ implement struct NameResolver {
             this.ctx.resolutions.note_run();
             // A type is the one that the value holds.
             if (is_type) { return; }
-            this.ctx.resolutions.seek(e.id, SoughtName { owner: NameOwner::AroundIt(this.resolver.last_declared()), place: this.place(), is_called: this.callee == e });
+            this.ctx.resolutions.seek(this.pass.of(e.id), SoughtName { owner: NameOwner::AroundIt(this.resolver.last_declared()), place: this.place(), is_called: this.callee == e });
             return;
         } else if ((taken.kind == CodeKind::Type) == is_type) {
             if (taken.kind.takes_values() && this.handed_on != e) { this.check_pasted_block(e, taken); }
@@ -1726,7 +1727,7 @@ implement struct NameResolver {
             const wanted: CodeKind = if (is_type) { CodeKind::Type } else { CodeKind::Expression };
             this.ctx.diagnostics.emit(d.help(f"take it as `#{wanted.word()}` to paste it here"));
         }
-        this.ctx.resolutions.refuse(e.id);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
     }
 
     /// Hold `e`, which pastes a block taken as `taken`, to where it stands: a
@@ -1736,7 +1737,7 @@ implement struct NameResolver {
         if (this.callee != e) { this.refuse_values_given(e, taken, 0, e.span); }
         if (taken.kind != CodeKind::Loop || this.in_loop) { return; }
         this.ctx.diagnostics.emit(NameResolver::pasted_outside_loop(ExpressionNode::spell(e, this.resolver.intern_table), taken, e.span));
-        this.ctx.resolutions.refuse(e.id);
+        this.ctx.resolutions.refuse(this.pass.of(e.id));
     }
 
     /// The refusal of `written`, a loop's code taken as `taken`, which is pasted at
@@ -1754,6 +1755,6 @@ implement struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found macro `{written}`");
         d = d.at_with_label(e.span, "a macro, not a value");
         this.ctx.diagnostics.emit(d.help(f"a macro is only called, `{written}!(..)`"));
-        this.ctx.resolutions.restate(e.id, Res::Err);
+        this.ctx.resolutions.restate(this.pass.of(e.id), Res::Err);
     }
 }
