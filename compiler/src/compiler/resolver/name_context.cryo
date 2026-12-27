@@ -109,10 +109,15 @@ type struct BoundImport {
 /// Why a declaration in the braces of a form is not among its module's, or its
 /// type's.
 type enum LeftOutBy {
-    /// The `#if` around it chose another branch, or none.
-    NotChosen;
+    /// The `#if` around it chose another branch, or none: for this instance of a
+    /// generic type, as a message writes it, where it asks about the type's
+    /// parameters, and "" anywhere else.
+    NotChosen(string);
     /// The form was never decided.
     Undecided(CompileTimeForm*);
+    /// The form asks about a type parameter of the item it is in: it is decided for
+    /// each type that is given.
+    OfEachType(CompileTimeForm*);
 }
 
 /// A declaration in the braces of a form that is not among its module's, or its
@@ -128,12 +133,32 @@ type struct LeftOut {
     form:    SourceSpan;
     by:      LeftOutBy;
 
+    /// Whether it says something of the type `shown`: not where it is left out of
+    /// another instance.
+    is_of(&this, shown: Str) -> boolean {
+        return match (this.by) {
+            LeftOutBy::NotChosen(instance) => { instance == "" || Str::new(instance) == shown }
+            _                              => { true }
+        };
+    }
+
     /// `refusal`, of the name `shown`, written at `span`, with where the form is
     /// that would declare it.
     noted_on(&this, refusal: &Diagnostic, shown: string, span: SourceSpan) -> Diagnostic {
         const undecided: CompileTimeForm* = match (this.by) {
-            LeftOutBy::NotChosen       => { return refusal.with_note_at(f"`{shown}` is declared here, in a branch of an `#if` that was not chosen", this.written); }
+            LeftOutBy::NotChosen(instance) => {
+                const chosen_for: String = if (instance == "") { String::new() } else { f" for {instance}" };
+                return refusal.with_note_at(f"`{shown}` is declared here, in a branch of an `#if` that was not chosen{chosen_for}", this.written);
+            }
             LeftOutBy::Undecided(form) => { form }
+            LeftOutBy::OfEachType(form) => {
+                const written: string = match (*form) {
+                    CompileTimeForm::Member(_) => { return refusal.with_note_at(f"`{shown}` is declared here, and is made for each type that is given", this.written); }
+                    CompileTimeForm::For(_)    => { "a `#for`" }
+                    _                          => { "an `#if`" }
+                };
+                return refusal.with_note_at(f"`{shown}` is declared here, by {written} that is decided for each type that is given", this.written);
+            }
         };
         const word: string = match (*undecided) {
             CompileTimeForm::For(_)   => { "a `#for`" }
@@ -414,8 +439,8 @@ type struct NameContext {
         for (left in this.left_out.iterate_references()) {
             if (left.name != name || left.module_ != module_ || !left.owner.is_empty()) { continue; }
             match (left.by) {
-                LeftOutBy::Undecided(_) => { is_follow_up = true; }
-                LeftOutBy::NotChosen    => { }
+                LeftOutBy::Undecided(_)                             => { is_follow_up = true; }
+                LeftOutBy::NotChosen(_) | LeftOutBy::OfEachType(_) => { }
             }
             noted = Option::Some(match (&noted) {
                 Option::Some(so_far) => { left.noted_on(so_far, shown, span) }
@@ -426,17 +451,30 @@ type struct NameContext {
         return noted;
     }
 
-    /// `refusal`, of the member `name`, written at `span`, which the type `owner`
-    /// does not have, with where a form left it out.
-    with_left_out_member(&this, refusal: &Diagnostic, name: SymbolStr, owner: DefId, span: SourceSpan) -> Diagnostic {
+    /// `refusal`, of the member `name`, written at `span`, which the type `owner`,
+    /// written `shown`, does not have, with where a form left it out.
+    with_left_out_member(&this, refusal: &Diagnostic, name: SymbolStr, owner: DefId, shown: String, span: SourceSpan) -> Diagnostic {
         mut noted: Diagnostic = refusal.clone();
         if (this.left_out.is_empty() || !owner.is_valid()) { return noted; }
         const leaf: SymbolStr = this.defs.leaf_of(owner).spelling();
         const module_: ModulePath = this.declaring_module(owner);
-        for (left in this.left_out.iterate_references()) {
-            if (left.name == name && left.owner == leaf && left.module_ == module_) { noted = left.noted_on(&noted, this.intern_table.resolve(name), span); }
+        for (mut i: i64 = 0; i < this.left_out.length(); i++) {
+            const left: &LeftOut = &this.left_out[i];
+            if (left.name == name && left.owner == leaf && left.module_ == module_ && left.is_of(shown.as_str()) && !this.is_left_out_again(i, shown.as_str())) {
+                noted = left.noted_on(&noted, this.intern_table.resolve(name), span);
+            }
         }
         return noted;
+    }
+
+    /// Whether what the entry at `position` leaves out of the type `shown` is left
+    /// out of it again after that: a form asked for one type says more of it than
+    /// that it is asked for each.
+    private is_left_out_again(&this, position: i64, shown: Str) -> boolean {
+        for (mut i: i64 = position + 1; i < this.left_out.length(); i++) {
+            if (this.left_out[i].is_of(shown) && this.left_out[i].written.is_at(&this.left_out[position].written)) { return true; }
+        }
+        return false;
     }
 
     /// Whether the import line `node` has bound `offered` by its entry `entry`.

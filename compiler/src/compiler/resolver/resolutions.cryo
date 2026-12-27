@@ -218,8 +218,17 @@ type enum GivenAnswer {
     InBody(u64);
     Runs(u64);
     InType(u64);
+    ThisOf(u64);
     /// `This` where a type stands, which means the definition.
     Enclosing(DefId);
+}
+
+/// A generic item whose members are being decided.
+type struct DecidedItem {
+    item:       NodeId;
+    parameters: [SymbolID];
+    /// The first of them that what is being resolved names; invalid for none.
+    named:      SymbolID;
 }
 
 /// The names of one piece of the program being resolved to see whether each is
@@ -324,6 +333,17 @@ private:
     /// How many answers were counted for the names in each `#type T` that is a
     /// value and holds any, by node.
     in_types:    HashMap<u64, u64, GlobalAllocator, FnvHasher>;
+    /// The item whose type each `This` means that stands for a type in what
+    /// decides a form among the item's members, by node.
+    this_of:     HashMap<u64, DeclarationNode*, GlobalAllocator, FnvHasher>;
+    /// The type parameters of each item with a form among its members that asks
+    /// about one of them, by the item's node.
+    asked_about: HashMap<u64, [SymbolID], GlobalAllocator, FnvHasher>;
+    /// The parameter that such a form asks about first, by the node of the code
+    /// that decides the form.
+    asked_first: HashMap<u64, SymbolID, GlobalAllocator, FnvHasher>;
+    /// None where no generic item's members are being decided.
+    deciding:    Option<DecidedItem>;
     /// That of the body whose names are being resolved.
     runs_here:   WrittenRuns;
     /// How many answers were recorded, for the stamping's own check: one
@@ -365,6 +385,7 @@ private:
             GivenAnswer::InBody(at)     => { this.wrong_in_body.remove(&at); }
             GivenAnswer::Runs(at)       => { this.runs.remove(&at); }
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
+            GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
             GivenAnswer::Enclosing(_)   => { }
         }
     }
@@ -385,6 +406,12 @@ private:
             _                => { }
         }
         this.names[at] = slot;
+        if (this.deciding.is_none()) { return; }
+        match (slot) {
+            ResSlot::Answered(Res::GenericParam(parameter))                             => { this.name_parameter(parameter); }
+            ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(parameter), _)) => { this.name_parameter(parameter); }
+            _                                                                           => { }
+        }
     }
 
 public:
@@ -415,10 +442,66 @@ public:
             lacking: HashSet::<u64>::new(), among_items: HashSet::<u64>::new(), in_bodies: HashSet::<u64>::new(),
             block_names: HashMap::<u64, NamesOfBlock, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
-            in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), runs_here: WrittenRuns::none(),
+            in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), this_of: HashMap::<u64, DeclarationNode*, GlobalAllocator, FnvHasher>::new(),
+            runs_here: WrittenRuns::none(),
+            asked_about: HashMap::<u64, [SymbolID], GlobalAllocator, FnvHasher>::new(), asked_first: HashMap::<u64, SymbolID, GlobalAllocator, FnvHasher>::new(),
+            deciding: Option::None,
             recorded: 0, deferred: false, trial: Option::None,
         };
     }
+
+    /// What decides the members of `item`, which has the type parameters
+    /// `parameters`, is resolved from here on, until `end_deciding`.
+    begin_deciding(mut &this, item: NodeId, parameters: [SymbolID]) -> void {
+        this.deciding = Option::Some(DecidedItem { item: item, parameters: parameters, named: SymbolID::invalid() });
+    }
+
+    end_deciding(mut &this) -> void { this.deciding = Option::None; }
+
+    /// Note that `parameter` is named, where it is one of the item whose members
+    /// are being decided.
+    private name_parameter(mut &this, parameter: SymbolID) -> void {
+        match (&this.deciding) {
+            Option::Some(item) if (!item.named.is_valid() && item.parameters.contains(&parameter)) => { item.named = parameter; }
+            _                                                                                       => { }
+        }
+    }
+
+    /// Note that the type with the parameters of the item whose members are being
+    /// decided is named.
+    name_decided_type(mut &this) -> void {
+        match (&this.deciding) {
+            Option::Some(item) => { this.name_parameter(item.parameters[0]); }
+            Option::None       => { }
+        }
+    }
+
+    /// Say that `decider` decides a form among the members of the item being
+    /// decided, and that its names, and no others since the last one, are
+    /// resolved.  Where it names a type parameter of the item, the form is decided
+    /// for each type that is given.
+    end_decider(mut &this, decider: NodeId) -> void {
+        match (&this.deciding) {
+            Option::Some(found) if (found.named.is_valid()) => {
+                mut parameters: [SymbolID] = [];
+                parameters.append(&found.parameters);
+                this.asked_about.insert(found.item.position(), parameters);
+                this.asked_first.insert(decider.position(), found.named);
+                found.named = SymbolID::invalid();
+            }
+            _                                               => { }
+        }
+    }
+
+    /// The type parameter of the item a form is in that `decider`, which decides
+    /// the form, asks about first; none where it asks about none.
+    parameter_asked(&this, decider: NodeId) -> Option<SymbolID> {
+        return if (this.asked_first.is_empty()) { Option::None } else { this.asked_first.get(&decider.position()) };
+    }
+
+    /// The type parameters of `item`, where a form among its members asks about
+    /// one; none for any other item.
+    parameters_asked(&this, item: NodeId) -> Option<&[SymbolID]> { return this.asked_about.get_reference(&item.position()); }
 
     /// Resolve the names of one piece of the program from here on to see whether
     /// each is known yet.  The imports of a file are never tried: they are
@@ -964,6 +1047,21 @@ public:
             this.in_types.insert(node.position(), this.recorded - before);
             this.note(GivenAnswer::InType(node.position()));
         }
+    }
+
+    /// Record that `node`, `This` where a type stands, means the type that
+    /// `item`, whose members are being decided, is for.
+    mean_type_of(mut &this, node: NodeId, item: DeclarationNode*) -> void {
+        const at: u64 = Resolutions::slot(node, this.names.length(), "what `This` means") as u64;
+        this.this_of.insert(at, item);
+        this.note(GivenAnswer::ThisOf(at));
+        this.name_decided_type();
+    }
+
+    /// The item whose type `node`, `This` where a type stands, means; null for
+    /// one that no form's decision holds.
+    item_meant(&this, node: NodeId) -> DeclarationNode* {
+        return if (this.this_of.is_empty()) { null } else { this.this_of.get(&node.position()).unwrap_or(null) };
     }
 
     /// How many answers were counted for the names in `node`.

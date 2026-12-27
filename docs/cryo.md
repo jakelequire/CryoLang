@@ -1346,7 +1346,7 @@ type struct Table {
 function main() -> i32 { return sizeof(Table) as i32 - 36; }
 ```
 
-Such code runs before the declaration is there, once all that it uses is: `Header` and `room_for` come before `Table`, in whichever order and whichever files they are written. Code that uses the declaration it is part of, directly or through another, can never run and is refused (`E0120`). So is code there that depends on a type parameter, or on the `This` of a trait, since it runs once, before any type is given.
+Such code runs before the declaration is there, once all that it uses is: `Header` and `room_for` come before `Table`, in whichever order and whichever files they are written. Code that uses the declaration it is part of, directly or through another, can never run and is refused (`E0120`). In the members of a generic type it may ask about the type's own parameters, and runs for each type that is given ([section 3.2](#32-choosing-code)). Code that depends on a type parameter of a function or of an alias, or on the `This` of a trait, is refused there (`E0120`), since it runs once, before any type is given.
 
 **What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, what `#const` names, and each `const` local and parameter of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
 
@@ -1513,7 +1513,47 @@ function main() -> i32 {
 
 What is chosen is a member as though it were written there without the braces: fields and variants have the place they are written in, and `private:` and the like hold for the members in the braces too, while one that is written in the braces ends with them. A member that was not chosen is not there, and where it is used the error has a note at the `#if`.
 
-The type is declared once all that its members ask is known, so the condition cannot ask about the type itself: `sizeof(Token)`, `fields_of(This)` or a constant of the type is refused in its own braces (`E0203`). An `implement` block is no part of the type it is for: what it asks about `This` is answered. The members of a generic type cannot ask about its type parameters (`E0120`).
+The type is declared once all that its members ask is known, so the condition cannot ask about the type itself: `sizeof(Token)`, `fields_of(This)` or a constant of the type is refused in its own braces (`E0203`). An `implement` block is no part of the type it is for: what it asks about `This` is answered.
+
+**Among the members of a generic type.** What decides them may ask about the type parameters, and each type that is given has members of its own:
+
+```cryo
+macro counted(T: #type) {
+    #if ((#type $T).is_struct()) { parts: i64 = #fields_of(T).length() as i64; } #else { parts: i64 = 1; }
+}
+
+type struct Point { x: i32; y: i32; }
+
+type struct Slot<T> {
+    held: T;
+    #if (sizeof(T) < 8) { padding: i32 = 0; }
+    counted!(T);
+    is_padded(&this) -> boolean {
+        #if (sizeof(T) < 8) { return this.padding == 0; } #else { return false; }
+    }
+}
+
+type struct Columns<T> {
+    #for (field in fields_of(T)) { ($field.name): [($field.type)] = []; }
+}
+
+type enum Reply<T> {
+    Nothing;
+    #if (sizeof(T) > 0) { Some(T); }
+}
+
+function main() -> i32 {
+    const small: Slot<i32> = Slot::<i32> { held: 4 };
+    const point: Slot<Point> = Slot::<Point> { held: Point { x: 1, y: 2 } };
+    mut columns: Columns<Point> = Columns::<Point> { };
+    columns.x.push(point.held.x);
+    const reply: Reply<i32> = Reply::Some(3);
+    const given: i32 = match (reply) { Reply::Some(value) => { value } Reply::Nothing => { 0 } };
+    return if (small.is_padded() && !point.is_padded() && point.parts == 2) { given - 3 + columns.y.length() as i32 } else { 1 };
+}
+```
+
+`Slot<i32>` has a field `padding`, and `Slot<Point>` has none. A name that only another type's members have is refused with a note at the form (`E0204`, `E0358`), and a variant is refused so where it is written of the type that lacks it (`E0640`); where nothing says which type is meant, whether the enum has the variant cannot be told (`E0307`). What a `with` clause derives is derived of the members each type has. An `implement` block for a generic type may choose its methods so too, but neither a trait nor an implementation of one may: whoever uses a trait counts on the same methods for every type (`E0111`). A form that asks about no type parameter is decided once, for every type. What is wrong in a member that is there for some types is refused for the first of them that is used, which the error names.
 
 **In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
 

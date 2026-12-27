@@ -235,21 +235,6 @@ type struct NameResolver {
         };
     }
 
-    /// The parameters `This` is written with in the body of `decl`: an
-    /// impl's, or a struct declaration's own.  None in a trait declaration,
-    /// where `This` is the implementor and is written with none.
-    static this_owner_params_of(decl: DeclarationNode*) -> [DeclarationNode*] {
-        mut out: [DeclarationNode*] = [];
-        if (decl == null) { return out; }
-        if (DeclarationNode::impl_of(decl) != null) {
-            const ib: ImplBlock* = DeclarationNode::impl_of(decl);
-            for (mut i: i64 = 0; i < ib.generic_params.length(); i++) { out.push(ib.generic_params[i]); }
-        } else if (DeclarationNode::struct_of(decl) != null) {
-            const sd: StructDecl* = DeclarationNode::struct_of(decl);
-            for (mut i: i64 = 0; i < sd.generic_params.length(); i++) { out.push(sd.generic_params[i]); }
-        }
-        return out;
-    }
 
     /// `This::member` written where `This` names a type - an impl's target,
     /// inherent or trait, or a type declaration's own - is that type with
@@ -267,6 +252,10 @@ type struct NameResolver {
             mut owner: ResBase = ResBase::Def(DefId::invalid());
             const is_type: boolean = ImplBlock::self_type_answered(ResSlot::Answered(type_.unwrap()), &owner);
             this.ctx.resolutions.answer(e.id, if (is_type) { Res::TypeRelative(owner, 1) } else { Res::Err });
+            if (is_type) {
+                this.ctx.resolutions.read_as(e.id, Reading::ThisType(owner, this.members_decided));
+                this.ctx.resolutions.name_decided_type();
+            }
             return true;
         }
         if (this.this_means.owner_decl == null) { return false; }
@@ -332,6 +321,21 @@ type struct NameResolver {
             }
             this.ctx.resolutions.bind(gp_decl.id, this.resolver.declare_generic_param(gp.name.spelling(), gp_decl.span));
         }
+    }
+
+    /// Declare the type parameters `parameters` of `item`, in a scope of their own,
+    /// for what decides the forms among its members: their symbols.  What is wrong
+    /// with them is said of the item once it is read again.
+    private open_parameters(mut &this, item: DeclarationNode*, parameters: &[DeclarationNode*]) -> [SymbolID] {
+        this.resolver.enter_scope(ScopeKind::TypeBody, "<members>", item.span);
+        mut symbols: [SymbolID] = [];
+        for (parameter in parameters.iter()) {
+            const symbol: SymbolID = this.resolver.declare_generic_param(DeclarationNode::generic_param_of(parameter).name.spelling(), parameter.span);
+            this.ctx.resolutions.bind(parameter.id, symbol);
+            symbols.push(symbol);
+        }
+        this.ctx.resolutions.place(item.id, this.names_here());
+        return symbols;
     }
 
     /// E0321 at a type parameter with no default written after one with a
@@ -499,11 +503,12 @@ type struct NameResolver {
     declare_type_constants(mut &this, owner: DefId, generic: boolean,
                            constants: &[DeclarationNode*], around: ScopeID) -> void {
         if (!owner.is_valid()) { return; }
+        const of_generic: boolean = generic || this.ctx.defs.kind_of(owner) == DefKind::Instance;
         for (mut i: i64 = 0; i < constants.length(); i++) {
             const decl: DeclarationNode* = constants[i];
             const constant: VarDecl* = DeclarationNode::var_of(decl);
             const leaf: string = constant.name.text(this.resolver.intern_table);
-            if (generic) {
+            if (of_generic) {
                 this.ctx.diagnostics.error_at(ErrorCode::E0247_CONSTANT_ON_GENERIC_TYPE,
                     fmt::format("a generic type cannot declare constants, and `%s` is declared on one", leaf),
                     decl.name_span);
@@ -900,13 +905,18 @@ type struct NameResolver {
         match (*form) {
             CompileTimeForm::If(choice)                                  => {
                 this.walk_condition(choice.condition);
-                if (among_members) { for (list in form.lists().iter()) { this.resolve_deciders_in(list); } }
+                if (!among_members) { return; }
+                this.end_decider(choice.condition);
+                for (list in form.lists().iter()) { this.resolve_deciders_in(list); }
             }
             CompileTimeForm::For(repeated) if (repeated.header != null) => {
                 const outside: boolean = this.ctx.resolutions.defer(true);
                 this.open_repeated(repeated);
                 this.ctx.resolutions.place(id, this.names_here());
-                if (among_members) { this.resolve_deciders_in(&repeated.body); }
+                if (among_members) {
+                    this.end_decider(repeated.collection);
+                    this.resolve_deciders_in(&repeated.body);
+                }
                 this.close_repeated();
                 this.ctx.resolutions.defer(outside);
             }
@@ -923,11 +933,40 @@ type struct NameResolver {
                 this.put_here = given;
                 this.walk_expr(given);
                 this.put_here = null;
+                if (among_members) { this.end_decider(given); }
+                this.macros_called.clear();
+                this.ctx.resolutions.defer(outside);
+            }
+            CompileTimeForm::Member(made)                                => {
+                const outside: boolean = this.ctx.resolutions.defer(true);
+                for (making in made.code.iter()) { this.walk_expr(making); }
+                this.end_decider(form.decided_by());
                 this.macros_called.clear();
                 this.ctx.resolutions.defer(outside);
             }
             _                                                            => { }
         }
+    }
+
+    /// Say that `decider` decides a form among the members of the item being
+    /// decided, and that its names are resolved.  It is refused where it asks about
+    /// a type parameter of a trait, or of an implementation of one: whoever uses a
+    /// trait counts on the same methods for every type.
+    private end_decider(mut &this, decider: ExpressionNode*) -> void {
+        this.ctx.resolutions.end_decider(decider.id);
+        const asked: SymbolID = match (this.ctx.resolutions.parameter_asked(decider.id)) {
+            Option::Some(parameter) => { parameter }
+            Option::None            => { return; }
+        };
+        const said: string = match (this.members_decided.kind) {
+            DeclKind::Trait(_)                                      => { "a trait declares the same methods for every type" }
+            DeclKind::Impl(block) if (block.trait_annotation != null) => { "a trait is implemented with the same methods for every type" }
+            _                                                       => { return; }
+        };
+        const parameter: string = this.resolver.intern_table.resolve(this.resolver.get_symbol(asked).name);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, said)
+            .at_with_label(decider.span, f"this asks about `{parameter}`, which is another type for each use");
+        this.ctx.diagnostics.emit(refusal.help(f"ask about `{parameter}` inside the body of a method, where code is made for each type"));
     }
 
     /// Resolve what `$` inserts in `members`, a list of a form among the members
@@ -948,8 +987,21 @@ type struct NameResolver {
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.walk_names_in(items);
         for (item in items.entries.iter()) {
-            this.members_decided = item.as_decl();
-            for (form in DeclarationNode::member_forms(item.as_decl()).iter()) { this.resolve_decider(form.id, CompileTimeForm::in_place_of(Node::Decl(form)), true); }
+            const declared: DeclarationNode* = item.as_decl();
+            const forms: [DeclarationNode*] = DeclarationNode::member_forms(declared);
+            if (forms.is_empty()) { continue; }
+            this.members_decided = declared;
+            const parameters: [DeclarationNode*] = DeclarationNode::type_parameters_of(declared);
+            const symbols: [SymbolID] = if (parameters.is_empty()) { [] } else { this.open_parameters(declared, &parameters) };
+            const block: ImplBlock* = DeclarationNode::impl_of(declared);
+            if (block != null) { for (argument in block.target_args.iter()) { this.stamp_annotation_tree(argument); } }
+            // What the head names decides nothing.
+            if (!symbols.is_empty()) { this.ctx.resolutions.begin_deciding(declared.id, symbols); }
+            for (form in forms.iter()) { this.resolve_decider(form.id, CompileTimeForm::in_place_of(Node::Decl(form)), true); }
+            if (!parameters.is_empty()) {
+                this.ctx.resolutions.end_deciding();
+                this.resolver.exit_scope();
+            }
         }
         this.members_decided = null;
         this.ctx.resolutions.defer(outside);
@@ -984,6 +1036,7 @@ type struct NameResolver {
             _                         => { if (this.refuse_unbound_type(&target, block.target_type_span)) { Option::Some(Res::Err) } else { Option::None } }
         };
     }
+
 
     /// Refuse `asked`, written at `span` in what decides a form among the members
     /// of an item, which stands for that item.
@@ -2638,6 +2691,8 @@ type struct NameResolver {
                 }
             }
             TypeAnnotation::Projection(pj) => {
+                const is_of_decided: boolean = this.members_decided != null && (match (*pj.base) { TypeAnnotation::ThisType(_) => { true } _ => { false } });
+                if (is_of_decided) { this.refuse_member_of_decided(pj); return; }
                 this.stamp_annotation_tree(pj.base);
                 match (*pj.base) {
                     TypeAnnotation::ThisType(_t) => {
@@ -2712,7 +2767,10 @@ type struct NameResolver {
                 this.ctx.resolutions.name_this(this.this_means.owner);
                 if (this.members_decided != null) {
                     match (this.this_while_deciding(this_type.span)) {
-                        Option::Some(type_) => { this.ctx.resolutions.answer(this_type.id, type_); }
+                        Option::Some(type_) => {
+                            this.ctx.resolutions.answer(this_type.id, type_);
+                            this.ctx.resolutions.mean_type_of(this_type.id, this.members_decided);
+                        }
                         Option::None        => { }
                     }
                 }
@@ -3482,6 +3540,16 @@ type struct NameResolver {
                 if (this.refuse_unbound_type(&n.path, n.span)) { this.ctx.resolutions.answer(n.id, Res::Err); }
             }
         }
+    }
+
+    /// Refuse `This::Member` in what decides a form among the members of an item:
+    /// the member is one of them.
+    private refuse_member_of_decided(&this, pj: ProjectionAnnotation*) -> void {
+        const member: string = pj.member.text(this.resolver.intern_table);
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, f"`This::{member}` is not known where a form among the members is decided")
+            .at_with_label(pj.span, "this is one of the members being decided")
+            .help(f"write the type that `{member}` is, or give it a name outside with `type Name = ...;` and use that in both places"));
+        this.ctx.resolutions.refuse(pj.id);
     }
 
     /// Refuse `This::Member` where `This` stands for no trait (an inherent
@@ -6099,6 +6167,20 @@ type struct NameResolutionPass {
             code = code.around;
         }
         NameDeclarationPass::record_entry_fn(ctx);
+    }
+
+    /// Declare what `item`, a generic type read again for one set of types, holds of
+    /// its own, as the type `definition`.  It has no name, and an implementation
+    /// read so declares what it holds as its names are resolved.
+    static declare_instance(ctx: mut NameContext*, item: DeclarationNode*, definition: DefId) -> void {
+        if (DeclarationNode::impl_of(item) != null) { return; }
+        const resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        ctx.resolutions.define(item.id, definition);
+        resolver.define_body_methods(definition, &DeclarationNode::methods_of(item));
+        match (item.kind) {
+            DeclKind::Enum(declared) => { resolver.define_variants(definition, declared); }
+            _                        => { }
+        }
     }
 
     /// The names of code written where `written` are seen, with a scope of its own

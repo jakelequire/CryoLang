@@ -32,6 +32,10 @@ type enum CompileTimeAnswer<T> {
 /// that has to run long before the stages that can run it: it asks through
 /// this trait, which the driver hands over.
 type trait CompileTimeRunner {
+    /// Say whether what runs from here on decides what is declared, which runs
+    /// where nothing else does; what was said before.
+    declares(mut &this, is_declaring: boolean) -> boolean;
+
     /// Run the expression `called`, written at `span` in the body `results`
     /// is the check of and decided there, on its own.
     run(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer<StaticData>;
@@ -143,10 +147,17 @@ implement struct BodyChecker {
         }
     }
 
-    /// Run what says what the item `id`, which is not declared yet, declares:
-    /// what gives a type in it, a length or the value of a variant.  What it
-    /// names is declared.
-    static run_ahead(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> void {
+    /// Run what says what the item `item`, which is not declared yet, declares, and
+    /// what its members do: what gives a type there, a length or the value of a
+    /// variant.  What it names is declared.
+    static run_ahead(ctx: mut CompilationContext*, program: &HirProgram, item: OwnerId) -> void {
+        if (program.owner(item).is_computed) { BodyChecker::run_ahead_of(ctx, program, item); }
+        for (member in program.owner(item).item.members().iter()) {
+            if (program.owner(member).is_computed) { BodyChecker::run_ahead_of(ctx, program, member); }
+        }
+    }
+
+    private static run_ahead_of(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> void {
         const owner: &HirOwner = program.owner(id);
         mut scope: ResolutionContext = ResolutionContext::new();
         match (&owner.item.kind) {
@@ -502,7 +513,7 @@ implement struct BodyChecker {
     /// Run the question `id`, of type `given`, whose subject is known, for the
     /// program to have its answer.
     answer_now(mut &this, id: HirExpressionId, given: TypeRef) -> void {
-        if (this.is_open && BodyChecker::has_versions(this.program, this.owner, this.form)) { return; }
+        if (this.is_open && BodyChecker::has_versions(this.ctx, this.program, this.owner, this.form)) { return; }
         const span: SourceSpan = this.owner.expression(id).span;
         const runner: virtual mut &CompileTimeRunner = match (this.ctx.runner) {
             Option::Some(found) => { found }
@@ -675,9 +686,14 @@ implement struct BodyChecker {
             Option::None if (this.ctx.type_arena.contains_generic_param(given)) => { (this.ctx.type_arena.resolve_display_name(given), span) }
             Option::None                                                        => { return; }
         };
-        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"running code that depends on `{parameter}` is not available yet in a declaration");
+        const place: string = match (&this.owner.item.kind) {
+            HirItemKind::Function(_)  => { "in the types a function takes and gives" }
+            HirItemKind::TypeAlias(_) => { "in the type a name stands for" }
+            _                         => { "in a declaration" }
+        };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"running code that depends on `{parameter}` is not available yet {place}");
         this.ctx.emit_diagnostic(refusal.at_with_label(at, "written correctly, but this runs once, before any type is given")
-            .help("in the body of a generic function, code runs for each set of types the function is used with"));
+            .help(f"code runs for each type in the body of a generic function and in the fields of a generic type: declare a struct with a field that `{this.ctx.source_text(this.owner.expression(run.called).span)}` makes, and use that struct here"));
     }
 
     /// Check what `run`, which code at `span` runs while compiling, calls, where a
@@ -686,7 +702,7 @@ implement struct BodyChecker {
     private check_code(mut &this, run: &HirRun, span: SourceSpan, expected: TypeRef) -> CheckedCode {
         const called: HirExpressionId = run.called;
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
-        const runs_in_versions: boolean = this.is_open && BodyChecker::has_versions(this.program, this.owner, this.form);
+        const runs_in_versions: boolean = this.is_open && BodyChecker::has_versions(this.ctx, this.program, this.owner, this.form);
         const waiting: i64 = this.results.waiting.length();
         mut around: [HirExpressionId] = [];
         mem::swap(&around, &this.undecided);

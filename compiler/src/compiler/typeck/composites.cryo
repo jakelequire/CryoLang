@@ -16,9 +16,9 @@ import compiler::hir::{
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, ResBase, SymbolStr };
-import compiler::typeck::{ AggregateRefusals, BodyChecker, DeclaredType, GivenTo, MemberAnswer, NamedField, StructShape };
+import compiler::typeck::{ AggregateRefusals, BodyChecker, DeclaredType, GivenTo, InstanceParts, MemberAnswer, NamedField, StructShape };
 import compiler::types::{
-    FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef,
+    EnumType, FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef,
 };
 
 /// The type the parts of an array literal have together.
@@ -229,7 +229,10 @@ implement struct BodyChecker {
             ResBase::Def(definition) => { this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_def(definition)) }
             _                        => { this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope) }
         };
-        const declared: StructShape = match (StructShape::of(this.ctx, named)) {
+        mut written: [TypeRef] = [];
+        for (argument in path.arguments.iter()) { written.push(this.written_argument(argument)); }
+        const said: TypeRef = this.literal_instance(path, named, &written, expected);
+        const declared: StructShape = match (StructShape::of(this.ctx, if (said.is_valid()) { said } else { named })) {
             Option::Some(shape) => { shape }
             Option::None        => {
                 const t: Type* = this.ctx.type_arena.lookup(named);
@@ -242,13 +245,8 @@ implement struct BodyChecker {
                 return TypeRef::invalid();
             }
         };
-        mut positions: [i64] = [];
-        for (mut i: i64 = 0; i < values.length(); i++) {
-            const at: i64 = this.field_named(&values[i], &declared);
-            if (at >= 0 && positions.contains(&at)) { this.aggregates().field_set_twice(values[i].name, values[i].span); }
-            positions.push(at);
-        }
-        const built: TypeRef = this.literal_type(id, path, named, values, &positions, &declared, expected);
+        mut positions: [i64] = this.field_positions(values, &declared);
+        const built: TypeRef = this.literal_type(id, path, named, said, &written, values, &positions, &declared);
         if (!built.is_valid()) { return built; }
         if (this.ctx.generic_registry.is_template(built)) { this.undecided.push(id); }
         match (StructShape::of(this.ctx, built)) {
@@ -291,8 +289,7 @@ implement struct BodyChecker {
     /// The field `name` as the declaration of `shape` writes it.  One whose
     /// type a later stage answers is written there, and is not in `shape`.
     written_field(&this, shape: &StructShape, name: SymbolStr) -> Option<&HirField> {
-        const definition: DefId = this.ctx.decl_index.registered_def(shape.declared);
-        const owner: &HirOwner = this.program.owner(this.program.owner_of(this.ctx.defs.table_key(definition))?);
+        const owner: &HirOwner = this.program.owner(this.program.owner_of(this.ctx.defs.table_key(shape.definition))?);
         match (&owner.item.kind) {
             HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
                 for (mut i: i64 = 0; i < declared.fields.length(); i++) {
@@ -302,6 +299,24 @@ implement struct BodyChecker {
             _ => { }
         }
         return Option::None;
+    }
+
+    /// Whether the type of the field `name`, which is not in `shape`, is not known
+    /// yet, or what says whether there is one was refused.
+    waits_for_field(&this, shape: &StructShape, name: SymbolStr) -> boolean {
+        return this.written_field(shape, name).is_some() || InstanceParts::are_refused(this.ctx, shape.definition);
+    }
+
+    /// The position of the field of `declared` that each of `values` sets, one
+    /// that is set twice refused.
+    private field_positions(mut &this, values: &[HirFieldValue], declared: &StructShape) -> [i64] {
+        mut positions: [i64] = [];
+        for (value in values.iterate_references()) {
+            const at: i64 = this.field_named(value, declared);
+            if (at >= 0 && positions.contains(&at)) { this.aggregates().field_set_twice(value.name, value.span); }
+            positions.push(at);
+        }
+        return positions;
     }
 
     /// The position of the field `value` sets, recorded for what builds it;
@@ -330,24 +345,27 @@ implement struct BodyChecker {
         return false;
     }
 
+    /// The type that a literal of `named`, written as `path` with the type
+    /// arguments `written`, builds by what it writes or what is `expected` of it;
+    /// invalid where neither says one, and its fields do.
+    private literal_instance(&this, path: &HirPath, named: TypeRef, written: &[TypeRef], expected: TypeRef) -> TypeRef {
+        if (this.writes_every(&path.arguments)) { return this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope); }
+        if (this.ctx.generic_registry.is_template(named)) { return this.expected_instance(named, written, expected); }
+        return this.ctx.type_resolver.written_bare_template(this.program, named);
+    }
+
     /// The type the literal `id` of `named` builds, with its fields checked
-    /// against it; the template itself where nothing says an instance, and
-    /// invalid where the literal waits or a field it needs was refused.
-    private literal_type(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, values: &[HirFieldValue], positions: &[i64],
-                         declared: &StructShape, expected: TypeRef) -> TypeRef {
-        mut written: [TypeRef] = [];
-        for (mut i: i64 = 0; i < path.arguments.length(); i++) { written.push(this.written_argument(path.arguments[i])); }
-        mut built: TypeRef = TypeRef::invalid();
-        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(named);
-        if (this.writes_every(&path.arguments)) {
-            built = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
-            if (!built.is_valid()) { return this.wait(id, "struct literal"); }
-        } else if (template != null) {
-            built = this.expected_instance(named, &written, expected);
-            if (!built.is_valid()) { return this.inferred_literal(id, named, template, &written, values, positions, declared); }
-        } else { built = this.ctx.type_resolver.written_bare_template(this.program, named); }
-        this.field_values(values, positions, built);
-        return built;
+    /// against it: `said`, or where that is invalid what its fields bind; the
+    /// template itself where nothing says an instance, and invalid where the
+    /// literal waits or a field it needs was refused.
+    private literal_type(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, said: TypeRef, written: &[TypeRef], values: &[HirFieldValue],
+                         positions: mut &[i64], declared: &StructShape) -> TypeRef {
+        if (!said.is_valid()) {
+            if (this.writes_every(&path.arguments)) { return this.wait(id, "struct literal"); }
+            return this.inferred_literal(id, named, this.ctx.generic_registry.template_of_type(named), written, values, positions, declared);
+        }
+        this.field_values(values, positions, said);
+        return said;
     }
 
     /// `ty`, or the value it is an address of, seen through aliases.
@@ -383,7 +401,7 @@ implement struct BodyChecker {
 
     private field_value(mut &this, value: &HirFieldValue, position: i64, shape: &StructShape, built: TypeRef) -> void {
         const wanted: TypeRef = if (position >= 0) { shape.field_type(this.ctx, position) } else { TypeRef::invalid() };
-        if (position < 0 && this.written_field(shape, value.name).is_none()) {
+        if (position < 0 && !this.waits_for_field(shape, value.name)) {
             this.aggregates().unknown_field(value.name, this.field_names(shape), built, value.span);
         }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
@@ -416,8 +434,11 @@ implement struct BodyChecker {
     /// checked as the field of the instance, as a `[]`, which says nothing,
     /// always is.
     private inferred_literal(mut &this, id: HirExpressionId, named: TypeRef, template: const TemplateEntry*, written: &[TypeRef],
-                             values: &[HirFieldValue], positions: &[i64], declared: &StructShape) -> TypeRef {
+                             values: &[HirFieldValue], positions: mut &[i64], declared: &StructShape) -> TypeRef {
         const arena: mut TypeArena* = this.ctx.type_arena;
+        // Which fields there are may depend on the arguments: one that is not
+        // declared for them all says nothing of them.
+        const varies: boolean = InstanceParts::are_of(this.ctx, named);
         const by_default: TypeRef = this.ctx.type_resolver.written_bare_template(this.program, named);
         const has_defaults: boolean = by_default != named;
         mut parameters: [TypeRef] = [];
@@ -431,7 +452,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < values.length(); i++) {
             const value: HirExpressionId = values[i].value;
             given.push(TypeRef::invalid());
-            if (this.is_empty_array(value) || (has_defaults && this.is_unsuffixed_number(value))) {
+            if ((varies && positions[i] < 0) || this.is_empty_array(value) || (has_defaults && this.is_unsuffixed_number(value))) {
                 later.push(i);
                 continue;
             }
@@ -454,6 +475,7 @@ implement struct BodyChecker {
         const built: TypeRef = if (inferred.is_valid()) { inferred } else { by_default };
         match (StructShape::of(this.ctx, built)) {
             Option::Some(shape) => {
+                if (varies) { *positions = this.field_positions(values, &shape); }
                 for (mut i: i64 = 0; i < values.length(); i++) {
                     if (!given[i].is_valid()) { continue; }
                     const wanted: TypeRef = shape.field_type(this.ctx, positions[i]);
@@ -558,8 +580,11 @@ implement struct BodyChecker {
         mut missing: [NamedField] = [];
         for (mut i: i64 = 0; i < shape.fields.length(); i++) {
             if (positions.contains(&i) || !this.is_reachable(shape, i, span, true)) { continue; }
+            const name: SymbolStr = shape.fields[i].decl_name().spelling();
+            // A name that two fields have was refused where the second is declared.
+            if (values.iterate_references().any((value: &HirFieldValue) -> boolean { return value.name == name; })) { continue; }
             if (shape.fields[i].defaulted) { defaulted.push(i); } else {
-                missing.push(NamedField { name: shape.fields[i].decl_name().spelling(), field_type: shape.field_type(this.ctx, i) });
+                missing.push(NamedField { name: name, field_type: shape.field_type(this.ctx, i) });
             }
         }
         if (!defaulted.is_empty()) { this.results.defaulted.insert(id.index, defaulted); }
@@ -605,14 +630,14 @@ implement struct BodyChecker {
                         _ => { }
                     }
                 }
-                if (names_variant && !this.is_variant(id, placed, path.relative[0].name)) { return TypeRef::invalid(); }
                 if (this.ctx.generic_registry.is_template(placed)) {
                     const instance: TypeRef = this.expected_instance(placed, &[], this.ctx.type_arena.pointer_pointee_of(expected));
-                    if (!instance.is_valid()) {
-                        this.aggregates().untyped_new(placed, if (names_variant) { f"::{this.ctx.resolve_str(path.relative[0].name)}".into_raw() } else { "" }, span);
-                        return TypeRef::invalid();
-                    }
-                    placed = instance;
+                    if (instance.is_valid()) { placed = instance; }
+                }
+                if (names_variant && !this.is_variant(id, placed, path.relative[0].name)) { return TypeRef::invalid(); }
+                if (this.ctx.generic_registry.is_template(placed)) {
+                    this.aggregates().untyped_new(placed, if (names_variant) { f"::{this.ctx.resolve_str(path.relative[0].name)}".into_raw() } else { "" }, span);
+                    return TypeRef::invalid();
                 }
                 return this.ctx.type_arena.get_pointer_to(placed);
             }
@@ -627,17 +652,17 @@ implement struct BodyChecker {
         const owner: string = this.ctx.type_resolver.message_display(named);
         const member: string = this.ctx.resolve_str(variant);
         const span: SourceSpan = this.owner.expression(id).span;
-        const t: Type* = this.ctx.type_arena.lookup(named);
-        if (t.kind != TypeKind::Enum) {
+        const declared: EnumType* = this.enum_matched(placed);
+        if (declared == null) {
             this.aggregates().new_of_no_enum(owner, member, span);
             return false;
         }
-        const at: i64 = t.as_enum().variant_index(variant);
+        const at: i64 = declared.variant_index(variant);
         if (at < 0) {
-            this.aggregates().unknown_variant(owner, variant, named, t.as_enum(), span, SourceSpan::none());
+            if (!this.lacks_variants(placed)) { this.aggregates().unknown_variant(owner, variant, placed, declared, span, SourceSpan::none()); }
             return false;
         }
-        const held: i64 = t.as_enum().variants[at].payload_types.length();
+        const held: i64 = declared.variants[at].payload_types.length();
         if (held > 0) {
             this.aggregates().variant_without_payload(member, held, span);
             return false;
