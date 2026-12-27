@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasPathRef, BoundImport, DeclaredSoFar, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasPathRef, BoundImport, DeclaredSoFar, GivenBlock, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::core::intrinsics;
 import std::core::pair::{ Pair };
@@ -132,9 +132,9 @@ type struct NameResolver {
     /// What `$` inserts, while it is visited: only there does a name stand
     /// for the code a macro is given.
     inserted: ExpressionNode*;
-    /// The parameters of the macro being walked that each take one piece of
-    /// code, and what code each takes.
-    code_parameters: [Pair<SymbolID, CodeAnnotation*>];
+    /// Whether the walk is in the code of a macro where that is declared, which is
+    /// where it is said whether what `$` inserts may stand there.
+    in_macro: boolean;
     /// The insertion that hands code on whole to another macro, while it is
     /// visited: only there does `$body` stand with none of its values.
     handed_on: ExpressionNode*;
@@ -209,7 +209,7 @@ type struct NameResolver {
             macro_callee:      null,
             run_callee:        null,
             inserted:          null,
-            code_parameters:   [],
+            in_macro:          false,
             handed_on:         null,
             in_loop:           false,
             returns:           CodeReturns::FromFunction,
@@ -3770,7 +3770,7 @@ type struct NameResolver {
     private walk_items_of_code(mut &this, code: ItemsOfCode*) -> void {
         mut inside: NameResolver = NameResolver::new(this.resolver, this.ctx);
         inside.in_placed = this.in_placed;
-        inside.code_parameters.append(&this.code_parameters);
+        inside.in_macro = this.in_macro;
         inside.typed_in_macro.append(&this.typed_in_macro);
         const before: DeclaredSoFar = this.ctx.declared_so_far();
         const said: Option<CheckAround> = if (code.is_open()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None };
@@ -5211,22 +5211,23 @@ implement trait Walk for struct NameResolver {
             const parameter: VarDecl* = DeclarationNode::var_of(node.parameters[i]);
             const taken: CodeAnnotation* = parameter.code_taken();
             const declared: SymbolID = this.ctx.resolutions.binding(node.parameters[i].id);
-            if (taken != null && !parameter.is_several()) { this.code_parameters.push(Pair::new(declared, taken)); }
+            if (taken != null && !parameter.is_several()) { this.ctx.code_parameters.insert(declared.table_key(), taken); }
             this.typed_in_macro.push(Pair::new(declared, parameter.type_annotation));
         }
         this.stamp_trait_bounds(&node.trait_bounds);
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.returns = CodeReturns::FromMacro;
         this.walked_macro = node;
+        this.in_macro = true;
         const around: WrittenRuns = this.ctx.resolutions.open_body();
         this.visit_code(node.body);
         this.ctx.resolutions.close_body(d.id, around);
         this.walked_macro = null;
+        this.in_macro = false;
         this.macros_called.clear();
         this.declared_in_forms.clear();
         this.returns = CodeReturns::FromFunction;
         this.ctx.resolutions.defer(outside);
-        this.code_parameters.clear();
         this.typed_in_macro.clear();
         this.resolver.exit_scope();
     }
@@ -5837,6 +5838,12 @@ type struct OpenItem {
     named:       NamedDefinitions;
     /// Whether a form cannot be decided without it.
     is_wanted:   boolean;
+    /// The blocks that the calls among declarations in it are given.
+    given:       [GivenBlock] = [];
+    /// Those that `$` inserts in its bodies.
+    inserted:    [NodeId] = [];
+    /// Whether these were looked for.
+    is_searched: boolean = false;
 
     static each_of(items: &[Node]) -> [OpenItem] {
         mut opened: [OpenItem] = [];
@@ -6184,12 +6191,15 @@ type struct NameResolutionPass {
                 continue;
             }
             const trial: NameTrial = ctx.begin_trial();
+            ctx.blocks_given.clear();
             resolver.resolve_item(open.item);
             resolver.check_param_projections();
             const only_follows: boolean = ctx.only_follows(&trial);
             match (ctx.end_trial(trial)) {
                 Option::Some(named) => {
                     open.is_resolved = true;
+                    open.given = [];
+                    open.given.append(&ctx.blocks_given);
                     open.named = named;
                     // What it declares itself is known with it.
                     if (!open.named.by_values.is_empty()) {
@@ -6206,6 +6216,41 @@ type struct NameResolutionPass {
         }
         resolver.check_param_projections();
         ctx.resolver.restore_scope(outside.module, outside.scope);
+    }
+
+    /// Resolve again the names in `given`, one of which was missing, and is
+    /// `unknown`: what they name.
+    static resolve_given(ctx: mut NameContext*, given: &GivenBlock, unknown: UnknownName) -> NamedDefinitions {
+        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        const outside: SourcePlace = resolver.place();
+        resolver.unknown = unknown;
+        resolver.put = given.put;
+        resolver.put_here = given.call;
+        resolver.items_of = given.items_of;
+        resolver.members_decided = given.item;
+        resolver.item_stands = given.stands;
+        resolver.in_code = true;
+        resolver.this_means = given.place.this_means;
+        ctx.resolver.restore_scope(given.place.module, given.place.scope);
+        const deferred: boolean = ctx.resolutions.defer(true);
+        mut named: NamedDefinitions = NamedDefinitions::none();
+        mut is_said: boolean = unknown == UnknownName::Refused || unknown == UnknownName::Circular;
+        if (!is_said) {
+            const trial: NameTrial = ctx.begin_trial();
+            resolver.walk_given_block(given);
+            const only_follows: boolean = ctx.only_follows(&trial);
+            match (ctx.end_trial(trial)) {
+                Option::Some(found) => { named = found; }
+                Option::None        => {
+                    ctx.resolutions.lack_names(given.block.id);
+                    is_said = unknown == UnknownName::Unsaid && !only_follows;
+                }
+            }
+        }
+        if (is_said) { resolver.walk_given_block(given); }
+        ctx.resolutions.defer(deferred);
+        ctx.resolver.restore_scope(outside.module, outside.scope);
+        return named;
     }
 
     /// The definitions `item`, of the module stood in, declares.
