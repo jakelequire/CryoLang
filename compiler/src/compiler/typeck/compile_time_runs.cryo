@@ -10,7 +10,7 @@ import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan, 
 import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirProgram, HirReport, HirRun, OwnerId };
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{ BodyChecker, CodeQuestions, CodeValue, CompilationContext, TypeckResults };
-import compiler::types::{ CompileTimeItems, OverloadId, StaticData, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeItems, FoldedInteger, OverloadId, StaticData, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::core::mem;
 
@@ -39,6 +39,10 @@ type trait CompileTimeRunner {
     /// a value that holds its text as one.  None where nothing runs, or it
     /// gave none for a reason that is reported.
     text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<String>;
+
+    /// How many elements the list that `called` gives has, run as by `run`: a
+    /// slice or an array, or a reference to one.  None as by `text`.
+    count(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<i64>;
 }
 
 /// What `$` inserts where a name stands.
@@ -202,6 +206,60 @@ implement struct BodyChecker {
         return given;
     }
 
+    /// As by `run_here`, for how many elements the list that `called` gives has.
+    private count_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> Option<i64> {
+        const around: AroundRun = this.begin_run(called, span);
+        const given: Option<i64> = runner.count(&this.results, called, span);
+        this.end_run(around);
+        return given;
+    }
+
+    /// Whether each list that `called`, which `$` at `span` inserts, takes an
+    /// element of has it; one that does not is refused.  A list or a position
+    /// that is not known is for the run of `called` to refuse.
+    private has_elements(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> boolean {
+        const (list, at): (HirExpressionId, HirExpressionId) = match (&this.owner.expression(called).kind) {
+            HirExpressionKind::Member(object, _) => { return this.has_elements(runner, object, span); }
+            HirExpressionKind::MethodCall(call)  => { return this.has_elements(runner, call.receiver, span); }
+            HirExpressionKind::Index(row, index) => { (row, index) }
+            _                                    => { return true; }
+        };
+        if (!this.has_elements(runner, list, span)) { return false; }
+        if (!this.is_list(this.behind_references(this.results.type_of(list)))) { return true; }
+        const position: FoldedInteger = match (this.run_here(runner, at, span)) {
+            CompileTimeAnswer::Given(StaticData::Integer(number)) => { number }
+            _                                                     => { return true; }
+        };
+        const count: i64 = match (this.count_here(runner, list, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return true; }
+        };
+        if (!position.negative && position.magnitude() < count as u128) { return true; }
+        this.refuse_element(list, position, count, this.owner.expression(called).span);
+        return false;
+    }
+
+    private is_list(&this, held: TypeRef) -> boolean {
+        if (this.ctx.type_arena.is_slice(held)) { return true; }
+        const array: DefId = this.ctx.declared.wellknown(LangItem::Array);
+        return array.is_valid() && this.ctx.decl_index.def_of(held, this.ctx.type_arena) == array;
+    }
+
+    /// Say that `list`, of `count` elements, has none at `position`, which is
+    /// asked for at `span`.
+    private refuse_element(&this, list: HirExpressionId, position: FoldedInteger, count: i64, span: SourceSpan) -> void {
+        const shown: string = this.ctx.source_text(this.owner.expression(list).span);
+        const at: String = f"{if (position.negative) { "-" } else { "" }}{position.magnitude()}";
+        const headline: String = match (count) {
+            0 => { f"`{shown}` is empty, and has no element {at}" }
+            1 => { f"`{shown}` has 1 element, and none at {at}" }
+            _ => { f"`{shown}` has {count} elements, and none at {at}" }
+        };
+        const nearest: String = if (position.negative) { String::from("the first is at 0") } else { f"the last is at {count - 1}" };
+        const label: String = if (count == 0) { String::from("there is nothing to insert") } else { nearest };
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, headline).at_with_label(span, label));
+    }
+
     /// Run `called`, which `code` is the check of, for `id` to be what it
     /// gives.
     private run_checked(mut &this, id: HirExpressionId, called: HirExpressionId, code: &CheckedCode, span: SourceSpan) -> void {
@@ -231,6 +289,7 @@ implement struct BodyChecker {
         const code: CheckedCode = this.check_code(called, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
         const shown: string = this.ctx.source_text(this.owner.expression(called).span);
+        if (this.is_inserted(code.given) && !this.has_elements(runner, called, span)) { return Option::None; }
         if (this.ctx.type_arena.lookup(code.given).code_kind().is_some()) {
             this.run_checked(run, called, &code, span);
             return Option::Some(InsertedRun::Piece);
@@ -261,7 +320,7 @@ implement struct BodyChecker {
             mut several: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts one piece, and `{shown}` is a list of them");
             several = several.at_with_label(span, "several pieces");
             this.ctx.emit_diagnostic(several.help(f"for each of them, write `#for (part in {shown}) {{ $part }}`")
-                .help(f"for one of them, give it a name first: `#const first = {shown}[0];`, then `$first`"));
+                .help(f"for one of them, write `(${shown}[0])`"));
             return;
         }
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{shown}` is a value");

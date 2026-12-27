@@ -9,8 +9,8 @@ import compiler::hir::{
 };
 import compiler::names::{ LangItem };
 import compiler::thir::{ ExpressionId, LoweringFailure, ScopeId, ScopeKind, ThirBlock, ThirBuilder, ThirExpressionKind, ThirFunctionUse, ThirLiteral };
-import compiler::typeck::{ BorrowOrigin, MemberAnswer };
-import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, RefMutability, TypeKind, TypeRef };
+import compiler::typeck::{ Adjustment, AdjustmentStep, BorrowOrigin, MemberAnswer };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, FoldedInteger, HirConstants, LocalInitializer, RefMutability, Type, TypeKind, TypeRef };
 
 implement struct ThirBuilder {
     /// The call `called` that `id` runs while compiling: what it gave.  A
@@ -18,7 +18,7 @@ implement struct ThirBuilder {
     /// with the call as it is written.
     compile_time_run(mut &this, id: HirExpressionId, called: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         return match (this.ctx.const_table.given_by(this.owner.id, id)) {
-            Option::Some(constant) => { this.given(this.constant(&constant, this.checked_type(id), span), this.is_kept_whole(id), span) }
+            Option::Some(constant) => { this.given(this.constant(&constant, this.checked_type(id), span), this.is_kept_whole(id) || this.is_only_read(id), span) }
             Option::None           => { this.expression(called) }
         };
     }
@@ -38,7 +38,7 @@ implement struct ThirBuilder {
     }
 
     /// The value `constant`, read where it is written at `span`: itself where
-    /// it owns nothing or `is_kept` for good, else a copy of its own, which may
+    /// it owns nothing or `is_kept` as it is, else a copy of its own, which may
     /// be changed and is released.
     private given(mut &this, constant: ExpressionId, is_kept: boolean, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         const held: TypeRef = this.type_of(constant);
@@ -89,7 +89,7 @@ implement struct ThirBuilder {
         const shown: string = this.ctx.type_resolver.message_display(held);
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, f"what this code gives has to be copied here, and `{shown}` does not implement `Clone`");
         refusal = refusal.at_with_label(span, "run while the program is compiled");
-        refusal = refusal.with_note("it is made once and lies in the program: a `const` global is that value, and anywhere else each use is a copy, which may be changed and is released");
+        refusal = refusal.with_note("it is made once and lies in the program: a `const` global is that value, and so is what a method that takes `&this` reads; anywhere else each use is a copy, which may be changed and is released");
         this.ctx.emit_diagnostic(refusal.help(f"implement `Clone` for `{shown}`, or keep the value in a `const` global and borrow it from there"));
     }
 
@@ -98,6 +98,22 @@ implement struct ThirBuilder {
         return match (&this.owner.item.kind) {
             HirItemKind::Global(declared) => { !declared.mutable && declared.initializer == Option::Some(id) }
             _                             => { false }
+        };
+    }
+
+    /// Whether what uses `id` borrows it and changes nothing: that reads a
+    /// constant where it lies.
+    private is_only_read(&this, id: HirExpressionId) -> boolean {
+        const steps: &[Adjustment] = match (this.results.adjustments.get_reference(&id.index)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        return match (&steps[0].step) {
+            AdjustmentStep::Borrow(_) => {
+                const lent: Type* = this.arena.lookup(this.decided_type(steps[0].gives));
+                lent.kind == TypeKind::Reference && lent.as_reference().mutability == RefMutability::Immutable
+            }
+            _                         => { false }
         };
     }
 
@@ -119,18 +135,23 @@ implement struct ThirBuilder {
 
     /// The value of `local`, which code that runs while compiling reads and
     /// the body around it declares: known where nothing writes the local and
-    /// what it is given is a constant.
-    known_local(mut &this, local: HirLocalId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+    /// what it is given is a constant.  `used` is the expression that names it;
+    /// none where a closure keeps it.
+    known_local(mut &this, local: HirLocalId, used: Option<HirExpressionId>, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const is_only_read: boolean = match (used) {
+            Option::Some(id) => { this.is_only_read(id) }
+            Option::None     => { false }
+        };
         const held: TypeRef = this.decided_type(this.results.local_type(local));
         match (this.known_value(local, held)) {
-            Option::Some(value) => { return this.given(this.add(value, held, span), false, span); }
+            Option::Some(value) => { return this.given(this.add(value, held, span), is_only_read, span); }
             Option::None        => { }
         }
         match (this.known_array(local, held, span)) {
             Option::Some(array) => { return Result::Ok(array); }
             Option::None        => { }
         }
-        match (this.known_part(local, span)) {
+        match (this.known_part(local, is_only_read, span)) {
             Option::Some(part) => { return part; }
             Option::None       => { }
         }
@@ -201,7 +222,7 @@ implement struct ThirBuilder {
 
     /// The part `local` names of what code gave while it was compiled, where a
     /// declaration takes that apart; none for any other local.
-    private known_part(mut &this, local: HirLocalId, span: SourceSpan) -> Option<Result<ExpressionId, LoweringFailure>> {
+    private known_part(mut &this, local: HirLocalId, is_only_read: boolean, span: SourceSpan) -> Option<Result<ExpressionId, LoweringFailure>> {
         if (this.owner.local(local).mutable) { return Option::None; }
         for (mut i: i64 = 0; i < this.owner.statements.length(); i++) {
             match (&this.owner.statements[i].kind) {
@@ -209,7 +230,7 @@ implement struct ThirBuilder {
                     // A step the check recorded makes another value of it.
                     if (this.results.adjustments.contains_key(&value.index)) { return Option::None; }
                     const constant: CompileTimeConstant = this.ctx.const_table.given_by(this.owner.id, value)?;
-                    return Option::Some(this.given(this.part_of(this.constant(&constant, this.checked_type(value), span), pattern, local, span), false, span));
+                    return Option::Some(this.given(this.part_of(this.constant(&constant, this.checked_type(value), span), pattern, local, span), is_only_read, span));
                 }
                 _ => { }
             }
