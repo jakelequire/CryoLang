@@ -15,7 +15,7 @@ namespace compiler::ast::declaration;
 import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::ast::{
     AssociatedTypeBinding, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, cryo_ast_arena_alloc, DirectiveNode, ExpressionNode, ImportStyle,
-    MacroDecl, Node, NodeId, NodeNumbering, Stmt, TraitBound, TraitRef, TypeAnnotation, Visibility, Walk, WrittenName,
+    Listed, MacroDecl, Node, NodeId, NodeNumbering, Stmt, TraitBound, TraitRef, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -97,11 +97,11 @@ type struct DeclarationNode {
     }
 
     /// The forms among the members of `d`, in the order they are written: those
-    /// of a type, a trait, an implementation or an `extern` block that is read
-    /// again once they are decided.  None for a null slot.
+    /// of a type, a trait, an implementation or an `extern` block that waits until
+    /// they are decided.  None for a null slot.
     static member_forms(d: DeclarationNode*) -> [DeclarationNode*] {
         if (d == null) { return []; }
-        const members: &[DeclarationNode*] = match (&d.kind) {
+        const members: &[Listed<DeclarationNode>] = match (&d.kind) {
             DeclKind::Struct(s) => { &s.fields }
             DeclKind::Union(u)  => { &u.fields }
             DeclKind::Enum(e)   => { &e.variants }
@@ -111,10 +111,71 @@ type struct DeclarationNode {
             _                   => { return []; }
         };
         mut forms: [DeclarationNode*] = [];
-        for (member in members.iter()) {
-            if (CompileTimeForm::in_place_of(Node::Decl(member)) != null) { forms.push(member); }
+        for (member in members.iterate_references()) {
+            if (CompileTimeForm::in_place_of(Node::Decl(member.in_any())) != null) { forms.push(member.as_written()); }
         }
         return forms;
+    }
+
+    /// The members of `d`, the forms among them too, in the order they are written.
+    static members_of(d: DeclarationNode*) -> [Node] {
+        mut members: [Node] = [];
+        match (&d.kind) {
+            DeclKind::Struct(s) => {
+                DeclarationNode::add_members(&s.fields, &members);
+                DeclarationNode::add_members(&s.methods, &members);
+                DeclarationNode::add_members(&s.constants, &members);
+            }
+            DeclKind::Union(u)  => {
+                DeclarationNode::add_members(&u.fields, &members);
+                DeclarationNode::add_members(&u.methods, &members);
+                DeclarationNode::add_members(&u.constants, &members);
+            }
+            DeclKind::Enum(e)   => { DeclarationNode::add_members(&e.variants, &members); }
+            DeclKind::Trait(t)  => {
+                DeclarationNode::add_members(&t.methods, &members);
+                for (declared in t.assoc_types.iterate_references()) { members.push(Node::AssociatedType(declared.as_written())); }
+            }
+            DeclKind::Impl(b)   => {
+                DeclarationNode::add_members(&b.methods, &members);
+                DeclarationNode::add_members(&b.constants, &members);
+                for (binding in b.assoc_bindings.iterate_references()) { members.push(Node::AssociatedTypeBinding(binding.as_written())); }
+            }
+            DeclKind::Extern(b) => {
+                DeclarationNode::add_members(&b.functions, &members);
+                DeclarationNode::add_members(&b.globals, &members);
+            }
+            _                   => { }
+        }
+        members.sort_by((a: &Node, b: &Node) -> Ordering {
+            const (first, second): (SourceSpan, SourceSpan) = (a.span(), b.span());
+            return if (first.starts_before(&second)) { Ordering::Less } else { if (second.starts_before(&first)) { Ordering::Greater } else { Ordering::Equal } };
+        });
+        return members;
+    }
+
+    private static add_members(listed: &[Listed<DeclarationNode>], into: mut &[Node]) -> void {
+        for (member in listed.iterate_references()) { into.push(Node::Decl(member.as_written())); }
+    }
+
+    /// `d`, an item that has members, before it has any: the same node, declared
+    /// once more, to be given those that the forms among its members leave.
+    static without_members(d: DeclarationNode*) -> mut DeclarationNode* {
+        const item: mut DeclarationNode* = new DeclarationNode {
+            id: d.id, span: d.span, generated: d.generated, documentation: d.documentation, source_file: d.source_file, name_span: d.name_span,
+            attached_directives: [], modifier_span: d.modifier_span, runs_code: d.runs_code,
+            kind: match (d.kind) {
+                DeclKind::Struct(s) => { DeclKind::Struct(s.without_members()) }
+                DeclKind::Union(u)  => { DeclKind::Union(u.without_members()) }
+                DeclKind::Enum(e)   => { DeclKind::Enum(e.without_members()) }
+                DeclKind::Trait(t)  => { DeclKind::Trait(t.without_members()) }
+                DeclKind::Impl(b)   => { DeclKind::Impl(b.without_members()) }
+                DeclKind::Extern(b) => { DeclKind::Extern(b.without_members()) }
+                _                   => { d.kind }
+            },
+        };
+        item.attached_directives.append(&d.attached_directives);
+        return item;
     }
 
     /// The type parameters of the type that `d` declares, or of the block that
@@ -134,15 +195,13 @@ type struct DeclarationNode {
     }
 
     /// The methods that `d`, a type or an implementation, is written with.
-    static methods_of(d: DeclarationNode*) -> [DeclarationNode*] {
-        mut methods: [DeclarationNode*] = [];
-        match (d.kind) {
-            DeclKind::Struct(s) => { methods.append(&s.methods); }
-            DeclKind::Union(u)  => { methods.append(&u.methods); }
-            DeclKind::Impl(b)   => { methods.append(&b.methods); }
-            _                   => { }
-        }
-        return methods;
+    static methods_of(d: DeclarationNode*) -> [Listed<DeclarationNode>] {
+        return match (d.kind) {
+            DeclKind::Struct(s) => { s.methods.clone() }
+            DeclKind::Union(u)  => { u.methods.clone() }
+            DeclKind::Impl(b)   => { b.methods.clone() }
+            _                   => { [] }
+        };
     }
 
     /// The generic parameter `d` is; null for a null slot.  A declaration's
@@ -383,19 +442,28 @@ type struct DeclarationNode {
         return out;
     }
 
-    find_directive(&this, name: Keyword) -> DirectiveNode* {
-        for (mut i: i64 = 0; i < this.attached_directives.length(); i++) {
-            const d: DirectiveNode* = this.attached_directives[i];
-            if (d != null && d.directive_kind.as_string().eq(name.as_string())) {
-                return d;
-            }
+    /// The directive `name` above this declaration, or above what leaves it where it
+    /// is in `pass`; null for none.
+    find_directive(&this, name: Keyword, pass: CodePass) -> DirectiveNode* {
+        const (own, given): (&[DirectiveNode*], [DirectiveNode*]) = (&this.attached_directives, pass.directives_given(this.id));
+        for (directive in own.iter().chain(given.iter())) {
+            if (directive.directive_kind.as_string().eq(name.as_string())) { return directive; }
         }
         return null;
     }
+}
 
-    has_directive(&this, name: Keyword) -> boolean {
-        return this.find_directive(name) != null;
-    }
+/// An item, and the pass over the code it is in that says what its names are.
+type struct ItemInPass {
+    declared: DeclarationNode*;
+    pass:     CodePass;
+}
+
+/// A member that an item is to hold, as it is in `pass`: written in no pass for one
+/// that is in that of the item.
+type struct HeldMember {
+    member: Node;
+    pass:   CodePass;
 }
 
 /// `new` of a declaration takes its storage from the AST arena; `delete` of
@@ -1053,11 +1121,11 @@ type struct StructDecl {
     generic_params: [DeclarationNode*];
     /// Each a declaration whose shape is `DeclKind::Field`, read through
     /// `DeclarationNode::field_of`.
-    fields:         [DeclarationNode*];
-    methods:        [DeclarationNode*];
+    fields:         [Listed<DeclarationNode>];
+    methods:        [Listed<DeclarationNode>];
     /// The constants written in the body (`const ORIGIN: Point = ...;`),
     /// each a `DeclKind::Variable` whose `owner` is this declaration.
-    constants:      [DeclarationNode*];
+    constants:      [Listed<DeclarationNode>];
     /// Synthesized field accessors for a C-imported union/bitfield blob (set
     /// only by the bindgen engine; rendered only by the vendor serializer).
     binding_accessors: [BindingAccessor];
@@ -1091,13 +1159,24 @@ type struct StructDecl {
         };
     }
 
+    /// The same declaration before it has members (`DeclarationNode::without_members`).
+    without_members(&this) -> mut StructDecl* {
+        const head: mut StructDecl* = StructDecl::new(this.name);
+        head.generic_params.append(&this.generic_params);
+        head.visibility = this.visibility;
+        head.binding_namespace = this.binding_namespace;
+        head.where_bounds = this.where_bounds.clone();
+        head.binding_accessors.append(&this.binding_accessors);
+        return head;
+    }
+
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
 
     static walk_children<V>(n: StructDecl*, v: mut &V) -> void where V: Walk {
         v.walk_name(&n.name);
         v.walk_generic_params(&n.generic_params);
-        for (mut i: i64 = 0; i < n.fields.length(); i++) { v.walk_decl(n.fields[i]); }
-        for (mut i: i64 = 0; i < n.methods.length(); i++) { v.walk_decl(n.methods[i] as DeclarationNode*); }
+        for (field in n.fields.iterate_references()) { v.walk_listed(field); }
+        for (method in n.methods.iterate_references()) { v.walk_listed(method); }
         v.walk_bounds(&n.where_bounds);
     }
 }
@@ -1120,10 +1199,10 @@ type struct UnionDecl {
     generic_params: [DeclarationNode*];
     /// Each a declaration whose shape is `DeclKind::Field`, read through
     /// `DeclarationNode::field_of`.
-    fields:         [DeclarationNode*];
-    methods:        [DeclarationNode*];
+    fields:         [Listed<DeclarationNode>];
+    methods:        [Listed<DeclarationNode>];
     /// The constants written in the body - see StructDecl.constants.
-    constants:      [DeclarationNode*];
+    constants:      [Listed<DeclarationNode>];
     /// See StructDecl.visibility.
     visibility:       Visibility;
     /// C-import alias module - see StructDecl.binding_namespace.
@@ -1145,13 +1224,23 @@ type struct UnionDecl {
         };
     }
 
+    /// The same declaration before it has members (`DeclarationNode::without_members`).
+    without_members(&this) -> mut UnionDecl* {
+        const head: mut UnionDecl* = UnionDecl::new(this.name);
+        head.generic_params.append(&this.generic_params);
+        head.visibility = this.visibility;
+        head.binding_namespace = this.binding_namespace;
+        head.where_bounds = this.where_bounds.clone();
+        return head;
+    }
+
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
 
     static walk_children<V>(n: UnionDecl*, v: mut &V) -> void where V: Walk {
         v.walk_name(&n.name);
         v.walk_generic_params(&n.generic_params);
-        for (mut i: i64 = 0; i < n.fields.length(); i++) { v.walk_decl(n.fields[i]); }
-        for (mut i: i64 = 0; i < n.methods.length(); i++) { v.walk_decl(n.methods[i] as DeclarationNode*); }
+        for (field in n.fields.iterate_references()) { v.walk_listed(field); }
+        for (method in n.methods.iterate_references()) { v.walk_listed(method); }
         v.walk_bounds(&n.where_bounds);
     }
 }
@@ -1180,13 +1269,13 @@ type struct AssocTypeDeclNode {
 type struct TraitDecl {
     name:           WrittenName;
     generic_params: [DeclarationNode*];
-    methods:        [DeclarationNode*];
+    methods:        [Listed<DeclarationNode>];
     /// The supertraits written after the name (`type trait Step : Ord`),
     /// each answered by the name layer where it is written
     /// (`Resolutions::trait_of`); the written path is never a key.
     base_traits:    [TraitRef];
     /// Associated-type members (`type Item;`). Empty for traits without any.
-    assoc_types:    [AssocTypeDeclNode*];
+    assoc_types:    [Listed<AssocTypeDeclNode>];
     /// See StructDecl.visibility.  A trait's methods have no visibility of
     /// their own: they are reachable wherever the trait is.
     visibility:        Visibility;
@@ -1200,6 +1289,15 @@ type struct TraitDecl {
             assoc_types:    [],
             visibility:     Visibility::Public,
         };
+    }
+
+    /// The same declaration before it has members (`DeclarationNode::without_members`).
+    without_members(&this) -> mut TraitDecl* {
+        const head: mut TraitDecl* = TraitDecl::new(this.name);
+        head.generic_params.append(&this.generic_params);
+        head.visibility = this.visibility;
+        head.base_traits = this.base_traits.clone();
+        return head;
     }
 
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
@@ -1217,7 +1315,8 @@ type struct TraitDecl {
     /// associated type of the name, or -1 when the trait declares none.
     assoc_type_index(&this, n: SymbolStr, pass: CodePass) -> i64 {
         for (mut i: i64 = 0; i < this.assoc_types.length(); i++) {
-            if (this.assoc_types[i] != null && this.assoc_types[i].name.spelling(pass) == n) { return i; }
+            const (declared, within): (AssocTypeDeclNode*, CodePass) = this.assoc_types[i].at(pass);
+            if (declared.name.spelling(within) == n) { return i; }
         }
         return -1;
     }
@@ -1225,12 +1324,9 @@ type struct TraitDecl {
     static walk_children<V>(n: TraitDecl*, v: mut &V) -> void where V: Walk {
         v.walk_name(&n.name);
         v.walk_generic_params(&n.generic_params);
-        for (mut i: i64 = 0; i < n.methods.length(); i++) { v.walk_decl(n.methods[i] as DeclarationNode*); }
+        for (method in n.methods.iterate_references()) { v.walk_listed(method); }
         v.walk_trait_refs(&n.base_traits);
-        for (mut i: i64 = 0; i < n.assoc_types.length(); i++) {
-            if (n.assoc_types[i] == null) { continue; }
-            v.walk_associated_type(n.assoc_types[i]);
-        }
+        for (declared in n.assoc_types.iterate_references()) { v.walk_listed_type(declared); }
     }
 }
 
@@ -1282,8 +1378,8 @@ type struct EnumDecl {
     name:           WrittenName;
     generic_params: [DeclarationNode*];
     /// Each a declaration whose shape is `DeclKind::Variant`, read through
-    /// `DeclarationNode::variant_of`; a slot may be null.
-    variants:       [DeclarationNode*];
+    /// `DeclarationNode::variant_of`.
+    variants:       [Listed<DeclarationNode>];
     /// Optional explicit discriminant type: `type enum Foo : i32 { ... }`.
     /// Null when omitted (the default integer width applies). Used by FFI
     /// enums that must round-trip through a specific C ABI width.
@@ -1309,13 +1405,24 @@ type struct EnumDecl {
         };
     }
 
+    /// The same declaration before it has members (`DeclarationNode::without_members`).
+    without_members(&this) -> mut EnumDecl* {
+        const head: mut EnumDecl* = EnumDecl::new(this.name);
+        head.generic_params.append(&this.generic_params);
+        head.visibility = this.visibility;
+        head.binding_namespace = this.binding_namespace;
+        head.where_bounds = this.where_bounds.clone();
+        head.discriminant_annotation = this.discriminant_annotation;
+        return head;
+    }
+
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
 
     static walk_children<V>(n: EnumDecl*, v: mut &V) -> void where V: Walk {
         v.walk_name(&n.name);
         v.walk_generic_params(&n.generic_params);
         v.walk_annotation(n.discriminant_annotation);
-        for (mut i: i64 = 0; i < n.variants.length(); i++) { v.walk_decl(n.variants[i]); }
+        for (variant in n.variants.iterate_references()) { v.walk_listed(variant); }
         v.walk_bounds(&n.where_bounds);
     }
 }
@@ -1396,10 +1503,10 @@ type struct ImplBlock {
     /// (the `<T>` in `implement<T> trait Iterator<T> for Range<T>`).
     /// Empty for a target that is not generic.
     target_args:    [TypeAnnotation*];
-    methods:        [DeclarationNode*];
+    methods:        [Listed<DeclarationNode>];
     /// The constants an inherent block declares for its type - see
     /// StructDecl.constants.  Always empty on a trait implementation.
-    constants:      [DeclarationNode*];
+    constants:      [Listed<DeclarationNode>];
     /// The trait being implemented. Null = inherent impl (existing form).
     /// Non-null = `implement [<T>] trait <Path>[<args>] for <Target>` form.
     /// Holds the trait reference as a TypeAnnotation so the trait's own
@@ -1421,7 +1528,7 @@ type struct ImplBlock {
 
     /// The associated types the body binds, `type Item = T;`.
     /// `TypeAnnotation::Projection(This::Item)` resolves through these.
-    assoc_bindings: [AssociatedTypeBinding*];
+    assoc_bindings: [Listed<AssociatedTypeBinding>];
 
     /// The standard trait a `with [...]` clause generated this block for,
     /// chosen by the spelling written in the clause; the head names the
@@ -1468,6 +1575,21 @@ type struct ImplBlock {
         };
     }
 
+    /// The same declaration before it has members (`DeclarationNode::without_members`).
+    without_members(&this) -> mut ImplBlock* {
+        const head: mut ImplBlock* = ImplBlock::new(this.target_type);
+        head.kind_keyword = this.kind_keyword;
+        head.kind_keyword_span = this.kind_keyword_span;
+        head.generic_params.append(&this.generic_params);
+        head.target_args.append(&this.target_args);
+        head.trait_annotation = this.trait_annotation;
+        head.where_bounds = this.where_bounds.clone();
+        head.target_type_span = this.target_type_span;
+        head.target_reference = this.target_reference;
+        head.target_reference_mutable = this.target_reference_mutable;
+        return head;
+    }
+
     is_generic(&this) -> boolean { return this.generic_params.length() > 0; }
     is_trait_impl(&this) -> boolean { return this.trait_annotation != null; }
 
@@ -1489,8 +1611,8 @@ type struct ImplBlock {
         v.walk_annotation(n.trait_annotation);
         v.walk_annotation(n.derived_entry);
         v.walk_bounds(&n.where_bounds);
-        for (binding in n.assoc_bindings.iter()) { v.walk_associated_type_binding(binding); }
-        for (mut i: i64 = 0; i < n.methods.length(); i++) { v.walk_decl(n.methods[i] as DeclarationNode*); }
+        for (binding in n.assoc_bindings.iterate_references()) { v.walk_listed_binding(binding); }
+        for (method in n.methods.iterate_references()) { v.walk_listed(method); }
     }
 }
 
@@ -1522,14 +1644,14 @@ type struct ExternBlock {
     /// system search path), false for a quoted include (`#include
     /// "foo.h"`, resolved relative to the importing file's directory).
     include_is_system: [boolean];
-    functions:       [DeclarationNode*];
+    functions:       [Listed<DeclarationNode>];
     /// Imported globals declared in this block (`mut errno: i32;`).  Held here
     /// so the block owns what it declared, but HOISTED into the top-level
     /// statement stream by the parser: they are globals whose storage lives in
     /// another object, and every later pass already knows how to handle a
     /// top-level global.  Teaching each of those passes to also look inside an
     /// extern block would be the same rule written several times.
-    globals:         [DeclarationNode*];
+    globals:         [Listed<DeclarationNode>];
 
     static new(linkage_type: string) -> mut ExternBlock* {
         return new ExternBlock {
@@ -1543,16 +1665,24 @@ type struct ExternBlock {
         };
     }
 
+    /// The same declaration before it has members (`DeclarationNode::without_members`).
+    without_members(&this) -> mut ExternBlock* {
+        const head: mut ExternBlock* = ExternBlock::new(this.linkage_type);
+        head.namespace_alias = this.namespace_alias;
+        head.binding_namespace = this.binding_namespace;
+        head.include_paths.append(&this.include_paths);
+        head.include_is_system.append(&this.include_is_system);
+        return head;
+    }
+
     static walk_children<V>(n: ExternBlock*, v: mut &V) -> void where V: Walk {
-        for (mut i: i64 = 0; i < n.functions.length(); i++) {
-            v.walk_decl(n.functions[i] as DeclarationNode*);
-        }
-        for (mut i: i64 = 0; i < n.globals.length(); i++) { v.walk_decl(n.globals[i] as DeclarationNode*); }
+        for (declared in n.functions.iterate_references()) { v.walk_listed(declared); }
+        for (declared in n.globals.iterate_references()) { v.walk_listed(declared); }
     }
 
     /// Record an imported global declared inside this block.
     add_global(mut &this, node: DeclarationNode*) -> void {
-        this.globals.push(node);
+        this.globals.push(Listed::<DeclarationNode>::written(node));
     }
 
     /// Whether this is a CImport block (extern module name := "C" { #include ... })
@@ -1579,7 +1709,7 @@ type struct ExternBlock {
     }
 
     add_function(mut &this, func_decl: DeclarationNode*) -> void {
-        this.functions.push(func_decl);
+        this.functions.push(Listed::<DeclarationNode>::written(func_decl));
     }
 }
 

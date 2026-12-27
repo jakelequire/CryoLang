@@ -39,7 +39,7 @@ namespace compiler::passes::config_gating;
 
 import compiler::ast::{
     BlockStmt, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries,
-    LiteralExpr, LiteralKind, Node, PieceOfCode, ProgramNode, Stmt, StmtKind, Walk,
+    Listed, ListKind, LiteralExpr, LiteralKind, Node, PieceOfCode, ProgramNode, Stmt, StmtKind, Walk,
 };
 import compiler::diag::{ ErrorCode, PassResult, SourceSpan };
 import compiler::modules::{ SourceContext };
@@ -321,20 +321,21 @@ type struct ConfigGatingPasses {
 
     /// Keep those of `members`, the methods, the constants or the functions of
     /// an item, whose gates hold.  A form among them stays (`gate_forms`).
-    private static gate_members(members: mut &[DeclarationNode*], blocks: mut &GatedBlocks) -> void {
-        mut kept: [DeclarationNode*] = [];
-        for (member in members.iter()) {
-            const is_kept: boolean = member == null || CompileTimeForm::in_place_of(Node::Decl(member)) != null
-                || ConfigGatingPasses::directives_active(&member.attached_directives, blocks.env);
-            if (is_kept) { kept.push(member); } else { blocks.ctx.note_inactive(member.outer_span()); }
-        }
-        if (kept.length() < members.length()) { *members = kept; }
+    private static gate_members(members: mut &[Listed<DeclarationNode>], blocks: mut &GatedBlocks) -> void {
+        members.retain((member: &Listed<DeclarationNode>) -> boolean { return ConfigGatingPasses::is_member_active(member.as_written(), blocks); });
     }
 
-    /// Gate `forms`, which stand among the members of an item, and those they
-    /// hold.  One whose gates do not hold leaves nothing; it stays, for the item
-    /// is read again with what each form in it leaves.
-    private static gate_forms(forms: &[DeclarationNode*], blocks: mut &GatedBlocks) -> void {
+    /// Whether the gates of `member`, one of an item, hold.
+    private static is_member_active(member: DeclarationNode*, blocks: mut &GatedBlocks) -> boolean {
+        if (CompileTimeForm::in_place_of(Node::Decl(member)) != null || ConfigGatingPasses::directives_active(&member.attached_directives, blocks.env)) { return true; }
+        blocks.ctx.note_inactive(member.outer_span());
+        return false;
+    }
+
+    /// Gate `forms`, which stand among the members of an item, and what they hold:
+    /// the methods and constants too where those of the item `are_gated`.  A form whose
+    /// gates do not hold leaves nothing; it stays, for it says so of the item.
+    private static gate_forms(forms: &[DeclarationNode*], are_gated: boolean, blocks: mut &GatedBlocks) -> void {
         for (written in forms.iter()) {
             const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
             if (!ConfigGatingPasses::directives_active(&written.attached_directives, blocks.env)) {
@@ -342,15 +343,22 @@ type struct ConfigGatingPasses {
                 ConfigGatingPasses::leave_nothing(Expansion::writable(written), form);
                 continue;
             }
-            for (list in form.lists().iter()) { ConfigGatingPasses::gate_forms_in(list, blocks); }
+            for (list in form.lists().iter()) { ConfigGatingPasses::gate_members_in(list, are_gated, blocks); }
         }
     }
 
-    /// Gate the forms among `members`.
-    private static gate_forms_in(members: FormEntries*, blocks: mut &GatedBlocks) -> void {
+    /// Gate `members`, which a form holds, or some code, in place of some of an
+    /// item's, as `gate_forms` does.
+    private static gate_members_in(members: FormEntries*, are_gated: boolean, blocks: mut &GatedBlocks) -> void {
         mut forms: [DeclarationNode*] = [];
         for (entry in members.entries.iter()) { if (CompileTimeForm::in_place_of(entry) != null) { forms.push(entry.as_decl()); } }
-        ConfigGatingPasses::gate_forms(&forms, blocks);
+        ConfigGatingPasses::gate_forms(&forms, are_gated, blocks);
+        if (!are_gated) { return; }
+        Expansion::writable(members).entries.retain((entry: &Node) -> boolean {
+            const member: DeclarationNode* = entry.as_decl();
+            const is_part: boolean = member == null || DeclarationNode::field_of(member) != null || DeclarationNode::variant_of(member) != null;
+            return is_part || ConfigGatingPasses::is_member_active(member, blocks);
+        });
     }
 
     /// Make `written`, which is `form`, an `#if` whose condition never holds: what
@@ -465,7 +473,7 @@ type struct ConfigGatingPasses {
                 DeclKind::Extern(written) => { ConfigGatingPasses::gate_members(&Expansion::writable(written).functions, blocks); }
                 _                         => { }
             }
-            ConfigGatingPasses::gate_forms(&DeclarationNode::member_forms(decl), blocks);
+            ConfigGatingPasses::gate_forms(&DeclarationNode::member_forms(decl), DeclarationNode::trait_of(decl) == null, blocks);
             blocks.walk_node(item);
             const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
             if (form != null) {
@@ -476,23 +484,17 @@ type struct ConfigGatingPasses {
         return kept;
     }
 
-    /// Those of `items`, read again for a module whose tree is written, that
-    /// `run` keeps.
-    static gate_items(items: &[Node], ctx: mut SourceContext*) -> [Node] {
-        mut blocks: GatedBlocks = GatedBlocks { env: CfgEnv::from_ctx(ctx), ctx: ctx };
-        return ConfigGatingPasses::active_items(items, &blocks);
-    }
-
     /// Gate `items`, which some code puts among a file's declarations.
     static gate_items_put(items: FormEntries*, ctx: mut SourceContext*) -> void {
         mut blocks: GatedBlocks = GatedBlocks { env: CfgEnv::from_ctx(ctx), ctx: ctx };
         ConfigGatingPasses::gate_entries(items, &blocks);
     }
 
-    /// Gate the forms among `members`, which some code puts in an item.
-    static gate_members_put(members: FormEntries*, ctx: mut SourceContext*) -> void {
+    /// Gate `members`, which some code puts in `list`, among those of an item.
+    static gate_members_put(members: FormEntries*, list: ListKind, ctx: mut SourceContext*) -> void {
         mut blocks: GatedBlocks = GatedBlocks { env: CfgEnv::from_ctx(ctx), ctx: ctx };
-        ConfigGatingPasses::gate_forms_in(members, &blocks);
+        ConfigGatingPasses::gate_members_in(members, list != ListKind::TraitMembers, &blocks);
+        for (member in members.entries.iter()) { blocks.walk_node(member); }
     }
 
     /// Drop from `code`, which no module's tree has, what `run` drops from one.

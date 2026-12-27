@@ -11,11 +11,11 @@ import compiler::ast::{
     AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssociatedTypeBinding, AssocTypeDeclNode, BlockStmt, CallExpr, CodePass,
     DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumDecl, EnumVariant,
     Expansion, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedPart,
-    IntrinsicDecl, KindKeyword, ListKind, MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, ProgramNode,
-    ReceiverForm, ReferenceAnnotation, StaticAssertItem, StaticMatchArmNode, StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound,
+    IntrinsicDecl, KindKeyword, Listed, ListKind, MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, Node, NodeId, NodeNumbering, ProgramNode,
+    ReceiverForm, ReferenceAnnotation, StaticAssertItem, StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound,
     TraitDecl, TraitRef, TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName, WrittenPath,
 };
-import compiler::parser::{ DeriveClause, Parser, ReadName };
+import compiler::parser::{ DeriveClause, ItemOpened, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, QualifiedName, SymbolStr };
 import std::ffi::libc;
@@ -89,8 +89,6 @@ implement struct Parser {
         mut sub: Parser = Parser::new(tokens, this.source_file, this.ctx);
         sub.reads_text = this.reads_text;
         sub.pasted = this.pasted;
-        sub.known_names.append(&this.known_names);
-        sub.has_only_stand_ins = this.has_only_stand_ins;
         return sub;
     }
 
@@ -365,7 +363,9 @@ implement struct Parser {
                 this.synchronize();
                 if (this.items_end(in_braces)) { break; }
             }
-            const (opens_at, inserted_before): (i64, i64) = (this.pos, this.inserted_names.length());
+            const opened: ItemOpened = ItemOpened {
+                at: this.pos, nodes: NodeNumbering::here(), inserted: this.inserted_names.length(), awaited: this.awaited_implementations.length(),
+            };
 
             // Collect doc comments before each top-level item
             this.collect_doc_comments();
@@ -447,7 +447,7 @@ implement struct Parser {
             }
             previous_item_failed = this.error_count != errors_before;
             if (this.waits_for_members && !previous_item_failed && !node.is_null()) {
-                items.push(this.item_that_waits(node.as_decl(), opens_at, inserted_before));
+                items.push(this.item_that_waits(node.as_decl(), &opened));
                 continue;
             }
             this.waits_for_members = false;
@@ -1584,40 +1584,53 @@ implement struct Parser {
     /// among the fields of a struct or a union, the variants of an enum, and the
     /// methods or functions of any other.
     static hold_members(item: DeclarationNode*, members: &[Node]) -> void {
-        for (member in members.iter()) {
-            const declaration: DeclarationNode* = member.as_decl();
-            const is_constant: boolean = DeclarationNode::var_of(declaration) != null;
-            const is_method: boolean = DeclarationNode::method_of(declaration) != null;
-            match (item.kind) {
-                DeclKind::Struct(n) => {
-                    const held: mut StructDecl* = Expansion::writable(n);
-                    if (is_method) { held.methods.push(declaration); } else { if (is_constant) { held.constants.push(declaration); } else { held.fields.push(declaration); } }
-                }
-                DeclKind::Union(n)  => {
-                    const held: mut UnionDecl* = Expansion::writable(n);
-                    if (is_method) { held.methods.push(declaration); } else { if (is_constant) { held.constants.push(declaration); } else { held.fields.push(declaration); } }
-                }
-                DeclKind::Enum(n)   => { Expansion::writable(n).variants.push(declaration); }
-                DeclKind::Trait(n)  => {
-                    match (member) {
-                        Node::AssociatedType(declared) => { Expansion::writable(n).assoc_types.push(declared); }
-                        _                              => { Expansion::writable(n).methods.push(declaration); }
-                    }
-                }
-                DeclKind::Impl(n)   => {
-                    const held: mut ImplBlock* = Expansion::writable(n);
-                    match (member) {
-                        Node::AssociatedTypeBinding(binding) => { held.assoc_bindings.push(binding); }
-                        _ if (is_constant)                   => { held.constants.push(declaration); }
-                        _                                    => { held.methods.push(declaration); }
-                    }
-                }
-                DeclKind::Extern(n) => {
-                    if (is_constant) { Expansion::writable(n).add_global(declaration); } else { Expansion::writable(n).add_function(declaration); }
-                }
-                _                   => { }
+        for (member in members.iter()) { Parser::hold_member(item, member, CodePass::as_written()); }
+    }
+
+    /// Have `item` hold `member` among those of its kind, as it is in `pass`:
+    /// written in no pass for one that is in that of `item`.
+    static hold_member(item: DeclarationNode*, member: Node, pass: CodePass) -> void {
+        const declaration: DeclarationNode* = member.as_decl();
+        const listed: Listed<DeclarationNode> = Listed::<DeclarationNode>::left(declaration, pass);
+        const is_constant: boolean = DeclarationNode::var_of(declaration) != null;
+        const is_method: boolean = DeclarationNode::method_of(declaration) != null;
+        match (item.kind) {
+            DeclKind::Struct(n) => {
+                const held: mut StructDecl* = Expansion::writable(n);
+                if (is_method) { held.methods.push(listed); } else { if (is_constant) { Parser::hold_constant(item, &held.constants, listed); } else { held.fields.push(listed); } }
             }
+            DeclKind::Union(n)  => {
+                const held: mut UnionDecl* = Expansion::writable(n);
+                if (is_method) { held.methods.push(listed); } else { if (is_constant) { Parser::hold_constant(item, &held.constants, listed); } else { held.fields.push(listed); } }
+            }
+            DeclKind::Enum(n)   => { Expansion::writable(n).variants.push(listed); }
+            DeclKind::Trait(n)  => {
+                match (member) {
+                    Node::AssociatedType(declared) => { Expansion::writable(n).assoc_types.push(Listed::<AssocTypeDeclNode>::left(declared, pass)); }
+                    _                              => { Expansion::writable(n).methods.push(listed); }
+                }
+            }
+            DeclKind::Impl(n)   => {
+                const held: mut ImplBlock* = Expansion::writable(n);
+                match (member) {
+                    Node::AssociatedTypeBinding(binding) => { held.assoc_bindings.push(Listed::<AssociatedTypeBinding>::left(binding, pass)); }
+                    _ if (is_constant)                   => { Parser::hold_constant(item, &held.constants, listed); }
+                    _                                    => { held.methods.push(listed); }
+                }
+            }
+            DeclKind::Extern(n) => {
+                const held: mut ExternBlock* = Expansion::writable(n);
+                if (is_constant) { held.globals.push(listed); } else { held.functions.push(listed); }
+            }
+            _                   => { }
         }
+    }
+
+    /// Add `constant`, a member of `item`, to `constants`, those of the item: a
+    /// type's constant says that its type has it, so no module scope binds its name.
+    private static hold_constant(item: DeclarationNode*, constants: mut &[Listed<DeclarationNode>], constant: Listed<DeclarationNode>) -> void {
+        Expansion::writable(DeclarationNode::var_of(constant.in_any())).owner = item;
+        constants.push(constant);
     }
 
     /// Parse the members of a type, or of a form among them, up to the `}`:
@@ -2126,7 +2139,7 @@ implement struct Parser {
             }
             if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
 
-            if (this.at_declaration_form() && !this.at_known_variant()) {
+            if (this.at_declaration_form()) {
                 this.parse_member_form(ListKind::Variants, &pending_dirs, doc, &variants);
                 continue;
             }
@@ -2980,7 +2993,7 @@ implement struct Parser {
             // binding).
             if (this.check(TokenType::KwType)) {
                 const keyword: Token = this.advance(); // consume 'type'
-                this.refuse_directives_on_type(&pending_dirs, false);
+                this.refuse_directives_on_type(&pending_dirs);
                 const name: ReadName = this.read_name("associated type name");
                 this.consume(TokenType::Equal, "`=`");
                 const bound_ann: TypeAnnotation* = this.parse_type_annotation();
@@ -3299,34 +3312,31 @@ implement struct Parser {
     }
 
     /// List a struct's, union's or inherent `implement` block's constants
-    /// among the module's items, each marked with the declaration that owns
-    /// it: a type's constant is a global like any other, so every pass that
-    /// handles the module's globals handles it, while its `owner` keeps any
-    /// module scope from binding its name.
+    /// among the module's items: a type's constant is a global like any other,
+    /// so every pass that handles the module's globals handles it.
     static hoist_type_constants(items: mut &[Node], node: DeclarationNode*) -> void {
         if (node == null) { return; }
         match (&node.kind) {
-            DeclKind::Struct(s) => { Parser::hoist_owned_constants(items, node, &s.constants); }
-            DeclKind::Union(u)  => { Parser::hoist_owned_constants(items, node, &u.constants); }
-            DeclKind::Impl(b)   => { Parser::hoist_owned_constants(items, node, &b.constants); }
+            DeclKind::Struct(s) => { Parser::hoist_owned_constants(items, &s.constants); }
+            DeclKind::Union(u)  => { Parser::hoist_owned_constants(items, &u.constants); }
+            DeclKind::Impl(b)   => { Parser::hoist_owned_constants(items, &b.constants); }
             _                   => { }
         }
     }
 
-    static hoist_owned_constants(items: mut &[Node], owner: DeclarationNode*, constants: &[DeclarationNode*]) -> void {
-        for (mut i: i64 = 0; i < constants.length(); i++) {
-            Expansion::writable(DeclarationNode::var_of(constants[i])).owner = owner;
-            items.push(Node::Decl(constants[i]));
-        }
+    private static hoist_owned_constants(items: mut &[Node], constants: &[Listed<DeclarationNode>]) -> void {
+        for (constant in constants.iterate_references()) { items.push(Node::Decl(constant.as_written())); }
     }
 
     /// List an `extern "C"` block's globals among the module's items.  Only
     /// their storage is elsewhere, so every pass that handles the module's
-    /// globals handles them, and none looks inside the block for them.
+    /// globals handles them, and none looks inside the block for them.  One that a
+    /// form left there in a pass of its own is no item beside the block: it is listed
+    /// with that pass.
     static hoist_extern_globals(items: mut &[Node], node: DeclarationNode*) -> void {
         const blk: ExternBlock* = DeclarationNode::extern_of(node);
         if (blk == null) { return; }
-        for (mut i: i64 = 0; i < blk.globals.length(); i++) { items.push(Node::Decl(blk.globals[i])); }
+        for (declared in blk.globals.iterate_references()) { if (declared.is_of_item()) { items.push(Node::Decl(declared.as_written())); } }
     }
 
     /// Parse an intrinsic declaration:
