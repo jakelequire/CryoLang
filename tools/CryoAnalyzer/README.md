@@ -51,6 +51,36 @@ that runs to the end, so a project's mode follows how long it takes on
 your machine. Until an analysis finishes, questions are answered from the
 last one, with positions carried over to the text you have typed since.
 
+## What a macro call becomes
+
+With the cursor on the name of a macro, as in `guard!(...)`, the lightbulb
+offers **Show what `guard!` becomes**. It opens the code the compiler puts in
+place of the call, beside your file. **Cryo: Show What the Macro Call Becomes**
+does the same from anywhere in the call. It is the text `cryo expand` prints
+for the call.
+
+A macro with an `#if` or a `#for` becomes what code that runs while compiling
+decides, so for a call of one the editor has to be allowed to run that code.
+
+## Code that runs while compiling
+
+What a call such as `#table()`, an `#if` or an `#error` comes to is known
+only once its code has run. The editor runs none of a project's code until
+you allow it. The first time you save a file of a project that has such code,
+the editor asks whether to run it. If you allow it, the code runs after each
+save, in a process of its own, and its errors are shown with the others. They
+stay, moved along with their lines, until the next save.
+
+The code has 5 seconds in all after each save. Code still running then is
+stopped, the editor says which call it was, and what the last whole run found
+stays. A build has no such limit. Code run to show what a macro
+call becomes has the same 5 seconds.
+
+The answer holds for the folder you have open, and is kept by the editor on
+this computer, never in the project: a project you download cannot allow
+itself. **Cryo: Choose Whether Compile-Time Code Runs on Save** changes it.
+Allow it only for a project you trust, as you would before building it.
+
 ## Settings
 
 | Setting | Default | What it does |
@@ -60,11 +90,14 @@ last one, with positions carried over to the text you have typed since.
 | `cryo.languageServer.debug` | `false` | Log the compiler's work at debug level, to the "CryoLSP" output channel or the log file. |
 | `cryo.languageServer.logFile` | `""` | Write the server's log to this file instead of the output channel. |
 | `cryo.languageServer.analyseWhileTypingLimit` | empty (3000) | Analyse a project while you type when its analysis takes at most this many milliseconds; `0` analyses only on save. |
+| `cryo.languageServer.codeRunLimit` | empty (5000) | How long a project's compile-time code may run after each save, in milliseconds, once you have allowed it; `0` gives it any time. |
 
 ## Commands
 
 - **Cryo: Restart Language Server**, **Cryo: Shutdown Language Server**
 - **Cryo: Show Output**: the server's log.
+- **Cryo: Choose Whether Compile-Time Code Runs on Save**: for the folder the
+  open file is in.
 - **Cryo: Toggle Method Signatures in Hover** (`Shift+Alt+M`)
 
 ## Licence

@@ -39,8 +39,6 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::cmp::{ Ordering };
 import std::core::hash::{ FnvHasher };
-import std::fs::file::{ File };
-import std::fs::path::{ Path };
 
 /// Where a piece of code is written.
 type struct CodePlace {
@@ -177,6 +175,8 @@ type struct ExpandedSource {
     /// The file that is printed, and how it names what the program declares.
     file:  string;
     names: NamesInFile;
+    /// The one call whose text is asked for, where that is all that is.
+    asked: Option<NodeId>;
     codes: [FilledCode];
     files: HashMap<string, mut FileText*, GlobalAllocator, FnvHasher>;
     /// What each site that was pasted became, by its number.
@@ -195,20 +195,40 @@ type struct ExpandedSource {
     /// The text of the file `written` is the tree of, in the checked program
     /// of `ctx`, with its macro calls filled in.
     static text_of(ctx: CompilationContext*, written: ProgramNode*, file: string) -> String {
-        const names: NamesInFile = NamesInFile { ctx: ctx, module: ctx.module_graph.module_of_file(file) };
-        const program: mut ExpandedSource* = new ExpandedSource {
-            ctx: ctx, file: file, names: names, codes: [FilledCode::of_file()],
-            files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
-            pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
-            texts: ConstantText::of_file(names), filled: FilledText::new(), loops: 0, undecided: 0,
-        };
-        mut filler: CodeFiller = CodeFiller::over(program, file, CodePlace::of_file(), Option::None);
-        filler.walk_program(written);
-        mut pieces: [TextPiece] = filler.edited(0, filler.text.source.length());
+        const program: mut ExpandedSource* = ExpandedSource::over(ctx, file, Option::None);
+        mut pieces: [TextPiece] = program.pieces_of(written);
         const text: String = program.filled.written(&pieces);
         program.release();
         delete program;
         return text;
+    }
+
+    /// What the macro call `call`, written in the file `written` is the tree of,
+    /// becomes: the part of `text_of` that stands in its place.  None where the
+    /// call stays as it is written, or stands in code the program does not have.
+    static text_of_call(ctx: CompilationContext*, written: ProgramNode*, file: string, call: NodeId) -> Option<String> {
+        const program: mut ExpandedSource* = ExpandedSource::over(ctx, file, Option::Some(call));
+        mut pieces: [TextPiece] = program.pieces_of(written);
+        const text: Option<String> = program.filled.asked(&pieces);
+        program.release();
+        delete program;
+        return text;
+    }
+
+    private static over(ctx: CompilationContext*, file: string, asked: Option<NodeId>) -> mut ExpandedSource* {
+        const names: NamesInFile = NamesInFile { ctx: ctx, module: ctx.module_graph.module_of_file(file) };
+        return new ExpandedSource {
+            ctx: ctx, file: file, names: names, asked: asked, codes: [FilledCode::of_file()],
+            files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
+            pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
+            texts: ConstantText::of_file(names), filled: FilledText::new(), loops: 0, undecided: 0,
+        };
+    }
+
+    private pieces_of(mut &this, written: ProgramNode*) -> [TextPiece] {
+        mut filler: CodeFiller = CodeFiller::over(&this as mut ExpandedSource*, this.file, CodePlace::of_file(), Option::None);
+        filler.walk_program(written);
+        return filler.edited(0, filler.text.source.length());
     }
 
     private static decided_places(lowering: &HirLowering) -> HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher> {
@@ -310,10 +330,7 @@ type struct ExpandedSource {
             Option::Some(read) => { return read; }
             Option::None       => { }
         }
-        const text: String = match (File::read_text(Path::from(file))) {
-            Result::Ok(text) => { text }
-            Result::Err(_)   => { String::new() }
-        };
+        const text: String = String::from(this.ctx.file_text(file));
         const read: mut FileText* = new FileText { brackets: BracketPairs::of(text.as_str()), source: SourceText::of(text) };
         this.files.insert(file, read);
         return read;
@@ -1044,8 +1061,13 @@ type struct CodeFiller {
     /// around the call is used with: the call stays as it is written.
     private expanded(&this, e: ExpressionNode*, call: &MacroCall) -> Option<FilledPiece> {
         const before: i64 = this.program.undecided;
-        const piece: FilledPiece = this.pasted_code(e, call);
-        return if (this.program.undecided == before) { Option::Some(piece) } else { Option::None };
+        mut piece: FilledPiece = this.pasted_code(e, call);
+        if (this.program.undecided != before) { return Option::None; }
+        if (this.program.asked == Option::Some(e.id)) {
+            piece.pieces.insert(0, TextPiece::AskedStart);
+            piece.pieces.push(TextPiece::AskedEnd);
+        }
+        return Option::Some(piece);
     }
 
     private pasted_code(&this, e: ExpressionNode*, call: &MacroCall) -> FilledPiece {

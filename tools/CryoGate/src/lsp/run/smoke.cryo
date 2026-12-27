@@ -40,6 +40,7 @@ import std::time::duration::{ Duration };
 import cryogate::core::host::{ Host };
 import cryogate::core::text::{ Text };
 import cryogate::core::tree::{ Tree };
+import cryogate::lsp::run::code_runs::{ CodeRunChecks };
 import cryogate::lsp::fixture::{ Fixture };
 import cryogate::lsp::judges::{ Judgement, Judges, SaidText };
 import cryogate::lsp::reading::{ Reading };
@@ -123,6 +124,7 @@ public type struct Smoke {
             run.logging(&tally);
             run.during_analysis(&tally);
             run.while_typing(&tally);
+            run.code_runs(&tally);
             run.outside_project(&tally);
             run.retention(&tally);
             const jump: PathBuf = fixtures.as_path().join(Str::new("stdlib_jump"));
@@ -431,6 +433,33 @@ public type struct Smoke {
             }
             Smoke::shutdown(&server, tally, label);
             server.stop();
+            Smoke::report_errors(&server, tally, failed_before);
+        }
+    }
+
+    /// The code a project runs while compiling, run when a file is saved once
+    /// the user allows it (`CodeRunChecks`).
+    private code_runs(&this, tally: mut &Tally) -> void {
+        const label: Str = Str::new("code that runs while compiling");
+        tally.say(String::from_str(label));
+        const failed_before: i64 = tally.failed;
+        const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+            Result::Ok(directory) => { directory }
+            Result::Err(error)    => { tally.check(false, f"{label}: a scratch directory".as_str(), error.describe()); return; }
+        };
+        for (asks in [true, false]) {
+            mut server: Server = match (this.start(tally, scratch.path().as_str(), this.stdlib.as_str(), Option::None)) {
+                Option::Some(server) => { server }
+                Option::None         => { return; }
+            };
+            const options: Str = if (asks) { Str::new("{\"runCode\":[],\"codeRunLimit\":2000}") } else { Str::new("{}") };
+            const _: Value = Smoke::initialize_with(&server, scratch.path().as_str(), options, tally, label);
+            mut checks: CodeRunChecks = CodeRunChecks::new(scratch.path(), label);
+            if (asks) { checks.asked(&server, tally); } else { checks.never_asked(&server, tally); }
+            const id: i32 = server.id();
+            Smoke::shutdown(&server, tally, label);
+            server.stop();
+            if (asks) { checks.left_nothing(id, tally); }
             Smoke::report_errors(&server, tally, failed_before);
         }
     }
@@ -949,6 +978,7 @@ public type struct Smoke {
             }
             return;
         }
+        if (method == "filledCall") { Smoke::run_filled_call(server, fixture, check, tally, label); return; }
         if (method == "formatting") {
             const uri: String = fixture.uri(Reading::text(check, Str::new("file")));
             const params: String = f"{{\"textDocument\":{{\"uri\":{Frames::quoted(uri.as_str()).as_str()}}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}";
@@ -1057,6 +1087,35 @@ public type struct Smoke {
         };
         if (method == "prepareRename") { tally.judged(Judges::prepare_rename(fixture, check, result), label); return; }
         tally.judged(Judges::rename(fixture, check, result), label);
+    }
+
+    /// Ask what the macro call at the check's place becomes, and whether the
+    /// action that shows it is offered there.
+    private static run_filled_call(server: mut &Server, fixture: mut &Fixture, check: Value*, tally: mut &Tally, label: Str) -> void {
+        const place: Pair<String, Position> = match (fixture.at(Reading::text(check, Str::new("at")))) {
+            Result::Ok(place)   => { place }
+            Result::Err(reason) => { tally.check(false, label, reason.as_str()); return; }
+        };
+        const uri: String = fixture.uri(place.first.as_str());
+        const answer: Option<Value> = server.request(Str::new("cryo/filledCall"), Smoke::at_position(uri.as_str(), &place.second).as_str(), Smoke::COLD_SECONDS);
+        const shown: String = Smoke::shown(&answer);
+        match (Smoke::result_object(&answer)) {
+            Option::Some(result) => {
+                const field: Str = Str::new(if (Reading::has_text(check, Str::new("message"))) { "message" } else { "content" });
+                const said: Str = Reading::text(result, field);
+                const wanted: Str = Reading::text(check, field);
+                const holds: boolean = if (field == "message") { said.contains(wanted) } else { said == wanted };
+                tally.check(holds, label, f"want {field} '{wanted}', got {shown.as_str()}".as_str());
+            }
+            Option::None         => { tally.check(false, label, f"no result: {shown.as_str()}".as_str()); return; }
+        }
+        const at: String = place.second.json();
+        const params: String = f"{{\"textDocument\":{{\"uri\":{Frames::quoted(uri.as_str()).as_str()}}},\"range\":{{\"start\":{at.as_str()},\"end\":{at.as_str()}}},\"context\":{{\"diagnostics\":[]}}}}";
+        const actions: Option<Value> = server.request(Str::new("textDocument/codeAction"), params.as_str(), Smoke::COLD_SECONDS);
+        const offered: String = Smoke::shown(&actions);
+        const title: Str = Reading::text(check, Str::new("offered"));
+        const is_right: boolean = if (title.is_empty()) { !offered.as_str().contains("cryo.showFilledCall") } else { offered.as_str().contains(title) };
+        tally.check(is_right, f"{label}: its action".as_str(), f"want '{title}', got {offered.as_str()}".as_str());
     }
 
     /// A `codeAction` check: wait for a diagnostic of `code` underlining
@@ -1268,7 +1327,7 @@ public type struct Smoke {
 
     /// The newest notification `method`, about the document `uri` when
     /// `uri` is not empty, among those filed so far.
-    private static newest(server: mut &Server, method: Str, uri: Str) -> Option<i64> {
+    public static newest(server: mut &Server, method: Str, uri: Str) -> Option<i64> {
         server.take_waiting();
         mut index: i64 = server.notifications.length() - 1;
         while (index >= 0) {
@@ -1457,7 +1516,7 @@ public type struct Smoke {
         };
     }
 
-    private static shown(answer: &Option<Value>) -> String {
+    public static shown(answer: &Option<Value>) -> String {
         return Reading::shown(answer.as_reference());
     }
 
