@@ -1,0 +1,94 @@
+/// A value that a statement drops though it must be used: one of a type marked
+/// `![must_use]`, or what a function marked so returns (W0017).
+///
+/// What a macro's call gives is dropped by whoever writes the call, so the
+/// warning is of the call and not of the macro's last line.
+
+namespace compiler::typeck::discards;
+
+import compiler::hir::{ HirExpression, HirExpressionId, HirExpressionKind, HirOrigin };
+import compiler::names::{ DefId };
+import compiler::typeck::{ BodyChecker };
+import compiler::types::{ TypeRef };
+import std::collections::string::{ String };
+
+implement struct BodyChecker {
+    /// Keep that `given` is the value of the macro's call `call`, which a
+    /// statement drops: where it has one, the value of its last line or of
+    /// each of its arms is.
+    give_for(mut &this, call: HirExpressionId, given: HirExpressionId) -> void {
+        match (&this.owner.expression(given).kind) {
+            HirExpressionKind::Block(block)         => { if (block.gives_value) { this.give_last_for(call, given); } }
+            HirExpressionKind::Match(_, arms)       => { for (arm in arms.iterate_references()) { this.give_last_for(call, arm.body); } }
+            HirExpressionKind::StaticMatch(choice)  => { for (arm in choice.arms.iterate_references()) { this.give_last_for(call, arm.body); } }
+            _                                       => { this.dropped_calls.insert(given.index, call); }
+        }
+    }
+
+    /// Keep that the value of the block `given`, its last line's, is the value of
+    /// `call`; nothing where it has none.
+    private give_last_for(mut &this, call: HirExpressionId, given: HirExpressionId) -> void {
+        match (this.owner.value_of(given)) {
+            Option::Some(last) => { this.give_for(call, last); }
+            Option::None       => { }
+        }
+    }
+
+    /// Warn of the statement `id`, which drops a value of type `dropped`,
+    /// where its type or the function it calls is marked `![must_use]`.
+    warn_discarded(&this, id: HirExpressionId, dropped: TypeRef) -> void {
+        const written: &HirExpression = this.owner.expression(id);
+        if (!dropped.is_valid() || written.origin == HirOrigin::Generated || this.owner.origin == HirOrigin::Generated) { return; }
+        const callee: HirExpressionId = match (&written.kind) {
+            // What an assignment stores, the place holds.
+            HirExpressionKind::Assign(_, _) | HirExpressionKind::AssignWith(_, _, _) => { return; }
+            HirExpressionKind::Call(called, _) => { called }
+            _                                  => { id }
+        };
+        mut given_by: Option<String> = Option::None;
+        if (!this.must_be_used(this.ctx.decl_index.def_of(dropped, this.ctx.type_arena))) {
+            const definition: DefId = match (this.results.functions.get(&callee.index)) {
+                Option::Some(called) => { called.definition(this.ctx) }
+                Option::None         => { return; }
+            };
+            if (!this.must_be_used(definition)) { return; }
+            given_by = Option::Some(f"the value `{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(definition))}` returns");
+        }
+        const call: Option<HirExpressionId> = this.dropped_calls.get(&id.index);
+        const statement: HirExpressionId = call.unwrap_or(id);
+        if (call.is_some()) { given_by = this.value_of_call(statement); }
+        this.refusals.discarded(dropped, given_by,
+            this.owner.expression(statement).span, if (this.may_be_tried(dropped)) { this.tried(statement) } else { Option::None });
+    }
+
+    /// The call `id` as it is written, with a `?` after it; none for what is
+    /// no call.
+    private tried(&this, id: HirExpressionId) -> Option<String> {
+        const written: &HirExpression = this.owner.expression(id);
+        return match (&written.kind) {
+            HirExpressionKind::Call(_, _) | HirExpressionKind::MethodCall(_) | HirExpressionKind::Site(_) => { Option::Some(f"{this.ctx.written_text(written.span)}?;") }
+            HirExpressionKind::Await(_)                                                                   => { Option::Some(f"({this.ctx.written_text(written.span)})?;") }
+            _                                                                                             => { Option::None }
+        };
+    }
+
+    /// The value of the macro's call `id`, as a message names it.
+    private value_of_call(&this, id: HirExpressionId) -> Option<String> {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Site(site) => {
+                const called: i64 = this.results.pasted.get_reference(&id.index)?.called;
+                Option::Some(f"the value `{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(site.macros[called].definition))}!` gives")
+            }
+            _                             => { Option::None }
+        };
+    }
+
+    /// Whether `definition` is marked `![must_use]`.
+    private must_be_used(&this, definition: DefId) -> boolean {
+        if (!definition.is_valid()) { return false; }
+        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(owner) => { this.program.owner(owner).item.has_directive("must_use") }
+            Option::None        => { false }
+        };
+    }
+}

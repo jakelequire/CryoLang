@@ -23,6 +23,7 @@ import compiler::hir::{
 };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::types::{ CallableBound, MeasuredType, ResolutionContext, Type, TypeChecker, TypeKind, TypeRef };
+import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 
 type struct BodyChecker {
@@ -86,6 +87,9 @@ type struct BodyChecker {
     called_members: [HirExpressionId];
     /// The code `#if` chose that is being checked, one in another.
     chosen: [HirExpressionId];
+    /// The macro's call that each expression is the value of, where a statement
+    /// drops what the call gives.
+    dropped_calls: HashMap<u32, HirExpressionId>;
     /// The form of its function it is, one that takes closures; none for the
     /// function as it is written.
     form:     Option<u32>;
@@ -114,7 +118,7 @@ type struct BodyChecker {
             returned_as: Option::None, checker: checker, literals: LiteralRules { ctx: ctx },
             refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
             receiver: ReceiverForm::NotReceiver, reached: true, has_undecided_end: false, has_refused_run: false, left: [], continued: [],
-            written_through: [], undecided: [], held_up: 0, decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [], called_members: [], chosen: [],
+            written_through: [], undecided: [], held_up: 0, decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [], called_members: [], chosen: [], dropped_calls: HashMap::<u32, HirExpressionId>::new(),
             form: Option::None, version: ctx.versions.of(id), runs: 0, running: Option::None, code_held: [], lambda_depth: 0,
             measures: false,
         };
@@ -386,9 +390,13 @@ type struct BodyChecker {
         }
     }
 
-    /// Check `chosen`, what something known while compiling came to, whose value
-    /// is dropped.
-    private chosen_dropped(mut &this, chosen: HirExpressionId) -> TypeRef {
+    /// Check `chosen`, what `id`, known while compiling, came to, whose value is
+    /// dropped.
+    private chosen_dropped(mut &this, id: HirExpressionId, chosen: HirExpressionId) -> TypeRef {
+        match (this.dropped_calls.get(&id.index)) {
+            Option::Some(call) => { this.give_for(call, chosen); }
+            Option::None       => { }
+        }
         this.chosen.push(chosen);
         const given: TypeRef = this.dropped(chosen);
         this.chosen.pop();
@@ -402,13 +410,16 @@ type struct BodyChecker {
             HirExpressionKind::StaticMatch(choice)                  => { this.static_statement(id, &choice) }
             HirExpressionKind::Site(site)                           => {
                 match (this.paste(id, &site)) {
-                    Option::Some(pasted) => { this.dropped(pasted) }
+                    Option::Some(pasted) => {
+                        this.give_for(this.dropped_calls.get(&id.index).unwrap_or(id), pasted);
+                        this.dropped(pasted)
+                    }
                     Option::None         => { TypeRef::invalid() }
                 }
             }
             HirExpressionKind::Choice(choice)                       => {
                 match (this.choose(id, choice.id)) {
-                    Option::Some(chosen) => { this.chosen_dropped(chosen) }
+                    Option::Some(chosen) => { this.chosen_dropped(id, chosen) }
                     Option::None         => { TypeRef::invalid() }
                 }
             }
@@ -420,7 +431,7 @@ type struct BodyChecker {
                         this.warn_discarded(id, given);
                         given
                     }
-                    GivenByRun::Code(put)       => { this.chosen_dropped(put) }
+                    GivenByRun::Code(put)       => { this.chosen_dropped(id, put) }
                 }
             }
             HirExpressionKind::Block(block) if (block.gives_value) => { this.block(&block) }
@@ -429,40 +440,6 @@ type struct BodyChecker {
                 this.warn_discarded(id, given);
                 given
             }
-        };
-    }
-
-    /// Warn of the statement `id`, which drops a value of type `dropped`,
-    /// where its type or the function it calls is marked `![must_use]`.
-    private warn_discarded(&this, id: HirExpressionId, dropped: TypeRef) -> void {
-        const written: &HirExpression = this.owner.expression(id);
-        if (!dropped.is_valid() || written.origin == HirOrigin::Generated || this.owner.origin == HirOrigin::Generated) { return; }
-        const callee: HirExpressionId = match (&written.kind) {
-            // What an assignment stores, the place holds.
-            HirExpressionKind::Assign(_, _) | HirExpressionKind::AssignWith(_, _, _) => { return; }
-            HirExpressionKind::Call(called, _) => { called }
-            _                                  => { id }
-        };
-        if (this.must_be_used(this.ctx.decl_index.def_of(dropped, this.ctx.type_arena))) {
-            this.refusals.discarded(dropped, Option::None, written.span);
-            return;
-        }
-        match (this.results.functions.get(&callee.index)) {
-            Option::Some(called) => {
-                const definition: DefId = called.definition(this.ctx);
-                if (!this.must_be_used(definition)) { return; }
-                this.refusals.discarded(dropped, Option::Some(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(definition))), written.span);
-            }
-            Option::None => { }
-        }
-    }
-
-    /// Whether `definition` is marked `![must_use]`.
-    private must_be_used(&this, definition: DefId) -> boolean {
-        if (!definition.is_valid()) { return false; }
-        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
-            Option::Some(owner) => { this.program.owner(owner).item.has_directive("must_use") }
-            Option::None        => { false }
         };
     }
 

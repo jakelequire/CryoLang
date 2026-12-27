@@ -89,12 +89,13 @@ async function doubles_after_a_wait() -> Result<(), TestError> {
 | `expect_true(cond, msg)` / `expect_false(cond, msg)` | boolean |
 | `expect_equal(a, b)` / `expect_not_equal(a, b)` | equality |
 | `expect_close_f64(a, b, eps)` | float within tolerance |
+| `check!(condition)` | any condition; a failure shows its code and, for a comparison, both sides |
 | `expect_some(&opt, msg)` / `expect_none(&opt, msg)` | `Option` shape |
 | `expect_ok(&res, msg)` / `expect_error(&res, msg)` | `Result` shape |
 | `bail(msg)` / `bail_other(msg)` | fail immediately |
 
 Each assertion returns a `Result<(), TestError>`; propagate failures with the
-`?` operator (`expect_equal(x, y)?;`) or by matching and returning `Err`.
+`?` operator (`expect_equal(x, y)?;`, `check!(x < y)?;`) or by matching and returning `Err`.
 
 ### Annotations
 

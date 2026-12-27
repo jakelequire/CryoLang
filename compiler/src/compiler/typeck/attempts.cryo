@@ -11,7 +11,7 @@ import compiler::diag::{ SourceSpan };
 import compiler::hir::{ HirExpressionId, HirItemKind };
 import compiler::names::{ DefId, LangItem };
 import compiler::types::{ FamilyOwner, HeadTerms, HeadUnifier, OverloadId, TraitImplHead, TypeArena, TypeRef };
-import compiler::typeck::{ BodyChecker, CalledFunction, EarlyReturn, MethodCandidate, MethodHeads, NamedMethods, TraitAnswer, TryRefusals };
+import compiler::typeck::{ BodyChecker, BoundPlace, CalledFunction, EarlyReturn, MethodCandidate, MethodHeads, NamedMethods, TraitAnswer, TryRefusals };
 
 /// What builds a function's return type from what a `?` stops with.
 type enum ResidualMethod {
@@ -23,6 +23,18 @@ type enum ResidualMethod {
     Waits;
     /// No implementation is for the two types.
     None;
+}
+
+/// Whether what builds the function's result from what a `?` stops with does so
+/// for the two types.
+type enum EarlyReturnFit {
+    Held;
+    /// Nothing converts the error, the first, into the function's own.  The
+    /// place is where a bound that converts it goes, where one of the two
+    /// names a type parameter.
+    NotConverted(TypeRef, TypeRef, Option<BoundPlace>);
+    /// The where-clause of the implementation does not hold.
+    NotHeld;
 }
 
 implement struct BodyChecker {
@@ -73,6 +85,29 @@ implement struct BodyChecker {
         }
         this.call_by(id, &this.receiver_of(operand, given, value), &branch);
         return goes_on;
+    }
+
+    /// Whether a `?` after a value of type `given` would return early from the
+    /// function around it, as far as the types are known.
+    may_be_tried(&this, given: TypeRef) -> boolean {
+        if (!this.returned.is_valid() || (this.lambda_depth == 0 && !this.is_of_function())) { return false; }
+        const value: TypeRef = this.checker.behind_indirections(given);
+        const branch: MethodCandidate = match (this.method_of_item(LangItem::TryBranch, value, &[], &[], &[])) {
+            TraitAnswer::Method(method) => { method }
+            _                           => { return false; }
+        };
+        const residual: TypeRef = this.as_bounds_give(this.ctx.type_arena.inst_type_arg_at(this.signature_rules().function(branch.signature).return_type, 0));
+        if (!residual.is_valid()) { return false; }
+        return match (this.residual_method(residual)) {
+            ResidualMethod::By(method)                   => {
+                match (this.early_return(method, value, residual)) {
+                    EarlyReturnFit::Held => { true }
+                    _                    => { false }
+                }
+            }
+            ResidualMethod::ByBound(_)                   => { true }
+            ResidualMethod::Waits | ResidualMethod::None => { false }
+        };
     }
 
     /// Whether what is checked is a function's, and not the value of a global
@@ -132,34 +167,42 @@ implement struct BodyChecker {
         return ResidualMethod::Waits;
     }
 
-    /// Whether `method`, which makes a `residual` the function's result,
-    /// does so for these types; refused at `span` where it does not.
+    /// Whether `method`, which makes a `residual` the function's result, does so
+    /// for these types.
     ///
     /// Of two `Result`s it converts the error of `value` through `From`, so
     /// one the function's own error type does not hold as it is needs an
     /// implementation that converts it.  Where either error names a type
     /// parameter a bound in scope is what gives one: each copy of the body
     /// has the implementation its types select.
-    private is_early_return_held(&this, method: OverloadId, value: TypeRef, residual: TypeRef, span: SourceSpan) -> boolean {
+    private early_return(&this, method: OverloadId, value: TypeRef, residual: TypeRef) -> EarlyReturnFit {
         const arena: TypeArena* = this.ctx.type_arena;
-        const refusals: TryRefusals = TryRefusals { ctx: this.ctx };
         if (this.is_result(value) && this.is_result(this.returned)) {
             const from: TypeRef = arena.inst_type_arg_at(value, 1);
             const to: TypeRef = arena.inst_type_arg_at(this.returned, 1);
-            if (!from.is_valid() || !to.is_valid() || this.checker.can_assign(from, to)) { return true; }
+            if (!from.is_valid() || !to.is_valid() || this.checker.can_assign(from, to)) { return EarlyReturnFit::Held; }
             const converts: DefId = this.ctx.declared.wellknown(LangItem::From);
             if (arena.contains_generic_param(from) || arena.contains_generic_param(to)) {
-                if (converts.is_valid() && this.is_named_by_bound(to, converts, &[from])) { return true; }
-                refusals.not_converted(from, to, Option::Some(this.bound_place(to)), span);
-                return false;
+                if (converts.is_valid() && this.is_named_by_bound(to, converts, &[from])) { return EarlyReturnFit::Held; }
+                return EarlyReturnFit::NotConverted(from, to, Option::Some(this.bound_place(to)));
             }
-            if (converts.is_valid() && this.ctx.traits().recorded_implementation(converts, &[from], &[], to, 0)) { return true; }
-            refusals.not_converted(from, to, Option::None, span);
-            return false;
+            if (converts.is_valid() && this.ctx.traits().recorded_implementation(converts, &[from], &[], to, 0)) { return EarlyReturnFit::Held; }
+            return EarlyReturnFit::NotConverted(from, to, Option::None);
         }
-        if (arena.contains_generic_param(this.returned) || arena.contains_generic_param(residual)) { return true; }
-        if (this.ctx.traits().recorded_implementation(this.ctx.decl_index.entry_trait(method), &[residual], &[], this.returned, 0)) { return true; }
-        refusals.not_held(residual, this.returned, span);
+        if (arena.contains_generic_param(this.returned) || arena.contains_generic_param(residual)) { return EarlyReturnFit::Held; }
+        const is_held: boolean = this.ctx.traits().recorded_implementation(this.ctx.decl_index.entry_trait(method), &[residual], &[], this.returned, 0);
+        return if (is_held) { EarlyReturnFit::Held } else { EarlyReturnFit::NotHeld };
+    }
+
+    /// Whether `method` makes a `residual`, what `value` stops with, the
+    /// function's result; refused at `span` where it does not.
+    private is_early_return_held(&this, method: OverloadId, value: TypeRef, residual: TypeRef, span: SourceSpan) -> boolean {
+        const refusals: TryRefusals = TryRefusals { ctx: this.ctx };
+        match (this.early_return(method, value, residual)) {
+            EarlyReturnFit::Held                            => { return true; }
+            EarlyReturnFit::NotConverted(from, to, bounded) => { refusals.not_converted(from, to, bounded, span); }
+            EarlyReturnFit::NotHeld                         => { refusals.not_held(residual, this.returned, span); }
+        }
         return false;
     }
 
