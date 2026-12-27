@@ -26,6 +26,7 @@ import compiler::names::{ DefId, DefKey };
 import compiler::resolver::{ NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
+import std::core::cmp::{ Ordering };
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
@@ -48,20 +49,36 @@ type struct ItemPlace {
 
 /// Items of one place that are not lowered yet.
 type struct RoundItems {
-    place: ItemPlace;
-    items: [OpenItem];
+    place:  ItemPlace;
+    /// Where the list they are written in stands, as `WrittenItem` says it of an
+    /// item; empty for that of a file.
+    within: [i64];
+    items:  [OpenItem];
 }
 
 /// Items of one place that are lowered in the same round.
 type struct KnownItems {
-    place: ItemPlace;
-    items: [Node];
+    place:     ItemPlace;
+    items:     [Node];
+    /// Where each is written, as `WrittenItem` says it.
+    positions: [[i64]];
 }
 
 /// Where a form stands, by the owner it is lowered as.
 type struct FormPlace {
-    form:  DeclarationNode*;
-    place: ItemPlace;
+    form:     DeclarationNode*;
+    place:    ItemPlace;
+    /// Where it is written, as `WrittenItem` says it.
+    position: [i64];
+}
+
+/// An item of a module, and where it is written.
+type struct WrittenItem {
+    item:     OwnerId;
+    /// Its position in its file; for one that a form leaves there, that of the
+    /// form, which of the lists the form leaves it is in, and its position there.
+    /// So the one that is less is written first.
+    position: [i64];
 }
 
 /// What a round added to the module at `module_index`.
@@ -96,6 +113,9 @@ type struct Rounds {
     forms:   HashMap<u32, FormPlace, GlobalAllocator, FnvHasher>;
     /// How many items of each module were declared, by its position.
     declared: [i64];
+    /// Where each item was written, as `WrittenItem` says it, by the number of the
+    /// owner it is; none in a program that has one round.
+    positions: HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
     /// The code that calls put among the items, by the number of its environment.
     put:      HashMap<u32, PutCode*, GlobalAllocator, FnvHasher>;
     /// What the items that are next declare, and those of them that code which
@@ -112,7 +132,8 @@ type struct Rounds {
               stamps: mut StampCheck*) -> Rounds {
         return Rounds {
             ctx: ctx, program: program, runs: runs, checked: checked, stamps: stamps, next: [], forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
-            declared: [], put: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(), undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
+            declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
+            put: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(), undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
         };
     }
 
@@ -128,7 +149,7 @@ type struct Rounds {
             const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
             if (written != null) {
                 const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, put: null };
-                this.next.push(RoundItems { place: place, items: OpenItem::each_of(&written.items()) });
+                this.next.push(RoundItems { place: place, within: [], items: OpenItem::each_of(&written.items()) });
             }
         }
         mut kind: RoundKind = RoundKind::Strict;
@@ -165,11 +186,27 @@ type struct Rounds {
                 }
             };
         }
+        this.put_in_order();
         if (!this.next.is_empty() && !this.ctx.diagnostics.has_errors() && this.ctx.options.mode.decides_declarations()) {
             this.ctx.ice_at("items were left out of the program, and nothing said why", this.next[0].items[0].item.span());
             return false;
         }
         return true;
+    }
+
+    /// Put the items of each module in the order they are written, whichever round
+    /// lowered them: the program computes its globals in that order.  One that is
+    /// written nowhere stays after them.
+    private put_in_order(mut &this) -> void {
+        if (this.positions.is_empty()) { return; }
+        for (mut i: i64 = 0; i < this.declared.length(); i++) {
+            if (this.declared[i] == 0) { continue; }
+            const module_: mut &HirModule = this.program.opened_module(i as u32);
+            mut written: [WrittenItem] = [];
+            for (item in module_.items.iter()) { written.push(WrittenItem { item: item, position: this.positions.remove(&item.index).unwrap_or([i64::MAX]) }); }
+            written.sort_by((a: &WrittenItem, b: &WrittenItem) -> Ordering { return a.position.as_slice().compare(b.position.as_slice()); });
+            for (mut k: i64 = 0; k < written.length(); k++) { module_.items[k] = written[k].item; }
+        }
     }
 
     /// Whether a form is among the items not lowered yet.
@@ -292,16 +329,29 @@ type struct Rounds {
         mem::swap(&open_items, &this.next);
         mut known: [KnownItems] = [];
         for (opened in open_items) {
-            const { place: place, items: items }: RoundItems = opened;
+            const { place: place, within: within, items: items }: RoundItems = opened;
             mut taken: [Node] = [];
+            mut positions: [[i64]] = [];
             mut left: [OpenItem] = [];
             for (open in items) {
-                if (this.is_held(&open, kind)) { left.push(open); } else { taken.push(open.item); }
+                if (this.is_held(&open, kind)) {
+                    left.push(open);
+                    continue;
+                }
+                taken.push(open.item);
+                if (this.has_code) { positions.push(Rounds::position_in(&within, open.position)); }
             }
-            if (!taken.is_empty()) { known.push(KnownItems { place: place, items: taken }); }
-            if (!left.is_empty()) { this.next.push(RoundItems { place: place, items: left }); }
+            if (!taken.is_empty()) { known.push(KnownItems { place: place, items: taken, positions: positions }); }
+            if (!left.is_empty()) { this.next.push(RoundItems { place: place, within: within, items: left }); }
         }
         return known;
+    }
+
+    /// The position `at` in the list that stands at `within`.
+    private static position_in(within: &[i64], at: i64) -> [i64] {
+        mut position: [i64] = within.clone();
+        position.push(at);
+        return position;
     }
 
     /// Whether `open` cannot be lowered in a round of `kind`.  What a type's own
@@ -357,16 +407,17 @@ type struct Rounds {
         }
     }
 
-    /// Lower the items `held`, and note where each form among them stands.
+    /// Lower the items `held`, and note where each is written, and where each form
+    /// among them stands.
     private lower(mut &this, held: &KnownItems) -> void {
         const module_: mut &HirModule = this.program.opened_module(held.place.module_index);
         mut at: i64 = module_.items.length();
-        this.ctx.pasting.lowering.lower_placed(held.place.module_index, &held.items, held.place.environment);
-        for (item in held.items.iter()) {
-            if (CompileTimeForm::in_place_of(item) == null) { continue; }
-            while (this.ctx.pasting.lowering.form_of(this.program.owner(module_.items[at])) == null) { at += 1; }
-            this.forms.insert(module_.items[at].index, FormPlace { form: item.as_decl(), place: held.place });
-            at += 1;
+        const ends: [i64] = this.ctx.pasting.lowering.lower_placed(held.place.module_index, &held.items, held.place.environment);
+        if (!this.has_code) { return; }
+        for (mut i: i64 = 0; i < held.items.length(); i++) {
+            for (; at < ends[i]; at++) { this.positions.insert(module_.items[at].index, held.positions[i].clone()); }
+            if (CompileTimeForm::in_place_of(held.items[i]) == null) { continue; }
+            this.forms.insert(module_.items[at - 1].index, FormPlace { form: held.items[i].as_decl(), place: held.place, position: held.positions[i].clone() });
         }
     }
 
@@ -435,7 +486,7 @@ type struct Rounds {
         this.open_runs();
         for (held in added.iterate_references()) {
             for (item in held.items.iter()) {
-                match (this.forms.get(&item.index)) {
+                match (this.forms.remove(&item.index)) {
                     Option::Some(found) => { this.decide_form(item, &found); }
                     Option::None        => { }
                 }
@@ -504,7 +555,8 @@ type struct Rounds {
                 match (&results.declares) {
                     Option::Some(declared) => {
                         is_decided = true;
-                        for (placed in declared.iterate_references()) {
+                        for (mut k: i64 = 0; k < declared.length(); k++) {
+                            const placed: &HirPlacedEntries = &declared[k];
                             for (list in form.lists().iter()) {
                                 if (list != placed.entries) { this.ctx.names.leave_out(list, found.form.span, true); }
                             }
@@ -514,7 +566,7 @@ type struct Rounds {
                             const types: [NamedType] = this.ctx.pasting.lowering.types_named(form, placed);
                             place.names = NameResolutionPass::with_types(this.ctx.names, place.names, &types);
                             place.environment = if (place.names.is_some()) { Option::Some(placed.environment) } else { Option::None };
-                            this.next.push(RoundItems { place: place, items: OpenItem::each_of(items) });
+                            this.next.push(RoundItems { place: place, within: Rounds::position_in(&found.position, k), items: OpenItem::each_of(items) });
                         }
                     }
                     Option::None           => { }
