@@ -1,0 +1,161 @@
+///! std::described: what a program knows of a type while it runs.
+///!
+///! A type that implements `Described` can list its fields or its variants,
+///! and hands out its fields by their names:
+///!
+///! ```cryo
+///! import std::described::{ Described };
+///! import std::fmt;
+///!
+///! type struct Player with [Described] {
+///!     name:  string;
+///!     score: i32;
+///! }
+///!
+///! function print_all<T>(value: &T) -> void where T: Described {
+///!     for (field in T::description().fields.iterate_references()) {
+///!         match (value.text_of(field.name)) {
+///!             Option::Some(text) => { fmt::println(f"{field.name} = {text}"); }
+///!             Option::None       => { fmt::println(f"{field.name}: {field.type_name}"); }
+///!         }
+///!     }
+///! }
+///! ```
+///!
+///! The descriptions are made while compiling and lie in the program, for the
+///! types that implement the trait alone.
+
+namespace std::described;
+
+import std::core::option::{ Option };
+import std::alloc::box::{ Box };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt::display::{ Debug, Display };
+
+/// A field of a described struct.
+public type struct FieldDescription with [Debug] {
+    /// Its name.
+    name:          string;
+    /// Its type as a program writes it, `Array<i32>`.
+    type_name:     string;
+    /// Where in the struct it begins, in bytes.
+    offset:        u64;
+    /// The size of its value in bytes.
+    size:          u64;
+    /// Whether it is private: it is listed, and its value is not handed out.
+    is_private:    boolean;
+    /// Whether it is `internal`, for its own package alone: it is listed, and
+    /// its value is not handed out.
+    is_internal:   boolean;
+}
+
+/// A variant of a described enum.
+public type struct VariantDescription with [Debug] {
+    /// Its name.
+    name:  string;
+    /// The integer it stands for.
+    value: i64;
+}
+
+/// A type that implements `Described`.
+public type struct TypeDescription with [Debug] {
+    /// Its name with its type arguments, `Pair<i32, f64>`.
+    name:     string;
+    /// The size of a value in bytes.
+    size:     u64;
+    /// The fields of a struct in the order they are declared; empty for an enum.
+    fields:   Array<FieldDescription>;
+    /// The variants of an enum in the order they are declared; empty for a
+    /// struct.
+    variants: Array<VariantDescription>;
+}
+
+/// A type whose fields or variants the program can list while it runs, and
+/// whose fields it can read by their names.
+///
+/// A type takes it with `with [Described]` on its declaration. Every method
+/// has a body that suits any struct and any enum, and nothing is asked of
+/// what they hold.
+![language("described")]
+public type trait Described {
+    /// What there is to know of the type.
+    static description() -> &TypeDescription {
+        return #describe(#type This);
+    }
+
+    /// The field `name` as `Display` writes it. `None` where the type has no
+    /// such field, the field is private or `internal`, or its type does not
+    /// implement `Display`.
+    text_of(&this, name: Str) -> Option<String> { return field_text(this, name); }
+
+    /// The field `name`. `None` where the type has no such field, the field is
+    /// private or `internal`, or its type is not `V`.
+    read<V>(&this, name: Str) -> Option<&V> { return field_value::<This, V>(this, name); }
+
+    /// The variant this value is. `None` for a struct.
+    variant(&this) -> Option<&VariantDescription> {
+        const at: i64 = variant_index(this)?;
+        return Option::Some(&This::description().variants[at]);
+    }
+}
+
+/// What there is to know of `kind`. It is made while compiling and never
+/// released: the program holds what the reference leads to.
+private function describe(kind: #type) -> &TypeDescription {
+    mut description: TypeDescription = TypeDescription { name: kind.text(), size: kind.size as u64, fields: Array::new(), variants: Array::new() };
+    if (kind.is_enum()) {
+        for (variant in variants_of(kind)) {
+            description.variants.push(VariantDescription { name: variant.name, value: variant.value as i64 });
+        }
+    } else {
+        for (field in fields_of(kind)) {
+            description.fields.push(FieldDescription {
+                name: field.name, type_name: field.type.text(), offset: field.offset as u64, size: field.type.size as u64,
+                is_private: field.is_private(), is_internal: field.is_internal(),
+            });
+        }
+    }
+    return &*Box::new(description).into_raw();
+}
+
+/// Whether any code may read `field`.
+private function is_open(field: #field) -> boolean { return !field.is_private() && !field.is_internal(); }
+
+private function field_text<T>(value: &T, name: Str) -> Option<String> {
+    #if ((#type T).is_struct()) {
+        #for (field in fields_of(T)) {
+            #if (is_open(field) && field.type.implements(Display)) {
+                if (name == field.name) { return Option::Some(f"{value.$field}"); }
+            }
+        }
+    }
+    return Option::None;
+}
+
+private function field_value<T, V>(value: &T, name: Str) -> Option<&V> {
+    #if ((#type T).is_struct()) {
+        #for (field in fields_of(T)) {
+            #if (is_open(field) && field.type.is(V)) {
+                if (name == field.name) { return Option::Some(&value.$field); }
+            }
+        }
+    }
+    return Option::None;
+}
+
+private function variant_index<T>(value: &T) -> Option<i64> {
+    #if ((#type T).is_enum()) {
+        return Option::Some(match (value) {
+            #for ((at, variant) in numbered(#type T)) { T::$variant => { at } }
+        });
+    } #else { return Option::None; }
+}
+
+/// The variants of `kind`, each with its place among them.
+private function numbered(kind: #type) -> [(i64, #variant)] {
+    mut all: [(i64, #variant)] = [];
+    for (variant in variants_of(kind)) { all.push((all.length(), variant)); }
+    return all;
+}
