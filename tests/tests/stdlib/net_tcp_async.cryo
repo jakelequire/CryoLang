@@ -163,3 +163,79 @@ function async_tcp_read_timeout_cancels_cleanly() -> Result<(), TestError> {
     const r: i64 = ex.block_on(timed_out_read(port, listener));
     return expect_equal(r, 0 as i64);
 }
+
+/// Answer each byte that arrives with one of its own until the peer closes.
+/// Yields the bytes answered.
+async function answer_until_closed(stream: TcpStream) -> i64 {
+    mut peer: TcpStream = stream;
+    mut answered: i64 = 0;
+    loop {
+        const got: Array<u8> = match (await peer.read_some(64)) {
+            Result::Ok(bytes) => { bytes }
+            Result::Err(_)    => { return -40; }
+        };
+        if (got.is_empty()) { return answered; }
+        answered += got.length();
+        match (await peer.write_all(got)) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => { return -41; }
+        }
+    }
+}
+
+/// Connect, have three bytes answered one after the other, and close.
+async function ask_and_close(port: u16) -> i64 {
+    mut stream: TcpStream = match (await TcpStream::connect(SocketAddress::localhost_v4(port))) {
+        Result::Ok(s)  => { s }
+        Result::Err(_) => { return -50; }
+    };
+    for (mut asked: i64 = 0; asked < 3; asked++) {
+        mut one: Array<u8> = Array::<u8>::new();
+        one.push(7);
+        match (await stream.write_all(one)) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => { return -51; }
+        }
+        match (await stream.read_some(1)) {
+            Result::Ok(bytes) => { if (bytes.length() != 1) { return -52; } }
+            Result::Err(_)    => { return -53; }
+        }
+    }
+    return 3;
+}
+
+async function serve_until_closed(listener: TcpListener) -> i64 {
+    mut server: TcpListener = listener;
+    match (await server.accept()) {
+        Result::Ok(stream) => { return await answer_until_closed(stream); }
+        Result::Err(_)     => { return -42; }
+    }
+}
+
+async function closes_seen(rounds: i64) -> i64 {
+    for (mut round: i64 = 0; round < rounds; round++) {
+        const listener: TcpListener = match (TcpListener::bind(SocketAddress::localhost_v4(0))) {
+            Result::Ok(bound) => { bound }
+            Result::Err(_)    => { return -60; }
+        };
+        const port: u16 = match (listener.local_address()) {
+            Result::Ok(address) => { address.port }
+            Result::Err(_)      => { return -61; }
+        };
+        const pair: Pair<i64, i64> = await Futures::join(serve_until_closed(listener), ask_and_close(port));
+        if (pair.first != 3) { return pair.first; }
+        if (pair.second != 3) { return pair.second; }
+    }
+    return rounds;
+}
+
+/// Both ends run in one task, so either one's wake polls the other, whose read
+/// may then finish before the reactor has seen its bytes. The socket it goes on
+/// to close must not still be watched, or the peer is never told of the close
+/// and waits forever. Which comes first is up to the threads, so this asks
+/// many times.
+![test]
+function a_peer_is_told_of_every_close() -> Result<(), TestError> {
+    mut executor: Executor = Executor::new();
+    return expect_equal(executor.block_on(closes_seen(1000)), 1000 as i64);
+}

@@ -70,7 +70,7 @@ import std::process::memory;
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
-import std::future::reactor::{ INTEREST_READ, Reactor };
+import std::future::reactor::{ INTEREST_READ, Parked, Reactor };
 import std::future::blocking::{ BlockingJob, BlockingPool, JOB_PENDING };
 
 
@@ -880,7 +880,7 @@ private type struct ChildWait {
     private pid:     i32;
     private handle:  u64;            // the `Child`'s reference, valid while it is polled
     private exit_fd: i32;            // >= 0 once a pidfd is open; owned by this future
-    private rt: mut Reactor*;       // non-null while a registration is live
+    private parked:  Parked;         // the live registration, if there is one
     private job:     mut ChildWaitJob*;  // non-null while a pool job is in flight
     private routed:  boolean;        // true once the first poll chose a route
 
@@ -891,7 +891,7 @@ private type struct ChildWait {
             pid: pid,
             handle: handle,
             exit_fd: -1,
-            rt: null,
+            parked: Parked::nowhere(),
             job: null,
             routed: false
         };
@@ -901,10 +901,7 @@ private type struct ChildWait {
     /// reactor is not left holding a waker for a descriptor about to close.
     /// Idempotent — the completion path and `Drop` both call it.
     private disarm(mut &this) -> void {
-        if (this.rt != null) {
-            this.rt.cancel(this.exit_fd, INTEREST_READ);
-            this.rt = null;
-        }
+        this.parked.release();
         if (this.exit_fd >= 0) {
             os_process_close_exit_fd(this.exit_fd);
             this.exit_fd = -1;
@@ -965,9 +962,7 @@ implement trait Future for struct ChildWait {
                 // after the failed reap above is what makes the race safe -
                 // an exit in between is still reported, because the reactor
                 // arms level-triggered.
-                mut rt: mut Reactor* = Reactor::require();
-                this.rt = rt;
-                rt.register(this.exit_fd, INTEREST_READ, cx.waker());
+                this.parked.wait_for(this.exit_fd, INTEREST_READ, cx);
                 return Poll::Pending;
             }
 
@@ -1147,7 +1142,7 @@ private function pipe_drain_job_free(raw: mut u8*) -> void {
 internal type struct PipeDrain {
     private fd:         i32;            // owned here until the job or `finish` takes it
     private buf:        Array<u8>;
-    private rt: mut Reactor*;       // non-null while a registration is live
+    private parked:     Parked;         // the live registration, if there is one
     private job:        mut PipeDrainJob*;  // non-null while a pool job is in flight
     private routed:     boolean;        // true once the first poll chose a route
     private on_reactor: boolean;        // which route that was
@@ -1164,7 +1159,7 @@ internal type struct PipeDrain {
         return PipeDrain {
             fd: raw_file_descriptor,
             buf: Array::new(),
-            rt: null,
+            parked: Parked::nowhere(),
             job: null,
             routed: false,
             on_reactor: false,
@@ -1201,16 +1196,6 @@ internal type struct PipeDrain {
         }
     }
 
-    /// Drop the reactor registration so a cancelled drain leaves no waker
-    /// behind for a task that is gone. Idempotent — the completion path and
-    /// `Drop` both call it.
-    private disarm(mut &this) -> void {
-        if (this.rt != null) {
-            this.rt.cancel(this.fd, INTEREST_READ);
-            this.rt = null;
-        }
-    }
-
     /// Hand the block back to the pool's ownership rules and forget it.
     /// `release` frees it only if this was its last reference, so a drain still
     /// running on a pool thread keeps it alive.
@@ -1227,7 +1212,7 @@ internal type struct PipeDrain {
     /// closing a descriptor twice and freeing a buffer it has just handed to
     /// the caller.
     private finish(mut &this, result: Result<i64, IoError>) -> Poll<Result<Array<u8>, IoError>> {
-        this.disarm();
+        this.parked.release();
         if (this.fd >= 0) {
             file_descriptor::close_file_descriptor(this.fd);
             this.fd = -1;
@@ -1270,9 +1255,7 @@ implement trait Future for struct PipeDrain {
                                 // makes the race safe: bytes that arrived in
                                 // between are still reported, because the
                                 // reactor arms level-triggered.
-                                mut rt: mut Reactor* = Reactor::require();
-                                this.rt = rt;
-                                rt.register(this.fd, INTEREST_READ, cx.waker());
+                                this.parked.wait_for(this.fd, INTEREST_READ, cx);
                                 return Poll::Pending;
                             }
                             _ => { return this.finish(Result::Err(e)); }
@@ -1353,7 +1336,7 @@ implement trait Future for struct PipeDrain {
 /// and not a free — and why the descriptor it took is closed by the block.
 implement trait Drop for struct PipeDrain {
     drop(mut &this) -> void {
-        this.disarm();
+        this.parked.release();
         if (this.fd >= 0) {
             file_descriptor::close_file_descriptor(this.fd);
             this.fd = -1;
