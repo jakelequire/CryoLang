@@ -2518,43 +2518,49 @@ type struct CompilerInstance {
         return headed;
     }
 
-    /// The declaration stages that read HIR, then the declarations written
-    /// if asked; whether the declarations say enough for the bodies to be
-    /// checked against them.  `heads` takes where the head of each
-    /// implementation of a trait is recorded.
-    ///
-    /// A stage that records something is given the items it records it of;
-    /// what is judged of the program together is judged once every item is
-    /// declared.
+    /// The declaration stages that read HIR: every item is declared, and then
+    /// the program is judged together; whether the declarations say enough for
+    /// the bodies to be checked against them.  `heads` takes where the head of
+    /// each implementation of a trait is recorded.
     static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram, heads: mut &[RecordedHead]) -> boolean {
         const items: HirItemList = program.every_item(&ctx.module_graph.topo_order);
+        return CompilerInstance::declare_items(ctx, program, &items, heads) && CompilerInstance::judge_declarations(ctx, program, &items, heads);
+    }
+
+    /// Record all that `items` declare, which name each other and what was
+    /// declared before them; whether none was refused.
+    private static declare_items(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, heads: mut &[RecordedHead]) -> boolean {
         mut waiting: i64 = 0;
-        if (!CompilerInstance::declare_names(ctx, program, &items, &waiting, heads)) { return false; }
+        if (!CompilerInstance::declare_names(ctx, program, items, &waiting, heads)) { return false; }
         mut stage_start: i64 = TimeTrace::now();
-        const signed: boolean = SignatureDeclarations::run(ctx, program, &items, &waiting);
+        const signed: boolean = SignatureDeclarations::run(ctx, program, items, &waiting);
         TimeTrace::span("stage", Str::new("resolve signatures from HIR"), Str::new(""), stage_start);
-        const granted: boolean = CompilerInstance::check_export_grants(ctx);
-        if (!signed || !granted) { return false; }
-        CompilerInstance::check_extern_signature_clashes(ctx);
+        if (!signed) { return false; }
         stage_start = TimeTrace::now();
         // A length or a discriminant refused still leaves its type with
         // contents, and what else is wrong with the program is said too.
-        ContentDeclarations::run(ctx, program, &items, &waiting);
+        ContentDeclarations::run(ctx, program, items, &waiting);
         TimeTrace::span("stage", Str::new("record types' contents from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
-        const written: boolean = DeclarationChecks::run(ctx, program, &items);
-        const agreed: boolean = CoherenceChecks::run(ctx, program, &items, heads) && written;
-        TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
-        if (!agreed) { return false; }
-        stage_start = TimeTrace::now();
-        const directed: boolean = DirectiveDeclarations::run(ctx, program, &items) && DerivationChecks::run(ctx, program, &items)
-            && LinkNames::settle_written(ctx, program);
+        const directed: boolean = DirectiveDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("apply directives from HIR"), Str::new(""), stage_start);
-        if (!directed) { return false; }
-        CoherenceChecks::requirements(ctx, program, heads);
-        CompilerInstance::write_declarations(ctx);
         Log::debug(LogArea::Driver, f"declarations from HIR: {waiting} written types left for a later stage");
-        return true;
+        return directed;
+    }
+
+    /// Judge what the program declares together, once every item is declared,
+    /// and write the declarations if asked; whether none was refused.
+    private static judge_declarations(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, heads: &[RecordedHead]) -> boolean {
+        const stage_start: i64 = TimeTrace::now();
+        const granted: boolean = CompilerInstance::check_export_grants(ctx);
+        CompilerInstance::check_extern_signature_clashes(ctx);
+        const written: boolean = DeclarationChecks::run(ctx, program, items);
+        const agreed: boolean = CoherenceChecks::run(ctx, program, items, heads) && written && granted
+            && DerivationChecks::run(ctx, program, items) && LinkNames::settle_written(ctx, program);
+        if (agreed) { CoherenceChecks::requirements(ctx, program, heads); }
+        TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
+        if (agreed) { CompilerInstance::write_declarations(ctx); }
+        return agreed;
     }
 
     /// The check of every body on HIR, then the types it decided written if
