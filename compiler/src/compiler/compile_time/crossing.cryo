@@ -11,13 +11,13 @@
 
 namespace compiler::compile_time::crossing;
 
-import compiler::declarations::{ InstanceTypes };
+import compiler::declarations::{ InstanceTypes, OpaqueResult };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ OwnerId };
+import compiler::hir::{ HirItemKind, HirOwner, HirProgram, HirTemplateId, HirWrittenTemplate, OwnerId };
 import compiler::mir::{ MirProgram };
 import compiler::names::{ DeclName, DefId, DefKey, DefKind, SymbolStr };
 import compiler::ast::{ Visibility };
-import compiler::typeck::{ CodeValue, CompilationContext };
+import compiler::typeck::{ BodyChecker, CodeValue, CompilationContext };
 import compiler::types::{
     AssocProjectionType, AsyncFuture, EnumType, FamilyOwner, FieldInfo, MethodInfo, ObjectType, OverloadId, StaticBlockId, StructType,
     TemplateKind, Type, TypeArena, TypeKey, TypeKind, TypeRef,
@@ -160,12 +160,41 @@ type struct Crossing {
         return beside;
     }
 
+    /// The template of the other program that is written where `id` is.  One in
+    /// a body that is not lowered whole is there once that body is checked.
+    template(&this, id: HirTemplateId) -> Result<HirTemplateId, NotCarried> {
+        const written: SourceSpan = this.from.pasting.lowering.template_at(id).code.taken.span;
+        match (this.template_written_at(&written)) {
+            Option::Some(found) => { return Result::Ok(found); }
+            Option::None        => { }
+        }
+        for (mut i: i64 = 0; i < this.from.program.owner_count(); i++) {
+            const item: SourceSpan = this.from.program.owner(OwnerId { index: i as u32 }).item.span;
+            if (!written.within(&item)) { continue; }
+            match (&this.to.const_table.items) {
+                Option::Some(items) => { items.run(this.item_at(item)); }
+                Option::None        => { }
+            }
+        }
+        return match (this.template_written_at(&written)) {
+            Option::Some(found) => { Result::Ok(found) }
+            Option::None        => { Result::Err(NotCarried { name: this.from.source_text(written), difference: Difference::Absent, declared: written }) }
+        };
+    }
+
+    private template_written_at(&this, written: &SourceSpan) -> Option<HirTemplateId> {
+        const templates: &[HirWrittenTemplate] = &this.to.pasting.lowering.templates;
+        for (mut i: i64 = 0; i < templates.length(); i++) { if (templates[i].code.taken.span.is_at(written)) { return Option::Some(HirTemplateId { index: i as u32 }); } }
+        return Option::None;
+    }
+
     // ---- Functions ----
 
     /// The declared function `entry` is in the other program.
     entry(mut &this, entry: OverloadId) -> Result<OverloadId, NotCarried> {
         const named: DefId = this.from.decl_index.entry_definition(entry);
         const counterpart: DefId = this.definition(named)?;
+        this.have_result_said(counterpart);
         const found: OverloadId = match (this.from.decl_index.entry_owner(entry)) {
             FamilyOwner::Type(owner) => { this.to.decl_index.method_entry_on(this.carried_type(owner)?, counterpart) }
             _                        => { this.to.decl_index.entry_of_def(counterpart) }
@@ -175,6 +204,22 @@ type struct Crossing {
             return Result::Err(this.otherwise(named, String::from("takes or gives other types")));
         }
         return Result::Ok(found);
+    }
+
+    /// Have the body of the other program's function `named` checked where it is
+    /// what says the type of the result: until then the function has no signature,
+    /// and no type has the method.
+    private have_result_said(&this, named: DefId) -> void {
+        const program: &HirProgram = &this.to.program;
+        const id: OwnerId = match (program.owner_of(this.to.defs.table_key(named))) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const owner: &HirOwner = program.owner(id);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) if (OpaqueResult::is_decided_by_body(this.to, owner, &signature)) => { BodyChecker::checked(this.to, program, id); }
+            _                                                                                                 => { }
+        }
     }
 
     // ---- Types ----
@@ -463,7 +508,7 @@ type struct Crossing {
             CodeValue::Function(owner, entry)   => { CodeValue::Function(this.carried_type(owner)?, this.entry(entry)?) }
             CodeValue::Parameter(owner, entry, position) => { CodeValue::Parameter(this.carried_type(owner)?, this.entry(entry)?, position) }
             // It says which program it is in.
-            CodeValue::Code(given)             => { CodeValue::Code(given) }
+            CodeValue::Code(given)             => { CodeValue::Code(given.beside(given.given)) }
             // Its pieces are asked for one by one.
             CodeValue::Row(_)                  => { CodeValue::Row([]) }
         });

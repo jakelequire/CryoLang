@@ -564,10 +564,11 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    stands for items, and what `#` begins except `#return`, `#const` among
    statements, `#if` and `#for` among statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
-   call of the program's own function where a value is, `#type T` as a value,
-   the types `#field`, `#variant`, `#function`, `#parameter`, `#type`,
-   `#expression`, `#block` and `#loop` of what code that runs while compiling
-   holds, and the last four of a macro's parameters.  *)
+   call of the program's own function where a value, a statement or a type of
+   a body is, `#type T` as a value,
+   `#block { ... }` and `#expression ...` too, what makes a text into code, the types `#field`, `#variant`,
+   `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop` of
+   what code that runs while compiling holds, and the last four of a macro's parameters.  *)
 
 MacroDecl          ::= Visibility? "macro" MemberName Generics?
                        "(" MacroParams? ")" ("where" WhereClause)? CodeBlock
@@ -600,14 +601,17 @@ CodeBlock          ::= "{" (Statement | TopLevelItem)* Expr? "}"
    stands for declarations or statements.  `$` takes the name alone, so a
    member of what it names is inserted as `($field.type)`: in an expression
    `$field.type` is the member `type` of what is inserted, and as a type it
-   is refused (E0111).  Any other parentheses group, as everywhere:
+   is refused (E0111).  An item of a list is inserted as `($parts[0])`, and
+   `$part[0]` is an element of what the code gives that is inserted.  Any
+   other parentheses group, as everywhere:
    `($x + 1) * 2` inserts `x`, adds 1 and doubles the sum.              *)
 Insertion          ::= "$" MemberName
                      | "(" "$" MemberName ")"
                      | "(" "$" InsertedMember ")"
                      | "(" "$" InsertedText ")"
 InsertedMember     ::= Expr                              (* a MemberName and a path of
-                                                            members of it, `$x.y.z`;
+                                                            members and items of it,
+                                                            `$x.y.z` or `$x[0].y`;
                                                             `($x.y + 1)` and
                                                             `($x.y())` group *)
 InsertedText       ::= Expr                              (* a sum, a string literal
@@ -639,14 +643,15 @@ FormFor            ::= "#" "for" "("? (BindingName | TuplePattern) "in" Expr ")"
    code before `::`; a function that has one of those names is called by a path
    (`#checks::error()`).                                                   *)
 Run                ::= "#" ("error" | "warning" | "original") "(" MacroArgs? ")"
-                     | "#" ("block" | "expression" | "type" | "loop" | "struct" | "enum"
-                            | "function" | "field") "::" MemberName "(" MacroArgs? ")"
                      | "#" QualName TurbofishArgs? "(" MacroArgs? ")"
 
 (* A piece of code as a value: an expression.                               *)
 CodeValue          ::= "#" "block" CodeBlock
                      | "#" "expression" (Expr | "{" Expr "}")
                      | "#" "type" (Type | "{" Type "}")
+                     | "#" ("block" | "expression" | "type") "::" "parse" "(" Expr ")"
+                       (* the code that a text spells: statements, one Expr or
+                          one Type.  The text holds no Insertion (E0111).    *)
                      | Directive                         (* an attribute, to ask for
                                                             what is written *)
 

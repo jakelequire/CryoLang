@@ -1,0 +1,149 @@
+///! MadeCode
+///!
+///! `Parser`'s reading of `#block::parse(text)`, and of the text itself once
+///! code that runs while compiling has made it.
+
+namespace compiler::parser::made_code;
+
+import compiler::ast::{ CodeKind, CodeQuestion, CompileTimeFunction, Expansion, ExpressionNode, ExprKind, PieceOfCode, Stmt };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
+import compiler::lex::{ Lexer, Token, TokenType };
+import compiler::modules::{ SourceContext };
+import compiler::parser::{ BlockUse, Parser, PARSER_STACK_BYTES, ReadName };
+import std::core::option::{ Option };
+import std::thread;
+
+implement struct Parser {
+    // The call
+
+    /// Parse `kind::parse(text)`, whose `#` is `start`: the code of `kind` that
+    /// a text spells.  It is a value, so it is refused where none is
+    /// (`gives_value`).
+    parse_code_of_text(mut &this, kind: CodeKind, start: Token, gives_value: boolean) -> mut ExpressionNode* {
+        this.advance(); // consume the word
+        this.advance(); // consume '::'
+        const word: ReadName = this.read_member_name("`parse` after `::`");
+        if (this.panic_mode) { return null; }
+        const callee: mut ExpressionNode* = ExpressionNode::of(ExprKind::CompileTimeFunction(new CompileTimeFunction::Parse(kind)), this.span_from(start));
+        this.check_code_function(kind, &word, callee.span);
+        if (!this.check(TokenType::LParen) && !this.at_macro_mark()) {
+            this.error_expected("`(` and the text to make code of");
+            return null;
+        }
+        const call: mut ExpressionNode* = if (this.at_macro_mark()) { this.parse_macro_call(callee) } else { this.parse_call_args(callee) };
+        if (call == null || this.panic_mode) { return call; }
+        const count: i64 = ExpressionNode::call_of(call).arguments.length();
+        if (count != 1) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(if (count == 0) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS },
+                f"`{ExpressionNode::spell(callee, this.ctx.intern_table)}` takes one text but {count} were supplied");
+            diag = diag.at_with_label(call.span, if (count == 0) { "the text is missing" } else { "more than one text" });
+            const is_block: boolean = kind == CodeKind::Block;
+            this.ctx.diagnostics.emit(if (count == 0) {
+                diag.help_with_example("write what the code is to be", if (is_block) { "#block::parse(\"show(1);\")" } else { f"#{kind.word()}::parse(\"i32\")".into_raw() })
+            } else {
+                diag.help_with_example("put values into the text itself", if (is_block) { "#block::parse(f\"show({value});\")" } else { f"#{kind.word()}::parse(f\"[{{name}}]\")".into_raw() })
+            });
+        } else if (!gives_value) {
+            this.error_count += 1;
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE, "expected type, found a piece of code as a value");
+            this.ctx.diagnostics.emit(diag.at_with_label(call.span, "gives the code, and does not put it here")
+                .help("return it from a function that gives a `#type`, and write `#name(...)` here"));
+        }
+        return call;
+    }
+
+    /// Refuse `word`, written after `#kind::` in `written`, where it is not
+    /// what makes code of `kind` from a text.
+    private check_code_function(mut &this, kind: CodeKind, word: &ReadName, written: SourceSpan) -> void {
+        const known: string = CodeQuestion::Parse(kind).name();
+        const name: string = word.name.text(this.ctx.intern_table);
+        if (word.name.inserted() != null || (name == known && kind.is_made_of_text())) { return; }
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION, f"cannot find function `{name}` of `#{kind.word()}`");
+        if (kind.is_made_of_text()) {
+            diag = diag.at_with_label(word.span, "no such function").did_you_mean(name, [known], "function", word.span, true);
+            this.ctx.diagnostics.emit(diag.help(f"`#{kind.word()}::{known}(text)` makes a text into code"));
+            return;
+        }
+        this.ctx.diagnostics.emit(diag.at_with_label(written, f"`#{kind.word()}` has no functions")
+            .help("a text is made into code with `#block::parse(text)`, `#expression::parse(text)` or `#type::parse(text)`"));
+    }
+
+    // The text
+
+    /// The parser of `text`, code made while compiling that is read as a file of
+    /// the name `name`.
+    static of_text(text: string, name: string, ctx: mut SourceContext*) -> Parser {
+        mut lexer: Lexer = Lexer::new(name, text, ctx.diagnostics);
+        mut parser: Parser = Parser::new(Lexer::joined(&lexer.lex_for_parsing()), name, ctx);
+        parser.reads_text = true;
+        return parser;
+    }
+
+    /// The code of `kind` that all of `text` spells, read as a file of the name
+    /// `name`; nothing where it spells none, once that is reported.
+    static parse_text(text: string, name: string, kind: CodeKind, ctx: mut SourceContext*) -> Option<PieceOfCode> {
+        const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        mut parser: Parser = Parser::of_text(text, name, ctx);
+        const parser_at: mut Parser* = &parser;
+        const parsing: thread::JoinHandle<PieceOfCode> = thread::Builder::new()
+            .stack_size(PARSER_STACK_BYTES)
+            .spawn(move () -> PieceOfCode { return parser_at.parse_whole_text(kind); });
+        const read: PieceOfCode = parsing.join().unwrap();
+        return if (ctx.diagnostics.errors_since(before) == 0) { Option::Some(read) } else { Option::None };
+    }
+
+    /// Parse the text from its start to its end as code of `kind`.
+    private parse_whole_text(mut &this, kind: CodeKind) -> PieceOfCode {
+        const code: PieceOfCode = match (kind) {
+            CodeKind::Block => { PieceOfCode::Block(this.parse_text_block()) }
+            CodeKind::Type  => { PieceOfCode::Type(this.parse_type_annotation()) }
+            _               => { PieceOfCode::Expression(this.parse_text_expression()) }
+        };
+        if (this.error_count == 0 && !this.is_at_end()) { this.refuse_rest_of_text(kind); }
+        this.refuse_unavailable_forms();
+        return code;
+    }
+
+    /// Parse the statements that the text is all of, as a block with no braces.
+    private parse_text_block(mut &this) -> Stmt* {
+        const start: Token = this.current();
+        const block: mut Stmt* = Stmt::block(this.current_span());
+        block.generated = true;
+        this.parse_statements(Expansion::writable(block.as_block()), BlockUse::Code);
+        if (this.pos > 0) { block.span = this.span_from(start); }
+        return block;
+    }
+
+    /// Parse the expression that the text is to be.
+    private parse_text_expression(mut &this) -> ExpressionNode* {
+        const value: ExpressionNode* = this.parse_expression();
+        if (value == null && this.error_count == 0) {
+            this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected expression, found {this.found(this.current())}");
+        }
+        return value;
+    }
+
+    /// Refuse what is at the cursor, after the code of `kind` that the text
+    /// begins with.
+    private refuse_rest_of_text(mut &this, kind: CodeKind) -> void {
+        const message: String = f"expected the end of the text, found {this.found(this.current())}";
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message);
+        if (kind == CodeKind::Block) {
+            this.ctx.diagnostics.emit(diag.at_with_label(this.current_span(), "closes nothing in the text"));
+            return;
+        }
+        const ends: Diagnostic = diag.at_with_label(this.current_span(), f"{kind.named_as_one()} ends before this");
+        this.ctx.diagnostics.emit(if (kind == CodeKind::Expression) { ends.help("`#block::parse(text)` makes a text of several statements into code") } else { ends });
+    }
+
+    /// Refuse the `$` at the cursor.
+    refuse_dollar_in_text(mut &this) -> void {
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`$` inserts nothing into a text");
+        this.ctx.diagnostics.emit(diag.at_with_label(this.current_span(), "written in a text that is made into code")
+            .help_with_example("put what it names into the text itself; code is put there by its text", "#block::parse(f\"use({code.text()});\")"));
+    }
+}

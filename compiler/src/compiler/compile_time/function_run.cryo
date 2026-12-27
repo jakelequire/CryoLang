@@ -7,14 +7,15 @@
 
 namespace compiler::compile_time::function_run;
 
-import compiler::compile_time::{ KeptPasses, LongRun, OutsideRecorder, ResultReader, UnfitResult };
+import compiler::compile_time::{ LongRun, OutsideRecorder, ReceivedValues, ResultReader, UnfitResult };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::interpret::{ Address, KeptTypes, Located, Machine, MirInterpreter, ProcessEnding, Scalar, ScalarForm, Stop, StopKind, StoppedCall };
-import compiler::mir::{ MirCallee, MirInstance, MirLocalId, MirTerminatorKind };
+import compiler::mir::{ MirCall, MirCallee, MirInstance, MirLocalId, MirProgram, MirTerminatorKind, WholeRun };
 import compiler::names::{ DefId, LangItem };
 import compiler::thir::{ BodyOwner };
-import compiler::typeck::{ CompilationContext };
+import compiler::typeck::{ CompilationContext, GivenText };
 import compiler::types::{ StaticData, TypeKind, TypeRef };
+import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
 /// A run that gave no constant.
@@ -37,10 +38,11 @@ type struct FailedRun {
     private const SHOWN_FIRST: i64 = 6;
     private const SHOWN_LAST:  i64 = 2;
 
-    /// `subject` cannot be a constant, for what `result` says.
-    static unfit(subject: string, result: &UnfitResult) -> FailedRun {
+    /// `subject`, given where `calls` led, cannot be a constant, for what
+    /// `result` says.
+    static unfit(subject: Str, result: &UnfitResult, calls: [StoppedCall]) -> FailedRun {
         const part: String = if (result.part.is_empty()) { String::from("it") } else { f"`{result.part}`" };
-        return FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"{subject} cannot be a constant: {part} {result.reason}", help: String::new(), calls: [],
+        return FailedRun { code: ErrorCode::E0651_COMPILE_TIME_RESULT_UNFIT, message: f"{subject} cannot be a constant: {part} {result.reason}", help: String::new(), calls: calls,
             is_reported: false, owning: result.owning };
     }
 
@@ -70,10 +72,12 @@ type struct FailedRun {
 
     /// `calls` without those made after the one that was at `place`, where the
     /// stop is said to be: a function that panics for its caller is no part of
-    /// what went wrong.  All of them where none was there.
+    /// what went wrong.  That is the place in the program that code pasted by a
+    /// macro's call stands at.  All of them where none was there.
     private static from_place(calls: [StoppedCall], place: &SourceSpan) -> [StoppedCall] {
         for (mut i: i64 = 0; i < calls.length(); i++) {
-            if (calls[i].span.start_line != place.start_line || calls[i].span.file != place.file) { continue; }
+            const stands: SourceSpan = calls[i].span.outermost();
+            if (stands.start_line != place.start_line || stands.file != place.file) { continue; }
             mut kept: [StoppedCall] = [];
             for (mut k: i64 = i; k < calls.length(); k++) { kept.push(calls[k]); }
             return kept;
@@ -160,55 +164,46 @@ type struct FunctionRun {
         const given: Option<Scalar> = FunctionRun::value(ctx, interpreter, body, kept, span)?;
         return match (ResultReader::read(ctx, &interpreter.machine, &given, FunctionRun::given_by(body), kept, span)) {
             Result::Ok(constant) => { Result::Ok(constant) }
-            Result::Err(unfit)   => { Result::Err(FailedRun::unfit("what this code gives", &unfit)) }
+            Result::Err(unfit)   => { Result::Err(FailedRun::unfit("what this code gives", &unfit, [])) }
         };
     }
 
     /// What the names of a `#for` are in each of its passes, where `body` goes
     /// through its items, each made ready as `kept` says.
     static passes(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<[[StaticData]], FailedRun> {
-        mut keeper: KeptPasses = KeptPasses::new(ctx, kept);
-        interpreter.machine.keeper = Option::Some(&keeper);
-        const ended: Result<Option<Scalar>, FailedRun> = FunctionRun::value(ctx, interpreter, body, kept, span);
-        interpreter.machine.keeper = Option::None;
-        match (&keeper.unfit) {
-            Option::Some(unfit) => { return Result::Err(FailedRun::unfit("an item of this", &unfit)); }
-            Option::None        => { }
-        }
-        return match (ended) {
-            Result::Ok(_)       => { Result::Ok(keeper.into_passes()) }
-            Result::Err(failed) => { Result::Err(failed) }
-        };
+        mut received: ReceivedValues = ReceivedValues::new(ctx, kept);
+        FunctionRun::run(ctx, interpreter, body, &received, span)?;
+        return Result::Ok(received.into_passes());
     }
 
     /// The text that `body` gives, as by `of`: a `string`, or a value with
     /// its text in a `Str`.
-    static text(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<String, FailedRun> {
+    static text(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<GivenText, FailedRun> {
         const place: Address = match (FunctionRun::value(ctx, interpreter, body, kept, span)?) {
             Option::Some(Scalar::Pointer(address)) => { address }
             _                                      => { Address::null() }
         };
-        return match (FunctionRun::text_at(ctx, &interpreter.machine, place, FunctionRun::given_by(body), span)) {
+        const held: TypeRef = FunctionRun::given_by(body);
+        const machine: Machine* = &interpreter.machine;
+        // Where a `string` starts is its value.
+        return match (if (ctx.type_arena.kind_of(held) == TypeKind::String) { machine.whole_text(place, span) } else { machine.text_at(place, held, span) }) {
             Result::Ok(text)  => { Result::Ok(text) }
             Result::Err(stop) => { Result::Err(FailedRun::stopped(stop)) }
         };
     }
 
-    /// The text of the value of type `held` at `place`; of a `string`, the one
-    /// that starts there.
-    private static text_at(ctx: CompilationContext*, machine: Machine*, place: Address, held: TypeRef, span: SourceSpan) -> Result<String, Stop> {
-        if (ctx.type_arena.kind_of(held) == TypeKind::String) { return machine.c_string(place, span); }
-        const view: TypeRef = ctx.decl_index.type_of_def(ctx.declared.wellknown(LangItem::Str));
-        const parts: [Located] = machine.parts(place, held, span)?;
-        if (held != view) {
-            for (part in parts.iterate_references()) { if (part.held == view) { return FunctionRun::text_at(ctx, machine, part.address, view, span); } }
-            return Result::Err(Stop::not_covered(String::from("a text that is held as no `Str`"), span));
-        }
-        const start: Scalar = machine.load(parts[0].address, ScalarForm::Pointer, span)?;
-        const length: Scalar = machine.load(parts[1].address, machine.layout.form(parts[1].held).unwrap(), span)?;
-        return match ((start, length)) {
-            (Scalar::Pointer(address), Scalar::Integer(count, _)) => { machine.byte_run(address, count as i64, span) }
-            _                                                     => { Result::Err(Stop::not_covered(String::from("a `Str` that is no address and length"), span)) }
+    /// How many elements the list that `body` gives has, as by `of`: a slice or
+    /// an array, or a reference to one.
+    static count(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<i64, FailedRun> {
+        const place: Address = match (FunctionRun::value(ctx, interpreter, body, kept, span)?) {
+            Option::Some(Scalar::Pointer(address)) => { address }
+            _                                      => { Address::null() }
+        };
+        const given: TypeRef = FunctionRun::given_by(body);
+        const held: TypeRef = if (ctx.type_arena.kind_of(given) == TypeKind::Reference) { ctx.type_arena.lookup(given).as_reference().referent } else { given };
+        return match (interpreter.machine.count_at(place, held, span)) {
+            Result::Ok(count) => { Result::Ok(count) }
+            Result::Err(stop) => { Result::Err(FailedRun::stopped(stop)) }
         };
     }
 
@@ -221,37 +216,69 @@ type struct FunctionRun {
     /// names of the `#for`.
     static types_passed(body: MirInstance*) -> [TypeRef] {
         mut found: [TypeRef] = [];
-        for (mut b: i64 = 0; b < body.body.blocks.length(); b++) {
-            match (&body.body.blocks[b].terminator.kind) {
-                MirTerminatorKind::Call(call) => {
-                    match (&call.callee) {
-                        MirCallee::Keep => { for (mut i: i64 = 0; i < call.arguments.length(); i++) { found.push(body.type_of_operand(&call.arguments[i])); } }
-                        _               => { }
-                    }
-                }
-                _                             => { }
-            }
+        FunctionRun::add_types_given(body, (callee: &MirCallee) -> boolean { return match (callee) { MirCallee::Keep => { true } _ => { false } }; }, &found);
+        return found;
+    }
+
+    /// The types of what the code that the run of `body`, one of those of
+    /// `program`, makes remembers.
+    static types_remembered(ctx: mut CompilationContext*, program: MirProgram*, body: MirInstance*) -> [TypeRef] {
+        mut found: [TypeRef] = [];
+        // Nearly no program writes code as a value.
+        if (ctx.pasting.lowering.templates.is_empty()) { return found; }
+        for (reached in WholeRun::reached_from(ctx, program, body)) {
+            FunctionRun::add_types_given(reached, (callee: &MirCallee) -> boolean { return match (callee) { MirCallee::Make(_) => { true } _ => { false } }; }, &found);
         }
         return found;
+    }
+
+    /// Add to `found` the types of what `body`, and the lambdas in it, give each
+    /// callee that `receives` says.
+    private static add_types_given(body: MirInstance*, receives: (&MirCallee) -> boolean, found: mut &[TypeRef]) -> void {
+        for (mut b: i64 = 0; b < body.body.blocks.length(); b++) {
+            match (&body.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) if (receives(&call.callee)) => {
+                    for (mut i: i64 = 0; i < call.arguments.length(); i++) { found.push(body.type_of_operand(&call.arguments[i])); }
+                }
+                _                                                         => { }
+            }
+        }
+        for (mut i: i64 = 0; i < body.lambda_count(); i++) { FunctionRun::add_types_given(body.lambda(i), receives, found); }
     }
 
     /// The types of what `text` keeps: none, for a text is read at once.
     static no_types(body: MirInstance*) -> [TypeRef] { return []; }
 
     private static value(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, kept: KeptTypes*, span: SourceSpan) -> Result<Option<Scalar>, FailedRun> {
+        mut received: ReceivedValues = ReceivedValues::new(ctx, kept);
+        return FunctionRun::run(ctx, interpreter, body, &received, span);
+    }
+
+    /// What `body` gives, and to `received` what it gives as it goes.
+    private static run(ctx: mut CompilationContext*, interpreter: mut MirInterpreter*, body: MirInstance*, received: mut &ReceivedValues, span: SourceSpan) -> Result<Option<Scalar>, FailedRun> {
         mut long_run: LongRun = LongRun::new(ctx, span);
         mut recorder: OutsideRecorder = OutsideRecorder::into(&ctx.source.outside_reads);
         interpreter.machine.fixed_random = true;
         interpreter.machine.c.witness = Option::Some(&recorder);
         interpreter.machine.watcher = Option::Some(&long_run);
-        const ended: Result<Option<Scalar>, Stop> = interpreter.run_body(body, kept);
+        interpreter.machine.receiver = Option::Some(received);
+        const ended: Result<Option<Scalar>, Stop> = interpreter.run_body(body, received.ready);
+        interpreter.machine.receiver = Option::None;
         interpreter.machine.watcher = Option::None;
         interpreter.machine.c.witness = Option::None;
         ctx.source.outside_reads.settle();
 
         return match (ended) {
             Result::Ok(value) => { Result::Ok(value) }
-            Result::Err(stop) => { Result::Err(FailedRun::stopped(stop)) }
+            Result::Err(stop) => {
+                match (&received.unfit) {
+                    Option::Some(unfit) => {
+                        const { kind: _kind, message: _message, span: place, calls }: Stop = stop;
+                        Result::Err(FailedRun::unfit(received.subject.as_str(), &unfit, FailedRun::from_place(calls, &place)))
+                    }
+                    Option::None        => { Result::Err(FailedRun::stopped(stop)) }
+                }
+            }
         };
     }
 }

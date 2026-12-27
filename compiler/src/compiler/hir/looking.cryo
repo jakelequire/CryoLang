@@ -13,7 +13,7 @@ import compiler::ast::{
     PieceOfCode, Stmt, StmtKind, TypeAnnotation, Walk,
 };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirCode, HirEnvironments, HirGivenCode, HirLowering, HirPlace, HirPlacedEntries, HirStanding };
+import compiler::hir::{ HirChange, HirCode, HirEnvironments, HirGivenCode, HirLowering, HirPlace, HirPlacedEntries, HirStanding };
 import compiler::lex::{ TokenType };
 import compiler::names::{ SymbolID };
 import compiler::resolver::{ Reading };
@@ -45,6 +45,8 @@ type enum HirTextPart {
     /// The code that `$` stands for there, and whether it is one value to what
     /// is around it only in parentheses.
     Code(HirGivenCode, boolean);
+    /// The code that stands there in place of a statement.
+    Statements(HirGivenCode);
     /// What `$` puts together there.
     Made(string);
 }
@@ -83,41 +85,57 @@ type struct CodeLooking {
 
     private static value(code: &HirCode, e: ExpressionNode*) -> HirGivenCode { return CodeLooking::part(code, PieceOfCode::Expression(e), CodeKind::Expression); }
 
-    /// What `code` is where it is all that `$` inserts: the code that stands
-    /// for; otherwise itself.
-    private behind(&this, code: HirGivenCode) -> HirGivenCode {
-        const inserted: ExpressionNode* = match (code.code.piece) {
-            PieceOfCode::Expression(value) => { value }
-            PieceOfCode::Type(annotation)  => { match (*annotation) { TypeAnnotation::Pasted(pasted) => { pasted.inserted } _ => { null } } }
-            PieceOfCode::Block(_)          => { null }
-        };
-        return match (this.lowering.code_standing_at(inserted, code.code.place.environment)) {
-            Option::Some(given) => { this.behind(given) }
-            Option::None        => { code }
-        };
+    /// The pieces `given` is, one after another.  One that is all that `$`
+    /// inserts is the code that stands for.
+    pieces(&this, given: &HirGivenCode) -> [HirCode] {
+        mut found: [HirCode] = [];
+        this.add_pieces(given, &found);
+        return found;
     }
+
+    private add_pieces(&this, given: &HirGivenCode, into: mut &[HirCode]) -> void {
+        for (code in given.pieces().iterate_references()) {
+            const inserted: ExpressionNode* = match (code.piece) {
+                PieceOfCode::Expression(value) => { value }
+                PieceOfCode::Type(annotation)  => { match (*annotation) { TypeAnnotation::Pasted(pasted) => { pasted.inserted } _ => { null } } }
+                PieceOfCode::Block(_)          => { null }
+            };
+            match (this.lowering.code_standing_at(inserted, &code.place)) {
+                Option::Some(stands) => { this.add_pieces(&stands, into); }
+                Option::None         => { into.push(*code); }
+            }
+        }
+    }
+
+    /// The one piece that `given`, an expression or a type, is.
+    private behind(&this, given: &HirGivenCode) -> HirCode { return this.pieces(given)[0]; }
 
     /// What `$` inserts in `given` that no run has said yet; none once all of it
     /// is known.
     unsettled(&this, given: &HirGivenCode) -> Option<HirUnsettled> {
-        const code: HirCode = this.behind(*given).code;
-        const held: InsertionsOfCode = InsertionsOfCode::of(&code);
-        for (inserted in held.inserted.iterate_references()) {
-            const e: ExpressionNode* = inserted.insertion;
-            match (this.lowering.code_standing_at(e, code.place.environment)) {
-                Option::Some(stands) => {
-                    const within: Option<HirUnsettled> = this.unsettled(&stands);
-                    if (within.is_some()) { return within; }
+        for (code in this.pieces(given).iterate_references()) {
+            for (inserted in InsertionsOfCode::of(code).inserted.iterate_references()) {
+                const e: ExpressionNode* = inserted.insertion;
+                match (this.standing(inserted, code)) {
+                    Option::Some(stands) => {
+                        const within: Option<HirUnsettled> = this.unsettled(&stands);
+                        if (within.is_some()) { return within; }
+                    }
+                    Option::None if (this.lowering.is_settled(e, code.place.environment)) => { }
+                    Option::None         => { return Option::Some(HirUnsettled { insertion: e, place: code.place }); }
                 }
-                Option::None if (this.lowering.is_settled(e, code.place.environment)) => { }
-                Option::None         => { return Option::Some(HirUnsettled { insertion: e, place: code.place }); }
             }
         }
         return Option::None;
     }
 
+    /// The code that stands at `inserted` in `code`.
+    private standing(&this, inserted: &InsertionOfCode, code: &HirCode) -> Option<HirGivenCode> {
+        return if (inserted.changed.is_some()) { inserted.changed } else { this.lowering.code_standing_at(inserted.insertion, &code.place) };
+    }
+
     /// `e`, or the call it is read as.
-    private as_read(&this, e: ExpressionNode*) -> ExpressionNode* {
+    as_read(&this, e: ExpressionNode*) -> ExpressionNode* {
         return match (e.kind) {
             ExprKind::Binary(n) => {
                 match (this.lowering.answers.table().reading(e.id)) {
@@ -131,7 +149,7 @@ type struct CodeLooking {
 
     /// What the expression `given` is.
     look(&this, given: &HirGivenCode) -> HirLook {
-        const code: HirCode = this.behind(*given).code;
+        const code: HirCode = this.behind(given);
         const written: ExpressionNode* = match (code.piece) {
             PieceOfCode::Expression(value) => { this.as_read(value) }
             _                              => { return HirLook::Other("no expression"); }
@@ -239,11 +257,22 @@ type struct CodeLooking {
 
     /// Each statement of the block `given`, a block of its own.
     statements(&this, given: &HirGivenCode) -> [HirGivenCode] {
-        const code: HirCode = this.behind(*given).code;
-        const block: BlockStmt* = CodeLooking::block_of(&code);
         mut found: [HirGivenCode] = [];
-        if (block == null) { return found; }
+        for (code in this.pieces(given).iterate_references()) { this.add_statements(code, given.taken.kind, &found); }
+        return found;
+    }
+
+    private add_statements(&this, code: &HirCode, kind: CodeKind, found: mut &[HirGivenCode]) -> void {
+        const block: BlockStmt* = CodeLooking::block_of(code);
+        if (block == null) { return; }
         for (mut i: i64 = 0; i < block.statements.length(); i++) {
+            match (HirChange::at(code.place.changes, block.statements[i].id)) {
+                Option::Some(stands) => {
+                    found.append(&this.statements(&stands));
+                    continue;
+                }
+                Option::None         => { }
+            }
             const statement: Stmt* = block.statements[i];
             const is_value: boolean = block.ends_in_value && i == block.statements.length() - 1;
             const alone: Stmt* = match (statement.kind) {
@@ -255,41 +284,33 @@ type struct CodeLooking {
                     }
                 }
             };
-            found.push(CodeLooking::part(&code, PieceOfCode::Block(alone), given.taken.kind));
+            found.push(CodeLooking::part(code, PieceOfCode::Block(alone), kind));
         }
-        return found;
     }
 
     /// Every expression anywhere in the block `given`: each before the ones it
     /// is made of, in the order they are written.
     expressions(&this, given: &HirGivenCode) -> [HirGivenCode] {
-        const code: HirCode = this.behind(*given).code;
-        mut held: ExpressionsOfCode = ExpressionsOfCode { looking: &this, code: code, found: [] };
-        match (code.piece) {
-            PieceOfCode::Block(block) => { held.walk_stmt(block); }
-            _                         => { }
-        }
+        mut held: ExpressionsOfCode = ExpressionsOfCode { looking: &this, code: given.code, found: [] };
+        held.add(given);
         return held.found;
     }
 
     // ---- How it is written ----
 
-    /// The text of `given`, in pieces.
-    text(&this, given: &HirGivenCode) -> [HirTextPart] {
-        const code: HirCode = this.behind(*given).code;
-        const held: InsertionsOfCode = InsertionsOfCode::of(&code);
+    /// The text of `code`, one of the `pieces` of some, in parts.
+    text(&this, code: &HirCode) -> [HirTextPart] {
+        const held: InsertionsOfCode = InsertionsOfCode::of(code);
         mut parts: [HirTextPart] = [];
         mut rest: SourceSpan = held.all;
         for (inserted in held.inserted.iterate_references()) {
-            const at: SourceSpan = inserted.insertion.span;
+            const at: SourceSpan = inserted.span;
             // One the walk comes to twice, or out of order, is as it is written.
             if (!at.within(&rest)) { continue; }
             parts.push(HirTextPart::Written(rest.up_to(at)));
-            parts.push(match (this.lowering.code_standing_at(inserted.insertion, code.place.environment)) {
-                Option::Some(stands) => {
-                    const meant: HirGivenCode = this.behind(stands);
-                    HirTextPart::Code(meant, inserted.is_operand && CodeLooking::is_open(&meant.code))
-                }
+            parts.push(match (this.standing(inserted, code)) {
+                Option::Some(stands) if (inserted.insertion == null) => { HirTextPart::Statements(stands) }
+                Option::Some(stands) => { HirTextPart::Code(stands, inserted.is_operand && CodeLooking::is_open(&this.behind(&stands))) }
                 Option::None         => {
                     match (this.lowering.environments.standing(code.place.environment, inserted.insertion)) {
                         Option::Some(HirStanding::Text(made)) => { HirTextPart::Made(made) }
@@ -333,18 +354,23 @@ type struct ExpressionsOfCode {
 }
 
 implement trait Walk for struct ExpressionsOfCode {
-    /// What `$` pastes is in the code as if it were written there.
-    visits(mut &this, e: ExpressionNode*) -> boolean {
-        match (this.looking.lowering.code_standing_at(e, this.code.place.environment)) {
+    /// What stands in place of a statement is in the code as if it were written
+    /// there.
+    visits_statement(mut &this, s: Stmt*) -> boolean {
+        match (HirChange::at(this.code.place.changes, s.id)) {
             Option::Some(stands) => {
-                const outside: HirCode = this.code;
-                this.code = stands.code;
-                match (stands.code.piece) {
-                    PieceOfCode::Block(block)      => { this.walk_stmt(block); }
-                    PieceOfCode::Expression(value) => { this.walk_expr(value); }
-                    PieceOfCode::Type(_)           => { }
-                }
-                this.code = outside;
+                this.add(&stands);
+                return false;
+            }
+            Option::None         => { return true; }
+        }
+    }
+
+    /// So is what `$` pastes, and what an expression was changed to.
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        match (this.looking.lowering.code_standing_at(e, &this.code.place)) {
+            Option::Some(stands) => {
+                this.add(&stands);
                 return false;
             }
             Option::None         => { }
@@ -360,6 +386,20 @@ implement trait Walk for struct ExpressionsOfCode {
 }
 
 implement struct ExpressionsOfCode {
+    /// Add the expressions of `given`.
+    add(mut &this, given: &HirGivenCode) -> void {
+        const outside: HirCode = this.code;
+        for (code in this.looking.pieces(given).iterate_references()) {
+            this.code = *code;
+            match (code.piece) {
+                PieceOfCode::Block(block)      => { this.walk_stmt(block); }
+                PieceOfCode::Expression(value) => { this.walk_expr(value); }
+                PieceOfCode::Type(_)           => { }
+            }
+        }
+        this.code = outside;
+    }
+
     /// Whether `e` is an expression, and not what only holds some.
     private static is_value(e: ExpressionNode*) -> boolean {
         return match (e.kind) {
@@ -369,15 +409,21 @@ implement struct ExpressionsOfCode {
     }
 }
 
-/// What `$` inserts, and whether it stands beside an operator with no
-/// parentheses of its own.
+/// Where something stands that is not written there, by a `$` or by a change.
 type struct InsertionOfCode {
+    /// The `$`, or the expression that was changed; null for a statement.
     insertion:  ExpressionNode*;
+    span:       SourceSpan;
+    /// What it was changed to; none for a `$` nothing changed.
+    changed:    Option<HirGivenCode>;
+    /// Whether it stands beside an operator with no parentheses of its own.
     is_operand: boolean;
 }
 
-/// Collects what `$` inserts in code, and how far the code goes.
+/// Collects what `$` inserts in code and what was changed in it, and how far
+/// the code goes.
 type struct InsertionsOfCode {
+    changes:  HirChange*;
     /// All of the code, where it is an expression, whose own parentheses are
     /// no part of it; null for any other.
     root:     ExpressionNode*;
@@ -387,7 +433,7 @@ type struct InsertionsOfCode {
     inserted: [InsertionOfCode];
 
     static of(code: &HirCode) -> InsertionsOfCode {
-        mut held: InsertionsOfCode = InsertionsOfCode { root: null, all: SourceSpan::none(), operands: [], inserted: [] };
+        mut held: InsertionsOfCode = InsertionsOfCode { changes: code.place.changes, root: null, all: SourceSpan::none(), operands: [], inserted: [] };
         match (code.piece) {
             PieceOfCode::Block(block)      => {
                 held.all = block.span;
@@ -430,12 +476,20 @@ type struct InsertionsOfCode {
 implement trait Walk for struct InsertionsOfCode {
     visits(mut &this, e: ExpressionNode*) -> boolean {
         if (!e.generated) { this.all = SourceSpan::covering(this.all, if (e == this.root) { e.span } else { e.extent() }); }
-        if (ExpressionNode::insertion_of(e) != null) {
-            this.inserted.push(InsertionOfCode { insertion: e, is_operand: !e.parentheses.are_written() && this.operands.contains(&e.id) });
+        const changed: Option<HirGivenCode> = HirChange::at(this.changes, e.id);
+        if (changed.is_some() || ExpressionNode::insertion_of(e) != null) {
+            this.inserted.push(InsertionOfCode { insertion: e, span: e.span, changed: changed, is_operand: !e.parentheses.are_written() && this.operands.contains(&e.id) });
             return false;
         }
         this.add_operands(e);
         return true;
+    }
+
+    visits_statement(mut &this, s: Stmt*) -> boolean {
+        const changed: Option<HirGivenCode> = HirChange::at(this.changes, s.id);
+        if (changed.is_none()) { return true; }
+        this.inserted.push(InsertionOfCode { insertion: null, span: s.span, changed: changed, is_operand: false });
+        return false;
     }
 
     walk_annotation(mut &this, annotation: TypeAnnotation*) -> void { if (annotation != null) { TypeAnnotation::walk_children(annotation, this); } }

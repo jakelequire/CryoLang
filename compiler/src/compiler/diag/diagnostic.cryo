@@ -5,7 +5,7 @@
 
 namespace compiler::diag::diagnostic;
 
-import compiler::diag::{ ErrorCode, find_best_candidate, PastedCode, PastedFrom, Severity, SourceSpan, SpanLabel, Suggestion, UsedVersion };
+import compiler::diag::{ ErrorCode, find_best_candidate, PastedCode, PastedFrom, Severity, SourceSpan, SpanLabel, Suggestion, SuggestionPart, UsedVersion };
 import std::fmt;
 import std::core::hash::{ FnvHasher, Hasher };
 import std::collections::string::{ String };
@@ -118,18 +118,29 @@ type struct Diagnostic {
         return r;
     }
 
-    /// This diagnostic, about code the compiler wrote for `place`, reported
-    /// at `place` with `note`.  Its labels, its located children and its
-    /// fixes are at the written code's positions, on no line of the source,
-    /// and are dropped.
-    written_for<T>(&this, place: SourceSpan, note: T) -> Diagnostic where T: Display {
-        mut r: Diagnostic = Diagnostic::new(this.severity, this.code, this.message.as_str());
-        r.span = place;
-        r.labels.push(SpanLabel::primary(place, this.message.as_str()));
-        for (mut i: i64 = 0; i < this.children.length(); i++) {
-            if (!this.children[i].span.has_location()) { r.children.push(this.children[i].clone()); }
+    /// This diagnostic, where it is reported outside the call that pasted the code
+    /// at `span`, with a note of that call, and of each between the two.
+    with_calls_of(&this, span: &SourceSpan) -> Diagnostic {
+        mut noted: Diagnostic = this.clone();
+        if (this.span.within(&span.outermost())) { return noted; }
+        mut from: PastedFrom* = span.placed_by();
+        while (from != null) {
+            noted = noted.with_note_at(from.said_of_call(from.call.placed_by()), from.call);
+            from = from.call.placed_by();
         }
-        r.children.push(Diagnostic::new(Severity::Note, ErrorCode::E0000_UNKNOWN, note));
+        return noted;
+    }
+
+    /// This diagnostic, where what it says of `file` is of code that `from` pasted.
+    pasted_in(&this, file: string, from: PastedFrom*) -> Diagnostic {
+        mut r: Diagnostic = this.clone();
+        if (r.span.file == file) { r.span.pasted = from; }
+        for (mut i: i64 = 0; i < r.labels.length(); i++) { if (r.labels[i].span.file == file) { r.labels[i].span.pasted = from; } }
+        for (mut i: i64 = 0; i < r.children.length(); i++) { r.children[i] = r.children[i].pasted_in(file, from); }
+        for (mut i: i64 = 0; i < r.suggestions.length(); i++) {
+            const parts: mut &[SuggestionPart] = &r.suggestions[i].parts;
+            for (mut k: i64 = 0; k < parts.length(); k++) { if (parts[k].span.file == file) { parts[k].span.pasted = from; } }
+        }
         return r;
     }
 
@@ -139,21 +150,29 @@ type struct Diagnostic {
     /// macro's code, with every call between the two.  An error about code
     /// that a macro is given shows where the macro uses it.  A warning is the
     /// macro's own, whatever calls paste it, unless it says it is of the call.
-    /// A fix that edits pasted code is
-    /// dropped: what suits this call may not suit another.  `pasted_code` is
-    /// what macros were given and where they paste it.  An error in what a
-    /// `#for` repeats says in which of its passes it is.
-    in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic {
+    /// `pasted_code` is what macros were given and where they paste it.  An
+    /// error in what a `#for` repeats says in which of its passes it is.
+    in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic { return this.with_edits_told().placed_in_program(pasted_code); }
+
+    /// This diagnostic with what each fix that edits pasted code says to do as
+    /// help, and not as an edit: what suits this call may not suit another.
+    private with_edits_told(&this) -> Diagnostic {
         mut r: Diagnostic = this.clone();
         r.suggestions.clear();
         for (suggestion in this.suggestions.iterate_references()) {
-            if (!suggestion.edits_pasted_code()) { r.suggestions.push(suggestion.clone()); }
+            if (suggestion.edits_pasted_code()) { r = r.help(suggestion.message.as_str()); } else { r.suggestions.push(suggestion.clone()); }
         }
-        const pasted: PastedFrom* = this.span.in_macro();
+        return r;
+    }
+
+    private placed_in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic {
+        mut r: Diagnostic = this.clone();
+        const pasted: PastedFrom* = this.span.placed_by();
         if (pasted == null) {
             if (this.severity.is_error()) {
                 r.note_passes(&this.span);
                 if (!this.is_of_call) { r.note_uses(&this.span, pasted_code); }
+                r.note_made(&this.span, pasted_code);
                 r.note_versions(&this.span);
             }
             return r;
@@ -162,31 +181,52 @@ type struct Diagnostic {
         if (!this.severity.is_error() && !this.is_of_call) {
             r.span.pasted = null;
             for (mut i: i64 = 0; i < r.labels.length(); i++) { r.labels[i].span.pasted = null; }
-            return r.with_note_at(f"macro `{pasted.name}` is called here", call);
+            return r.with_note_at(pasted.said_of_call(null), call).with_text_noted(pasted);
         }
         r.cause = String::new();
         r.span = call;
         r.labels.clear();
         r.children.clear();
-        mut code: Diagnostic = Diagnostic::new(Severity::Note, ErrorCode::E0000_UNKNOWN, f"the code is in macro `{pasted.name}`");
+        mut code: Diagnostic = Diagnostic::new(Severity::Note, ErrorCode::E0000_UNKNOWN, f"the code is in {pasted.titled()}");
         code.span = this.span;
         for (label in this.labels.iterate_references()) {
-            if (label.span.in_macro() == null) { r.labels.push(label.clone()); } else { code.labels.push(label.clone()); }
+            if (label.span.placed_by() == null) { r.labels.push(label.clone()); } else { code.labels.push(label.clone()); }
         }
         r.children.push(code);
+        r = r.with_text_noted(pasted);
         r.note_passes(&this.span);
         mut inner: PastedFrom* = pasted;
-        while (inner.call.in_macro() != null) {
-            r = r.with_note_at(f"`{inner.call.in_macro().name}` calls `{inner.name}`", inner.call);
+        while (inner.call.placed_by() != null) {
+            r = r.with_note_at(inner.said_of_call(inner.call.placed_by()), inner.call);
             r.note_passes(&inner.call);
-            inner = inner.call.in_macro();
+            inner = inner.call.placed_by();
         }
         r.note_passes(&inner.call);
         r.note_versions(&inner.call);
-        r.labels.insert(0, SpanLabel::primary(call, f"in this call of `{inner.name}`"));
+        r.labels.insert(0, SpanLabel::primary(call, inner.said_of_place()));
         for (label in this.labels.iterate_references()) { r.mark_given(&label.span, pasted_code); }
         for (child in this.children.iterate_references()) { r.children.push(child.clone()); }
+        r.note_made(&this.span, pasted_code);
         return r;
+    }
+
+    /// This diagnostic with a note of where the text that `from` pasted, where it
+    /// is one, is made into code.
+    private with_text_noted(&this, from: PastedFrom*) -> Diagnostic {
+        return if (from.is_text && !from.is_of_entry()) { this.with_note_at("the text is made into code here", from.declared) } else { this.clone() };
+    }
+
+    /// Note where the code that was made while compiling and is pasted at `at`
+    /// is written, unless a label or a note shows a part of it already.
+    private note_made(mut &this, at: &SourceSpan, pasted_code: &[PastedCode]) -> void {
+        for (code in pasted_code.iterate_references()) {
+            if (!code.is_made || !code.at.is_at(at)) { continue; }
+            const written: SourceSpan = code.given.pasted_by(null);
+            for (label in this.labels.iterate_references()) { if (label.span.pasted_by(null).within(&written)) { return; } }
+            for (child in this.children.iterate_references()) { if (child.span.pasted_by(null).within(&written)) { return; } }
+            *this = this.with_note_at(f"`{code.name}` is this code", code.given);
+            return;
+        }
     }
 
     /// Note which pass of each `#for` around it, in the same code, `span` is in.
@@ -220,7 +260,7 @@ type struct Diagnostic {
     private mark_given(mut &this, span: &SourceSpan, pasted_code: &[PastedCode]) -> void {
         for (code in pasted_code.iterate_references()) {
             if (!code.at.within(span)) { continue; }
-            if (code.given.in_macro() != null) {
+            if (code.given.placed_by() != null) {
                 this.mark_given(&code.given, pasted_code);
                 continue;
             }
@@ -236,18 +276,20 @@ type struct Diagnostic {
     private note_uses(mut &this, given: &SourceSpan, pasted_code: &[PastedCode]) -> void {
         const shown_most: i64 = 3;
         for (code in pasted_code.iterate_references()) {
-            if (!code.given.is_at(given)) { continue; }
+            // A part of a text that the call is given shows where it is used.
+            if (!code.given.is_at(given) || given.within(&code.at)) { continue; }
             const before: i64 = this.children.length();
             this.note_uses(&code.at, pasted_code);
             if (this.children.length() > before) { continue; }
             mut noted: i64 = 0;
             mut is_noted: boolean = false;
             for (child in this.children.iterate_references()) {
-                if (child.span.in_macro() != null) { noted += 1; }
+                for (used in pasted_code.iterate_references()) { if (used.given.is_at(given) && child.span.is_at(&used.at)) { noted += 1; } }
                 is_noted = is_noted || child.span.is_at(&code.at);
             }
             if (is_noted || noted >= shown_most) { continue; }
-            *this = this.with_note_at(f"macro `{code.at.in_macro().name}` uses it here, as `{code.name}`", code.at);
+            const user: PastedFrom* = code.at.placed_by();
+            *this = this.with_note_at(if (user == null) { String::from("it is placed here") } else { f"{user.titled()} uses it here, as `{code.name}`" }, code.at);
         }
     }
 

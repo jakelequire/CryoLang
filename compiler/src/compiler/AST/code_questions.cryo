@@ -19,6 +19,8 @@ type enum CodeAnswerKind {
     /// One piece of the program, or a row of them.
     One(CodeKind);
     Several(CodeKind);
+    /// It is asked for what it does.
+    Nothing;
 }
 
 /// A question about a piece of the program.
@@ -31,6 +33,8 @@ type enum CodeQuestion with [Eq] {
     Length;
     At;
     Pieces;
+    // Of any number of pieces: the row they are.
+    Together;
     // Of the thing itself.
     Name;
     Text;
@@ -62,11 +66,16 @@ type enum CodeQuestion with [Eq] {
     IsLiteral;
     Statements;
     Expressions;
+    // What changes the code it is asked of.
+    Add;
+    Replace;
+    // Of a text: the code of that kind it spells.
+    Parse(CodeKind);
 }
 
 implement enum CodeQuestion {
     /// How the question is written, but for `At`, which is asked by `[]`, and
-    /// `Pieces`, by the name of what a macro is given.
+    /// `Pieces` and `Together`, by the name of what a macro is given.
     name(&this) -> string {
         return match (this) {
             CodeQuestion::FieldsOf      => { "fields_of" }
@@ -75,6 +84,7 @@ implement enum CodeQuestion {
             CodeQuestion::Length        => { "length" }
             CodeQuestion::At            => { "at" }
             CodeQuestion::Pieces        => { "pieces" }
+            CodeQuestion::Together      => { "together" }
             CodeQuestion::Name          => { "name" }
             CodeQuestion::Text          => { "text" }
             CodeQuestion::Type          => { "type" }
@@ -104,8 +114,18 @@ implement enum CodeQuestion {
             CodeQuestion::IsLiteral     => { "is_literal" }
             CodeQuestion::Statements    => { "statements" }
             CodeQuestion::Expressions   => { "expressions" }
+            CodeQuestion::Add           => { "add" }
+            CodeQuestion::Replace       => { "replace" }
+            CodeQuestion::Parse(_)      => { "parse" }
         };
     }
+
+    /// Whether it changes the variable that holds what it is asked of, and so is
+    /// given where that is.
+    changes_what_is_asked(&this) -> boolean { return this == CodeQuestion::Add || this == CodeQuestion::Replace; }
+
+    /// Whether it is asked of a text, and so is given where one is.
+    is_of_text(&this) -> boolean { return match (this) { CodeQuestion::Parse(_) => { true } _ => { false } }; }
 }
 
 /// How a question is written, after a `.` and the piece it is asked of.
@@ -118,6 +138,11 @@ type enum CodeQuestionForm {
     AboutType;
     /// `kind.implements(Display)`: about the trait in the parentheses.
     AboutTrait;
+    /// `code.add(more)`: with the block in the parentheses.
+    WithBlock;
+    /// `code.replace(part, other)`: with a part of the code, and what stands in
+    /// its place.
+    WithPart;
 }
 
 implement enum CodeQuestionForm {
@@ -128,6 +153,8 @@ implement enum CodeQuestionForm {
             CodeQuestionForm::Call       => { f"{name}()".into_raw() }
             CodeQuestionForm::AboutType  => { f"{name}(i32)".into_raw() }
             CodeQuestionForm::AboutTrait => { f"{name}(Display)".into_raw() }
+            CodeQuestionForm::WithBlock  => { f"{name}(#block {{ ... }})".into_raw() }
+            CodeQuestionForm::WithPart   => { f"{name}(part, other)".into_raw() }
         };
     }
 
@@ -136,14 +163,20 @@ implement enum CodeQuestionForm {
         return match (this) {
             CodeQuestionForm::AboutType  => { "one type" }
             CodeQuestionForm::AboutTrait => { "one trait" }
+            CodeQuestionForm::WithBlock  => { "one block" }
+            CodeQuestionForm::WithPart   => { "a part and what stands in its place" }
             _                            => { "no arguments" }
         };
     }
 
-    takes_nothing(&this) -> boolean {
+    takes_nothing(&this) -> boolean { return this.count() == 0; }
+
+    /// How many things stand in the parentheses.
+    count(&this) -> i64 {
         return match (this) {
-            CodeQuestionForm::AboutType | CodeQuestionForm::AboutTrait => { false }
-            _                                                          => { true }
+            CodeQuestionForm::Fact | CodeQuestionForm::Call                                          => { 0 }
+            CodeQuestionForm::AboutType | CodeQuestionForm::AboutTrait | CodeQuestionForm::WithBlock => { 1 }
+            CodeQuestionForm::WithPart                                                               => { 2 }
         };
     }
 
@@ -181,6 +214,10 @@ type struct AskedOfCode {
         const is_private: AskedOfCode = AskedOfCode::whether(CodeQuestion::IsPrivate);
         const held: AskedOfCode = AskedOfCode::fact(CodeQuestion::Type, CodeAnswerKind::One(CodeKind::Type));
         const text: AskedOfCode = AskedOfCode::new(CodeQuestionForm::Call, CodeQuestion::Text, CodeAnswerKind::Text);
+        const add: AskedOfCode = AskedOfCode::new(CodeQuestionForm::WithBlock, CodeQuestion::Add, CodeAnswerKind::Nothing);
+        const replace: AskedOfCode = AskedOfCode::new(CodeQuestionForm::WithPart, CodeQuestion::Replace, CodeAnswerKind::Nothing);
+        const statements: AskedOfCode = AskedOfCode::fact(CodeQuestion::Statements, CodeAnswerKind::Several(kind));
+        const expressions: AskedOfCode = AskedOfCode::fact(CodeQuestion::Expressions, CodeAnswerKind::Several(CodeKind::Expression));
         return match (kind) {
             CodeKind::Field     => { [
                 name, held, is_private, documentation, AskedOfCode::whether(CodeQuestion::HasDefault),
@@ -203,12 +240,11 @@ type struct AskedOfCode {
                 AskedOfCode::fact(CodeQuestion::Operator, CodeAnswerKind::Text), AskedOfCode::whether(CodeQuestion::IsCall),
                 AskedOfCode::fact(CodeQuestion::Called, CodeAnswerKind::One(CodeKind::Expression)),
                 AskedOfCode::fact(CodeQuestion::Arguments, CodeAnswerKind::Several(CodeKind::Expression)), AskedOfCode::whether(CodeQuestion::IsName),
-                AskedOfCode::whether(CodeQuestion::IsLiteral), held,
+                AskedOfCode::whether(CodeQuestion::IsLiteral), held, replace,
             ] }
-            CodeKind::Block | CodeKind::Loop => { [
-                text, AskedOfCode::fact(CodeQuestion::Statements, CodeAnswerKind::Several(kind)),
-                AskedOfCode::fact(CodeQuestion::Expressions, CodeAnswerKind::Several(CodeKind::Expression)),
-            ] }
+            CodeKind::Block     => { [text, statements, expressions, add, replace] }
+            // It is a macro's to paste in its loop, and no value of its own.
+            CodeKind::Loop      => { [text, statements, expressions] }
             CodeKind::Type      => { [
                 text,
                 AskedOfCode::new(CodeQuestionForm::AboutType, CodeQuestion::IsType, CodeAnswerKind::Truth),

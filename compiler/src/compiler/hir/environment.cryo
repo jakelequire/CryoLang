@@ -10,11 +10,11 @@
 
 namespace compiler::hir::environment;
 
-import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeIf, ExpressionNode, PieceOfCode };
-import compiler::diag::{ PastedFrom };
-import compiler::hir::{ HirExpressionId, HirLocalId, HirLoopId };
-import compiler::names::{ SymbolID, SymbolKey, SymbolStr };
-import compiler::resolver::{ NameMeant };
+import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeIf, ExpressionNode, NodeId, PieceOfCode };
+import compiler::diag::{ PastedFrom, SourceSpan };
+import compiler::hir::{ HirCapturedId, HirExpressionId, HirLocalId, HirLoopId };
+import compiler::names::{ Res, SymbolID, SymbolKey, SymbolStr };
+import compiler::resolver::{ NameMeant, PlacedNames };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
@@ -38,6 +38,27 @@ type struct HirLoopsAround {
         return HirLoopsAround {
             left: Option::Some(id), continued: Option::Some(id), outermost: if (this.outermost.is_some()) { this.outermost } else { Option::Some(id) },
         };
+    }
+}
+
+/// What makes code from the templates written in it.
+type struct CodeMaker {
+    /// The function, which is over when the code is pasted; "" for a body that
+    /// pastes what it makes in itself.
+    name:     string;
+    /// Where the function is declared.
+    declared: SourceSpan;
+    /// Whether it is a text that spells the code; `declared` is where that is
+    /// made into code.
+    is_text:  boolean = false;
+
+    /// What pastes the code it made, which is written in code that `around`
+    /// pastes, where `call` puts it; one with no location puts it nowhere.
+    pastes(&this, around: PastedFrom*, call: SourceSpan) -> PastedFrom* {
+        if (!call.has_location()) { return around; }
+        if (this.is_text) { return PastedFrom::of_text(this.declared, call); }
+        if (this.name == "") { return around; }
+        return PastedFrom::within(around, new PastedFrom { name: this.name, declared: this.declared, call: call, is_made: true });
     }
 }
 
@@ -65,6 +86,21 @@ type struct HirPlace {
     /// Whether the code written there is a part of some a macro is given,
     /// which may lack what the rest declares.
     is_part:      boolean;
+    /// What made the code written there from a template; null for any other
+    /// code.  What is made becomes a part of what it is pasted into: what is
+    /// around it, but for its names, is what is around the place it is pasted
+    /// at.
+    maker:        CodeMaker* = null;
+    /// What stands in place of parts of the code written there, the last change
+    /// first; null for code nothing changed.
+    changes:      HirChange* = null;
+    /// Where code that was made is put, which has the names nothing has where the
+    /// code is written; null for any other.
+    put_at:       HirPlacement* = null;
+    /// Where code that has `changes` is put, which has the names that what stands
+    /// in place of a part finds nowhere around that part.  The names the code
+    /// itself has are never looked up there.  Null for code nothing changed.
+    changed_at:   HirPlacement* = null;
 
     /// That of code the program writes, in no body, whose names `environment`
     /// stands for.
@@ -76,11 +112,77 @@ type struct HirPlace {
     }
 }
 
+/// Where made code is put: in place of a node, or after other such code there.
+type struct HirPlacement {
+    /// What it is put in place of.
+    node:   NodeId;
+    /// The names seen there.
+    names:  PlacedNames;
+    /// Where lowering stood there.
+    place:  HirPlace;
+    /// Where a name is looked up that nothing there has; null for none.
+    around: HirPlacement*;
+
+    /// `first` and what is around it, and then `last`; either may be null.
+    static then(first: HirPlacement*, last: HirPlacement*) -> HirPlacement* {
+        if (first == null || last == null) { return if (first == null) { last } else { first }; }
+        return new HirPlacement { node: first.node, names: first.names, place: first.place, around: HirPlacement::then(first.around, last) };
+    }
+}
+
+/// What a name that nothing has where it is written, in made code, is where that
+/// code is put.
+type struct HirPlacedName {
+    name: NodeId;
+    /// The node that the code with the name, or code around that, is in place of.
+    at:   NodeId;
+    res:  Res;
+}
+
 /// A piece of code and the place it was written at, which it means the same
 /// as wherever it is pasted.
 type struct HirCode {
     piece: PieceOfCode;
     place: HirPlace;
+
+    /// Whether this is the code `other` is: the same node, written in the same
+    /// environment.
+    is_same(&this, other: &HirCode) -> boolean {
+        if (this.place.environment != other.place.environment) { return false; }
+        return match (this.piece) {
+            PieceOfCode::Block(block)      => { match (other.piece) { PieceOfCode::Block(as_well) => { block.id == as_well.id } _ => { false } } }
+            PieceOfCode::Expression(value) => { match (other.piece) { PieceOfCode::Expression(as_well) => { value.id == as_well.id } _ => { false } } }
+            PieceOfCode::Type(_)           => { false }
+        };
+    }
+}
+
+/// What stands in place of a part of some code.  The code itself is as it was
+/// written: only what is lowered from a place that has the change differs.
+type struct HirChange {
+    /// The expression or the statement that was there.
+    part:   NodeId;
+    stands: HirGivenCode;
+    /// The change made before this one.
+    before: HirChange*;
+
+    /// What stands in place of `part` by the last of `changes`; none where
+    /// nothing does.
+    static at(changes: HirChange*, part: NodeId) -> Option<HirGivenCode> {
+        mut change: HirChange* = changes;
+        while (change != null) {
+            if (change.part == part) { return Option::Some(change.stands); }
+            change = change.before;
+        }
+        return Option::None;
+    }
+}
+
+/// Code put at the end of some.
+type struct HirAddedCode {
+    code:   HirCode;
+    /// What was put there before it.
+    before: HirAddedCode*;
 }
 
 /// The code a name stands for after `$`.
@@ -92,6 +194,28 @@ type struct HirGivenCode {
     /// The code as it is written where it is one in braces, which names the
     /// values it is pasted with; null for any other.
     block: CodeExpr*;
+    /// What was put at its end, the last of it first; null where nothing was.
+    added: HirAddedCode* = null;
+
+    /// All of it, one piece after another as they run.
+    pieces(&this) -> [HirCode] {
+        mut last_first: [HirCode] = [];
+        mut added: HirAddedCode* = this.added;
+        while (added != null) {
+            last_first.push(added.code);
+            added = added.before;
+        }
+        mut found: [HirCode] = [this.code];
+        for (mut i: i64 = last_first.length() - 1; i >= 0; i--) { found.push(last_first[i]); }
+        return found;
+    }
+
+    /// This, with `more` after it.
+    and(&this, more: &[HirCode]) -> HirGivenCode {
+        mut whole: HirGivenCode = *this;
+        for (mut i: i64 = 0; i < more.length(); i++) { whole.added = new HirAddedCode { code: more[i], before: whole.added }; }
+        return whole;
+    }
 }
 
 /// The code a name stands for where the macro takes any number of pieces, in
@@ -138,21 +262,31 @@ type enum HirStanding {
 }
 
 type struct HirInsertedCode {
-    /// What inserts it: an expression whose kind is `ExprKind::Insertion`.
+    /// What inserts it: an expression whose kind is `ExprKind::Insertion` or
+    /// `ExprKind::Run`.
     insertion: ExpressionNode*;
     stands:    HirStanding;
 }
 
 /// What a binding is where its name is read.
 type enum HirMeaning {
-    Local(HirLocalId);
+    /// The local, and how many pieces of code that run while compiling it is
+    /// declared in.
+    Local(HirLocalId, u32);
     /// What a `#for` kept for it, the value of the expression, in the pass.
     Kept(HirExpressionId, u32);
+    /// What it was when the code that reads it was made.
+    Captured(HirCapturedId);
 }
 
 type struct HirEnvironment {
     /// The environment of the code around this code; none for a body.
     inside: Option<HirEnvironmentId>;
+    /// Whether it is that of code made from a template.
+    is_made: boolean;
+    /// What pastes that code where it was placed first; null before it is, and
+    /// for any other.
+    placed:  PastedFrom*;
     /// The pass of a `#for` it is that of; null for any other.
     pass:   PastedFrom*;
     /// What each binding became.
@@ -167,6 +301,11 @@ type struct HirEnvironment {
     /// Each name that `$` inserts in the code and that is known.
     named:    [HirInsertedName];
     inserted: [HirInsertedCode];
+    /// In that of code made from a template that a function which is over made:
+    /// what that function declares is gone.
+    is_over:  boolean;
+    /// What each name is that nothing around the template has.
+    placed_names: [HirPlacedName];
 }
 
 type struct HirEnvironments {
@@ -183,8 +322,8 @@ type struct HirEnvironments {
     open(mut &this, inside: Option<HirEnvironmentId>) -> HirEnvironmentId {
         const id: HirEnvironmentId = HirEnvironmentId { index: this.held.length() as u32 };
         this.held.push(HirEnvironment {
-            inside: inside, pass: null, bound: HashMap::<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>::new(), given: [], several: [],
-            types: [], decided: [], repeated: [], named: [], inserted: [],
+            inside: inside, is_made: false, placed: null, pass: null, bound: HashMap::<SymbolKey, HirMeaning, GlobalAllocator, FnvHasher>::new(), given: [], several: [],
+            types: [], decided: [], repeated: [], named: [], inserted: [], is_over: false, placed_names: [],
         });
         return id;
     }
@@ -199,6 +338,20 @@ type struct HirEnvironments {
         return id;
     }
 
+    /// The environment of code made from a template written in the environment
+    /// `inside`, where each of `names` is what was captured for it, from `first`
+    /// on, and each type parameter among `declared` is the one of `made`.
+    open_made(mut &this, inside: HirEnvironmentId, names: &[SymbolID], first: HirCapturedId, declared: &[SymbolID], made: &[SymbolID]) -> HirEnvironmentId {
+        const id: HirEnvironmentId = this.open(Option::Some(inside));
+        const opened: mut &HirEnvironment = &this.held[id.index as i64];
+        opened.is_made = true;
+        for (mut i: i64 = 0; i < names.length(); i++) {
+            opened.bound.insert(names[i].table_key(), HirMeaning::Captured(HirCapturedId { index: first.index + i as u32 }));
+        }
+        for (mut i: i64 = 0; i < declared.length(); i++) { opened.types.push(HirPastedParameter { declared: declared[i], pasted: made[i] }); }
+        return id;
+    }
+
     /// The pass of a `#for` that the code of the environment `id` is repeated
     /// in, the innermost; null for code no `#for` repeats.
     pass_around(&this, id: HirEnvironmentId) -> PastedFrom* {
@@ -210,13 +363,38 @@ type struct HirEnvironments {
         };
     }
 
+    /// Whether the code of the environment `id` was made from a template, or is
+    /// a part of some that was.
+    is_in_made(&this, id: HirEnvironmentId) -> boolean { return this.made_around(id).is_some(); }
+
+    /// The environment of the code made from a template that the code of the
+    /// environment `id` is, or is a part of, the innermost; none for any other.
+    made_around(&this, id: HirEnvironmentId) -> Option<HirEnvironmentId> {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        return if (environment.is_made) { Option::Some(id) } else { this.made_around(environment.inside?) };
+    }
+
+    /// The environment around that of `id`.
+    around(&this, id: HirEnvironmentId) -> Option<HirEnvironmentId> { return this.held[id.index as i64].inside; }
+
+    /// Say that code made from a template, whose environment is `id`, is pasted
+    /// by `pasted`.
+    place_made(mut &this, id: HirEnvironmentId, pasted: PastedFrom*) -> void {
+        const environment: mut &HirEnvironment = &this.held[id.index as i64];
+        if (environment.placed == null) { environment.placed = pasted; }
+    }
+
+    /// What pastes that code where it was placed first.
+    placed_first(&this, id: HirEnvironmentId) -> PastedFrom* { return this.held[id.index as i64].placed; }
+
     /// Forget every environment but the first `count`: nothing is lowered in
     /// the others again.
     keep_first(mut &this, count: i64) -> void { this.held.truncate(count); }
 
-    /// Say that `name`, bound in the environment `id`, is `local`.
-    bind(mut &this, id: HirEnvironmentId, name: SymbolID, local: HirLocalId) -> void {
-        this.held[id.index as i64].bound.insert(name.table_key(), HirMeaning::Local(local));
+    /// Say that `name`, bound in the environment `id`, is `local`, which `runs`
+    /// pieces of code that run while compiling are around.
+    bind(mut &this, id: HirEnvironmentId, name: SymbolID, local: HirLocalId, runs: u32) -> void {
+        this.held[id.index as i64].bound.insert(name.table_key(), HirMeaning::Local(local, runs));
     }
 
     /// Say what a name pastes in the environment `id`.
@@ -233,16 +411,18 @@ type struct HirEnvironments {
     }
 
     /// The type parameter `declared` is, seen from the environment `id`:
-    /// itself but in the code of a macro that declares it.
+    /// itself but in the code of a macro that declares it, and in code made from
+    /// a template, which says so of what the parameter is around it.
     parameter_of(&this, id: HirEnvironmentId, declared: SymbolID) -> SymbolID {
         const environment: &HirEnvironment = &this.held[id.index as i64];
-        for (mut i: i64 = 0; i < environment.types.length(); i++) {
-            if (environment.types[i].declared == declared) { return environment.types[i].pasted; }
-        }
-        return match (environment.inside) {
-            Option::Some(around) => { this.parameter_of(around, declared) }
-            Option::None         => { declared }
+        const around: SymbolID = match (environment.inside) {
+            Option::Some(outer) => { this.parameter_of(outer, declared) }
+            Option::None        => { declared }
         };
+        for (mut i: i64 = 0; i < environment.types.length(); i++) {
+            if (environment.types[i].declared == around) { return environment.types[i].pasted; }
+        }
+        return around;
     }
 
     /// Say whether the condition of `form`, written in the environment `id`,
@@ -312,12 +492,42 @@ type struct HirEnvironments {
         return this.meaning_of(environment.inside?, name);
     }
 
+    /// What `name` is that the code around it declares, seen from the environment
+    /// `id`; none for what a function that is over declared, and for a name of
+    /// code.
+    declared_around(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirMeaning> {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        if (environment.is_over) { return Option::None; }
+        const found: Option<HirMeaning> = environment.bound.get(&name.table_key());
+        if (found.is_some()) { return found; }
+        return this.declared_around(environment.inside?, name);
+    }
+
+    /// Say that the code made in the environment `id` is of a function that is
+    /// over.
+    end_maker(mut &this, id: HirEnvironmentId) -> void { this.held[id.index as i64].is_over = true; }
+
+    /// Say what a name is that nothing has where it is written, in code made in the
+    /// environment `id`.
+    place_name(mut &this, id: HirEnvironmentId, placed: HirPlacedName) -> void { this.held[id.index as i64].placed_names.push(placed); }
+
+    /// What the name `name`, in code made in the environment `id`, is where
+    /// that code or some around it is in place of `at`.
+    placed_name(&this, id: HirEnvironmentId, name: NodeId, at: NodeId) -> Option<Res> {
+        for (placed in this.held[id.index as i64].placed_names.iterate_references()) {
+            if (placed.name == name && placed.at == at) { return Option::Some(placed.res); }
+        }
+        return Option::None;
+    }
+
     /// The code `$name` pastes, seen from the environment `id`.
     code_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<HirGivenCode> {
         const environment: &HirEnvironment = &this.held[id.index as i64];
         for (mut i: i64 = 0; i < environment.given.length(); i++) {
             if (environment.given[i].name == name) { return Option::Some(environment.given[i]); }
         }
+        // What was captured of it stands for it.
+        if (environment.bound.contains_key(&name.table_key())) { return Option::None; }
         return this.code_of(environment.inside?, name);
     }
 
@@ -326,6 +536,7 @@ type struct HirEnvironments {
     pieces_of(&this, id: HirEnvironmentId, name: SymbolID) -> Option<&HirGivenPieces> {
         const environment: &HirEnvironment = &this.held[id.index as i64];
         for (given in environment.several.iterate_references()) { if (given.name == name) { return Option::Some(given); } }
+        if (environment.bound.contains_key(&name.table_key())) { return Option::None; }
         return this.pieces_of(environment.inside?, name);
     }
 }

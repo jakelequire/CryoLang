@@ -9,7 +9,7 @@ import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{
     HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirLoop, HirLoopId, HirOrigin, HirStatement, HirStatementKind, UnaryOperator,
 };
-import compiler::typeck::{ BodyChecker, DeclaredType, GivenTo, PastedValue, WrittenValue };
+import compiler::typeck::{ BodyChecker, DeclaredType, GivenByRun, GivenTo, PastedValue, WrittenValue };
 import compiler::types::{ TypeKind, TypeRef };
 
 implement struct BodyChecker {
@@ -17,15 +17,23 @@ implement struct BodyChecker {
     /// its type.
     expression(mut &this, id: HirExpressionId, expected: TypeRef) -> TypeRef {
         const undecided: i64 = this.undecided.length();
+        const held_up: i64 = this.held_up;
+        const waiting: i64 = this.results.waiting.length();
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         if (this.measures) { this.measure(&this.owner.types_written_by(id)); }
         const decided: TypeRef = this.type_of(id, expected);
         // What waits, or was refused, may be what says the type of a value in
         // it.  A refused block says none of what its statements hold.
-        const is_refused: boolean = !this.owner.is_block(id) && this.ctx.diagnostics.errors_since(before) > 0;
-        if (!decided.is_valid() && (is_refused || this.waits_itself(id))) { this.leave_undecided(undecided); }
+        const errors: i64 = this.ctx.diagnostics.errors_since(before) as i64;
+        const is_refused: boolean = !this.owner.is_block(id) && errors > 0;
+        // What waits for a part that nothing but such a value holds up waits
+        // for nothing: the value is what is refused.
+        if (this.waits_itself(id) && this.results.waiting.length() == waiting + 1 && this.held_up > held_up) { this.results.waiting.truncate(waiting); }
+        if (!decided.is_valid() && (is_refused || this.waits_itself(id))) {
+            this.leave_undecided(undecided);
+        } else if (!decided.is_valid() && errors == 0 && this.results.waiting.length() == waiting && this.undecided.length() > undecided) { this.held_up += 1; }
         this.results.expressions[id.index as i64] = decided;
-        this.note_code(id, decided);
+        this.note_code(id, decided, errors > 0);
         match (this.owner.unmarked_angle(id)) {
             Option::Some(angle) => {
                 this.type_arguments().unmarked(angle, decided.is_valid() && this.ctx.diagnostics.errors_since(before) == 0);
@@ -39,6 +47,15 @@ implement struct BodyChecker {
     private waits_itself(&this, id: HirExpressionId) -> boolean {
         const last: i64 = this.results.waiting.length() - 1;
         return last >= 0 && this.results.waiting[last].expression == id;
+    }
+
+    /// Check `chosen`, what something known while compiling came to, where a
+    /// value of type `expected` is expected.
+    private chosen_type(mut &this, chosen: HirExpressionId, expected: TypeRef) -> TypeRef {
+        this.chosen.push(chosen);
+        const given: TypeRef = this.expression(chosen, expected);
+        this.chosen.pop();
+        return given;
     }
 
     private type_of(mut &this, id: HirExpressionId, expected: TypeRef) -> TypeRef {
@@ -62,16 +79,17 @@ implement struct BodyChecker {
                 }
             }
             HirExpressionKind::Choice(choice) => {
-                const chosen: HirExpressionId = match (this.choose(id, choice.id)) {
-                    Option::Some(chosen) => { chosen }
-                    Option::None         => { return nothing; }
-                };
-                this.chosen.push(chosen);
-                const given: TypeRef = this.expression(chosen, expected);
-                this.chosen.pop();
-                given
+                match (this.choose(id, choice.id)) {
+                    Option::Some(chosen) => { this.chosen_type(chosen, expected) }
+                    Option::None         => { nothing }
+                }
             }
-            HirExpressionKind::Run(run)     => { this.compile_time_run(id, &run, expected) }
+            HirExpressionKind::Run(run)     => {
+                match (this.compile_time_run(id, &run, expected)) {
+                    GivenByRun::Constant(given) => { given }
+                    GivenByRun::Code(put)       => { this.chosen_type(put, expected) }
+                }
+            }
             HirExpressionKind::Keep(values) => {
                 for (mut i: i64 = 0; i < values.length(); i++) { this.expression(values[i], nothing); }
                 this.ctx.type_arena.get_void()
@@ -154,7 +172,9 @@ implement struct BodyChecker {
             }
             HirExpressionKind::SizeOf(measured) | HirExpressionKind::AlignOf(measured) => { this.layout_of(id, measured) }
             HirExpressionKind::TypeValue(value)  => { this.type_value(id, &value) }
-            HirExpressionKind::Code(code)        => { this.code_value(id, code) }
+            HirExpressionKind::Code(named)       => { this.code_value(id, &named) }
+            HirExpressionKind::Template(template) => { this.template_value(id, &template) }
+            HirExpressionKind::Captured(value)   => { this.captured_value(id, value) }
             HirExpressionKind::Pieces(kind, pieces) => { this.pieces_value(id, kind, &pieces) }
             HirExpressionKind::Ask(question, subject) => { this.ask(id, question, subject) }
             HirExpressionKind::TypeOf(measured)  => {
@@ -280,6 +300,7 @@ implement struct BodyChecker {
     is_choice(&this, id: HirExpressionId) -> boolean {
         return match (&this.owner.expression(id).kind) {
             HirExpressionKind::Choice(_) => { true }
+            HirExpressionKind::Run(_)    => { this.results.is_code_put(id) }
             _                            => { false }
         };
     }

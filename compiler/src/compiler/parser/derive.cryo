@@ -2,9 +2,9 @@
 ///!
 ///! A struct's or enum's `with [Eq, Hash]` clause, and the implementations
 ///! it generates.  Each listed trait becomes one `implement` block, written
-///! as Cryo source, parsed by a parser of its own and listed among the
-///! module's items beside the type, so every later stage handles it as it
-///! handles a written one.
+///! as Cryo source in a text of its own, read as any text made into code is
+///! and placed at its entry, and listed among the module's items beside the
+///! type, so every later stage handles it as it handles a written one.
 ///!
 ///! Which implementation is generated is chosen by the trait's spelling as
 ///! written in the clause; the head names the trait by that spelling in the
@@ -21,8 +21,8 @@
 
 namespace compiler::parser::derive;
 
-import compiler::lex::{ Lexer, Token, TokenType };
-import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
+import compiler::lex::{ Token, TokenType };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, PastedFrom, SourceSpan, Suggestion, SuggestionPart };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import compiler::ast::{
@@ -39,14 +39,6 @@ import std::fmt::display::{ Display };
 /// What a placeholder spelling starts with.  The rest is the item's own
 /// spelling (`Ordering`, `equals`), which the reference keeps once settled.
 private const PLACEHOLDER_PREFIX: string = "__derived_";
-
-/// The column generated text starts at, on the line of the clause entry it
-/// was generated for, and the room each entry's text has before the next
-/// one's.  Generated code is one line, so its tokens sit past the end of any
-/// written line and no two share a position with each other or with
-/// written code - a position is what the name layer records a reference by.
-private const GENERATED_COLUMN: u32 = 0x8000;
-private const GENERATED_COLUMN_STRIDE: u32 = 0x1000;
 
 /// One trait a `with [...]` clause lists, as written.
 type struct DerivedTrait {
@@ -508,7 +500,7 @@ implement struct Parser {
                                     nameable = false;
                                 }
                             }
-                            if (nameable) { this.generate_implementation(decl, &shape, &entry, asked, i); }
+                            if (nameable) { this.generate_implementation(decl, &shape, &entry, asked); }
                         }
                     }
                 }
@@ -533,13 +525,12 @@ implement struct Parser {
     }
 
     /// Write, parse and record the implementation `asked` is derived as
-    /// (`LangItem::derived_through`) for `shape`, asked for by `entry`, the
-    /// `index`-th entry of its clause.  An entry asking for its own trait is
-    /// the head's spelling; one derived through another names that one by
-    /// identity, in the head and its bounds, and is kept to be resolved on
-    /// its own.
-    generate_implementation(mut &this, decl: DeclarationNode*, shape: &DerivedShape, entry: &DerivedTrait,
-                            asked: LangItem, index: i64) -> void {
+    /// (`LangItem::derived_through`) for `shape`, asked for by `entry`.  An
+    /// entry asking for its own trait is the head's spelling; one derived
+    /// through another names that one by identity, in the head and its bounds,
+    /// and is kept to be resolved on its own.  The implementation and its
+    /// methods stand at the entry, and what they say is in a text of its own.
+    generate_implementation(mut &this, decl: DeclarationNode*, shape: &DerivedShape, entry: &DerivedTrait, asked: LangItem) -> void {
         const item: LangItem = asked.derived_through();
         const through: boolean = item != asked;
         const head_trait: string = if (through) { PLACEHOLDER_PREFIX + item.derived_spelling() } else { entry.text };
@@ -564,15 +555,13 @@ implement struct Parser {
         };
         const text: string = head + " { " + method + " }";
 
-        this.ctx.diagnostics.begin_generated(entry.span,
-            f"in the code the `with` clause generates for `{entry.text}`");
-        mut lexer: Lexer = Lexer::new(this.source_file, text, this.ctx.diagnostics);
-        lexer.seed_location(entry.span.start_line as int,
-            (GENERATED_COLUMN + GENERATED_COLUMN_STRIDE * (index as u32)) as int);
-        mut generator: Parser = Parser::new(lexer.lex_for_parsing(), this.source_file, this.ctx);
-        generator.writes_generated = true;
-        const generated: mut DeclarationNode* = generator.parse_implementation_block();
-        this.ctx.diagnostics.end_generated();
+        const file: string = this.ctx.diag_renderer.hold_text(text, Option::None, entry.span, this.source_file);
+        this.ctx.module_graph.read_as_part(file, this.source_file);
+        const written_for: PastedFrom* = PastedFrom::of_entry(entry.text, entry.span);
+        this.ctx.diagnostics.begin_text(file, written_for);
+        mut parser: Parser = Parser::of_text(text, file, this.ctx);
+        const generated: mut DeclarationNode* = parser.parse_implementation_block();
+        this.ctx.diagnostics.end_text();
         if (generated == null) { return; }
         const block: mut ImplBlock* = Expansion::writable(DeclarationNode::impl_of(generated));
         if (block == null) { return; }
@@ -583,7 +572,7 @@ implement struct Parser {
         if (through) {
             // The head and each parameter's bound name the trait by
             // identity, a trait the entry does not spell: they keep their
-            // generated places, so the entry, resolved on its own, is the
+            // places in the text, so the entry, resolved on its own, is the
             // only reference at its place.
             for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
                 for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
@@ -620,6 +609,17 @@ implement struct Parser {
             block.derived_entry = entry.annotation;
         }
         generated.span = entry.span;
+        for (method in block.methods.iterate_references()) {
+            const declared: mut DeclarationNode* = Expansion::writable(DeclarationNode::method_of(*method).func);
+            const placed: mut DeclarationNode* = Expansion::writable(*method);
+            declared.generated = true;
+            declared.span = entry.span;
+            declared.name_span = entry.span;
+            placed.generated = true;
+            placed.span = entry.span;
+            placed.name_span = entry.span;
+            Expansion::writable(DeclarationNode::fn_of(declared)).written_for = written_for;
+        }
 
         mut names: DerivedNames = DerivedNames { ctx: this.ctx };
         names.walk_decl(generated);

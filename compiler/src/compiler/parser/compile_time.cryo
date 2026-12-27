@@ -402,11 +402,11 @@ implement struct Parser {
 
     /// How many tokens the insertion `offset` tokens ahead takes, `$name` or
     /// `($...)`; 0 when none is there.  Parentheses that open with a `$` are
-    /// one insertion when they hold the name alone, a member of it or a sum
-    /// with text, and group what is pasted with the rest otherwise:
+    /// one insertion when they hold the name alone, a member or an item of it or a
+    /// sum with text, and group what is pasted with the rest otherwise:
     /// `($x + 1)` pastes `x` and adds to it, and `($x.y + 1)` adds to a
-    /// member of what it pastes; `($x.y())` calls one.  A member or a sum is something
-    /// else too where it is in a list, is a trait before its type, is a type
+    /// member of what it pastes; `($x.y())` calls one.  A member, an item or a sum is
+    /// something else too where it is in a list, is a trait before its type, is a type
     /// no expression ends like, or is a function type's parameters, which an
     /// `->` follows.
     insertion_length(&this, offset: i64) -> i64 {
@@ -415,11 +415,11 @@ implement struct Parser {
         if (first != TokenType::LParen || this.peek_at(offset + 1).kind != TokenType::Dollar) { return 0; }
         const after_name: TokenType = this.peek_at(offset + 3).kind;
         mut has_text: boolean = false;
-        mut only_members: boolean = after_name == TokenType::RParen || after_name == TokenType::Period;
+        mut only_steps: boolean = after_name == TokenType::RParen || after_name == TokenType::Period || after_name == TokenType::LSquare;
         mut depth: i64 = 0;
         mut at: i64 = offset;
         while (true) {
-            if (depth == 1 && at > offset + 2 && !this.steps_to_a_member(at)) { only_members = false; }
+            if (depth == 1 && at > offset + 2 && !this.steps_inward(at)) { only_steps = false; }
             match (this.peek_at(at).kind) {
                 TokenType::EOF                                                => { return 0; }
                 TokenType::LParen | TokenType::LSquare | TokenType::BangBracket | TokenType::LBrace => { depth += 1; }
@@ -434,15 +434,15 @@ implement struct Parser {
             if (depth == 0) { break; }
         }
         const ends_a_type: boolean = Parser::ends_only_a_type(this.peek_at(at - 2).kind);
-        return if ((!has_text && !only_members) || ends_a_type || this.peek_at(at).kind == TokenType::Arrow) { 0 } else { at - offset };
+        return if ((!has_text && !only_steps) || ends_a_type || this.peek_at(at).kind == TokenType::Arrow) { 0 } else { at - offset };
     }
 
-    /// Whether the token `offset` tokens ahead belongs to a path of members
-    /// or ends one, `.field.name)`: a period, the name after one, or the
-    /// closing parenthesis.
-    private steps_to_a_member(&this, offset: i64) -> boolean {
+    /// Whether the token `offset` tokens ahead belongs to a path of members and
+    /// items or ends one, `.fields[0].name)`: a period, the name after one, the `[`
+    /// of an item, or the closing parenthesis.
+    private steps_inward(&this, offset: i64) -> boolean {
         const kind: TokenType = this.peek_at(offset).kind;
-        return kind == TokenType::Period || kind == TokenType::RParen || this.peek_at(offset - 1).kind == TokenType::Period;
+        return kind == TokenType::Period || kind == TokenType::LSquare || kind == TokenType::RParen || this.peek_at(offset - 1).kind == TokenType::Period;
     }
 
     /// Whether a token of `kind` may be a type's last and never an
@@ -456,6 +456,7 @@ implement struct Parser {
     parse_insertion(mut &this) -> ExpressionNode* {
         const start: Token = this.current();
         const parenthesized: boolean = this.match_tok(TokenType::LParen);
+        if (this.reads_text) { this.refuse_dollar_in_text(); }
         this.advance(); // consume '$'
 
         mut value: ExpressionNode* = null;
@@ -464,6 +465,8 @@ implement struct Parser {
         } else if (parenthesized) {
             value = this.parse_expression();
             this.consume(TokenType::RParen, "`)`");
+        } else if (this.check(TokenType::LParen)) {
+            value = this.parse_after_dollar(start);
         } else {
             this.refuse_value_name(this.current(), "a name after `$`");
             const name: Token = if (this.current().kind.is_keyword()) { this.advance() } else { this.consume(TokenType::Identifier, "a name after `$`") };
@@ -474,6 +477,21 @@ implement struct Parser {
         return ExpressionNode::of(ExprKind::Insertion(new InsertionExpr {
             value: value, parenthesized: parenthesized, generic_args: [],
         }), this.span_from(start));
+    }
+
+    /// Read and refuse the parentheses at the cursor, which follow the `$` of
+    /// `dollar` where it belongs in them.
+    private parse_after_dollar(mut &this, dollar: Token) -> ExpressionNode* {
+        const opened: Token = this.advance();
+        const value: ExpressionNode* = this.parse_expression();
+        this.consume(TokenType::RParen, "`)`");
+        this.error_count += 1;
+        const mark: SourceSpan = this.span_from_token(dollar);
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `$` of what is inserted is written inside the parentheses").at_with_label(mark, "this goes after the `(`");
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart(
+            [SuggestionPart::new(mark, ""), SuggestionPart::new(this.span_from_token(opened).end_point(), "$")],
+            "move it inside", Applicability::MachineApplicable)));
+        return value;
     }
 
     /// Keep `name`, the last thing read, for `refuse_unavailable_forms` when
@@ -570,7 +588,8 @@ implement struct Parser {
                         ExprKind::Run(run) if (!run.calls_a_word()) => {
                             this.note_unavailable("declaring what a function run with `#` gives", given.span, head);
                         }
-                        _ => { }
+                        ExprKind::Run(_) => { }
+                        _ => { this.refuse_value_declared(given); }
                     }
                 }
             } else {
@@ -594,6 +613,25 @@ implement struct Parser {
         return declaration;
     }
 
+    /// Refuse `given`, a value that stands where declarations do.
+    private refuse_value_declared(mut &this, given: ExpressionNode*) -> void {
+        this.error_count += 1;
+        const (said, help): (string, string) = match (&given.kind) {
+            ExprKind::Code(code) => {
+                const instead: string = match (code.code) {
+                    PieceOfCode::Block(_) => { "write what is in its braces here, without the `#block`" }
+                    _                     => { "have a function give it, and put it with `$` in the code that needs it" }
+                };
+                ("a piece of code as a value declares nothing", instead)
+            }
+            _ if (ExpressionNode::code_of_text(given).is_some()) => {
+                ("a piece of code as a value declares nothing", "write here what is in the text")
+            }
+            _                    => { ("a value declares nothing", "give it a name, `const NAME: T = ...;`, or use it in a function") }
+        };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, said);
+        this.ctx.diagnostics.emit(refusal.at_with_label(given.span, "among declarations, where nothing uses it").help(help));
+    }
 
     // Items in code
 
@@ -902,14 +940,11 @@ implement struct Parser {
             this.error_expected("`{`");
             return null;
         }
-        const head: SourceSpan = SourceSpan::covering(this.span_from_token(start), this.current_span());
         if (this.refuse_unclosed_block(start)) { return null; }
         const block: Stmt* = this.parse_inner_block(BlockUse::Code);
-        const span: SourceSpan = this.span_from(start);
-        if (names_kind) { this.note_unavailable("`#block`", span, head); }
         return ExpressionNode::of(ExprKind::Code(new CodeExpr {
             code: PieceOfCode::Block(block), names_kind: names_kind, parameters: parameters, lists_parameters: lists_parameters,
-        }), span);
+        }), this.span_from(start));
     }
 
     /// Whether the `{` at the cursor, of what begins at `start`, is not closed
@@ -1126,7 +1161,18 @@ implement struct Parser {
             if (this.check(TokenType::LBrace)) { this.parse_form_entries(Parser::list_of(kind), start); }
             return null;
         }
-        if (kind == CodeKind::Block) { return this.parse_block_value([], false, true, start); }
+        if (kind == CodeKind::Loop) {
+            this.error_count += 1;
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the body of a loop is given to a macro, and is not written as a value");
+            this.ctx.diagnostics.emit(refusal.at_with_label(this.span_from(start), "a macro's loop runs what it is given")
+                .help("write `#block { ... }`: a `break` or a `continue` in it is of a loop around it in the block"));
+            if (this.check(TokenType::LBrace)) { this.parse_form_entries(ListKind::Statements(false), start); }
+            return null;
+        }
+        if (kind == CodeKind::Block) {
+            if (this.check(TokenType::LParen)) { this.refuse_values_of_block(); }
+            return this.parse_block_value([], false, true, start);
+        }
 
         const braced: boolean = this.match_tok(TokenType::LBrace);
         mut code: PieceOfCode = PieceOfCode::Expression(null);
@@ -1140,11 +1186,26 @@ implement struct Parser {
             code = PieceOfCode::Expression(value);
         }
         if (braced) { this.consume(TokenType::RBrace, "`}`"); }
-        const span: SourceSpan = this.span_from(start);
-        if (kind != CodeKind::Type) { this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span); }
         return ExpressionNode::of(ExprKind::Code(new CodeExpr {
             code: code, names_kind: true, parameters: [], lists_parameters: false,
-        }), span);
+        }), this.span_from(start));
+    }
+
+    /// Refuse the list at the cursor, of values that a block written as a value
+    /// would be given, and go past it.
+    private refuse_values_of_block(mut &this) -> void {
+        const open: Token = this.current();
+        mut depth: i64 = 0;
+        while (!this.is_at_end() && !this.check(TokenType::LBrace)) {
+            const at: TokenType = this.advance().kind;
+            if (at == TokenType::LParen) { depth += 1; }
+            if (at == TokenType::RParen) { depth -= 1; }
+            if (depth == 0) { break; }
+        }
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a block written as a value is given no values");
+        this.ctx.diagnostics.emit(refusal.at_with_label(this.span_from(open), "nothing gives these")
+            .help("it reads what the function around it knows, so a parameter of the function gives it a value"));
     }
 
     /// Parse `#name(arguments)`: a call of a function named by a path, or of
@@ -1158,6 +1219,11 @@ implement struct Parser {
             if (this.check(TokenType::KwMatch)) { return this.parse_primary(); }
             this.panic_mode = true;
             return null;
+        }
+        const made: Option<CodeKind> = if (this.peek_at(1).kind == TokenType::ColonColon) { CodeKind::named(this.current().lexeme) } else { Option::None };
+        match (made) {
+            Option::Some(kind) => { return this.parse_code_of_text(kind, start, gives_value); }
+            Option::None       => { }
         }
         mut called: mut ExpressionNode* = this.parse_compile_time_function();
         const is_word: boolean = called != null;
@@ -1187,7 +1253,6 @@ implement struct Parser {
         match (run.reports()) {
             Option::Some(reported) if (gives_value) => { this.require_message(call, reported, span); }
             _ if (is_word) => { this.note_unavailable(f"`#{ExpressionNode::spell(call.callee, this.ctx.intern_table)}`".into_raw(), span, head); }
-            _ if (!gives_value) => { this.note_unavailable("a type that a function run with `#` gives", span, head); }
             _ => { }
         }
         return ExpressionNode::of(ExprKind::Run(run), span);
@@ -1197,7 +1262,7 @@ implement struct Parser {
     /// `expected`.
     private refuse_no_call(mut &this, expected: string) -> void {
         this.error_count += 1;
-        const message: String = f"expected {expected}, found `{this.current().lexeme}`";
+        const message: String = f"expected {expected}, found {this.found(this.current())}";
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message);
         refusal = refusal.help_with_example("`#` runs the call of a function, `#name(...)`; to work out anything else while compiling, name its value", "#const value = 2 * 1024;");
         if (this.check(TokenType::Period)) { refusal = refusal.help("what is asked of a piece of the program is answered while compiling without a `#`"); }
@@ -1270,22 +1335,10 @@ implement struct Parser {
     }
 
     /// Parse the word of the language that names what `#` runs: `error`,
-    /// `warning`, `original`, or a kind of code and one of its functions,
-    /// `block::parse`.  Null when another name is there.
+    /// `warning` or `original`.  Null when another name is there.
     private parse_compile_time_function(mut &this) -> mut ExpressionNode* {
         const word: Token = this.current();
-        const in_path: boolean = this.peek_at(1).kind == TokenType::ColonColon;
-        match (CodeKind::named(word.lexeme)) {
-            Option::Some(kind) => {
-                if (!in_path) { return null; }
-                this.advance(); // consume the word
-                this.advance(); // consume '::'
-                const name: ReadName = this.read_member_name("a function's name after `::`");
-                return ExpressionNode::of(ExprKind::CompileTimeFunction(new CompileTimeFunction::OfCode(kind, name.name, name.span)), this.span_from(word));
-            }
-            Option::None => { }
-        }
-        if (in_path) { return null; }
+        if (this.peek_at(1).kind == TokenType::ColonColon) { return null; }
         const named: CompileTimeFunction = match (word.lexeme) {
             "error"    => { CompileTimeFunction::Error }
             "warning"  => { CompileTimeFunction::Warning }
@@ -1433,7 +1486,7 @@ implement struct Parser {
     /// of its own: `expected` belongs there, and `fix` says to write it.
     private refuse_unmarked(mut &this, expected: string, fix: string) -> void {
         this.error_count += 1;
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected {expected}, found `{this.current().lexeme}`");
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected {expected}, found {this.found(this.current())}");
         diag = diag.at_with_label(this.current_span(), "runs in the program, not while compiling");
         this.ctx.diagnostics.emit(diag.suggest(Suggestion::machine_applicable(this.current_span().start_point(), "#", fix)));
     }

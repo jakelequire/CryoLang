@@ -1335,7 +1335,7 @@ function size_for(items: i64) -> i64 { return items * 16; }
 
 **What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
 
-**What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, `Rc`, `Arc` and their `Weak`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program, and it stays there: like any `const` global that owns something it is borrowed, and never moved out (`E0453`, [section 15.3](#153-move-checking)). Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do.
+**What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, `Rc`, `Arc` and their `Weak`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program, and it stays there: like any `const` global that owns something it is borrowed, and never moved out (`E0453`, [section 15.3](#153-move-checking)). Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do. A use that only borrows it to read, as a `&this` method and `[]` do, reads the one in the program and copies nothing.
 
 ```cryo
 import std::collections::string::{ String };
@@ -1473,7 +1473,7 @@ function main() -> i32 { return slot!(3) - 3; }   // slot!(12) would stop the bu
 
 Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Outside a function or a macro both are refused (`E0120`).
 
-After the message, `at:` names what the report is about, which is then underlined in the place of the line itself: the code a macro is given, or a piece of the program that is declared somewhere, such as a field. `help:` is a text that says what to do about it. Each is written at most once (`E0111`, `E0200`). Where `#error` reports what a macro is given, no other error is reported of what that call pastes.
+After the message, `at:` names what the report is about, which is then underlined in the place of the line itself: the code a macro is given, a piece of the program that is declared somewhere, such as a field, or a part of a text that the program writes. `help:` is a text that says what to do about it. Each is written at most once (`E0111`, `E0200`). Where `#error` reports what a macro is given, no other error is reported of what that call pastes.
 
 ### 3.3 Looking at the Program
 
@@ -1560,7 +1560,213 @@ function may_panic(body: #block) -> boolean {
 }
 ```
 
-A part is pasted as any code is, by its name, or in parentheses where it is a member: `($condition.left)`. It means what it means where the caller wrote it, and stands on its own: a statement that uses a variable another statement of the block declares is refused when it is pasted without it (`E0201`). A field's `default` means what it means where the field is declared. `$` pastes one piece, so a list is gone through with `#for`, or one item of it is given a name first with `#const` (`E0111`).
+A part is pasted as any code is, by its name, or in parentheses where it is a member: `($condition.left)`. It means what it means where the caller wrote it, and stands on its own: a statement that uses a variable another statement of the block declares is refused when it is pasted without it (`E0201`). A field's `default` means what it means where the field is declared. `$` pastes one piece, so a list is gone through with `#for` (`E0111`), or one item of it is pasted by its position, in the parentheses: `($body.statements[0])`, or `($values[1])` for a `values: #expression...`. The position is known while compiling, and one that the list does not have is refused, saying how many it has (`E0650`). Without parentheses `$value[0]` pastes the code `value` and takes an element of what that gives.
+
+**Writing code as a value.** `#block`, `#expression` or `#type` before some code gives the code itself and not what it comes to. A function gives it back like any other value, and `$` puts it where it belongs:
+
+```cryo
+import std::fmt;
+
+function times(factor: i32) -> #expression { return #expression { 10 * factor }; }
+
+function summed(parts: [#expression]) -> #expression {
+    mut result: #expression = #expression 0;
+    for (part in parts) { result = #expression { $result + $part }; }
+    return result;
+}
+
+function announced(name: string, count: i32) -> #block {
+    return #block {
+        #for (at in 0..count) { fmt::println(f"{name}, {at + 1} of {count}"); }
+    };
+}
+
+function row_of(kind: #type) -> #type { return #type [$kind; 2]; }
+
+function main() -> i32 {
+    #const total = summed([times(3), #expression 12]);   // ((0 + (10 * 3)) + 12)
+    #announced("ready", 2);
+    const both: #row_of(#type i32) = [$total, #times(4)];
+    return both[0] + both[1] - 82;
+}
+```
+
+The braces are a block's own; those of an expression or a type may be left out where the code ends with what follows, `#expression 12`. Such a value is used as any piece of code is: kept in a variable, a struct or an array, passed on, asked what it is made of, given to a macro and pasted, any number of times. Only code that runs while compiling has it (`E0653`), so the function that writes it is called for a `#const` or with `#`.
+
+`#` before the call of such a function puts the code it gives where the call stands: a block as a statement or as a value, an expression as a value, and a type wherever a body writes one. It is the same as naming the code with `#const` and pasting that with `$`, and what is wrong with the code is reported at the call. To have the code itself, in a function that runs while compiling, the function is called without `#` (`E0200`). A list of pieces is gone through with `#for` (`E0111`), and code that puts more of itself each time is refused (`E0323`). In the signature or the fields of a declaration a type is not written this way yet (`E0120`).
+
+The code remembers what it reads of the function that writes it. A variable or a parameter of that function, such as `factor`, is in the code the value it has when the code is written, whatever it becomes later, and a type parameter is the type it is then. What is remembered becomes a part of the program, so it is a value a constant may hold (`E0651`), and it has nowhere to be assigned (`E0232`). A variable that code written in the program's own function names, `#const more = #block { count += 1; };`, is that variable itself. What the code declares is its own, and is not seen where the code is put.
+
+Each other name means what it does where the code is written, in that module. A value or a function that nothing there has the name of is looked up where the code is put, as `this` and `other` are here:
+
+```cryo
+function all_equal<T>() -> #expression {
+    mut result = #expression true;
+    for (field in fields_of(T)) { result = #expression { $result && this.$field == other.$field }; }
+    return result;
+}
+
+type struct Point {
+    x: i32;
+    y: i32;
+
+    is_same(&this, other: &Point) -> boolean { return #all_equal::<Point>(); }   // this.x == other.x && this.y == other.y
+}
+
+function main() -> i32 {
+    const point: Point = Point { x: 1, y: 2 };
+    return if (point.is_same(&Point { x: 1, y: 2 })) { 0 } else { 1 };
+}
+```
+
+It is then the nearest one declared before that place. Where other code is around it there, that is what this code declares, and then what is around it in turn. For code that `replace` put in place of a part, that is what the part could name, and then what there is where the changed code is put. A variable of a function that ran while compiling is over by then and is never meant. A name found in neither place is refused where the code is put, with a note at the name (`E0201`, `E0202`), so a misspelled name in code that is put nowhere is not reported. A type and a macro are always those where the code is written.
+
+`$name` in it puts other code in, and is one operand there: an `$result + $part` put before `* 2` is multiplied as a whole. `$` inserts code or a name and never a number or a text, which are written by their names (`E0111`). An `#if` or a `#for` in it is decided when the code is put somewhere, by the values the code remembers.
+
+`#return` in it returns from the function the code is put in, and a plain `return` is refused (`E0111`). `break` and `continue` are of a loop the code has itself, and never of one around the place it is written or put (`E0400`, `E0401`). An error in such code is reported where it is put, with a note that shows its line in the function that wrote it.
+
+**Building code piece by piece.** A variable that holds code is changed in place:
+
+| Written | Does |
+|---|---|
+| `code.add(more)` | puts the `#block` `more` at the end of the `#block` `code` |
+| `code.replace(part, new)` | puts `new` where `part` is in the `#block` or `#expression` `code` |
+
+```cryo
+import std::fmt;
+
+function check_slot(slot: i32) -> void { fmt::println(f"slot {slot}"); }
+
+function make_checks(count: i32) -> #block {
+    mut result = #block { };
+    for (slot in 0..count) { result.add(#block { check_slot(slot); }); }
+    return result;
+}
+
+function risky(n: i32) -> i32 { return n; }
+function calm(n: i32) -> i32 { return n * 10; }
+
+function calmer(body: #block) -> #block {
+    mut changed = body;
+    for (part in body.expressions) {
+        if (part.is_call() && part.called.text() == "risky") { changed.replace(part, #expression calm($part)); }
+    }
+    return changed;
+}
+
+macro calmly(body: #block) { #calmer(body); }
+
+function main() -> i32 {
+    #make_checks(3);                                   // check_slot(0); check_slot(1); check_slot(2);
+    calmly!({ fmt::println(f"{risky(1) + 1}"); });     // prints 11
+    return 0;
+}
+```
+
+A piece copies as a number does, so only that variable is changed, and the program is once the code is put in it. Both need a variable that may be changed: a `const` or a parameter is copied into a `mut` first (`E0250`), and what is no variable is refused (`E0232`).
+
+What a block declares is seen by the blocks added after it, as if they were one block. The value of the whole is that of the last of them that is not empty. A block that takes values is not added (`E0650`).
+
+A part is what the code was asked for: one of its `statements` or `expressions`, its `left`, or the code as a whole. Its place is what counts and not its text, so a piece that only reads the same is no part of it (`E0650`). A block takes the place of a statement, and an expression that of an expression (`E0200`). What stands there may hold the part itself, as `calm($part)` does. Once a part is gone, replacing it changes nothing. A name that a replaced statement declared is refused where the rest of the code still reads it (`E0201`).
+
+**Code made from a text.** A function may write code as a text and have it read:
+
+| Written | Gives |
+|---|---|
+| `#block::parse(text)` | the statements that `text` is, as a `#block` |
+| `#expression::parse(text)` | the one expression that `text` is, as an `#expression` |
+| `#type::parse(text)` | the one type that `text` is, as a `#type` |
+
+```cryo
+import std::collections::string::{ String };
+
+type struct Point { x: i32; y: i32; }
+
+function sum_of<T>(object: string) -> #expression {
+    mut text: String = String::from("0");
+    for (field in fields_of(T)) { text.append(f" + {object}.{field.name}"); }
+    return #expression::parse(text);
+}
+
+function counted(name: string, count: i32) -> #block {
+    return #block::parse(f"for (n in 0..{count}) {{ {name} += n; }}");
+}
+
+function main() -> i32 {
+    const point: Point = Point { x: 3, y: 4 };
+    mut total: i32 = #sum_of::<Point>("point");    // 0 + point.x + point.y
+    #counted("total", 3);                          // for (n in 0..3) { total += n; }
+    return total - 10;
+}
+```
+
+The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a piece of code as any other: it is given back, put in place with `#` or `$`, added, replaced and asked about, and `cryo expand` prints it as the text spells it. A value goes into the text by its own text, `{count}` here, and code by its `text()`; a `$` in a text inserts nothing (`E0111`). A text declares no type and no function yet (`E0120`).
+
+A value or a function that nothing in the text declares is what its name means where the code is put, as `total` and `point` are here, never a variable of the function that makes the text. In a macro that is the macro's own code, which does not see its caller's names: code that holds what a macro was given is better written with `#expression` or `#block`, where `$value` keeps what the caller meant. A type, a macro and a path are what they mean where the program has the function run.
+
+**Reading a text that is given.** With this an ordinary function can read a language of its own. What it is given may be a text the program writes, and each part of that text knows where it is written, so a mistake is shown inside the string:
+
+```cryo
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+type struct User { id: i32; name: string; }
+
+type struct Database {
+    users: [User];
+
+    name_of(&this, id: i32) -> String {
+        for (user in this.users.iterate_references()) { if (user.id == id) { return String::from(user.name); } }
+        return String::from("nobody");
+    }
+}
+
+/// Reads `select name from users where id = {<value>}`.
+function sql(query: string) -> #expression {
+    const text: Str = Str::new(query);
+    const column: Str = text.byte_substring(7, text.find(Str::new(" from ")).unwrap());
+    if (column != Str::new("name")) { return #expression #error(f"a user has no `{column}`", at: column); }
+    const open: i64 = text.find(Str::new("{")).unwrap();
+    const value: #expression = #expression::parse(text.byte_substring(open + 1, text.length() - 1));
+    return #expression database.name_of($value);
+}
+
+function main() -> i32 {
+    const database: Database = Database { users: [User { id: 7, name: "bo" }] };
+    const user_id: i32 = 7;
+    const name: String = #sql("select name from users where id = {user_id}");   // database.name_of(user_id)
+    return name.length() as i32 - 2;
+}
+```
+
+The `{user_id}` in the text is the caller's variable, for a name in a text means what it does where the code is put. A name or a type that is wrong in it is underlined there, and so is what `at:` is given:
+
+```text
+error[E0652]: a user has no `nme`
+ --> src/main.cryo:28:39
+28 |     const name: String = #sql("select nme from users where id = {user_id}");
+   |                                       ^~~ a user has no `nme`
+```
+
+A part is what `byte_substring`, `trim`, `split` and the other methods of a `Str` give, or the text as a whole, and an empty part is the place between two characters. It is found whatever the string is written with: escapes, several lines, literals joined one after another, a `const` or a macro's argument. Where the string is not in the call itself, a note shows the call.
+
+A text that the function puts together, such as an f-string or a `String` that is added to, is no part of one that is written. What is wrong in it is an error where the code is put, with the line of the made text and the call that made it into code:
+
+```text
+error[E0202]: cannot find function `shwo` where this code is put
+ --> src/main.cryo:8:5
+ 8 |     #calls();
+   |     ^~~~~~~~ in the code placed here
+ note: the code is in the text made while compiling
+ --> <text made at src/main.cryo:3:37>:2:1
+ 1 | show(1);
+ 2 | shwo(2);
+   | ^~~~ not found there
+ note: the text is made into code here
+ --> src/main.cryo:3:37
+```
+
+An `at:` that is given such a text has no place to show, and says so in a note.
 
 **Any number of arguments.** The last parameter of a macro may take every argument that is left. Its type is what each of them is, with `...` after it:
 
@@ -1623,6 +1829,7 @@ Each time the code is written, called a pass, the name after `#for (` is that it
 |---|---|
 | `value.$field`, `value.$method(1)`, `Color::$variant` | of that piece of the program |
 | `($field.name)` | which that text is |
+| `($fields[0])` | of that item of a list, or which that text is |
 | `($"LIMIT_" + which)` | which the parts of the sum are when put together |
 
 What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written, among what the module declares and imports, so a local is not found by it, and it is refused as any other name is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
@@ -7421,7 +7628,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | A `macro` is declared, exported and imported like a function, and shares the names of functions; the names in its body are resolved in its own module, and `$name` in it stands for the code its parameter `name` is given. A call has a `!` between the macro's name and what it is given, `timed!("load", { ... })`, and before any type arguments, `largest!::<f64>(a, b)`, so it is told from a function's call where it is read: a macro called without one, and anything else called with one, is refused with the fix (`E0111`), and a name with a `!` that no macro has is not looked for among functions (`E0202`). The arguments are in parentheses (`E0100`). A declaration, an import and an export name the macro without the `!`. A call is the code the macro writes, pasted where it stands: a `#block`, `#expression` or `#type` parameter is given code, which is pasted at each `$name` and means what it does where the caller wrote it, and any other parameter is given a value, which may be a block that gives one ([section 6.13](#613-blocks-that-give-a-value)), worked out once, in the order the call is written, before the macro's code. No name in the macro's code is the caller's, and none of its own is seen by the caller. The last line, without its `;`, is what the call gives. A macro may have type parameters and a `where` clause: a call's type arguments are found from what it gives, or written, and held to the bounds as a function's are (`E0214`, `E0306`, `E0307`), and in the pasted code each parameter is the type that call gives it. A parameter of kind `#block(i32, i32)` takes a block that is given values: the macro pastes it with them, `$body(x, y)`, and the caller names them before the block, `(column, row) { ... }`, or leaves one unread with `_`. Each value is worked out once, in order, as the type the macro says (`E0200`), and the names are as many as the values (`E0214`, `E0215`, `E0216`). `break` and `continue` in a `#block` are of the loop around the call. A `#loop`, which may be given values in the same way, is the body of the macro's loop: it is pasted in a loop (`E0400`), `continue` goes on to the next time that loop runs, and `break` leaves the outermost loop of the macro around it. Code handed on to another macro, `$body` where a parameter takes code, is of the kind that parameter takes and is given as many values (`E0214`). `return` in the macro's own code is refused (`E0111`): the macro gives its last line, and `#return value;` returns from the function the macro is called in. A caller's block returns and awaits as it reads. Neither leaves a function from inside a lambda the code is pasted in (`E0111`). Arguments are given in order and then by name, in any order (`E0214`, `E0215`, `E0216`), and the last parameter, written `values: T...`, takes any number of them. Macros of a module may share a name: a call means those that take as many arguments, by the names it gives them by (`E0215`, `E0216`). Where that is one, it is called as a macro with a name of its own is; where it is several, the types of the values choose among them by the rules for overloaded functions ([section 4.6](#46-overloading)) (`E0154`, `E0214`), and one the caller may not call is refused, never passed over for another (`E0353`). Two that have as many parameters take the same code in the same places, by the same names (`E0205`), and differ in the types of the values they take (`E0206`). A macro and a function do not share a name (`E0205`). A macro whose first parameter is named `this` may also be called on a value, `player.scaled!(2)`, which is the call `scaled!(player, 2)`: the value is given to `this`, borrowed where that is a reference, and the rest is given as in any call of a macro. `this` has a written type, since a macro belongs to no type; it takes a value, not code; and no other parameter, and none of an attribute's, is named `this` (`E0111`). The name of the macro is the one the module declares or imports, whatever the locals of the function are. A member of the value's type may have the macro's name - a method, one a trait or a bound gives, a field that holds a function: `player.scaled(2)` is always the member, and `player.scaled!(2)` always the macro, so no macro, declared or imported, changes what a call of a member does. Where the name is of several macros, those whose first parameter is `this` are the ones the call may mean, and whether each takes the value itself or a reference to it does not choose between them. Macros that paste each other without end are refused (`E0323`). An error in the code a macro pastes is reported at the call the program writes, with a note that shows the line in the macro and one for each call between the two, and what the call gives that line is marked in the call; an error in code the call gives is reported where that is written, and where the error is of the whole of it, a note shows where the macro uses it. A value of the wrong type that a macro's call gives is shown with the macro's last line, which gives it. What a macro's own code is warned of is shown in the macro, once, with a note of a call. A panic in a macro's code, and `location()` written there, give the line of the call and name the macro and its own line after the function ([section 4.5](#45-intrinsic-functions)). A debugger is shown a macro as a function whose code stands in line at the call: it steps into the macro's own lines or over them, stops at the macro by its name or at a line of it, and shows the code a call gives in the function that wrote it. What `#` writes is a call of a function made while compiling, a `#const`, an `#if` and its `#else`, which may end the calls of a macro that calls itself, or a `#for`, what a macro is given may be asked about, and a name, a type or a member may be put together with `$` from what is known while compiling ([section 3.1](#31-running-code-while-compiling)). An attribute a macro declares, the pieces of code, the other forms `#` begins, and a `$` in the name of a declaration, in a type outside a body or alone as a pattern are read and refused where they are written (`E0120`). An argument given by name, as a block that names its values or as a type, and a comma after a call's last argument, belong to a macro's call alone (`E0111`). The syntax is in [`grammar.md`](grammar.md). `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). |
+| Macros                                        | A `macro` is declared, exported and imported like a function, and shares the names of functions; the names in its body are resolved in its own module, and `$name` in it stands for the code its parameter `name` is given. A call has a `!` between the macro's name and what it is given, `timed!("load", { ... })`, and before any type arguments, `largest!::<f64>(a, b)`, so it is told from a function's call where it is read: a macro called without one, and anything else called with one, is refused with the fix (`E0111`), and a name with a `!` that no macro has is not looked for among functions (`E0202`). The arguments are in parentheses (`E0100`). A declaration, an import and an export name the macro without the `!`. A call is the code the macro writes, pasted where it stands: a `#block`, `#expression` or `#type` parameter is given code, which is pasted at each `$name` and means what it does where the caller wrote it, and any other parameter is given a value, which may be a block that gives one ([section 6.13](#613-blocks-that-give-a-value)), worked out once, in the order the call is written, before the macro's code. No name in the macro's code is the caller's, and none of its own is seen by the caller. The last line, without its `;`, is what the call gives. A macro may have type parameters and a `where` clause: a call's type arguments are found from what it gives, or written, and held to the bounds as a function's are (`E0214`, `E0306`, `E0307`), and in the pasted code each parameter is the type that call gives it. A parameter of kind `#block(i32, i32)` takes a block that is given values: the macro pastes it with them, `$body(x, y)`, and the caller names them before the block, `(column, row) { ... }`, or leaves one unread with `_`. Each value is worked out once, in order, as the type the macro says (`E0200`), and the names are as many as the values (`E0214`, `E0215`, `E0216`). `break` and `continue` in a `#block` are of the loop around the call. A `#loop`, which may be given values in the same way, is the body of the macro's loop: it is pasted in a loop (`E0400`), `continue` goes on to the next time that loop runs, and `break` leaves the outermost loop of the macro around it. Code handed on to another macro, `$body` where a parameter takes code, is of the kind that parameter takes and is given as many values (`E0214`). `return` in the macro's own code is refused (`E0111`): the macro gives its last line, and `#return value;` returns from the function the macro is called in. A caller's block returns and awaits as it reads. Neither leaves a function from inside a lambda the code is pasted in (`E0111`). Arguments are given in order and then by name, in any order (`E0214`, `E0215`, `E0216`), and the last parameter, written `values: T...`, takes any number of them. Macros of a module may share a name: a call means those that take as many arguments, by the names it gives them by (`E0215`, `E0216`). Where that is one, it is called as a macro with a name of its own is; where it is several, the types of the values choose among them by the rules for overloaded functions ([section 4.6](#46-overloading)) (`E0154`, `E0214`), and one the caller may not call is refused, never passed over for another (`E0353`). Two that have as many parameters take the same code in the same places, by the same names (`E0205`), and differ in the types of the values they take (`E0206`). A macro and a function do not share a name (`E0205`). A macro whose first parameter is named `this` may also be called on a value, `player.scaled!(2)`, which is the call `scaled!(player, 2)`: the value is given to `this`, borrowed where that is a reference, and the rest is given as in any call of a macro. `this` has a written type, since a macro belongs to no type; it takes a value, not code; and no other parameter, and none of an attribute's, is named `this` (`E0111`). The name of the macro is the one the module declares or imports, whatever the locals of the function are. A member of the value's type may have the macro's name - a method, one a trait or a bound gives, a field that holds a function: `player.scaled(2)` is always the member, and `player.scaled!(2)` always the macro, so no macro, declared or imported, changes what a call of a member does. Where the name is of several macros, those whose first parameter is `this` are the ones the call may mean, and whether each takes the value itself or a reference to it does not choose between them. Macros that paste each other without end are refused (`E0323`). An error in the code a macro pastes is reported at the call the program writes, with a note that shows the line in the macro and one for each call between the two, and what the call gives that line is marked in the call; an error in code the call gives is reported where that is written, and where the error is of the whole of it, a note shows where the macro uses it. A value of the wrong type that a macro's call gives is shown with the macro's last line, which gives it. What a macro's own code is warned of is shown in the macro, once, with a note of a call. A panic in a macro's code, and `location()` written there, give the line of the call and name the macro and its own line after the function ([section 4.5](#45-intrinsic-functions)). A debugger is shown a macro as a function whose code stands in line at the call: it steps into the macro's own lines or over them, stops at the macro by its name or at a line of it, and shows the code a call gives in the function that wrote it. What `#` writes is a call of a function made while compiling, a `#const`, an `#if` and its `#else`, which may end the calls of a macro that calls itself, or a `#for`, what a macro is given may be asked about, and a name, a type or a member may be put together with `$` from what is known while compiling ([section 3.1](#31-running-code-while-compiling)). A piece of code is a value too, written after `#block`, `#expression` or `#type`, which a function that runs while compiling may give, and so is what `#block::parse(text)`, `#expression::parse(text)` and `#type::parse(text)` make of a text. An attribute a macro declares, an attribute as a value, the other forms `#` begins, and a `$` in the name of a declaration, in a type outside a body or alone as a pattern are read and refused where they are written (`E0120`). An argument given by name, as a block that names its values or as a type, and a comma after a call's last argument, belong to a macro's call alone (`E0111`). The syntax is in [`grammar.md`](grammar.md). `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |

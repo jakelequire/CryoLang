@@ -89,6 +89,43 @@ public:
         return kept;
     }
 
+    /// `tokens` with string literals written one after another as one:
+    /// `"abc" "def"` is `"abcdef"`.  Any other token is as the lexer made it, a
+    /// lone literal too, whose `source_length` is of what is written.
+    static joined(tokens: &[Token]) -> [Token] {
+        mut kept: [Token] = [];
+        mut j: i64 = 0;
+        while (j < tokens.length()) {
+            if (tokens[j].kind == TokenType::StringLiteral
+                && j + 1 < tokens.length()
+                && tokens[j + 1].kind == TokenType::StringLiteral) {
+                mut combined: string = tokens[j].lexeme;
+                // Each piece's byte count, not its text's: a NUL inside
+                // one is kept with what follows it.
+                mut clen: i64 = tokens[j].text_length;
+                const start_line: int = tokens[j].line;
+                const start_col:  int = tokens[j].column;
+                mut total_src_extent: int = tokens[j].source_length;
+                while (j + 1 < tokens.length() && tokens[j + 1].kind == TokenType::StringLiteral) {
+                    j += 1;
+                    const next: string = tokens[j].lexeme;
+                    const nlen: i64 = tokens[j].text_length;
+                    mut sb: String = String::with_capacity(clen + nlen + 1);
+                    sb.append(Str::from_raw(combined as u8*, clen));
+                    sb.append(Str::from_raw(next as u8*, nlen));
+                    combined = sb.into_raw();
+                    clen = clen + nlen;
+                    total_src_extent += tokens[j].source_length;
+                }
+                kept.push(Token::new_string(combined, clen, start_line, start_col, total_src_extent));
+            } else {
+                kept.push(tokens[j]);
+            }
+            j += 1;
+        }
+        return kept;
+    }
+
 private:
     lex_token(mut &this) -> Token {
         this.skip_whitespace();
@@ -1194,6 +1231,59 @@ private:
         }
 
         return buf;
+    }
+
+    /// Where the bytes from `from` to `to` of the text that a string literal
+    /// spells are written in `source`, which starts at the literal: the byte each
+    /// starts at.  Literals one after another are one text.  None where `source`
+    /// starts with no literal, or it spells a shorter text.
+    public static place_in_literal(source: Str, from: i64, to: i64) -> Option<(i64, i64)> {
+        const text: string = source.as_pointer() as string;
+        const length: i64 = source.length();
+        if (length == 0 || *text as char != '"') { return Option::None; }
+        mut at: i64 = 1;
+        mut spelled: i64 = 0;
+        mut first: i64 = -1;
+        while (at < length) {
+            const c: char = *(text + at) as char;
+            if (c == '"') {
+                const next: i64 = Lexer::next_literal(text, at + 1, length);
+                if (next >= 0) { at = next + 1; continue; }
+                if (spelled < from || spelled < to) { return Option::None; }
+                return Option::Some((if (first < 0) { at } else { first }, at));
+            }
+            mut spanned: i64 = 1;
+            mut bytes: i64 = 1;
+            if (c == '\\') {
+                Lexer::escape_value(text, at, length, &spanned);
+                bytes = Lexer::process_escape_sequences(String::from_str(source.byte_substring(at, at + spanned)).into_raw()).length();
+            }
+            if (first < 0 && spelled + bytes > from) { first = at; }
+            spelled += bytes;
+            at += spanned;
+            if (first >= 0 && spelled >= to) { return Option::Some((first, if (from == to) { first } else { at })); }
+        }
+        return Option::None;
+    }
+
+    /// Where the literal starts that is all that stands between `at` and it but
+    /// blanks and comments; -1 where something else does.
+    private static next_literal(text: string, at: i64, length: i64) -> i64 {
+        mut i: i64 = at;
+        while (i < length) {
+            const c: char = *(text + i) as char;
+            const next: char = if (i + 1 < length) { *(text + i + 1) as char } else { '\0' };
+            if (c == '"') { return i; }
+            if (c == '/' && next == '/') {
+                while (i < length && *(text + i) as char != '\n') { i += 1; }
+            } else if (c == '/' && next == '*') {
+                i += 2;
+                while (i + 1 < length && !(*(text + i) as char == '*' && *(text + i + 1) as char == '/')) { i += 1; }
+                i += 2;
+            } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i += 1; }
+            else { return -1; }
+        }
+        return -1;
     }
 
     /// The first `length` bytes of `text` as a string literal spells them

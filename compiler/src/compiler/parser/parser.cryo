@@ -77,6 +77,7 @@ implement struct Parser {
         mut sub: Parser = Parser::new(toks, this.source_file, this.ctx);
         sub.in_macro = this.in_macro;
         sub.scope_depth = this.scope_depth;
+        sub.reads_text = this.reads_text;
         const parsed: mut ExpressionNode* = sub.parse_expression();
         this.error_count += sub.error_count;
         this.unavailable_forms.append(&sub.unavailable_forms);
@@ -102,12 +103,19 @@ implement struct Parser {
                 "block nesting too deep (recursion limit exceeded)");
             return Stmt::block(this.current_span());
         }
-        const is_code: boolean = stands == BlockUse::Code;
         const bstart: Token = this.advance(); // consume '{'
-        this.enter_scope();
         const block: mut Stmt* = Stmt::block(this.span_from_token(bstart));
-        const body: mut BlockStmt* = Expansion::writable(block.as_block());
+        this.parse_statements(Expansion::writable(block.as_block()), stands);
+        this.consume(TokenType::RBrace, "`}`");
+        block.span = this.span_from(bstart);
+        return block;
+    }
 
+    /// Parse the statements of a block that `stands` so into `body`, up to
+    /// where the block ends.
+    parse_statements(mut &this, body: mut BlockStmt*, stands: BlockUse) -> void {
+        const is_code: boolean = stands == BlockUse::Code;
+        this.enter_scope();
         while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
             const before_pos: i64 = this.pos;
             if (this.panic_mode) {
@@ -164,10 +172,10 @@ implement struct Parser {
                     body.add_statement(Stmt::expr_stmt(expr, expr.span));
                 }
                 if (!this.match_tok(TokenType::Semicolon)) {
-                    body.ends_in_value = expr != null && this.check(TokenType::RBrace);
+                    body.ends_in_value = expr != null && this.ends_block(0);
                     if (this.check(TokenType::Comma) && !this.panic_mode && body.statements.length() == 1) {
                         this.refuse_list_in_braces();
-                    } else if (!this.check(TokenType::RBrace)) {
+                    } else if (!this.ends_block(0)) {
                         this.consume(TokenType::Semicolon, "`;`");
                     }
                 }
@@ -177,11 +185,7 @@ implement struct Parser {
             // returns without consuming any tokens.
             if (this.pos == before_pos) { this.advance(); }
         }
-
         this.exit_scope();
-        this.consume(TokenType::RBrace, "`}`");
-        block.span = this.span_from(bstart);
-        return block;
     }
 
     /// Whether what begins at the cursor with a word that begins a statement is
@@ -205,7 +209,7 @@ implement struct Parser {
         const alone: Stmt* = Parser::branch_without_else(written);
         if (is_value && alone != null) {
             this.error_count += 1;
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "expected `;`, found `}`");
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected `;`, found {this.found(this.current())}");
             diag = diag.at_with_label(alone.span.part(alone.span.end_line, alone.span.end_col - 1, alone.span.end_line, alone.span.end_col), "what stands before this ends without `;`, as a value does");
             this.ctx.diagnostics.emit(diag.help("an `if` gives a value only where it has an `else` that gives one too"));
             body.add_statement(written);
@@ -1937,10 +1941,6 @@ implement struct Parser {
         mut method: mut MethodDecl* = MethodDecl::new(func_decl);
         const method_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Method(method), this.span_from_token(start));
         method.set_visibility(visibility);
-        if (this.writes_generated) {
-            func_decl.generated = true;
-            method_decl.generated = true;
-        }
 
         // Body or semicolon
         if (this.check(TokenType::LBrace)) {
@@ -3962,8 +3962,13 @@ implement struct Parser {
         return Stmt::if_stmt(condition, then_stmt, else_stmt, span);
     }
 
+    /// Parse what an `if` or its `else` does: an empty block where a mistake
+    /// leaves nothing to read, which is no missing `else`.
     private parse_branch(mut &this, stands: BlockUse) -> Stmt* {
-        if (stands == BlockUse::Statement || !this.check(TokenType::LBrace) && !this.check(TokenType::KwIf)) { return this.parse_statement_or_block(); }
+        if (stands == BlockUse::Statement || !this.check(TokenType::LBrace) && !this.check(TokenType::KwIf)) {
+            const read: Stmt* = this.parse_statement_or_block();
+            return if (read == null) { Stmt::block(this.current_span()) } else { read };
+        }
         return if (this.check(TokenType::KwIf)) { this.parse_if_of(stands) } else { this.parse_inner_block(stands) };
     }
 
@@ -4272,11 +4277,10 @@ implement struct Parser {
         // where it ended.  Elsewhere the parser may have stopped short of
         // where the `;` belongs, and `consume` offers no edit.
         if (!this.match_tok(TokenType::Semicolon)) {
-            if (this.check(TokenType::RBrace)) {
+            if (this.ends_block(0)) {
                 const end: SourceSpan = this.end_of_last_consumed();
                 this.error_count += 1;
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN,
-                    "expected `;`, found `}`");
+                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected `;`, found {this.found(this.current())}");
                 diag = diag.at_with_label(this.current_span(), "the `return` statement ends without `;`");
                 diag = diag.suggest(Suggestion::machine_applicable(end, ";", "end the statement with `;`"));
                 this.ctx.diagnostics.emit(diag);

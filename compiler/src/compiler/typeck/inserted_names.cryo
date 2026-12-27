@@ -9,7 +9,7 @@ namespace compiler::typeck::inserted_names;
 
 import compiler::ast::{ CodeKind, CodeQuestion };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirSegment, HirStanding };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirSegment, HirStanding };
 import compiler::lex::{ Lexer, TokenType };
 import compiler::names::{ SymbolStr };
 import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedInPlace, InsertedRun };
@@ -38,7 +38,7 @@ implement struct BodyChecker {
         match (this.inserted_run(run, called, span)?) {
             InsertedRun::Piece         => {
                 match (this.piece_given(run)?) {
-                    CodeValue::Code(code) if (stands_alone) => { return Option::Some(InsertedInPlace::Code(code.given)); }
+                    CodeValue::Code(code) if (stands_alone) => { return Option::Some(InsertedInPlace::Code(this.placed(&code))); }
                     _                                       => { return Option::Some(InsertedInPlace::Name(this.name_of_piece(run, called, stands_alone, span)?)); }
                 }
             }
@@ -49,6 +49,19 @@ implement struct BodyChecker {
         }
     }
 
+    /// The code that `run`, at `span`, gave by running `called`; none where what
+    /// it gave is refused where a value stands.
+    code_given(mut &this, run: HirExpressionId, called: HirExpressionId, span: SourceSpan) -> Option<HirGivenCode> {
+        const piece: &CodeValue = this.piece_given(run)?;
+        match (piece) {
+            CodeValue::Code(code) => { return Option::Some(this.placed(&code)); }
+            _                     => { }
+        }
+        const what: string = BodyChecker::what_it_is(piece);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"a value stands here, and `{this.ctx.source_text(this.owner.expression(called).span)}` gives {what}");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, f"{what}, not a value"));
+        return Option::None;
+    }
 
     /// What `run` gives, as the code around it that is looked at has it: the
     /// code, or what is written there.  None where it is refused.
@@ -59,7 +72,7 @@ implement struct BodyChecker {
             InsertedRun::Piece         => {
                 const number: u64 = this.piece_number(run)?;
                 return Option::Some(match (this.ctx.code_values.at(number)?) {
-                    CodeValue::Code(code)  => { HirStanding::Code(code.given) }
+                    CodeValue::Code(code)  => { HirStanding::Code(this.placed(&code)) }
                     CodeValue::Type(named) => { HirStanding::Text(this.short_name(named)) }
                     _                      => { HirStanding::Text(this.named_by(CodeQuestions { ctx: this.ctx }, number)) }
                 });
@@ -88,14 +101,33 @@ implement struct BodyChecker {
             }
         };
         const written: string = this.ctx.source_text(this.owner.expression(called).span);
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"a type stands here, and `{written}` is {what}");
+        const is_called: boolean = this.is_called(run);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"a type stands here, and `{written}` {if (is_called) { "gives" } else { "is" }} {what}");
         refusal = refusal.at_with_label(span, f"{what}, not a type");
         this.ctx.emit_diagnostic(match (this.piece_given(run)) {
+            Option::Some(CodeValue::Code(code)) if (is_called && code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"for the type of the value it puts, write `typeof(#{written})`") }
+            _ if (is_called) => { refusal }
             Option::Some(CodeValue::Field(_, _)) | Option::Some(CodeValue::Parameter(_, _, _)) => { refusal.help(f"its type is `(${written}.type)`") }
             Option::Some(CodeValue::Code(code)) if (code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"the type of the value it gives is `(${written}.type)`") }
             _                                                                                  => { refusal }
         });
         return TypeRef::invalid();
+    }
+
+    /// Whether a `#` runs `run`, and not a `$` that inserts what it gives.
+    is_called(&this, run: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(run).kind) {
+            HirExpressionKind::Run(run) => { run.is_called }
+            _                           => { false }
+        };
+    }
+
+    /// Say that `shown`, which `#` runs at `span` where a type stands, gives a
+    /// value of type `given`.
+    refuse_no_type(&this, given: TypeRef, shown: string, span: SourceSpan) -> void {
+        const held: string = this.ctx.type_arena.resolve_display_name(given);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"a type stands here, and `{shown}` gives a value of type `{held}`");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, f"a value of type `{held}`, not a type").help("a function called here returns `#type`"));
     }
 
     /// The piece of the program that `run` gave; none where it gave none.

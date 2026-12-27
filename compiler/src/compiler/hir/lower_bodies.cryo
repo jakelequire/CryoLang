@@ -20,9 +20,9 @@ import compiler::ast::{
 };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
-    BinaryOperator, HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirChosenCode, HirEnvironmentId, HirExpression, HirExpressionId, HirExpressionKind,
+    BinaryOperator, HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirChange, HirChosenCode, HirEnvironmentId, HirExpression, HirExpressionId, HirExpressionKind,
     HirFieldPattern, HirLiteral, HirLocalId, HirLocalKind, HirLoop, HirLoopId, HirLoopsAround, HirLowering, HirMeaning, HirMethodCall, HirOrigin, HirPath, HirPattern,
-    HirPatternId, HirPatternKind, HirPlace, HirPlacedEntries, HirRun, HirSegment, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind,
+    HirPatternId, HirPatternKind, HirPlace, HirPlacedEntries, HirRun, HirRunPlace, HirSegment, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind,
     UnaryOperator,
 };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID };
@@ -90,9 +90,9 @@ implement struct HirLowering {
 
     lower_block(mut &this, b: BlockStmt*, form: BlockForm, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
         mut statements: [HirStatementId] = [];
-        this.lower_statements(b, &statements);
+        const ends_in_value: boolean = this.lower_statements(b, &statements);
         const gives_value: boolean = match (form) {
-            BlockForm::Value | BlockForm::Inner      => { b.gives_value() }
+            BlockForm::Value | BlockForm::Inner      => { ends_in_value }
             BlockForm::Statement | BlockForm::Unsafe => { false }
         };
         return this.add_expression(HirExpressionKind::Block(HirBlock {
@@ -101,16 +101,25 @@ implement struct HirLowering {
         }), span, origin);
     }
 
-    /// The statements of `b`, added to `into`.
-    lower_statements(mut &this, b: BlockStmt*, into: mut &[HirStatementId]) -> void {
-        for (mut i: i64 = 0; i < b.statements.length(); i++) { this.lower_statement(b.statements[i], into); }
+    /// The statements of `b`, added to `into`, each as it was changed to where it
+    /// was; whether `b` gives a value then.
+    lower_statements(mut &this, b: BlockStmt*, into: mut &[HirStatementId]) -> boolean {
+        mut gives_value: boolean = b.gives_value();
+        for (mut i: i64 = 0; i < b.statements.length(); i++) {
+            const statement: Stmt* = b.statements[i];
+            match (HirChange::at(this.place.changes, statement.id)) {
+                Option::Some(stands) => { gives_value = this.lower_in_place(&stands, statement, into); }
+                Option::None         => { this.lower_statement(statement, into); }
+            }
+        }
+        return gives_value;
     }
 
-    /// `statements`, those `b` was lowered to last, as code pasted for the
-    /// value `b` gives where it gives one.
-    pasted_block(mut &this, statements: [HirStatementId], b: BlockStmt*, span: SourceSpan) -> HirExpressionId {
+    /// `statements`, as code pasted for the value of the last where
+    /// `gives_value`.
+    pasted_block(mut &this, statements: [HirStatementId], gives_value: boolean, span: SourceSpan) -> HirExpressionId {
         return this.add_expression(HirExpressionKind::Block(HirBlock {
-            statements: statements, is_unsafe: false, is_pasted: true, gives_value: b.gives_value(), is_value: false,
+            statements: statements, is_unsafe: false, is_pasted: true, gives_value: gives_value, is_value: false,
         }), span, HirOrigin::Written);
     }
 
@@ -223,7 +232,12 @@ implement struct HirLowering {
                     s.span, origin));
             }
             StmtKind::Break | StmtKind::Continue if (this.place.loops.left.is_none() && this.environments.pass_around(this.place.environment) != null) => {
-                into.push(this.statement_of(this.refuse_leaving_a_pass(s), s.span, origin));
+                into.push(this.statement_of(this.refuse_leaving(s, "`#for` is no loop when the program runs", "in no loop of the program",
+                    "`#for` writes its code once for each item, while compiling; choose the items with `#if`"), s.span, origin));
+            }
+            StmtKind::Break | StmtKind::Continue if (this.place.loops.left.is_none() && this.environments.is_in_made(this.place.environment)) => {
+                into.push(this.statement_of(this.refuse_leaving(s, "one around the place this code is put is not the code's", "no loop of this code is around it",
+                    "write the loop in the code too, around what it repeats"), s.span, origin));
             }
             StmtKind::Break => {
                 into.push(this.statement_of(this.add_expression(HirExpressionKind::Break(this.place.loops.left), s.span, origin), s.span, origin));
@@ -276,17 +290,18 @@ implement struct HirLowering {
         }
     }
 
-    /// Refuse the `break` or `continue` `s`, which stands in what a `#for`
-    /// repeats and in no loop: the passes are code one after another.
-    private refuse_leaving_a_pass(mut &this, s: Stmt*) -> HirExpressionId {
+    /// Refuse the `break` or `continue` `s`, which stands in no loop, for the
+    /// `reason`: in what a `#for` repeats, whose passes are code one after
+    /// another, or in code that is made in one place and put in another.
+    private refuse_leaving(mut &this, s: Stmt*, reason: string, label: string, help: string) -> HirExpressionId {
         const word: string = match (s.kind) {
             StmtKind::Break => { "break" }
             _               => { "continue" }
         };
         mut d: Diagnostic = Diagnostic::error(if (word == "break") { ErrorCode::E0400_INVALID_BREAK } else { ErrorCode::E0401_INVALID_CONTINUE },
-            f"`{word}` outside of a loop: `#for` is no loop when the program runs");
-        d = d.at_with_label(this.here(s.span), "in no loop of the program");
-        this.ctx.diagnostics.emit(d.help("`#for` writes its code once for each item, while compiling; choose the items with `#if`"));
+            f"`{word}` outside of a loop: {reason}");
+        d = d.at_with_label(this.here(s.span), label);
+        this.ctx.diagnostics.emit(d.help(help));
         return this.add_expression(HirExpressionKind::Error([]), s.span, HirOrigin::Written);
     }
 
@@ -355,6 +370,7 @@ implement struct HirLowering {
         };
         const called: HirExpressionId = this.block_of([gone_through], repeated.collection.span, HirOrigin::ForIn);
         this.place = around;
+        this.nodes.run_places.push(HirRunPlace { called: called, written: repeated.collection.id, environment: around.environment });
         return this.add_run(HirExpressionKind::Run(HirRun { called: called, pass: Option::None, first_expression: first_expression }), repeated.collection.span, HirOrigin::Written);
     }
 
@@ -438,7 +454,7 @@ implement struct HirLowering {
         const names: [SymbolID] = this.names_of(n);
         for (mut i: i64 = 0; i < names.length(); i++) {
             match (this.environments.meaning_of(this.place.environment, names[i])) {
-                Option::Some(HirMeaning::Local(local)) => { kept.push(this.add_expression(HirExpressionKind::Local(local), n.binding_span, HirOrigin::ForIn)); }
+                Option::Some(HirMeaning::Local(local, _)) => { kept.push(this.add_expression(HirExpressionKind::Local(local), n.binding_span, HirOrigin::ForIn)); }
                 _                                      => { this.fail("a name of a `#for` that nothing declares", n.binding_span); }
             }
         }

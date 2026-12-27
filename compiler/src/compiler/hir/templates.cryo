@@ -1,0 +1,240 @@
+/// Code written as a value: `#block { ... }` and `#expression value`.
+///
+/// It is a template: nothing of it is lowered where it is written.  Each time
+/// the code around it comes to it while compiling, it makes a piece of code
+/// that remembers what every name it reads from around it is then, and that is
+/// lowered wherever it is pasted.
+
+namespace compiler::hir::templates;
+
+import compiler::ast::{ BinaryExpr, CodeAnnotation, CodeExpr, CodeKind, ExpressionNode, ExprKind, IdentifierExpr, InsertionExpr, PieceOfCode, TypeAnnotation, Walk };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{
+    CodeMaker, HirCapturedId, HirCode, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirGivenCode, HirItem, HirLowering, HirMeaning, HirOrigin, HirSegment,
+    HirTemplate, HirTemplateId,
+};
+import compiler::names::{ Res, ResSlot, SymbolID, SymbolStr };
+import compiler::resolver::{ Reading, Resolutions };
+
+/// A template as it is written.
+type struct HirWrittenTemplate {
+    code: HirGivenCode;
+    /// Each value it reads that is declared outside it, in the order of
+    /// `HirTemplate.captured`.
+    read: [NameRead];
+    /// The type parameters in force where it is written, as the check of the
+    /// body it is in finds them.
+    parameters: [SymbolID];
+    /// What makes code from it, as the same check finds it.
+    maker:      CodeMaker*;
+}
+
+/// A template, for the code that comes to it.
+type struct CodeTemplate {
+    id:       HirTemplateId;
+    /// Whether it is one of the program that the code asks about, where that is
+    /// another than the one it runs in.
+    is_asked: boolean;
+}
+
+/// Code made from a template.
+type struct HirMadeCode {
+    code:       HirGivenCode;
+    /// What stands in it for each of `HirWrittenTemplate.parameters`.
+    parameters: [SymbolID];
+}
+
+/// A name read in a template.
+type struct NameRead {
+    name:   SymbolStr;
+    symbol: SymbolID;
+    span:   SourceSpan;
+    /// Whether it names code a macro is given, which `$` before it pastes.
+    is_code: boolean;
+    /// Where `$` inserts it first; none where it is only read.
+    inserted: SourceSpan;
+}
+
+/// Finds the bindings that some code reads, each once.
+type struct NamesRead {
+    resolutions: Resolutions*;
+    found:       [NameRead];
+
+    static in_code(code: PieceOfCode, resolutions: Resolutions*) -> [NameRead] {
+        mut reader: NamesRead = NamesRead { resolutions: resolutions, found: [] };
+        match (code) {
+            PieceOfCode::Block(block)      => { reader.walk_stmt(block); }
+            PieceOfCode::Expression(value) => { reader.walk_expr(value); }
+            PieceOfCode::Type(annotation)  => { reader.walk_annotation(annotation); }
+        }
+        return reader.found;
+    }
+
+    private is_found(&this, symbol: SymbolID) -> boolean {
+        for (read in this.found.iterate_references()) { if (read.symbol == symbol) { return true; } }
+        return false;
+    }
+}
+
+implement trait Walk for struct NamesRead {
+    walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
+        match (this.resolutions.name(e.id)) {
+            ResSlot::Answered(Res::Local(symbol)) if (!this.is_found(symbol)) => { this.found.push(NameRead { name: n.name, symbol: symbol, span: e.span, is_code: false, inserted: SourceSpan::none() }); }
+            _                                                                 => { }
+        }
+        IdentifierExpr::walk_children(n, this);
+    }
+
+    walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void {
+        InsertionExpr::walk_children(n, this);
+        match (this.resolutions.name(n.value.id)) {
+            ResSlot::Answered(Res::Local(symbol)) => {
+                for (mut i: i64 = 0; i < this.found.length(); i++) {
+                    if (this.found[i].symbol == symbol && !this.found[i].inserted.has_location()) { this.found[i].inserted = e.span; }
+                }
+            }
+            _                                     => { }
+        }
+    }
+
+    /// `f<T>(x)` is the call it is read as, where that is what it is.
+    walk_binary(mut &this, e: ExpressionNode*, n: BinaryExpr*) -> void {
+        match (this.resolutions.reading(e.id)) {
+            Option::Some(Reading::CallWithTypeArguments) => { this.walk_expr(n.call_reading); }
+            _                                            => { BinaryExpr::walk_children(n, this); }
+        }
+    }
+
+    walk_annotation(mut &this, annotation: TypeAnnotation*) -> void { if (annotation != null) { TypeAnnotation::walk_children(annotation, this); } }
+}
+
+implement struct HirLowering {
+    /// `code`, which is written as a value at `span`.
+    lower_template(mut &this, code: CodeExpr*, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        const kind: CodeKind = match (code.code) {
+            PieceOfCode::Block(_)      => { CodeKind::Block }
+            PieceOfCode::Expression(_) => { CodeKind::Expression }
+            PieceOfCode::Type(_)       => { CodeKind::Type }
+        };
+        const taken: CodeAnnotation* = new CodeAnnotation { kind: kind, parameters: [], lists_parameters: false, span: span };
+        return this.add_expression(HirExpressionKind::Template(this.template_of(code.code, taken, code)), span, origin);
+    }
+
+    /// A template of `piece`, written where lowering stands, which is code as
+    /// `taken` says; `block` is what holds it, where it is a block.
+    template_of(mut &this, piece: PieceOfCode, taken: CodeAnnotation*, block: CodeExpr*) -> HirTemplate {
+        mut names: [NameRead] = [];
+        mut captured: [HirExpressionId] = [];
+        for (read in NamesRead::in_code(piece, this.answers.table())) {
+            if (!this.is_captured(read.symbol)) { continue; }
+            const is_code: boolean = this.environments.meaning_of(this.place.environment, read.symbol).is_none()
+                && match (this.environments.code_of(this.place.environment, read.symbol)) {
+                    Option::Some(given) => { !given.code.piece.is_type() }
+                    Option::None        => { false }
+                };
+            names.push(NameRead {
+                name: read.name, symbol: read.symbol, span: read.span, is_code: is_code,
+                inserted: if (read.inserted.has_location()) { this.here(read.inserted) } else { read.inserted },
+            });
+            const value: HirExpressionId = this.lower_name(Option::Some(Res::Local(read.symbol)), HirSegment::written(read.name, [], this.here(read.span)), read.span, HirOrigin::Generated);
+            captured.push(this.add_expression(HirExpressionKind::Borrow(value), read.span, HirOrigin::Generated));
+        }
+        const id: HirTemplateId = HirTemplateId { index: this.templates.length() as u32 };
+        this.templates.push(HirWrittenTemplate {
+            code: HirGivenCode { name: SymbolID::invalid(), taken: taken, code: HirCode { piece: piece, place: this.place }, block: block },
+            read: names, parameters: [], maker: null,
+        });
+        return HirTemplate { id: id, captured: captured };
+    }
+
+    /// Whether `piece`, written in `environment` where lowering stands, reads a
+    /// variable of a function that runs as a whole.  What a `#const` or a
+    /// `#for` names is known before the function runs.
+    reads_variable(&this, piece: PieceOfCode, environment: HirEnvironmentId) -> boolean {
+        if (this.place.runs > 0) { return false; }
+        for (read in NamesRead::in_code(piece, this.answers.table())) {
+            const is_variable: boolean = match (this.environments.meaning_of(environment, read.symbol)) {
+                Option::Some(HirMeaning::Local(_, runs)) => { runs == 0 }
+                Option::Some(_)                          => { false }
+                Option::None                             => {
+                    match (this.environments.code_of(environment, read.symbol)) {
+                        Option::Some(given) => { this.reads_variable(given.code.piece, given.code.place.environment) }
+                        Option::None        => { false }
+                    }
+                }
+            };
+            if (is_variable) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether a template where lowering stands remembers the value of
+    /// `symbol`, which it reads.  A body that runs as a whole is over when what
+    /// it made is pasted, and so is code in a body that runs while the body is
+    /// compiled; what the body itself declares is still there, and stays the
+    /// variable it is.
+    private is_captured(&this, symbol: SymbolID) -> boolean {
+        return match (this.environments.meaning_of(this.place.environment, symbol)) {
+            Option::Some(HirMeaning::Local(_, runs)) => { this.place.runs == 0 || runs > 0 }
+            Option::Some(HirMeaning::Kept(_, _))     => { this.place.runs == 0 }
+            // It is what it is wherever the code is.
+            Option::Some(HirMeaning::Captured(_))    => { false }
+            // Code that a macro called in the body is given reads what the body
+            // declares.
+            Option::None if (this.place.runs > 0)    => { false }
+            Option::None                             => {
+                match (this.environments.code_of(this.place.environment, symbol)) {
+                    // A type that no variable says is what it is wherever the
+                    // code is.
+                    Option::Some(given) => { !given.code.piece.is_type() || this.reads_variable(given.code.piece, given.code.place.environment) }
+                    Option::None        => { this.environments.pieces_of(this.place.environment, symbol).is_some() }
+                }
+            }
+        };
+    }
+
+    /// Whether `piece`, written as a value, is made each time it is come to.
+    is_template(&this, piece: PieceOfCode) -> boolean {
+        const written: SourceSpan = piece.span();
+        for (template in this.templates.iterate_references()) { if (template.code.code.piece.span().is_at(&written)) { return true; } }
+        return false;
+    }
+
+    /// The template `id`.
+    template_at(&this, id: HirTemplateId) -> &HirWrittenTemplate { return &this.templates[id.index as i64]; }
+
+    /// Say that the template `id` is written in `item`, where `parameters` are
+    /// the type parameters in force.
+    stands_in(mut &this, id: HirTemplateId, item: &HirItem, parameters: [SymbolID]) -> void {
+        const written: mut &HirWrittenTemplate = &this.templates[id.index as i64];
+        written.parameters = parameters;
+        const is_over: boolean = written.code.code.place.runs == 0;
+        written.maker = new CodeMaker { name: if (is_over) { this.intern.resolve(item.name) } else { "" }, declared: item.span };
+    }
+
+    /// The code that the template `id` makes where what it reads was captured from
+    /// `first` on; `codes` is what each of those is that is a piece of code.
+    make_code(mut &this, id: HirTemplateId, first: HirCapturedId, codes: &[Option<HirGivenCode>]) -> HirMadeCode {
+        const written: &HirWrittenTemplate = &this.templates[id.index as i64];
+        mut made: HirGivenCode = written.code;
+        mut names: [SymbolID] = [];
+        for (read in written.read.iterate_references()) { names.push(read.symbol); }
+        mut symbols: [SymbolID] = [];
+        for (mut i: i64 = 0; i < written.parameters.length(); i++) { symbols.push(this.ctx.resolver.alloc_synthetic_binding()); }
+        const opened: HirEnvironmentId = this.environments.open_made(made.code.place.environment, &names, first, &written.parameters, &symbols);
+        for (mut i: i64 = 0; i < names.length(); i++) {
+            match (codes[i]) {
+                Option::Some(captured) if (written.read[i].is_code) => {
+                    mut given: HirGivenCode = captured;
+                    given.name = names[i];
+                    this.environments.give(opened, given);
+                }
+                _                                                   => { }
+            }
+        }
+        if (written.maker.name != "") { this.environments.end_maker(opened); }
+        made.code.place.environment = opened;
+        made.code.place.maker = written.maker;
+        return HirMadeCode { code: made, parameters: symbols };
+    }
+}

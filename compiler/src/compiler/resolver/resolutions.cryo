@@ -18,7 +18,7 @@ namespace compiler::resolver::resolutions;
 import compiler::ast::{ CodeExpr, CodeQuestion, DeclarationNode, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID };
-import compiler::resolver::{ SourcePlace };
+import compiler::resolver::{ SourcePlace, ThisMeaning };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
@@ -62,6 +62,9 @@ type enum Reading {
     /// The callee of a call that asks this of the type it is given: a function
     /// that is there in every program, which no declaration is the answer of.
     CodeFunction(CodeQuestion);
+    /// A name in code written as a value that nothing around that code has: what
+    /// it is where the code is put.  Whether it is called.
+    WherePut(boolean);
 }
 
 /// What the call of a macro gives one of its parameters.
@@ -110,6 +113,18 @@ type struct SoughtName {
     place: SourcePlace;
     /// Whether what it names is called there.
     is_called: boolean;
+}
+
+/// Where the names in code that is put somewhere are looked up when nothing
+/// around where the code is written has them.
+type struct PlacedNames {
+    module: ModulePath;
+    scope:  u64;
+    /// The binding declared last there: a local declared after it is not seen.
+    /// Every one is where it is invalid.
+    end:    SymbolID;
+    /// What `This` stands for there.
+    this_means: ThisMeaning;
 }
 
 /// What the body of a function or of a macro is written with that runs while
@@ -167,9 +182,17 @@ private:
     /// Each name that `$` inserts and that is refused nowhere, by the node of
     /// what inserts it.
     sought:      HashMap<u64, SoughtName, GlobalAllocator, FnvHasher>;
+    /// Where the names are looked up in code that stands in place of a node:
+    /// of what pastes code, and of each part of some.
+    placed:      HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
+    /// The scope that a block of code opens, by the node of the block.
+    block_scopes: HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
     /// What each function and each macro is written with that runs while
     /// compiling, by its declaration's node; nothing for one with none.
     runs:        HashMap<u64, WrittenRuns, GlobalAllocator, FnvHasher>;
+    /// How many answers were counted for the names in each `#type T` that is a
+    /// value and holds any, by node.
+    in_types:    HashMap<u64, u64, GlobalAllocator, FnvHasher>;
     /// That of the body whose names are being resolved.
     runs_here:   WrittenRuns;
     /// How many answers were recorded, for the stamping's own check: one
@@ -221,7 +244,10 @@ public:
             macro_calls: HashMap::<u64, MacroCall, GlobalAllocator, FnvHasher>::new(),
             given_to: HashMap::<u64, NodeId, GlobalAllocator, FnvHasher>::new(),
             sought: HashMap::<u64, SoughtName, GlobalAllocator, FnvHasher>::new(),
-            runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(), runs_here: WrittenRuns::none(),
+            placed: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
+            block_scopes: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
+            runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
+            in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), runs_here: WrittenRuns::none(),
             recorded: 0, deferred: false,
         };
     }
@@ -428,6 +454,35 @@ public:
         return this.sought.get_reference(&node.position());
     }
 
+    /// Whether the name `node` is called, where it was left open; none for any
+    /// other.
+    left_open(&this, node: NodeId) -> Option<boolean> {
+        return match (this.reading(node)) {
+            Option::Some(Reading::WherePut(is_called)) => { Option::Some(is_called) }
+            _                                          => { Option::None }
+        };
+    }
+
+    /// Record where the names are looked up in code put in place of `node`.
+    place(mut &this, node: NodeId, names: PlacedNames) -> void {
+        this.placed.insert(Resolutions::slot(node, this.names.length(), "a place for code") as u64, names);
+    }
+
+    placed_at(&this, node: NodeId) -> Option<PlacedNames> {
+        if (!node.is_valid()) { return Option::None; }
+        return this.placed.get(&node.position());
+    }
+
+    /// Record the scope the block of code `node` opens.
+    open_block(mut &this, node: NodeId, names: PlacedNames) -> void {
+        this.block_scopes.insert(Resolutions::slot(node, this.names.length(), "a block of code") as u64, names);
+    }
+
+    in_block(&this, node: NodeId) -> Option<PlacedNames> {
+        if (!node.is_valid()) { return Option::None; }
+        return this.block_scopes.get(&node.position());
+    }
+
     /// Record that the brace entry at position `entry` of the import `node`
     /// names `d`.
     import_entry(mut &this, node: NodeId, entry: i64, d: DefId) -> void {
@@ -550,6 +605,21 @@ public:
     /// How many answers were recorded.
     answers_recorded(&this) -> u64 { return this.recorded; }
 
+    /// Say that the answers counted since there were `before` of them are for
+    /// the names in `node`, a `#type T` that is a value.
+    hold_type(mut &this, node: NodeId, before: u64) -> void {
+        if (this.recorded > before) { this.in_types.insert(node.position(), this.recorded - before); }
+    }
+
+    /// How many answers were counted for the names in `node`.
+    held_in_type(&this, node: NodeId) -> u64 {
+        const at: u64 = node.position();
+        return match (this.in_types.get(&at)) {
+            Option::Some(held) => { held }
+            Option::None       => { 0 }
+        };
+    }
+
     /// How many nodes the table has room for.
     node_count(&this) -> u64 { return this.definitions.length() as u64; }
 
@@ -612,6 +682,19 @@ public:
             refused: AnswersRead::unmarked(count), readings: AnswersRead::unmarked(count),
             imported: AnswersRead::unmarked(count), expanded: AnswersRead::unmarked(count),
         };
+    }
+
+    /// Make room for the nodes the table was given since.
+    make_room(mut &this) -> void {
+        const count: i64 = this.table.node_count() as i64;
+        this.defined.resize(count, false);
+        this.bound.resize(count, false);
+        this.named.resize(count, false);
+        this.membered.resize(count, false);
+        this.refused.resize(count, false);
+        this.readings.resize(count, false);
+        this.imported.resize(count, false);
+        this.expanded.resize(count, false);
     }
 
     /// The table the answers are read from, for a question that counts as no
@@ -688,6 +771,10 @@ public:
         }
         return call;
     }
+
+    /// Leave the names in `id`, a `#type T` that is a value, to be read each
+    /// time the type is made.
+    leave_type(mut &this, id: NodeId) -> void { this.read = this.read + this.table.held_in_type(id); }
 
     /// Stop the compiler where `reader` read fewer answers than the table
     /// holds: its walk missed a node.

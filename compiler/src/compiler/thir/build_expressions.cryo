@@ -3,19 +3,30 @@
 
 namespace compiler::thir::build_expressions;
 
-import compiler::ast::{ CodeQuestion, LiteralKind, ReportedAs };
+import compiler::ast::{ CodeKind, CodeQuestion, LiteralKind, ReportedAs };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirLiteral, HirLocalId, HirTypeId };
+import compiler::hir::{
+    CodeTemplate, HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirLiteral, HirLocalId, HirNamedCode, HirTemplate, HirTypeId,
+};
 import compiler::lex::{ Lexer };
 import compiler::types::{ CompileTimeConstant, ConstantValue, HirConstants, TypeKind, TypeRef };
 import compiler::names::{ DefId, ResBase };
 import compiler::thir::{ ThirCall, ThirCallee,
-    BinaryOperation, DereferenceOrigin, ExpressionId, FieldValue, LocalId, LocalKind, LoweringFailure, RepeatCount, ScopeId, ThirBuilder, ThirExpressionKind,
+    BinaryOperation, BodyOwner, DereferenceOrigin, ExpressionId, FieldValue, LocalId, LocalKind, LoweringFailure, RepeatCount, ScopeId, ThirBuilder, ThirExpressionKind,
     ThirIf, ThirLiteral, ThirRepeat, ThirStatement, ThirStatementKind,
 };
 import compiler::typeck::{ BorrowOrigin, MemberAnswer, StructShape, TypeckResults };
 
 implement struct ThirBuilder {
+    /// What `id`, which something known while compiling decided, came to, as a
+    /// value of type `given`.
+    private chosen_value(mut &this, id: HirExpressionId, given: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        const chosen: HirExpressionId = this.chosen_as(id)?;
+        // A place it came to is still one.
+        const held: ExpressionId = this.adjusted(chosen)?;
+        return if (this.type_of(held) == this.standing_type(given)) { Result::Ok(held) } else { this.converted(held, given, this.span_of(chosen)) };
+    }
+
     /// `id` as it stands, before any step the check recorded for it: a place
     /// for one that names storage, else the value.
     expression(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
@@ -35,7 +46,7 @@ implement struct ThirBuilder {
         }
         return match (&written.kind) {
             HirExpressionKind::Literal(literal)                   => { this.literal(&literal, false, given, span) }
-            HirExpressionKind::Local(local)                       => { this.local_use(local, given, span) }
+            HirExpressionKind::Local(local)                       => { this.local_use(local, given, Option::Some(id), span) }
             HirExpressionKind::Path(path)                         => {
                 match (path.base) {
                     ResBase::Def(definition) => { this.named(id, definition, span) }
@@ -77,16 +88,16 @@ implement struct ThirBuilder {
             HirExpressionKind::Block(block) if (block.gives_value || block.is_value) => { this.block_value(id, given) }
             HirExpressionKind::Block(_)                           => { this.block_of(id) }
             HirExpressionKind::Site(_)                            => { this.block_value(this.pasted_as(id), given) }
-            HirExpressionKind::Choice(_)                          => {
-                const chosen: HirExpressionId = this.chosen_as(id)?;
-                // A place it came to is still one.
-                const held: ExpressionId = this.adjusted(chosen)?;
-                return if (this.type_of(held) == this.standing_type(given)) { Result::Ok(held) } else { this.converted(held, given, this.span_of(chosen)) };
-            }
+            HirExpressionKind::Choice(_)                          => { this.chosen_value(id, given) }
+            HirExpressionKind::Run(_) if (this.results.is_code_put(id)) => { this.chosen_value(id, given) }
             HirExpressionKind::Run(run)                           => { this.compile_time_run(id, run.called, span) }
-            HirExpressionKind::Code(_)                            => {
+            HirExpressionKind::Template(template)                 => { this.made_code(id, &template, given, span) }
+            HirExpressionKind::Code(named) if (this.is_made(&named)) => { this.made_code(id, named.template.as_reference().unwrap(), given, span) }
+            HirExpressionKind::Code(_) | HirExpressionKind::Captured(_) => {
                 Result::Ok(this.constant(&this.ctx.const_table.given_by(this.owner.id, id).unwrap(), this.checked_type(id), span))
             }
+            // Each is made anew, and their row with them.
+            HirExpressionKind::Pieces(_, pieces) if (this.are_made(&pieces)) => { this.asked(CodeQuestion::Together, &pieces, given, span) }
             HirExpressionKind::Pieces(kind, _)                    => {
                 const held: CompileTimeConstant = this.ctx.const_table.given_by(this.owner.id, id).unwrap();
                 const row: ExpressionId = this.constant(&held, this.arena.get_code(kind, false), span);
@@ -135,6 +146,39 @@ implement struct ThirBuilder {
         };
     }
 
+    /// The code `template`, the expression `id`, makes each time it is come to.
+    private made_code(mut &this, id: HirExpressionId, template: &HirTemplate, given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut arguments: [ExpressionId] = [];
+        for (known in this.results.templates.get_reference(&id.index).unwrap().iterate_references()) {
+            arguments.push(this.add(ThirExpressionKind::TypeCode(*known), this.arena.get_code(CodeKind::Type, false), span));
+        }
+        const captured: [ExpressionId] = this.values(&template.captured)?;
+        arguments.append(&captured);
+        const callee: ThirCallee = ThirCallee::Make(CodeTemplate { id: template.id, is_asked: false });
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: callee, arguments: arguments, location: Option::None }), given, span));
+    }
+
+    /// Whether the code `named` is made as the function runs.  What runs on its
+    /// own while the body around it is compiled has the code itself, whose
+    /// variables are still there.
+    private is_made(&this, named: &HirNamedCode) -> boolean {
+        return named.template.is_some() && match (this.body.owner) {
+            BodyOwner::Run(_) => { false }
+            _                 => { true }
+        };
+    }
+
+    /// Whether some of `pieces` are code made as the function runs.
+    private are_made(&this, pieces: &[HirExpressionId]) -> boolean {
+        for (mut i: i64 = 0; i < pieces.length(); i++) {
+            match (&this.owner.expression(pieces[i]).kind) {
+                HirExpressionKind::Code(named) if (this.is_made(&named)) => { return true; }
+                _                                                        => { }
+            }
+        }
+        return false;
+    }
+
     /// `question`, asked of the first of `subjects`.
     private asked(mut &this, question: CodeQuestion, subjects: &[HirExpressionId], given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         return Result::Ok(this.asked_of(question, this.values(subjects)?, given, span));
@@ -156,13 +200,14 @@ implement struct ThirBuilder {
 
     // ---- Names ----
 
-    /// A use of `local` as a `used`.  `this` in a method that borrows it is
+    /// A use of `local` as a `given`.  `this` in a method that borrows it is
     /// the value the method was called on, which the receiver points at, and
-    /// a variadic function's arguments are their address.
-    local_use(mut &this, local: HirLocalId, used: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+    /// a variadic function's arguments are their address.  `used` is
+    /// the expression that names it; none where a closure keeps it.
+    local_use(mut &this, local: HirLocalId, given: TypeRef, used: Option<HirExpressionId>, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         const declared: LocalId = match (this.locals[local.index as i64]) {
             Option::Some(found) => { found }
-            Option::None        => { return this.known_local(local, span); }
+            Option::None        => { return this.known_local(local, used, span); }
         };
         const named: ExpressionId = this.local_place(declared, span);
         return match (this.body.local(declared).kind) {
@@ -170,7 +215,7 @@ implement struct ThirBuilder {
             LocalKind::Arguments => {
                 const address: ExpressionId = this.add(ThirExpressionKind::Borrow(named, BorrowOrigin::Argument),
                     this.arena.get_pointer_to(this.type_of(named)), span);
-                this.converted(address, used, span)
+                this.converted(address, given, span)
             }
             _                    => { Result::Ok(named) }
         };
