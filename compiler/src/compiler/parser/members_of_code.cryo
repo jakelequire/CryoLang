@@ -1,0 +1,268 @@
+///! MembersOfCode
+///!
+///! What `Parser` sees of a piece of code before it reads it: whether it holds
+///! members, which an item is to have, and of which kind.
+///!
+///! A member is written as no statement is: `name: T;`, `name(&this) { ... }`,
+///! `private:`.  One such entry says it of the whole code, and what else is in it
+///! is then read as a member too.  A variant of an enum is written as a statement
+///! may be, `Name;` or `Name(T);`, so code is known to hold variants where every
+///! entry of it may be one and they make no statements; any other is what its names
+///! say, or where it is put.
+
+namespace compiler::parser::members_of_code;
+
+import compiler::ast::{ BlockStmt, Expansion, ListKind, Stmt, Visibility };
+import compiler::diag::{ CheckAround, SourceSpan };
+import compiler::lex::{ Token, TokenType };
+import compiler::parser::{ BlockUse, Parser };
+import std::core::option::{ Option };
+
+/// The members that a piece of code holds.
+type struct MembersOfCode {
+    /// What they are read as where the code is written.
+    list:  ListKind;
+    /// The first that says so.
+    first: SourceSpan;
+}
+
+/// What the entries of a piece of code, seen one after another, say of it.
+type struct CodeSurvey {
+    /// The first that only an item holds; nowhere for none.
+    member:          SourceSpan = SourceSpan::none();
+    /// Whether one is a field, or says how far those after it reach.
+    has_field:       boolean = false;
+    /// Whether one is what only a trait declares: a method without a body, or a
+    /// type without what it is.
+    has_required:    boolean = false;
+    /// Whether one binds a type of a trait.
+    binds_type:      boolean = false;
+    /// Whether each may be a variant of an enum.
+    may_be_variants: boolean = true;
+    /// The first that is such a variant; nowhere for none.
+    variant:         SourceSpan = SourceSpan::none();
+    /// The first that is a name alone; nowhere for none.
+    bare_name:       SourceSpan = SourceSpan::none();
+
+    note_member(mut &this, span: SourceSpan) -> void {
+        if (!this.member.has_location()) { this.member = span; }
+        this.may_be_variants = false;
+    }
+}
+
+implement struct Parser {
+    /// The members that the code beginning `offset` tokens ahead holds, up to its
+    /// `}` or the end of its text; none where it holds anything else.
+    members_at(&this, offset: i64) -> Option<MembersOfCode> {
+        mut survey: CodeSurvey = CodeSurvey { };
+        this.survey_entries(offset, &survey);
+        // A method beside the variants of an enum is refused among them.
+        const has_variants: boolean = survey.bare_name.has_location() && !survey.has_field && !survey.has_required;
+        if (survey.member.has_location()) {
+            if (has_variants) { return Option::Some(MembersOfCode { list: ListKind::Variants, first: survey.bare_name }); }
+            const list: ListKind = if (survey.has_field) { ListKind::Members(Visibility::Public) } else {
+                if (survey.has_required) { ListKind::TraitMembers } else { ListKind::ImplementationMembers(survey.binds_type) }
+            };
+            return Option::Some(MembersOfCode { list: list, first: survey.member });
+        }
+        if (!survey.may_be_variants || !survey.variant.has_location() || this.holds_statements(offset)) { return Option::None; }
+        return Option::Some(MembersOfCode { list: ListKind::Variants, first: survey.variant });
+    }
+
+    /// Whether the `{` at the cursor, where a value may be, opens the members of a
+    /// type, `{ name: T; }`, and not what the fields of one are, `{ name: value }`.
+    opens_members(&this) -> boolean {
+        const ends_at: i64 = this.past_entry(this.past_directives(1)) - 1;
+        return this.peek_at(ends_at).kind == TokenType::Semicolon && this.members_at(1).is_some();
+    }
+
+    /// What the entry at the cursor says of the list it is in.
+    surveyed_entry(&this) -> CodeSurvey {
+        mut survey: CodeSurvey = CodeSurvey { };
+        this.survey_entry(0, &survey);
+        return survey;
+    }
+
+    /// Whether the code beginning `offset` tokens ahead can be read as statements.
+    private holds_statements(&this, offset: i64) -> boolean {
+        mut length: i64 = offset;
+        while (!this.ends_code(length)) { length = this.after_group(length); }
+        mut tokens: [Token] = [];
+        tokens.append(this.tokens[this.pos + offset..this.pos + length]);
+        mut sub: Parser = this.beside(tokens);
+        sub.in_macro = this.in_macro;
+        const around: CheckAround = this.ctx.diagnostics.begin_check(true);
+        sub.parse_statements(Expansion::writable(Stmt::block(this.current_span()).as_block()), BlockUse::Statement);
+        this.ctx.diagnostics.end_check(around);
+        return sub.error_count == 0;
+    }
+
+    /// Whether a piece of code ends `offset` tokens ahead.
+    private ends_code(&this, offset: i64) -> boolean {
+        const kind: TokenType = this.peek_at(offset).kind;
+        return kind == TokenType::RBrace || kind == TokenType::EOF;
+    }
+
+    /// Add to `survey` what each entry says, from `offset` tokens ahead on, those
+    /// that a form there holds too.
+    private survey_entries(&this, offset: i64, survey: mut &CodeSurvey) -> void {
+        mut at: i64 = this.past_directives(offset);
+        while (!this.ends_code(at)) {
+            const is_form: boolean = this.peek_at(at).kind == TokenType::Hash
+                && (this.peek_at(at + 1).kind == TokenType::KwIf || this.peek_at(at + 1).kind == TokenType::KwFor);
+            if (is_form) { at = this.survey_form(at, survey); } else {
+                this.survey_entry(at, survey);
+                at = this.past_entry(at);
+            }
+            at = this.past_directives(at);
+        }
+    }
+
+    /// Add to `survey` what the entries say that the `#if` or `#for` `offset` tokens
+    /// ahead holds; how far ahead what follows it is.
+    private survey_form(&this, offset: i64, survey: mut &CodeSurvey) -> i64 {
+        mut at: i64 = offset;
+        loop {
+            while (!this.ends_code(at) && this.peek_at(at).kind != TokenType::LBrace) { at = this.after_group(at); }
+            if (this.ends_code(at)) { return at; }
+            this.survey_entries(at + 1, survey);
+            at = this.after_group(at);
+            const is_marked: boolean = this.peek_at(at).kind == TokenType::Hash;
+            if (this.peek_at(if (is_marked) { at + 1 } else { at }).kind != TokenType::KwElse) { return at; }
+        }
+    }
+
+    /// How far ahead what follows the entry is that begins `offset` tokens ahead.
+    private past_entry(&this, offset: i64) -> i64 {
+        mut at: i64 = offset;
+        while (!this.ends_code(at)) {
+            const kind: TokenType = this.peek_at(at).kind;
+            at = this.after_group(at);
+            if (kind == TokenType::Semicolon || kind == TokenType::LBrace) { break; }
+        }
+        return at;
+    }
+
+    /// Add to `survey` what the entry that begins `offset` tokens ahead says.
+    private survey_entry(&this, offset: i64, survey: mut &CodeSurvey) -> void {
+        const first: SourceSpan = this.span_from_token(this.peek_at(offset));
+        // What a body ends with, or the `;` after it.
+        if (this.peek_at(offset).kind == TokenType::Semicolon) { return; }
+        if (this.peek_at(offset).kind == TokenType::Hash || this.is_macro_call(offset)) {
+            const form: TokenType = this.peek_at(offset + 1).kind;
+            survey.may_be_variants = survey.may_be_variants && form != TokenType::KwConst && form != TokenType::KwReturn;
+            return;
+        }
+        mut head: i64 = offset;
+        while (this.is_visibility(head) || this.is_method_modifier(head)) {
+            if (this.peek_at(head + 1).kind == TokenType::Colon) { break; }
+            head += 1;
+        }
+        const is_marked: boolean = head > offset;
+        if (this.peek_at(head).kind == TokenType::KwType && !is_marked) {
+            this.survey_type(head, first, survey);
+            return;
+        }
+        const name: i64 = this.member_name_length(head);
+        const after: TokenType = this.peek_at(head + name).kind;
+        if (name > 0 && after == TokenType::Colon) {
+            survey.note_member(first);
+            survey.has_field = true;
+            return;
+        }
+        if (name > 0 && this.survey_method(head, name, is_marked, first, survey)) { return; }
+        const is_word: boolean = this.peek_at(head).kind.is_keyword();
+        if (name == 0 || is_marked || is_word) {
+            survey.may_be_variants = false;
+            return;
+        }
+        // What `$` inserts alone may be any code.
+        const is_bare: boolean = after == TokenType::Semicolon;
+        if (is_bare && this.insertion_length(head) > 0) { return; }
+        if (is_bare && !survey.bare_name.has_location()) { survey.bare_name = first; }
+        const holds_values: boolean = after == TokenType::LParen && this.peek_at(this.after_group(head + name)).kind == TokenType::Semicolon;
+        if (!is_bare && !holds_values && after != TokenType::Equal) {
+            survey.may_be_variants = false;
+            return;
+        }
+        if (!survey.variant.has_location()) { survey.variant = first; }
+    }
+
+    /// Whether a word that says how far a declaration reaches is `offset` tokens
+    /// ahead.
+    is_visibility(&this, offset: i64) -> boolean {
+        return match (this.peek_at(offset).kind) { TokenType::KwPublic | TokenType::KwInternal | TokenType::KwPrivate => { true } _ => { false } };
+    }
+
+    /// Add to `survey` what the `type` `offset` tokens ahead says, which begins the
+    /// entry whose first word is at `first`: one with no more than a name, or with
+    /// what it implements, is a trait's.
+    private survey_type(&this, offset: i64, first: SourceSpan, survey: mut &CodeSurvey) -> void {
+        const name: i64 = this.name_length(offset + 1);
+        match (this.peek_at(offset + 1 + name).kind) {
+            TokenType::Semicolon | TokenType::Colon if (name > 0) => {
+                survey.note_member(first);
+                survey.has_required = true;
+            }
+            // `type: T;` is a field.
+            TokenType::Colon                                      => {
+                survey.note_member(first);
+                survey.has_field = true;
+            }
+            TokenType::Equal                                      => { survey.binds_type = true; }
+            _                                                     => { }
+        }
+        survey.may_be_variants = false;
+    }
+
+    /// Add to `survey` the method that the entry whose first word is at `first` is,
+    /// where it is one; whether it is.  Its name, `name` tokens long, is `head`
+    /// tokens ahead, after a word for methods where it `is_marked`.
+    private survey_method(&this, head: i64, name: i64, is_marked: boolean, first: SourceSpan, survey: mut &CodeSurvey) -> boolean {
+        const opens: i64 = this.past_type_parameters(head + name);
+        // `function (name + "_x")()` is a function whose name does not say `$`.
+        if (this.peek_at(opens).kind != TokenType::LParen || this.opens_failed_name(opens)) { return false; }
+        const kind: TokenType = this.peek_at(head).kind;
+        // `static match (value) {` is a statement.
+        if (is_marked && kind == TokenType::KwMatch) { return false; }
+        mut at: i64 = this.after_group(opens);
+        const is_receiver: boolean = this.peek_at(opens + 1).kind == TokenType::KwMut && this.peek_at(opens + 2).kind == TokenType::Amp
+            && this.peek_at(opens + 3).kind == TokenType::KwThis;
+        const is_method: boolean = match (this.peek_at(at).kind) {
+            TokenType::Arrow | TokenType::KwWhere => { true }
+            TokenType::LBrace                     => { is_marked || !Parser::heads_statement(kind) }
+            _                                     => { is_marked || is_receiver }
+        };
+        if (!is_method) { return false; }
+        while (!this.ends_code(at) && this.peek_at(at).kind != TokenType::LBrace && this.peek_at(at).kind != TokenType::Semicolon) { at = this.after_group(at); }
+        survey.note_member(first);
+        survey.has_required = survey.has_required || this.peek_at(at).kind == TokenType::Semicolon;
+        return true;
+    }
+
+    /// Whether `kind (...) {` is a statement, wherever a method that is named so
+    /// may stand too.
+    private static heads_statement(kind: TokenType) -> boolean {
+        return match (kind) { TokenType::KwIf | TokenType::KwWhile | TokenType::KwFor | TokenType::KwMatch => { true } _ => { false } };
+    }
+
+    /// How far ahead what follows the type parameters is that begin `offset` tokens
+    /// ahead; `offset` where none do.
+    past_type_parameters(&this, offset: i64) -> i64 {
+        if (this.peek_at(offset).kind != TokenType::LAngle) { return offset; }
+        mut depth: i64 = 0;
+        mut at: i64 = offset;
+        while (!this.ends_code(at)) {
+            match (this.peek_at(at).kind) {
+                TokenType::LAngle                        => { depth += 1; }
+                TokenType::RAngle                        => { depth -= 1; }
+                TokenType::GreaterGreater                => { depth -= 2; }
+                TokenType::Semicolon | TokenType::LBrace => { return offset; }
+                _                                        => { }
+            }
+            at = this.after_group(at);
+            if (depth == 0) { return at; }
+        }
+        return offset;
+    }
+}

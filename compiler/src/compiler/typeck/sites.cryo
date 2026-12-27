@@ -11,13 +11,13 @@ import compiler::declarations::{ DeclarationChecks, ItemScope };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::expansion::{ ChoiceStep, PastedSite };
 import compiler::hir::{
-    HirBlock, HirCalledMacro, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirExtent, HirGenericParameter, HirGivenCode, HirHeldValues, HirItemKind, HirLocal,
+    HirBlock, HirCalledMacro, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirExtent, HirGenericParameter, HirGivenCode, HirHeldValues, HirItemKind, HirLocal, HirLocalId,
     HirOwner, HirParameter, HirSignature, HirSite, HirStanding, HirStatementKind,
 };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::resolver::{ NameContext };
 import compiler::typeck::{ ArgumentPlace, BodyChecker, CapturedValue, GenericFunction, InsertedInPlace, KnownPasses, MethodRefusals, MissingMethod, PastedPiece, Selection, TypeArguments };
-import compiler::types::{ CompileTimeConstant, CompileTimeValue, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, ConstantValue, DeclaredConstant, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
 
 /// What a macro's call gives it: which it is, by its position among those the
 /// call may mean, the type of each of its type parameters, and the one each
@@ -66,6 +66,7 @@ implement struct BodyChecker {
                 HirHeldValues::One(position)  => { given.held[position] }
                 HirHeldValues::Several(array) => { this.gathered(array, given.each.unwrap()) }
             };
+            this.hold_in_its_type(pasted.parameters[i].local);
         }
         if (!pasted.type_parameters.is_empty()) {
             mut bound: ResolutionContext = ResolutionContext::new();
@@ -75,7 +76,23 @@ implement struct BodyChecker {
         }
         this.results.pasted.insert(id.index,
             PastedPiece { called: given.called, first: before.expressions as u32, root: pasted.root, type_arguments: given.type_arguments });
+        this.ctx.const_table.record_standing(this.owner.id, id, pasted.root);
         return if (this.holds_up(&before, said)) { Option::Some(pasted.root) } else { Option::None };
+    }
+
+    /// Have `local`, which holds what a macro's parameter is given, be a constant
+    /// of the parameter's type where it is a whole number: an operation on it is
+    /// computed in that type.
+    private hold_in_its_type(&this, local: HirLocalId) -> void {
+        const held: TypeRef = this.results.locals[local.index as i64];
+        if (this.ctx.type_arena.kind_of(held) != TypeKind::Int) { return; }
+        match (this.constants().local_constant(this.owner, local)) {
+            Option::Some(value) => {
+                const typed: ConstantValue = value.declared_as(this.ctx.type_arena.resolve_display_name(held), true).unwrap();
+                this.ctx.const_table.record_folded(DeclaredConstant::Local(this.owner.id, local), typed);
+            }
+            Option::None        => { }
+        }
     }
 
     /// The type of `array`, which gathers values that are checked already, each
@@ -143,8 +160,8 @@ implement struct BodyChecker {
                         }
                     }
                 }
-                ChoiceStep::Put(run)             => {
-                    const given: HirGivenCode = this.code_among_items(run)?;
+                ChoiceStep::Put(run, list)       => {
+                    const given: HirGivenCode = this.code_among_items(run, list)?;
                     if (!this.ctx.pasting.takes_code(choice)) { return Option::None; }
                     this.ctx.pasting.stand(choice, HirStanding::Code(given));
                 }
@@ -153,11 +170,11 @@ implement struct BodyChecker {
                 }
                 ChoiceStep::Report(report)       => {
                     this.expression(report, TypeRef::invalid());
-                    this.results.declares = Option::Some([]);
-                    return Option::Some(id);
+                    this.ctx.pasting.put_nothing(choice);
                 }
                 ChoiceStep::Code(code)           => {
                     this.results.pasted.insert(id.index, PastedPiece { called: 0, first: before.expressions as u32, root: code, type_arguments: [] });
+                    this.ctx.const_table.record_standing(this.owner.id, id, code);
                     return Option::Some(code);
                 }
                 ChoiceStep::Declarations(placed) => {
@@ -172,6 +189,7 @@ implement struct BodyChecker {
     /// items, run the values it gives, and have the macro put its declarations
     /// there; whether nothing of it is refused.
     private put_macro(mut &this, choice: HirChoiceId, call: HirExpressionId) -> boolean {
+        const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const site: &HirSite = match (this.site_at(call)) {
             Option::Some(found) => { found }
             Option::None        => { return false; }
@@ -187,7 +205,7 @@ implement struct BodyChecker {
         if (!this.ctx.pasting.takes_call(choice)) { return false; }
         const parameters: [SymbolID] = this.ctx.pasting.put_macro(this.owner.id, choice, this.site_at(call).unwrap(), given.called, &values);
         for (mut i: i64 = 0; i < parameters.length(); i++) { this.ctx.type_resolver.made_parameters.insert(parameters[i].table_key(), given.type_arguments[i]); }
-        return true;
+        return this.ctx.diagnostics.errors_since(said) == 0;
     }
 
     private site_at(&this, call: HirExpressionId) -> Option<&HirSite> {

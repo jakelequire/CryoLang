@@ -13,14 +13,23 @@
 
 namespace compiler::hir::made_text;
 
-import compiler::ast::{ CodeAnnotation, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, InsertedPart, ItemsOfCode, Node, NodeNumbering, PieceOfCode, Stmt };
+import compiler::ast::{ BlockStmt, CodeAnnotation, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, ImplBlock, InsertedPart, ItemsOfCode, KnownName, ListKind, Node, NodeId, NodeNumbering, PieceOfCode, Stmt, WrittenName };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan };
-import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirRunPlace, HirStanding, HirWrittenSite };
+import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirPutPlace, HirRunPlace, HirStanding, HirWrittenSite };
 import compiler::names::{ SymbolID, SymbolStr };
-import compiler::parser::{ KnownName, Parser };
+import compiler::parser::{ DecidedForm, DecidedList, Parser, ReadItems };
 import compiler::passes::{ ASTValidationPass, ConfigGatingPasses };
-import compiler::resolver::{ NamedType, NameResolver, PlacedNames };
+import compiler::resolver::{ LeftOutBy, NamedType, NameResolutionPass, NameResolver, PlacedNames, PutCode };
 import compiler::utils::{ OrderedJobs };
+
+/// Where the members stand that a form among the members of an item leaves.
+type struct MemberPlace {
+    /// The names seen there; none where they are those the item sees.
+    names:  Option<PlacedNames>;
+    /// The code they are written in; null for none.
+    code:   PutCode*;
+    placed: HirPlacedEntries;
+}
 
 implement struct HirLowering {
     /// The code of `kind` that `text`, held as the file `file`, spells, made at
@@ -67,23 +76,126 @@ implement struct HirLowering {
     /// The items of `entries` as declarations of their own, where `environment`
     /// says what each name is that `$` inserts in them.
     private items_of(mut &this, entries: &FormEntries, environment: HirEnvironmentId) -> [Node] {
-        mut names: [KnownName] = [];
+        const names: [KnownName] = this.known_in(entries, environment);
+        mut places: [MemberPlace] = [];
+        mut decided: [DecidedForm*] = [];
+        for (entry in entries.entries.iter()) {
+            for (form in DeclarationNode::member_forms(entry.as_decl()).iter()) { decided.push(this.decided_form(form, environment, Option::None, &places)); }
+        }
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        const is_changed: boolean = !names.is_empty() || !decided.is_empty();
+        const read: ReadItems = Parser::read_items_again(entries, names, decided, this.environments.pass_around(environment), this.ctx.source);
+        this.end_tree();
+        for (entry in entries.entries.iter()) {
+            const forms: [DeclarationNode*] = DeclarationNode::member_forms(entry.as_decl());
+            if (forms.is_empty()) { continue; }
+            for (item in read.items.iter()) {
+                if (item.span().is_at(&entry.span().pasted_by(item.span().pasted))) { this.leave_out_members(&forms, item.as_decl(), environment); }
+            }
+        }
+        for (mut i: i64 = 0; i < places.length(); i++) {
+            mut members: [Node] = [];
+            for (left in read.members.iterate_references()) {
+                if (left.list != i) { continue; }
+                members.push(left.member);
+                const member: NodeId = left.member.member_id();
+                this.left_members.insert(member.position());
+                match (places[i].names) {
+                    Option::Some(seen) => {
+                        this.ctx.resolutions.place_member(member, seen, places[i].code);
+                        this.members_in.insert(member.position(), places[i].placed.environment);
+                    }
+                    Option::None       => { }
+                }
+            }
+            this.left.push(HirLeftItems { placed: places[i].placed, items: members, are_members: true });
+        }
+        const items: [Node] = ConfigGatingPasses::gate_items(&read.items, this.ctx.source);
+        // What is wrong with items as they are written was said of them there.
+        if (is_changed) { ASTValidationPass::check_items(&items, this.ctx.source); }
+        return items;
+    }
+
+    /// What `$` inserts in `entries`, where `environment` says what each name is.
+    private known_in(&this, entries: &FormEntries, environment: HirEnvironmentId) -> [KnownName] {
+        mut names: [KnownName] = entries.known.clone();
         for (each in entries.names.iterate_references()) {
             const name: Option<SymbolStr> = match (this.environments.name_of(environment, each.inserted)) {
                 Option::Some(named)                                     => { Option::Some(named.name) }
                 Option::None if (each.part == InsertedPart::Implemented) => { Option::Some(this.name_of_type(each.inserted)) }
+                // Code, which is put there.
+                Option::None if (each.part == InsertedPart::Variant)     => { continue; }
                 Option::None                                            => { Option::None }
             };
             names.push(KnownName { inserted: each.inserted.span, name: name });
         }
-        NodeNumbering::go_on(this.ctx.resolutions.node_count());
-        const are_named: boolean = !names.is_empty();
-        const read: [Node] = Parser::read_items_again(entries, names, this.environments.pass_around(environment), this.ctx.source);
-        this.end_tree();
-        const items: [Node] = ConfigGatingPasses::gate_items(&read, this.ctx.source);
-        // What is wrong with items as they are written was said of them there.
-        if (are_named) { ASTValidationPass::check_items(&items, this.ctx.source); }
-        return items;
+        return names;
+    }
+
+    /// Keep the members that `forms`, which are decided in `environment`, do not
+    /// choose, as left out of the type that `item`, the item they are written in
+    /// read again, declares or implements methods for.
+    private leave_out_members(&this, forms: &[DeclarationNode*], item: DeclarationNode*, environment: HirEnvironmentId) -> void {
+        const implemented: ImplBlock* = DeclarationNode::impl_of(item);
+        const owner: Option<&WrittenName> = if (implemented != null) { Option::Some(&implemented.target_type) } else { DeclarationNode::name_of(item) };
+        match (owner) {
+            Option::Some(WrittenName::Spelling(name)) => {
+                for (form in forms.iter()) { this.leave_out_of(form, name, environment); }
+            }
+            _                                         => { }
+        }
+    }
+
+    /// Keep what `written`, a form among the members of the type `owner` that is
+    /// decided in `environment`, does not choose.
+    private leave_out_of(&this, written: DeclarationNode*, owner: SymbolStr, environment: HirEnvironmentId) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
+        const placed: [HirPlacedEntries] = this.placed_by(form, environment).unwrap();
+        match (*form) {
+            CompileTimeForm::If(_) => {
+                for (list in form.lists().iter()) {
+                    if (placed.is_empty() || placed[0].entries != list) { this.ctx.leave_out(list, owner, written.span, LeftOutBy::NotChosen); }
+                }
+            }
+            _                      => { }
+        }
+        for (chosen in placed.iterate_references()) {
+            for (entry in chosen.entries.entries.iter()) {
+                if (CompileTimeForm::in_place_of(entry) != null) { this.leave_out_of(entry.as_decl(), owner, chosen.environment); }
+            }
+        }
+    }
+
+    /// What `written`, a form among the members of an item that is decided in
+    /// `environment`, where `names` are seen, leaves in its place.  Where each
+    /// list of members stands is added to `places`, at the list's number.
+    private decided_form(&this, written: DeclarationNode*, environment: HirEnvironmentId, names: Option<PlacedNames>, places: mut &[MemberPlace]) -> DecidedForm* {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
+        const around: Option<PlacedNames> = match (*form) {
+            CompileTimeForm::For(_) => { this.answers.table().placed_at(written.id) }
+            _                       => { names }
+        };
+        mut lists: [DecidedList*] = [];
+        for (placed in this.placed_by(form, environment).unwrap().iterate_references()) {
+            const own: Option<PlacedNames> = placed.put_by.names();
+            const seen: Option<PlacedNames> = if (own.is_some()) { own } else { around };
+            mut within: [DecidedForm*] = [];
+            for (entry in placed.entries.entries.iter()) {
+                if (CompileTimeForm::in_place_of(entry) != null) { within.push(this.decided_form(entry.as_decl(), placed.environment, seen, places)); }
+            }
+            // `#else #if` has no braces of its own: what stands there is what the
+            // second form leaves.
+            if (placed.entries.tokens.is_empty()) {
+                for (inner in within.iter()) { lists.append(&inner.lists); }
+                continue;
+            }
+            lists.push(new DecidedList {
+                entries: placed.entries, known: this.known_in(placed.entries, placed.environment), forms: within,
+                pasted: this.environments.pass_around(placed.environment), number: places.length(),
+            });
+            places.push(MemberPlace { names: seen, code: this.code_around(placed.environment), placed: *placed });
+        }
+        return new DecidedForm { written: written.span, lists: lists };
     }
 
     /// What stands for the name of a type that `inserted` gives in items: how it
@@ -115,18 +227,21 @@ implement struct HirLowering {
     /// for them until the name is known.
     left_by(mut &this, form: CompileTimeForm*, placed: &HirPlacedEntries, span: SourceSpan) -> &[Node] {
         const items: [Node] = this.items_in_place(form, placed, span);
-        this.left.push(HirLeftItems { placed: *placed, items: items });
+        this.left.push(HirLeftItems { placed: *placed, items: items, are_members: false });
         return &this.left[this.left.length() - 1].items;
     }
 
-    /// The items that `placed` left in place of its form; none where that is
-    /// no item of a module.
-    items_left(&this, placed: &HirPlacedEntries) -> Option<&[Node]> {
+    /// What `placed` left in place of its form; none where that is no item of a
+    /// module, nor a member of one.
+    items_left(&this, placed: &HirPlacedEntries) -> Option<&HirLeftItems> {
         for (left in this.left.iterate_references()) {
-            if (left.placed.entries == placed.entries && left.placed.environment.index == placed.environment.index) { return Option::Some(&left.items); }
+            if (left.placed.entries == placed.entries && left.placed.environment.index == placed.environment.index) { return Option::Some(left); }
         }
         return Option::None;
     }
+
+    /// Whether the node `member` is a member that a form left in its item.
+    is_left_member(&this, member: NodeId) -> boolean { return this.left_members.contains(&member.position()); }
 
     private items_in_place(mut &this, form: CompileTimeForm*, placed: &HirPlacedEntries, span: SourceSpan) -> [Node] {
         match (*form) {
@@ -140,73 +255,115 @@ implement struct HirLowering {
             return [Node::Decl(named)];
         }
         match (*form) {
-            CompileTimeForm::For(_) | CompileTimeForm::Code(_) => { return this.items_of(placed.entries, placed.environment); }
-            _                                                  => { }
+            CompileTimeForm::For(_) | CompileTimeForm::Code(_, _) => { return this.items_of(placed.entries, placed.environment); }
+            _                                                     => { }
         }
         mut items: [Node] = [];
         items.append(&placed.entries.entries);
         return items;
     }
 
-    /// The pieces of code that `given`, written where lowering stands, puts among
-    /// a module's items, one after another; what is none of its declarations is
-    /// refused.
-    items_put(mut &this, given: ExpressionNode*) -> [HirPlacedEntries] {
+    /// The pieces of code that `given`, written where lowering stands, puts at
+    /// `place`, one after another; what cannot stand there is refused.
+    items_put(mut &this, given: ExpressionNode*, place: &HirPutPlace) -> [HirPlacedEntries] {
         mut placed: [HirPlacedEntries] = [];
         const code: HirGivenCode = match (this.code_inserted_at(given, this.place.environment)) {
             Option::Some(found) => { found }
             Option::None        => { return placed; }
         };
-        const written: string = ExpressionNode::spell(given, this.intern);
         for (piece in code.pieces()) {
             const outside: HirPlace = this.enter(&piece, given.span, null);
             const at: SourceSpan = given.span.pasted_by(outside.pasted);
+            const written: string = ExpressionNode::spell(given, this.intern);
             match (piece.piece) {
                 PieceOfCode::Block(block)                                                     => {
-                    match (this.block_put(block)) {
-                        Option::Some(entries) => {
-                            if (piece.place.maker != null) { this.environments.put_in(this.place.environment, outside.environment); }
-                            const names: PlacedNames = this.answers.table().in_block(block.id).unwrap();
-                            placed.push(HirPlacedEntries {
-                                entries: entries, environment: this.place.environment,
-                                put_by: if (piece.place.maker != null) { HirEntriesOf::Made(names) } else { HirEntriesOf::Given(names) },
-                            });
-                        }
-                        Option::None          => { this.refuse_put(written, at, piece.piece, HirLowering::held_in(block)); }
+                    const names: PlacedNames = this.answers.table().in_block(block.id).unwrap();
+                    const is_made: boolean = piece.place.maker != null;
+                    if (is_made) { this.environments.put_in(this.place.environment, outside.environment); }
+                    match (this.block_put(block, if (is_made) { HirEntriesOf::Made(names) } else { HirEntriesOf::Given(names) }, place)) {
+                        Option::Some(entries) => { placed.push(entries); }
+                        Option::None          => { this.refuse_block_put(written, at, block, place.list); }
                     }
                 }
-                PieceOfCode::Expression(inner) if (ExpressionNode::pasted_value(inner) != null) => { placed.append(&this.items_put(inner)); }
-                PieceOfCode::Expression(_)                                                    => { this.refuse_put(written, at, piece.piece, "an expression"); }
-                PieceOfCode::Type(_)                                                          => { this.refuse_put(written, at, piece.piece, "a type"); }
+                PieceOfCode::Expression(inner) if (ExpressionNode::pasted_value(inner) != null) => { placed.append(&this.items_put(inner, place)); }
+                PieceOfCode::Expression(_)                                                    => {
+                    this.ctx.diagnostics.emit(HirLowering::put_refusal(written, at, piece.piece.span(), "an expression", place.list).help(HirLowering::where_code_goes()));
+                }
+                PieceOfCode::Type(_)                                                          => {
+                    this.ctx.diagnostics.emit(HirLowering::put_refusal(written, at, piece.piece.span(), "a type", place.list).help("write the type in a declaration: `$` inserts it where a type stands"));
+                }
             }
             this.place = outside;
         }
         return placed;
     }
 
-    /// What the call at `site` puts among a module's items, where lowering stands
-    /// in the code of the macro it calls, `body`.
-    macro_put(mut &this, body: Stmt*, site: &HirWrittenSite) -> [HirPlacedEntries] {
-        match (this.block_put(body)) {
-            Option::Some(entries) => {
-                const names: PlacedNames = this.answers.table().in_block(body.id).unwrap();
-                return [HirPlacedEntries { entries: entries, environment: this.place.environment, put_by: HirEntriesOf::Macro(names) }];
-            }
+    /// What the call at `site` puts at `place`, where lowering stands in the code
+    /// of the macro it calls, `body`.
+    macro_put(mut &this, body: Stmt*, site: &HirWrittenSite, place: &HirPutPlace) -> [HirPlacedEntries] {
+        const names: PlacedNames = this.answers.table().in_block(body.id).unwrap();
+        match (this.block_put(body, HirEntriesOf::Macro(names), place)) {
+            Option::Some(entries) => { return [entries]; }
             Option::None          => {
-                this.refuse_put(f"{this.place.pasted.name}!(...)".into_raw(), site.span, PieceOfCode::Block(body), HirLowering::held_in(body));
+                this.refuse_block_put(f"{this.place.pasted.name}!(...)".into_raw(), site.span, body, place.list);
                 return [];
             }
         }
     }
 
-    /// The declarations of `block`, in whose code lowering stands, which is put
-    /// among a module's items; none where it holds statements.
-    private block_put(mut &this, block: Stmt*) -> Option<FormEntries*> {
+    /// The declarations of `block`, in whose code lowering stands, which `put_by`
+    /// puts at `place`; none where it holds what cannot stand there.
+    private block_put(mut &this, block: Stmt*, put_by: HirEntriesOf, place: &HirPutPlace) -> Option<HirPlacedEntries> {
         const items: ItemsOfCode* = block.as_block().items;
-        if (items == null) { return Option::None; }
-        this.read_items(items);
+        if (items == null || !items.fits(place.list)) { return Option::None; }
         this.environments.put_by(this.place.environment, this.place.pasted);
-        return Option::Some(&items.list);
+        mut placed: HirPlacedEntries = HirPlacedEntries { entries: &items.list, environment: this.place.environment, put_by: put_by };
+        if (place.list.is_items()) { this.read_items(items); } else { placed.entries = this.read_members(items, &placed, place); }
+        return Option::Some(placed);
+    }
+
+    /// Read `items`, which `placed` puts at `place` among the members of an item,
+    /// as such, with what decides what each of them is resolved.
+    private read_members(mut &this, items: ItemsOfCode*, placed: &HirPlacedEntries, place: &HirPutPlace) -> FormEntries* {
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        const members: FormEntries* = Parser::read_code_in(items, place.list, this.place.pasted, this.ctx.source);
+        this.end_tree();
+        const names: PlacedNames = placed.put_by.names().unwrap();
+        const around: PlacedNames = this.answers.table().placed_at(place.given.id).unwrap();
+        const code: PutCode* = this.code_put(placed, &names, &around, this.code_around(place.environment));
+        NameResolutionPass::resolve_members_put(this.ctx, members, place.item, &names, code, place.around);
+        return members;
+    }
+
+    /// The code that `placed` puts where the names `around` are seen, which is
+    /// written in the code `outside`; `names` are those seen in it.
+    code_put(mut &this, placed: &HirPlacedEntries, names: &PlacedNames, around: &PlacedNames, outside: PutCode*) -> PutCode* {
+        const put_at: Option<PlacedNames> = match (placed.put_by) {
+            HirEntriesOf::Form     => { return outside; }
+            HirEntriesOf::Given(_) => { return this.code_around(placed.environment); }
+            HirEntriesOf::Macro(_) => { Option::None }
+            HirEntriesOf::Made(_)  => { Option::Some(*around) }
+        };
+        const code: PutCode* = new PutCode { names: *names, put_at: put_at, around: outside };
+        this.put_codes.insert(placed.environment.index, code);
+        return code;
+    }
+
+    /// The code put among declarations that code of the environment `id` is written
+    /// in; null where that is none.
+    private code_around(&this, id: HirEnvironmentId) -> PutCode* {
+        mut at: Option<HirEnvironmentId> = Option::Some(id);
+        loop {
+            match (at) {
+                Option::Some(environment) => {
+                    match (this.put_codes.get(&environment.index)) {
+                        Option::Some(code) => { return code; }
+                        Option::None       => { at = this.environments.around(environment); }
+                    }
+                }
+                Option::None              => { return null; }
+            }
+        }
     }
 
     /// Read `items` as declarations.  Code none of which declares something for
@@ -218,16 +375,57 @@ implement struct HirLowering {
         this.end_tree();
     }
 
-    /// What `block`, which declares nothing for a file, holds, for a message.
-    private static held_in(block: Stmt*) -> string { return if (block.as_block().only_value() == null) { "statements" } else { "a value" }; }
+    /// Refuse `written`, which stands at `at` in `list`, a list of declarations, and
+    /// whose code `block` holds what cannot stand there.
+    private refuse_block_put(&this, written: string, at: SourceSpan, block: Stmt*, list: ListKind) -> void {
+        const code: BlockStmt* = block.as_block();
+        if (code.items != null && code.items.of_file.has_location()) {
+            const refusal: Diagnostic = HirLowering::put_refusal(written, at, code.items.of_file, "a declaration of a file", list);
+            this.ctx.diagnostics.emit(refusal.help(if (list.is_variants()) { "a variant is written `Name;`, or `Name(T);` with what it holds" } else {
+                "a field is written `name: T;`, and a method `name(&this) { ... }`, without `function`"
+            }));
+            return;
+        }
+        if (code.declares() || this.answers.table().are_variants(code)) {
+            const held: ListKind = this.declares_in(code);
+            const first: SourceSpan = if (code.declares()) { code.items.declaration } else { code.items.statement };
+            this.ctx.diagnostics.emit(HirLowering::put_refusal(written, at, first, HirLowering::declared_in(held), list).help(HirLowering::where_declared(held)));
+            return;
+        }
+        const what: string = if (code.only_value() == null) { "statements" } else { "a value" };
+        const given: SourceSpan = if (code.statements.is_empty()) { block.span } else { code.statements[0].span };
+        this.ctx.diagnostics.emit(HirLowering::put_refusal(written, at, given, what, list).help(HirLowering::where_code_goes()));
+    }
 
-    /// Refuse `written`, which stands at `at` among a module's items, whose code
-    /// `piece` is `what`.
-    private refuse_put(&this, written: string, at: SourceSpan, piece: PieceOfCode, what: string) -> void {
-        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"declarations stand here, and `{written}` gives {what}")
-            .at_with_label(at, f"{what}, not a declaration")
-            .with_note_at("this is the code it gives", piece.span())
-            .help("a file holds declarations only: put this code in the body of a function"));
+    /// The list whose entries `code` holds, which holds declarations.
+    declares_in(&this, code: BlockStmt*) -> ListKind {
+        return match (code.items.members) {
+            Option::Some(held) => { held }
+            Option::None       => { if (code.declares()) { ListKind::Items } else { ListKind::Variants } }
+        };
+    }
+
+    /// What a message calls the declarations of code that holds those of `list`.
+    static declared_in(list: ListKind) -> string {
+        if (list.is_items()) { return "declarations of a file"; }
+        return if (list.is_variants()) { "variants of an enum" } else { "members of a type" };
+    }
+
+    /// Where such code goes.
+    static where_declared(list: ListKind) -> string {
+        if (list.is_items()) { return "put it among the declarations of a file, outside every function"; }
+        return if (list.is_variants()) { "put it among the variants of an enum: `type enum Name { ... }`" }
+               else { "put it among the members of a type: `type struct Name { ... }`" };
+    }
+
+    private static where_code_goes() -> string { return "only declarations stand outside every body: put this code in the body of a function"; }
+
+    /// The refusal of `written`, which stands at `at` in `list`, a list of
+    /// declarations, and gives `what`, which is at `given`.
+    private static put_refusal(written: string, at: SourceSpan, given: SourceSpan, what: string, list: ListKind) -> Diagnostic {
+        return Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{list.named()} stand here, and `{written}` gives {what}")
+            .at_with_label(at, f"{what}, not {list.named_as_one()}")
+            .with_note_at("this is what it gives", given);
     }
 
     /// Stop numbering the nodes of a tree, and make room for what is said of

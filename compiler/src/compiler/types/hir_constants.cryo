@@ -14,10 +14,10 @@
 namespace compiler::types::hir_constants;
 
 import compiler::declarations::{ InstanceTypes };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ Diagnostic, SourceSpan };
 import compiler::ast::{ LiteralKind };
 import compiler::hir::{
-    BinaryOperator, HirEnum, HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirLocalId, HirLocalKind, HirOwner, HirPath,
+    BinaryOperator, HirBlock, HirEnum, HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirLocalId, HirLocalKind, HirOwner, HirPath,
     HirPatternKind, HirProgram, HirStatementKind, HirTypeId, HirTypeKind, OwnerId, UnaryOperator,
 };
 import compiler::lex::{ Lexer };
@@ -69,6 +69,16 @@ type struct WrittenRun {
     expression: HirExpressionId;
 }
 
+/// What keeps an expression from being a constant: the first part of it that is
+/// none by itself.
+type enum LacksConstant {
+    /// A call, which runs only when the program does.
+    Call(SourceSpan);
+    /// What is refused already where it is written.
+    Refused;
+    Other;
+}
+
 type struct HirConstants {
     program:     &HirProgram;
     table:       mut ConstantTable*;
@@ -101,6 +111,10 @@ type struct HirConstants {
     /// integer type.
     fold(&this, owner: &HirOwner, id: HirExpressionId) -> Option<ConstantValue> {
         const operation: HirOperation = HirOperation { constants: &this, owner: owner, operation: id };
+        match (this.standing_for(owner, id)) {
+            Option::Some(code) => { return this.fold(owner, code); }
+            Option::None       => { }
+        }
         match (&owner.expression(id).kind) {
             _ if (this.table.is_decided(owner.id, id)) => { return this.worked_out(owner, id); }
             HirExpressionKind::Literal(literal) => {
@@ -146,6 +160,38 @@ type struct HirConstants {
         }
     }
 
+    /// The expression whose value `id`, written in `owner`, gives, where `id` is
+    /// code that something stands for or a block of constants; none for any other.
+    private standing_for(&this, owner: &HirOwner, id: HirExpressionId) -> Option<HirExpressionId> {
+        return match (&owner.expression(id).kind) {
+            HirExpressionKind::Site(_) | HirExpressionKind::Choice(_) | HirExpressionKind::Run(_) => { this.table.standing_for(owner.id, id) }
+            HirExpressionKind::Block(block) if (block.gives_value && this.reads_names)            => { this.given_by_block(owner, &block) }
+            _                                                                                     => { Option::None }
+        };
+    }
+
+    /// The expression whose value `block` gives, where every statement before it
+    /// declares a constant: nothing else of the block is there to run.
+    private given_by_block(&this, owner: &HirOwner, block: &HirBlock) -> Option<HirExpressionId> {
+        const last: i64 = block.statements.length() - 1;
+        for (mut i: i64 = 0; i < last; i++) {
+            match (&owner.statement(block.statements[i]).kind) {
+                HirStatementKind::Let(pattern, _, Option::Some(value)) => {
+                    const is_constant: boolean = match (&owner.pattern(pattern).kind) {
+                        HirPatternKind::Binding(local) => { !owner.local(local).mutable && this.real(owner, value).is_some() }
+                        _                              => { false }
+                    };
+                    if (!is_constant) { return Option::None; }
+                }
+                _ => { return Option::None; }
+            }
+        }
+        return match (&owner.statement(block.statements[last]).kind) {
+            HirStatementKind::Expression(value) => { Option::Some(value) }
+            _                                   => { Option::None }
+        };
+    }
+
     /// The type `measured`, written in `owner`, as its values are stored;
     /// null where layouts are not known or it names a type parameter.
     private stored(&this, owner: &HirOwner, measured: HirTypeId) -> Type* {
@@ -188,6 +234,10 @@ type struct HirConstants {
     /// one that is not a constant.  What is no operation on reals is read as
     /// the integer it is.
     real(&this, owner: &HirOwner, id: HirExpressionId) -> Option<f64> {
+        match (this.standing_for(owner, id)) {
+            Option::Some(code) => { return this.real(owner, code); }
+            Option::None       => { }
+        }
         match (&owner.expression(id).kind) {
             HirExpressionKind::Literal(literal) if (literal.kind == LiteralKind::Float) => { return Lexer::float_literal_value(literal.text); }
             HirExpressionKind::Path(path) => {
@@ -415,8 +465,12 @@ type struct HirConstants {
     /// in `owner`, is made of and that gave no constant, if any did not:
     /// `id` is then no constant for that reason.
     without_constant(&this, owner: &HirOwner, id: HirExpressionId) -> Option<WrittenRun> {
+        match (this.standing_for(owner, id)) {
+            Option::Some(code) => { return this.without_constant(owner, code); }
+            Option::None       => { }
+        }
         return match (&owner.expression(id).kind) {
-            HirExpressionKind::Run(_) | HirExpressionKind::Captured(_) => {
+            HirExpressionKind::Run(_) | HirExpressionKind::Captured(_) | HirExpressionKind::Site(_) | HirExpressionKind::Choice(_) => {
                 if (this.table.given_by(owner.id, id).is_some()) { return Option::None; }
                 this.table.times_lacking += 1;
                 Option::Some(WrittenRun { owner: owner.id, expression: id })
@@ -446,6 +500,41 @@ type struct HirConstants {
         const found: Option<WrittenRun> = this.without_constant(owner, initializer);
         this.table.folding.pop();
         return found;
+    }
+
+    /// What keeps `id`, written in `owner`, from being a constant.
+    lacks(&this, owner: &HirOwner, id: HirExpressionId) -> LacksConstant {
+        match (this.standing_for(owner, id)) {
+            Option::Some(code) => { return this.lacks(owner, code); }
+            Option::None       => { }
+        }
+        const written: &HirExpression = owner.expression(id);
+        return match (&written.kind) {
+            HirExpressionKind::Error(_)                                            => { LacksConstant::Refused }
+            // One of a name that is refused is refused with it.
+            HirExpressionKind::Call(called, _)                                     => {
+                match (&owner.expression(called).kind) { HirExpressionKind::Error(_) => { LacksConstant::Refused } _ => { LacksConstant::Call(written.span) } }
+            }
+            HirExpressionKind::MethodCall(_)                                       => { LacksConstant::Call(written.span) }
+            HirExpressionKind::Cast(value, _) | HirExpressionKind::Unary(_, value) => { this.lacks(owner, value) }
+            HirExpressionKind::Binary(_, left, right) => { this.lacks(owner, if (this.fold(owner, left).is_none()) { left } else { right }) }
+            HirExpressionKind::Block(block)           => {
+                for (statement in block.statements.iter()) {
+                    match (&owner.statement(statement).kind) {
+                        HirStatementKind::Let(_, _, Option::Some(value)) if (this.real(owner, value).is_none()) => { return this.lacks(owner, value); }
+                        _                                                                                       => { }
+                    }
+                }
+                LacksConstant::Other
+            }
+            _ => { LacksConstant::Other }
+        };
+    }
+
+    /// `refusal`, of what is no constant because of the `call` in it.
+    static due_to_call(refusal: Diagnostic, call: SourceSpan) -> Diagnostic {
+        return refusal.at_with_label(call, "this call runs only when the program does")
+            .help("a `#` before a call runs it while the program is compiled, and what it gives then is a constant");
     }
 
     /// The primitive the type `id`, written in `owner`, names, or "" for any

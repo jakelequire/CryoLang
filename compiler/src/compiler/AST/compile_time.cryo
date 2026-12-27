@@ -7,11 +7,12 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, BlockStmt, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, Pattern,
+    annotation_span, BlockStmt, CallExpr, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, Node, NodeId, Pattern,
     PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
-import compiler::lex::{ Token };
+import compiler::lex::{ Token, TokenType };
+import compiler::names::{ SymbolStr };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
@@ -385,12 +386,78 @@ type enum CompileTimeFunction {
 }
 
 
+/// A list that `#if`, `#for` and `#const` may stand in, with what reading an
+/// entry of it asks for.
+type enum ListKind with [Eq] {
+    /// Whether they are a piece of code, which may hold any item.
+    Statements(boolean);
+    Items;
+    /// A type's, and the visibility of a member that writes none.
+    Members(Visibility);
+    Variants;
+    TraitMembers;
+    /// Whether the block implements a trait.
+    ImplementationMembers(boolean);
+    /// The visibility of a member that writes none.
+    ExternMembers(Visibility);
+    /// Whether each arm of the `match` gives a value.
+    Arms(boolean);
+    /// The arms of a `static match`.
+    TypeArms;
+    Elements;
+    Arguments;
+}
+
+implement enum ListKind {
+    is_items(&this) -> boolean { return match (this) { ListKind::Items => { true } _ => { false } }; }
+
+    is_variants(&this) -> boolean { return match (this) { ListKind::Variants => { true } _ => { false } }; }
+
+    /// Whether the entries are members of an item.
+    is_members(&this) -> boolean {
+        return match (this) {
+            ListKind::Members(_) | ListKind::Variants | ListKind::TraitMembers | ListKind::ImplementationMembers(_) | ListKind::ExternMembers(_) => { true }
+            _ => { false }
+        };
+    }
+
+    /// Whether the entries are declared as a file's are: by it, or for it in an
+    /// `extern` block.
+    declares_for_file(&this) -> boolean { return match (this) { ListKind::Items | ListKind::ExternMembers(_) => { true } _ => { false } }; }
+
+    /// What a message calls the entries, declarations that stand in the list.
+    named(&this) -> string {
+        return match (this) {
+            ListKind::Members(_)               => { "fields and methods" }
+            ListKind::Variants                 => { "variants" }
+            ListKind::TraitMembers             => { "the members of a trait" }
+            ListKind::ImplementationMembers(_) => { "methods" }
+            _                                  => { "declarations" }
+        };
+    }
+
+    /// `named`, for one of them.
+    named_as_one(&this) -> string {
+        return match (this) {
+            ListKind::Members(_)               => { "a field or a method" }
+            ListKind::Variants                 => { "a variant" }
+            ListKind::TraitMembers             => { "a member of a trait" }
+            ListKind::ImplementationMembers(_) => { "a method" }
+            _                                  => { "a declaration" }
+        };
+    }
+
+    /// Whether `#if` and `#for` are expanded in the list.
+    takes_choices(&this) -> boolean { return match (this) { ListKind::TypeArms => { false } _ => { true } }; }
+}
+
+
 /// What stands in a list - of statements, declarations, match arms, array
 /// elements or arguments - in place of an entry of it.
 type enum CompileTimeForm {
-    /// `$name;`, `#name(...);` or `name!(...);` among declarations: the ones it
-    /// gives.
-    Code(ExpressionNode*);
+    /// `$name;`, `#name(...);` or `name!(...);` among the declarations of a list:
+    /// the ones it gives.
+    Code(ExpressionNode*, ListKind);
     /// `#if (condition) { ... } #else { ... }`.
     If(CompileTimeIf*);
     /// `#for (name in collection) { ... }`.
@@ -403,8 +470,10 @@ type enum CompileTimeForm {
     Return(ExpressionNode*);
     /// `#replace target { ... }`.
     Replace(Replacement*);
-    /// Items that a form chose, whose own names `$` inserts: nothing declares
-    /// them before those are known.  The list is that form's.
+    /// Items that are read again before anything declares them: those a form
+    /// chose, whose own names `$` inserts, once these are known, and the list is
+    /// that form's; or one item with forms among its members, once these are
+    /// decided.
     Named(FormEntries*);
 }
 
@@ -448,7 +517,7 @@ implement enum CompileTimeForm {
     children(&this) -> [Node] {
         mut held: [Node] = [];
         match (this) {
-            CompileTimeForm::Code(code)         => { held.push(Node::Expr(code)); }
+            CompileTimeForm::Code(code, _)      => { held.push(Node::Expr(code)); }
             CompileTimeForm::If(choice)         => {
                 held.push(Node::Expr(choice.condition));
                 held.append(&choice.chosen.entries);
@@ -514,6 +583,14 @@ implement enum DecidesCode {
             StmtKind::Match(matched) => { DecidesCode::add_arms(&matched.arms, &found); }
             _                        => { }
         }
+        return found;
+    }
+
+    /// What decides what the members of `item` are.  A form among a file's items is
+    /// decided in its place once they are read.
+    static deciding_members(item: DeclarationNode*) -> [DecidesCode] {
+        mut found: [DecidesCode] = [];
+        for (form in DeclarationNode::member_forms(item).iter()) { DecidesCode::add_entry(Node::Decl(form), &found); }
         return found;
     }
 
@@ -590,6 +667,8 @@ type enum InsertedPart with [Eq] {
     Type;
     /// The type that methods are implemented for, or a text that names it.
     Implemented;
+    /// The name of a variant of an enum, or code that holds any number.
+    Variant;
 }
 
 /// What `$` inserts in items, which are read again once it is known.
@@ -597,6 +676,14 @@ type struct InsertedInItems {
     /// An expression whose kind is `ExprKind::Insertion`.
     inserted: ExpressionNode*;
     part:     InsertedPart;
+}
+
+/// What `$` inserts in items that are read again, where a name or a type stands.
+type struct KnownName with [Clone] {
+    /// Where the `$` is written, or the parenthesis before it.
+    inserted: SourceSpan;
+    /// The name it is; none for a type, which stands there itself.
+    name:     Option<SymbolStr>;
 }
 
 /// What the braces of a form hold: entries of the list the form stands in.
@@ -608,13 +695,15 @@ type struct FormEntries {
     /// Whether the last of them is an expression among statements, written
     /// without its `;`, which makes it a value.
     ends_in_value: boolean;
-    /// What is written in the braces where that is items, which are read again
-    /// each time they are declared; nothing for any other list.
+    /// What is written in the braces where that is items or members, which are
+    /// read again each time they are declared; nothing for any other list.
     tokens:        [Token] = [];
     /// What `$` inserts in those items where a name or a type stands, but for
     /// the forms among them and for the types in a body: each is known before
     /// the items are read again.
     names:         [InsertedInItems] = [];
+    /// What `$` inserts in them that was known already where they were read.
+    known:         [KnownName] = [];
 
     /// What `$` inserts in those items, in the forms among them too.
     inserted_within(&this) -> [InsertedInItems] {
@@ -634,12 +723,20 @@ type struct FormEntries {
         return last != null && last.ends_as_value();
     }
 
-    /// What among them decides what the list around them is.  What does so
-    /// among statements says it of its own place alone.
+    /// What among them, which are no items, decides what the list around them is.
+    /// What does so among statements says it of its own place alone.
     deciding(&this) -> [DecidesCode] {
         mut found: [DecidesCode] = [];
         if (this.are_statements()) { return found; }
-        for (mut i: i64 = 0; i < this.entries.length(); i++) { DecidesCode::add_entry(this.entries[i], &found); }
+        found.append(&this.deciding_names());
+        for (entry in this.entries.iter()) { DecidesCode::add_entry(entry, &found); }
+        return found;
+    }
+
+    /// What `$` inserts in them, where they are read again once it is known.
+    deciding_names(&this) -> [DecidesCode] {
+        mut found: [DecidesCode] = [];
+        for (each in this.names.iterate_references()) { found.push(DecidesCode::Name(each.inserted)); }
         return found;
     }
 
@@ -647,20 +744,42 @@ type struct FormEntries {
     are_statements(&this) -> boolean { return !this.entries.is_empty() && this.entries[0].as_stmt() != null; }
 }
 
-/// The braces of code that may be put among the declarations of a file.
+
+/// The braces of code that may be put among the declarations of a file, or the
+/// members of an item.
 type struct ItemsOfCode {
     /// Read from its tokens each time it is put somewhere.  Its entries are
     /// what is read where the code is written, with each name that `$` inserts
-    /// standing for itself; there are none where nothing in it is a declaration.
+    /// standing for itself: the declarations of a file, or an item that holds the
+    /// members.  There are none where nothing in it is either.
     list:        FormEntries;
+    /// The list whose members they are; none for what no item alone holds.
+    members:     Option<ListKind>;
     /// The first declaration in it; nowhere where what is in it may stand among
     /// statements as well.
     declaration: SourceSpan;
+    /// The first that only a file declares; nowhere for none.
+    of_file:     SourceSpan;
+    /// The first that is a statement everywhere but among the variants of an enum,
+    /// where `Name(value);` is one; nowhere for none.
+    statement:   SourceSpan;
     /// Whether what `$` inserts in it is known, where nothing in it is a
-    /// declaration: it is read for that when it is first put among some.
+    /// declaration: it is read for that when it is first put among a file's.
     is_read:     boolean = false;
 
+    /// Whether it stands in no body.
     declares(&this) -> boolean { return this.declaration.has_location(); }
+
+    /// Whether all in it may stand in `list`, a list of declarations.
+    fits(&this, list: ListKind) -> boolean {
+        match (&this.members) {
+            Option::Some(held) => { return !list.declares_for_file() && held.is_variants() == list.is_variants(); }
+            Option::None       => { }
+        }
+        if (this.statement.has_location() && !list.is_variants()) { return false; }
+        return list.declares_for_file() || !this.of_file.has_location();
+    }
+
 
     /// Whether what it declares is all known only where it is put: a form is
     /// among it, or `$` inserts a name.
@@ -671,19 +790,41 @@ type struct ItemsOfCode {
 
 /// What the statements that code was read as are made of.
 type struct CodeShape {
-    /// The first that declares something for a file; nowhere for none.
-    declaration: SourceSpan;
-    /// The first that stands only in a body; nowhere for none.
-    statement:   SourceSpan;
+    /// The first that declares something outside every body; nowhere for none.
+    declaration:  SourceSpan;
+    /// The first that only a file declares; nowhere for none.
+    of_file:      SourceSpan;
+    /// The first that stands in a body, and not among the declarations of a file;
+    /// nowhere for none.
+    statement:    SourceSpan;
+    /// The first of those that is no variant of an enum either; nowhere for none.
+    only_in_body: SourceSpan;
     /// The first variable that `$` names; nowhere for none.
     private named: SourceSpan;
 
     static of(block: BlockStmt*) -> CodeShape {
-        mut shape: CodeShape = CodeShape { declaration: SourceSpan::none(), statement: SourceSpan::none(), named: SourceSpan::none() };
+        mut shape: CodeShape = CodeShape {
+            declaration: SourceSpan::none(), of_file: SourceSpan::none(), statement: SourceSpan::none(), only_in_body: SourceSpan::none(), named: SourceSpan::none(),
+        };
         shape.add(&block.statements);
-        if (block.ends_in_value && !shape.statement.has_location()) { shape.statement = block.statements[block.statements.length() - 1].span; }
+        if (block.ends_in_value) { shape.note_statement(block.statements[block.statements.length() - 1].span); }
         if (!shape.declaration.has_location() && !shape.statement.has_location()) { shape.declaration = shape.named; }
         return shape;
+    }
+
+    /// Whether `value`, a statement of its own, is written as a variant of an enum
+    /// is: `Name`, `Name(value)` or `Name = value`.
+    private static may_be_variant(value: ExpressionNode*) -> boolean {
+        return match (value.kind) {
+            ExprKind::Identifier(_)                                          => { true }
+            ExprKind::Call(call) if (!call.calls_macro())                    => { CodeShape::is_name(call.callee) }
+            ExprKind::Binary(binary) if (binary.op.kind == TokenType::Equal) => { CodeShape::is_name(binary.left) }
+            _                                                                => { false }
+        };
+    }
+
+    private static is_name(value: ExpressionNode*) -> boolean {
+        return match (value.kind) { ExprKind::Identifier(_) | ExprKind::Insertion(_) => { true } _ => { false } };
     }
 
     private add(mut &this, statements: &[Stmt*]) -> void {
@@ -696,11 +837,14 @@ type struct CodeShape {
                         DeclKind::Variable(variable) if (variable.name.inserted() != null && !this.named.has_location()) => { this.named = held.declaration.span; }
                         DeclKind::Variable(_)    => { }
                         DeclKind::Destructure(_) => { this.note_statement(statement.span); }
-                        _                        => { this.note_declaration(held.declaration.span); }
+                        // An implementation binds a type of its trait so.
+                        DeclKind::TypeAlias(_)   => { CodeShape::note(&this.declaration, held.declaration.span); }
+                        _                        => { this.note_of_file(held.declaration.span); }
                     }
                 }
-                StmtKind::StaticAssertion(_) => { this.note_declaration(statement.span); }
+                StmtKind::StaticAssertion(_) => { this.note_of_file(statement.span); }
                 StmtKind::Expr(value) if (ExpressionNode::may_declare(value.expression)) => { }
+                StmtKind::Expr(value) if (CodeShape::may_be_variant(value.expression))   => { CodeShape::note(&this.statement, statement.span); }
                 _                     => { this.note_statement(statement.span); }
             }
         }
@@ -720,9 +864,17 @@ type struct CodeShape {
         }
     }
 
-    private note_declaration(mut &this, span: SourceSpan) -> void { if (!this.declaration.has_location()) { this.declaration = span; } }
+    private static note(first: mut &SourceSpan, span: SourceSpan) -> void { if (!first.has_location()) { *first = span; } }
 
-    private note_statement(mut &this, span: SourceSpan) -> void { if (!this.statement.has_location()) { this.statement = span; } }
+    private note_of_file(mut &this, span: SourceSpan) -> void {
+        CodeShape::note(&this.declaration, span);
+        CodeShape::note(&this.of_file, span);
+    }
+
+    private note_statement(mut &this, span: SourceSpan) -> void {
+        CodeShape::note(&this.statement, span);
+        CodeShape::note(&this.only_in_body, span);
+    }
 }
 
 type struct CompileTimeIf {
@@ -759,6 +911,8 @@ type struct Replacement {
 
 /// `type Name = T;` in an implementation.
 type struct AssociatedTypeBinding {
+    /// The node's identity in its module's tree (`NodeNumbering`).
+    id:         NodeId;
     name:       WrittenName;
     annotation: TypeAnnotation*;
     span:       SourceSpan;

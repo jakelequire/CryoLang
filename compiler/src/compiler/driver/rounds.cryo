@@ -22,8 +22,8 @@ import compiler::ast::{ CompileTimeForm, DeclarationNode, Node, ProgramNode };
 import compiler::diag::{ ErrorCode };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemGroup, HirItemList, HirModule, HirPlacedEntries, HirProgram, OwnerId };
-import compiler::names::{ DefId, DefKey };
-import compiler::resolver::{ NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
+import compiler::names::{ DefId, DefKey, SymbolStr };
+import compiler::resolver::{ LeftOutBy, NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
 import std::core::cmp::{ Ordering };
@@ -116,8 +116,7 @@ type struct Rounds {
     /// Where each item was written, as `WrittenItem` says it, by the number of the
     /// owner it is; none in a program that has one round.
     positions: HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
-    /// The code that calls put among the items, by the number of its environment.
-    put:      HashMap<u32, PutCode*, GlobalAllocator, FnvHasher>;
+
     /// What the items that are next declare, and those of them that code which
     /// runs has a part in: neither is there for code that runs before them.
     undeclared:  HashSet<DefKey>;
@@ -133,7 +132,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, program: program, runs: runs, checked: checked, stamps: stamps, next: [], forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            put: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(), undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
         };
     }
 
@@ -276,7 +275,7 @@ type struct Rounds {
                     const open: mut OpenItem* = &this.next[m].items[i];
                     const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
                     if (is_first && form != null) {
-                        for (list in form.lists().iter()) { this.ctx.names.leave_out(list, open.item.span(), false); }
+                        for (list in form.lists().iter()) { this.ctx.names.leave_out(list, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
                     }
                     if (this.has_undecided || open.is_wanted || (form == null && !this.is_named(open.item, this.next[m].place.names))) { continue; }
                     open.is_wanted = true;
@@ -500,7 +499,7 @@ type struct Rounds {
     /// but for the environment they are in.
     private place_of(mut &this, placed: &HirPlacedEntries, found: &FormPlace) -> ItemPlace {
         mut place: ItemPlace = found.place;
-        const (written, is_made): (PlacedNames, boolean) = match (placed.put_by) {
+        const names: PlacedNames = match (placed.put_by) {
             // What stands in a `#for` sees its names, and each pass says what they are.
             HirEntriesOf::Form         => {
                 match (*CompileTimeForm::in_place_of(Node::Decl(found.form))) {
@@ -509,40 +508,17 @@ type struct Rounds {
                 }
                 return place;
             }
-            HirEntriesOf::Given(names) => {
-                place.names = Option::Some(names);
-                place.put = this.put_around(placed.environment);
-                return place;
-            }
-            HirEntriesOf::Macro(names) => { (names, false) }
-            HirEntriesOf::Made(names)  => { (names, true) }
+            HirEntriesOf::Given(names) => { names }
+            HirEntriesOf::Macro(names) => { NameResolutionPass::names_of_code(this.ctx.names, &names, placed.entries.span) }
+            HirEntriesOf::Made(names)  => { NameResolutionPass::names_of_code(this.ctx.names, &names, placed.entries.span) }
         };
-        const names: PlacedNames = NameResolutionPass::names_of_code(this.ctx.names, &written, placed.entries.span);
         const around: PlacedNames = match (found.place.names) {
             Option::Some(seen) => { seen }
             Option::None       => { NameResolutionPass::names_of_module(this.ctx.names) }
         };
         place.names = Option::Some(names);
-        place.put = new PutCode { names: names, put_at: if (is_made) { Option::Some(around) } else { Option::None }, around: found.place.put };
-        this.put.insert(placed.environment.index, place.put);
+        place.put = this.ctx.pasting.lowering.code_put(placed, &names, &around, found.place.put);
         return place;
-    }
-
-    /// The code put among the items that code of the environment `id` is written in;
-    /// null where that is none.
-    private put_around(&this, id: HirEnvironmentId) -> PutCode* {
-        mut at: Option<HirEnvironmentId> = Option::Some(id);
-        loop {
-            match (at) {
-                Option::Some(environment) => {
-                    match (this.put.get(&environment.index)) {
-                        Option::Some(code) => { return code; }
-                        Option::None       => { at = this.ctx.pasting.lowering.environments.around(environment); }
-                    }
-                }
-                Option::None              => { return null; }
-            }
-        }
     }
 
     /// Decide the form at `found`, which is the item `id`.
@@ -558,7 +534,7 @@ type struct Rounds {
                         for (mut k: i64 = 0; k < declared.length(); k++) {
                             const placed: &HirPlacedEntries = &declared[k];
                             for (list in form.lists().iter()) {
-                                if (list != placed.entries) { this.ctx.names.leave_out(list, found.form.span, true); }
+                                if (list != placed.entries) { this.ctx.names.leave_out(list, SymbolStr::empty(), found.form.span, LeftOutBy::NotChosen); }
                             }
                             const items: &[Node] = this.ctx.pasting.lowering.left_by(form, placed, found.form.span);
                             mut place: ItemPlace = this.place_of(placed, found);

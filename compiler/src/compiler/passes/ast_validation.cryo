@@ -11,13 +11,15 @@
 
 namespace compiler::passes::ast_validation;
 
-import compiler::diag::{ DiagnosticSnapshot, ErrorCode, PassResult, SourceSpan };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PassResult, SourceSpan };
 import compiler::ast::{
-    BlockStmt, DeclarationNode, DeclKind, EnumDecl, ExternBlock, FieldDecl, FunctionDecl, ImplBlock, ImportDecl, IntrinsicDecl, MethodDecl, Node, ProgramNode,
-    Stmt, StmtKind, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl,
+    BlockStmt, CompileTimeForm, DeclarationNode, DeclKind, EnumDecl, ExternBlock, FunctionDecl, ImplBlock, ImportDecl, IntrinsicDecl, MethodDecl, Node, ProgramNode,
+    Stmt, StmtKind, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl, WrittenName,
 };
 import compiler::modules::{ SourceContext };
+import compiler::names::{ SymbolStr };
 import compiler::utils::{ Log, LogArea, LogLevel };
+import std::collections::hashmap::{ HashMap };
 import std::fmt;
 import std::fmt::display::{ Display };
 
@@ -113,7 +115,13 @@ type struct ASTValidator {
             DeclKind::Struct(n)    => { this.validate_struct(d, n); }
             DeclKind::Impl(n)      => { this.validate_impl_block(d, n); }
             DeclKind::Variable(n)  => { this.validate_variable(d, n); }
-            DeclKind::Form(form)   => { for (held in form.lists()) { this.validate_items(&held.entries); } }
+            DeclKind::Form(form)   => {
+                match (*form) {
+                    // An item that waits for its members is checked with them.
+                    CompileTimeForm::Named(_) => { }
+                    _                         => { for (held in form.lists()) { this.validate_items(&held.entries); } }
+                }
+            }
             DeclKind::Macro(_) | DeclKind::Module(_) | DeclKind::Variant(_)
             | DeclKind::Destructure(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
             | DeclKind::Method(_) => {}
@@ -165,7 +173,7 @@ type struct ASTValidator {
                     d.span);
             }
         }
-        this.check_duplicate_fields(node.fields, name);
+        this.check_duplicates(node.fields, ErrorCode::E0356_DUPLICATE_FIELD, "field", name);
 
         this.validate_methods(node.methods, name, d.span);
         this.validate_generic_params(node.generic_params, d.span, name);
@@ -197,32 +205,30 @@ type struct ASTValidator {
                     d.span);
             }
         }
-        this.check_duplicate_fields(node.fields, name);
+        this.check_duplicates(node.fields, ErrorCode::E0356_DUPLICATE_FIELD, "field", name);
 
         this.validate_methods(node.methods, name, d.span);
         this.validate_generic_params(node.generic_params, d.span, name);
     }
 
-    /// Reject two fields that share a name within one struct. A
-    /// duplicate makes field layout and member access ambiguous.
-    check_duplicate_fields(mut &this, fields: &[DeclarationNode*],
-                           container: string) -> void {
-        mut seen: [u32] = [];
-        for (mut i: i64 = 0; i < fields.length(); i++) {
-            const f_decl: DeclarationNode* = fields[i];
-            const f: FieldDecl* = DeclarationNode::field_of(f_decl);
-            if (f == null || f.name.inserted() != null) { continue; }
-            mut dup: boolean = false;
-            for (mut k: i64 = 0; k < seen.length(); k++) {
-                if (seen[k] == f.name.spelling().id) { dup = true; break; }
-            }
-            if (dup) {
-                this.emit(ErrorCode::E0356_DUPLICATE_FIELD,
-                    fmt::format("duplicate field `%s` in `%s`",
-                        f.name.text(this.ctx.intern_table), container),
-                    f_decl.span);
-            } else {
-                seen.push(f.name.spelling().id);
+    /// Refuse, as `code`, a member of `members` whose name one before it has: each
+    /// is a `kind`, a field or a variant, of the type `container`, and is found by
+    /// its name alone.
+    private check_duplicates(mut &this, members: &[DeclarationNode*], code: ErrorCode, kind: string, container: string) -> void {
+        mut seen: HashMap<u32, SourceSpan> = HashMap::<u32, SourceSpan>::new();
+        for (member in members.iter()) {
+            if (member == null) { continue; }
+            const name: SymbolStr = match (DeclarationNode::name_of(member)) {
+                Option::Some(WrittenName::Spelling(written)) => { written }
+                _                                            => { continue; }
+            };
+            match (seen.get(&name.id)) {
+                Option::Some(first) => {
+                    this.error_count += 1;
+                    this.ctx.diagnostics.emit(Diagnostic::error(code, f"duplicate {kind} `{this.ctx.intern_table.resolve(name)}` in `{container}`")
+                        .at_with_label(member.name_span, "declared again here").also_at(first, "first declared here"));
+                }
+                Option::None        => { seen.insert(name.id, member.name_span); }
             }
         }
     }
@@ -248,6 +254,8 @@ type struct ASTValidator {
                     d.span);
             }
         }
+
+        this.check_duplicates(node.variants, ErrorCode::E0205_REDEFINED_SYMBOL, "variant", name);
 
         this.validate_generic_params(node.generic_params, d.span, name);
     }

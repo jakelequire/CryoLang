@@ -5,7 +5,7 @@
 
 namespace compiler::typeck::compile_time_runs;
 
-import compiler::ast::{ ReportedAs, RunExpr };
+import compiler::ast::{ ListKind, ReportedAs, RunExpr };
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan, Suggestion };
 import compiler::hir::{
@@ -125,8 +125,16 @@ implement struct BodyChecker {
     run_what_makes(mut &this, id: HirExpressionId) -> void {
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Captured(_)            => { this.expression(id, TypeRef::invalid()); }
-            HirExpressionKind::Run(run)               => {
-                if (!this.ctx.const_table.is_decided(this.owner.id, id)) { this.compile_time_run(id, &run, TypeRef::invalid()); }
+            HirExpressionKind::Run(_)                 => {
+                if (!this.ctx.const_table.is_decided(this.owner.id, id)) { this.expression(id, TypeRef::invalid()); }
+            }
+            HirExpressionKind::Site(_) | HirExpressionKind::Choice(_) => {
+                if (this.ctx.const_table.is_decided(this.owner.id, id)) { return; }
+                this.ctx.const_table.record_no_constant(this.owner.id, id);
+                const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+                this.expression(id, TypeRef::invalid());
+                // What is refused in the code is all there is to say of it.
+                if (this.ctx.diagnostics.errors_since(before) > 0) { this.ctx.const_table.record_no_constant(this.owner.id, id); }
             }
             HirExpressionKind::Cast(value, _)         => { this.run_what_makes(value); }
             HirExpressionKind::Unary(_, value)        => { this.run_what_makes(value); }
@@ -227,16 +235,18 @@ implement struct BodyChecker {
     /// and refuse a run that gives another value.
     run_whole_number(mut &this, id: HirExpressionId, what: string) -> void {
         this.run_what_makes(id);
-        const called: HirExpressionId = match (&this.owner.expression(id).kind) {
-            HirExpressionKind::Run(run) => { run.called }
-            _                           => { return; }
+        const written: HirExpressionId = match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Run(run)                               => { run.called }
+            HirExpressionKind::Site(_) | HirExpressionKind::Choice(_) => { id }
+            _                                                         => { return; }
         };
-        const given: TypeRef = this.results.type_of(called);
+        const given: TypeRef = this.results.type_of(id);
         if (!given.is_valid() || Conversion::is_integer(this.ctx.type_arena.lookup(given).kind)) { return; }
         const held: string = this.ctx.type_arena.resolve_display_name(given);
+        const gives_nothing: boolean = this.ctx.type_arena.kind_of(given) == TypeKind::Void;
         this.ctx.const_table.record_no_constant(this.owner.id, id);
-        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{what} stands here, and `{this.ctx.source_text(this.owner.expression(called).span)}` gives a value of type `{held}`")
-            .at_with_label(this.owner.expression(id).span, f"`{held}`, not a whole number"));
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{what} stands here, and `{this.ctx.source_text(this.owner.expression(written).span)}` gives {if (gives_nothing) { "no value" } else { f"a value of type `{held}`".into_raw() }}")
+            .at_with_label(this.owner.expression(id).span, if (gives_nothing) { "no value, where a whole number stands" } else { f"`{held}`, not a whole number".into_raw() }));
     }
 
     /// Check `id`, which is `run`, where a value of type `expected` is expected,
@@ -309,9 +319,9 @@ implement struct BodyChecker {
         return this.choose(id, place);
     }
 
-    /// The code that `run`, written among a module's items, gives; none where it is
-    /// refused, or nothing runs in this build.
-    code_among_items(mut &this, run: HirExpressionId) -> Option<HirGivenCode> {
+    /// The code that `run`, written in `list`, a list of declarations, gives; none
+    /// where it is refused, or nothing runs in this build.
+    code_among_items(mut &this, run: HirExpressionId, list: ListKind) -> Option<HirGivenCode> {
         const called: HirExpressionId = this.owner.run_at(run)?.called;
         const span: SourceSpan = this.owner.expression(run).span;
         const code: CheckedCode = this.check_code(this.owner.run_at(run)?, span, TypeRef::invalid());
@@ -321,14 +331,14 @@ implement struct BodyChecker {
             if (this.ctx.type_arena.holds_code(code.given)) { this.refuse_several_put(shown, false, "$part;", span); } else {
                 const held: string = this.ctx.type_arena.resolve_display_name(code.given);
                 const is_nothing: boolean = this.ctx.type_arena.kind_of(code.given) == TypeKind::Void;
-                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"declarations stand here, and `{shown}` gives {if (is_nothing) { "nothing" } else { f"a value of type `{held}`".into_raw() }}")
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{list.named()} stand here, and `{shown}` gives {if (is_nothing) { "nothing" } else { f"a value of type `{held}`".into_raw() }}")
                     .at_with_label(span, if (is_nothing) { "gives no code" } else { f"`{held}`, not code".into_raw() })
                     .help("a function that declares something gives it as code: its type is `#block`, and it returns `#block { ... }`"));
             }
             return Option::None;
         }
         this.run_checked(run, called, &code, span);
-        return this.code_given(run, called, "declarations", span);
+        return this.code_given(run, called, list.named(), span);
     }
 
     /// Say that `called` runs for `span` until `end_run`, and may ask this check

@@ -15,8 +15,8 @@
 
 namespace compiler::resolver::resolutions;
 
-import compiler::ast::{ CodeExpr, CodeQuestion, DeclarationNode, InsertedPart, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
-import compiler::diag::{ SourceSpan };
+import compiler::ast::{ BlockStmt, CodeExpr, CodeQuestion, DeclarationNode, InsertedPart, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
+import compiler::diag::{ Diagnostic, SourceSpan };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ SourcePlace, ThisMeaning };
@@ -66,6 +66,9 @@ type enum Reading {
     /// A name in code written as a value that nothing around that code has: what
     /// it is where the code is put.  Whether it is called.
     WherePut(boolean);
+    /// The first statement of code whose statements are the variants of an enum:
+    /// `Circle(i32);` calls nothing.
+    Variants;
 }
 
 /// What the call of a macro gives one of its parameters.
@@ -123,9 +126,9 @@ implement enum NameOwner {
     /// What stands where the name is written.
     stands_as(&this) -> InsertedAs {
         return match (this) {
-            NameOwner::AroundIt(_)                              => { InsertedAs::Value }
-            NameOwner::InItems(part) if (part != InsertedPart::Name) => { InsertedAs::Type }
-            _                                                   => { InsertedAs::Name }
+            NameOwner::AroundIt(_)                                                                => { InsertedAs::Value }
+            NameOwner::InItems(InsertedPart::Type) | NameOwner::InItems(InsertedPart::Implemented) => { InsertedAs::Type }
+            _                                                                                     => { InsertedAs::Name }
         };
     }
 }
@@ -290,6 +293,11 @@ private:
     /// Where the names are looked up in code that stands in place of a node:
     /// of what pastes code, and of each part of some.
     placed:      HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
+    /// The code that each member put in an item is written in.
+    codes:       HashMap<u64, PutCode*, GlobalAllocator, FnvHasher>;
+    /// What is wrong with code read as variants where it is put in a body, by its
+    /// first statement: a name in it that nothing has.
+    unknown_in_body: HashMap<u64, Diagnostic, GlobalAllocator, FnvHasher>;
     /// The scope that a block of code opens, by the node of the block.
     block_scopes: HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
     /// What each function and each macro is written with that runs while
@@ -383,6 +391,8 @@ public:
             given_to: HashMap::<u64, NodeId, GlobalAllocator, FnvHasher>::new(),
             sought: HashMap::<u64, SoughtName, GlobalAllocator, FnvHasher>::new(),
             placed: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
+            codes: HashMap::<u64, PutCode*, GlobalAllocator, FnvHasher>::new(),
+            unknown_in_body: HashMap::<u64, Diagnostic, GlobalAllocator, FnvHasher>::new(),
             block_scopes: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
             in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), runs_here: WrittenRuns::none(),
@@ -704,6 +714,39 @@ public:
     placed_at(&this, node: NodeId) -> Option<PlacedNames> {
         if (!node.is_valid()) { return Option::None; }
         return this.placed.get(&node.position());
+    }
+
+    /// Whether the statements of `block` are the variants of an enum.
+    are_variants(&this, block: BlockStmt*) -> boolean {
+        if (block.items == null || block.statements.is_empty()) { return false; }
+        return match (this.reading(block.statements[0].id)) { Option::Some(Reading::Variants) => { true } _ => { false } };
+    }
+
+    /// Record that code whose first statement is `first`, read as variants, is
+    /// refused with `refusal` in a body.
+    refuse_in_body(mut &this, first: NodeId, refusal: Diagnostic) -> void { this.unknown_in_body.insert(first.position(), refusal); }
+
+    /// What refuses `block`, whose statements are read as variants, in a body where
+    /// a name in it may be a mistake; none for any other.
+    refused_in_body(&this, block: BlockStmt*) -> Option<&Diagnostic> {
+        if (block.statements.is_empty()) { return Option::None; }
+        const at: u64 = block.statements[0].id.position();
+        return this.unknown_in_body.get_reference(&at);
+    }
+
+    /// Record that `member`, one of an item, is written in `code`, where `names`
+    /// are seen.
+    place_member(mut &this, member: NodeId, names: PlacedNames, code: PutCode*) -> void {
+        this.place(member, names);
+        if (code != null) { this.codes.insert(member.position(), code); }
+    }
+
+    /// The code that `member` is written in; null for none.
+    code_around(&this, member: NodeId) -> PutCode* {
+        return match (this.codes.get(&member.position())) {
+            Option::Some(code) => { code }
+            Option::None       => { null }
+        };
     }
 
     /// Record the scope the block of code `node` opens.
