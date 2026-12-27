@@ -25,6 +25,7 @@ builds and executes it.
 | 17 | [17-http-get](17-http-get/)            | `Client::new()` + `await client.get(url)` (HTTP or HTTPS), `Url::parse`, `[link] system = ["ssl", "crypto"]`; reaches the network. |
 | 18 | [18-shelf](18-shelf/)                  | A project of several files: a generic container, an iterator chain, trait objects (`[virtual &Item]`), and tests run by `cryo test`. |
 | 19 | [19-c-header](19-c-header/)            | `extern module c := "C"`: a C library function and a project's own header's struct and enum, bound under `c::`. |
+| 20 | [20-morse](20-morse/)                  | Tables built while compiling: `#f()` calls, a constant array and a constant `HashMap`, and `#const`, `#if` and `#error` checking them in the build. |
 
 ## Running
 
