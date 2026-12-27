@@ -22,10 +22,10 @@ import compiler::utils::{ BitSet };
 import std::collections::string::{ String };
 import std::fmt;
 
-/// A named local of the body, borrowed by the statement at `position` of
-/// `block`.
+/// Storage of the body, borrowed by the statement at `position` of `block`.
 type struct FrameBorrow {
-    name:     LocalId;
+    /// The local's name, or the value nothing names, that it is of.
+    owner:    ExpressionId;
     block:    i64;
     position: i64;
 }
@@ -191,12 +191,15 @@ type struct BorrowCheck {
     /// By local, the value its name stands for a part of, where that is
     /// followed.
     sources: [Option<ExpressionId>];
+    /// The temporaries and the names of locals refused so far, each for the
+    /// first that keeps a borrow of it.
+    told:    [ExpressionId];
 
     /// Add what is refused in `body`, built from `source`, to `refused`.
     static run(ctx: mut CompilationContext*, source: ThirBody*, body: MirBody*, refused: mut &[Diagnostic]) -> void {
-        mut check: BorrowCheck = BorrowCheck { ctx: ctx, source: source, body: body, refused: refused, sources: [] };
-        check.kept_temporaries();
+        mut check: BorrowCheck = BorrowCheck { ctx: ctx, source: source, body: body, refused: refused, sources: [], told: [] };
         check.returned_references();
+        check.kept_temporaries();
         check.pinned_moves();
         check.held_across_suspensions();
     }
@@ -218,12 +221,14 @@ type struct BorrowCheck {
         for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
             for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
                 match (&this.body.blocks[b].statements[s].kind) {
-                    MirStatementKind::Assign(holder, value) if (flow.holder(&holder).is_some()) => {
+                    // A slice reference holds the slice's two words, not the
+                    // address of where they were.
+                    MirStatementKind::Assign(holder, value) if (flow.holder(&holder).is_some() && !this.ctx.type_arena.is_slice_reference(this.body.local(holder.local).local_type)) => {
                         match (&value) {
                             MirRvalue::AddressOf(place) => {
-                                match (this.frame_local(&place)) {
-                                    Option::Some(name) => { flow.borrows.push(FrameBorrow { name: name, block: b, position: s }); }
-                                    Option::None       => { }
+                                match (this.frame_owner(&place)) {
+                                    Option::Some(owner) => { flow.borrows.push(FrameBorrow { owner: owner, block: b, position: s }); }
+                                    Option::None        => { }
                                 }
                             }
                             _ => { }
@@ -318,26 +323,27 @@ type struct BorrowCheck {
         return kind == TypeKind::Reference || kind == TypeKind::Pointer;
     }
 
-    /// The local of the body `place` is in, as the source names it; none
-    /// for a temporary, a closure's capture, or storage behind an address.
-    private frame_local(&this, place: &MirPlace) -> Option<LocalId> {
+    /// What of the body's own `place` is in; none for a closure's capture, and
+    /// for storage behind an address or of the program.
+    private frame_owner(&this, place: &MirPlace) -> Option<ExpressionId> {
         if (this.has_dereference(place)) { return Option::None; }
         mut at: ExpressionId = place.expression?;
-        mut named: Option<LocalId> = Option::None;
-        while (named.is_none()) {
+        while (true) {
             match (&this.source.expression(at).kind) {
-                ThirExpressionKind::Local(written)                                   => { named = Option::Some(written); }
+                ThirExpressionKind::Local(name)                                           => {
+                    const local: &ThirLocal = this.source.local(name);
+                    if (!local.name.is_valid()) { return Option::None; }
+                    return match (local.kind) {
+                        LocalKind::Alias | LocalKind::Synthetic => { Option::None }
+                        _                                       => { Option::Some(at) }
+                    };
+                }
                 ThirExpressionKind::Field(inner, _) | ThirExpressionKind::Index(inner, _) => { at = inner; }
-                _                                                                   => { return Option::None; }
+                ThirExpressionKind::Global(_) | ThirExpressionKind::Constant(_) | ThirExpressionKind::Dereference(_, _) => { return Option::None; }
+                _                                                                         => { return Option::Some(at); }
             }
         }
-        const name: LocalId = named?;
-        const local: &ThirLocal = this.source.local(name);
-        if (!local.name.is_valid()) { return Option::None; }
-        return match (local.kind) {
-            LocalKind::Alias | LocalKind::Synthetic => { Option::None }
-            _                                       => { Option::Some(name) }
-        };
+        return Option::None;
     }
 
     private has_dereference(&this, place: &MirPlace) -> boolean {
@@ -354,19 +360,25 @@ type struct BorrowCheck {
             if (reported[i] == returned) { return; }
         }
         reported.push(returned);
-        const name: string = this.spelling(borrow.name);
+        this.told.push(borrow.owner);
+        const named: Option<LocalId> = this.local_at(borrow.owner);
+        const owner: String = match (named) {
+            Option::Some(name) => { f"`{this.spelling(name)}`" }
+            Option::None       => { String::from("a temporary") }
+        };
+        const label: String = if (named.is_some()) { owner.clone() } else { String::from("this temporary") };
         mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
-            f"cannot return a reference to `{name}`, which is released when this function returns")
-            .at_with_label(returned, f"`{name}` is owned by this function");
+            f"cannot return a reference to {owner}, which is released when this function returns")
+            .at_with_label(returned, f"{label} is owned by this function");
         const made: SourceSpan = this.borrowed_at(borrow);
         if (made.start_line != returned.start_line || made.start_col != returned.start_col) {
             diagnostic = diagnostic.also_at(made, "the reference is made here");
         }
-        const passed: boolean = match (this.source.local(borrow.name).kind) { LocalKind::Parameter => { true } _ => { false } };
-        diagnostic = if (passed) {
-            diagnostic.help(f"return the value itself, or take `{name}` by reference, so that the caller owns what is returned")
-        } else {
-            diagnostic.help("return the value itself, or a reference into storage the caller owns")
+        diagnostic = match (named) {
+            Option::Some(name) if (this.source.local(name).kind == LocalKind::Parameter) => {
+                diagnostic.help(f"return the value itself, or take {owner} by reference, so that the caller owns what is returned")
+            }
+            _ => { diagnostic.help("return the value itself, or a reference into storage the caller owns") }
         };
         this.refused.push(diagnostic);
     }
@@ -650,8 +662,8 @@ type struct BorrowCheck {
     }
 
     /// Find what each name leads to that is given a part of a value without
-    /// being refused for it: one a `match` binds, and one whose declaration
-    /// keeps its temporaries.
+    /// being refused for it: one a `match` binds, one whose declaration keeps
+    /// its temporaries, and a reference that is never given another value.
     private name_sources(mut &this) -> void {
         for (mut i: i64 = 0; i < this.source.locals.length(); i++) { this.sources.push(Option::None); }
         for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
@@ -664,8 +676,8 @@ type struct BorrowCheck {
                 ThirExpressionKind::Block(block)  => {
                     for (mut s: i64 = 0; s < block.statements.length(); s++) {
                         match (&block.statements[s].kind) {
-                            ThirStatementKind::Let(pattern, Option::Some(given)) if (this.keeps_temporaries(&block.statements[s])) => { this.lead_to(pattern, given); }
-                            _                                                                                                      => { }
+                            ThirStatementKind::Let(pattern, Option::Some(given)) if (this.keeps_temporaries(&block.statements[s]) || this.stays_a_reference(pattern)) => { this.lead_to(pattern, given); }
+                            _ => { }
                         }
                     }
                 }
@@ -691,6 +703,18 @@ type struct BorrowCheck {
         }
     }
 
+    /// Whether `pattern` is the name of a reference that is given its value
+    /// where it is declared, and no other.
+    private stays_a_reference(&this, pattern: PatternId) -> boolean {
+        return match (&this.source.pattern(pattern).kind) {
+            ThirPatternKind::Binding(name, _) => {
+                const local: &ThirLocal = this.source.local(name);
+                !local.mutable && this.ctx.type_arena.kind_of(local.local_type) == TypeKind::Reference
+            }
+            _                                 => { false }
+        };
+    }
+
     /// Whether the temporaries of the declaration `statement` live as long as
     /// what it declares.
     private keeps_temporaries(&this, statement: &ThirStatement) -> boolean {
@@ -711,10 +735,10 @@ type struct BorrowCheck {
         match (&this.source.expression(place).kind) {
             ThirExpressionKind::Local(name) => {
                 const spelled: string = this.spelling(name);
-                this.refuse_kept(f"`{spelled}`", at, f"`{spelled}` keeps the borrow", temporary, "this assignment", "the assignment ends");
+                this.refuse_kept(f"`{spelled}`", at, f"`{spelled}` keeps the borrow", temporary, "this assignment", String::from("the assignment ends"));
             }
             _                               => {
-                this.refuse_kept(String::from("the place assigned"), at, String::from("this place keeps the borrow"), temporary, "this assignment", "the assignment ends");
+                this.refuse_kept(String::from("the place assigned"), at, String::from("this place keeps the borrow"), temporary, "this assignment", String::from("the assignment ends"));
             }
         }
     }
@@ -759,31 +783,52 @@ type struct BorrowCheck {
                 Option::None       => { return; }
             };
             const spelled: string = this.spelling(name);
-            this.refuse_kept(f"`{spelled}`", local.name_span, f"`{spelled}` keeps the borrow", temporary, "its declaration", "the declaration ends");
+            this.refuse_kept(f"`{spelled}`", local.name_span, f"`{spelled}` keeps the borrow", temporary, "its declaration", String::from("the declaration ends"));
             return;
         }
     }
 
-    /// The value of `block`, written at `span`, outlives the temporaries that
-    /// are made in the block.
+    /// The value of `block`, written at `span`, outlives what is made in the
+    /// block: its temporaries and its locals.
     private given_borrow(mut &this, block: &ThirBlock, span: SourceSpan) -> void {
         const value: ExpressionId = match (block.value) {
             Option::Some(last) => { last }
             Option::None       => { return; }
         };
-        const temporary: ExpressionId = match (this.outlived_in(value, BorrowCheck::end_of(block))) {
-            Option::Some(made) => { made }
-            Option::None       => { return; }
+        const macro_name: Option<string> = this.macro_giving(value, span);
+        const subject: String = match (macro_name) {
+            Option::Some(name) => { f"what `{name}!` gives" }
+            Option::None       => { String::from("the value of this block") }
         };
-        match (this.macro_giving(value, span)) {
-            Option::Some(name) => {
-                this.refuse_kept(f"what `{name}!` gives", span, f"what `{name}!` gives keeps the borrow", temporary, "the macro's code", "the macro's code ends");
+        const around: string = if (macro_name.is_some()) { "the macro's code" } else { "the block" };
+        for (held in this.held_in(value)) {
+            if (!this.dies_with(held, BorrowCheck::end_of(block))) { continue; }
+            match (this.local_at(held)) {
+                Option::Some(name) => { this.refuse_given(&subject, held, name, around); }
+                Option::None       => { this.refuse_kept(subject.clone(), span, f"{subject} keeps the borrow", held, around, f"{around} ends"); }
             }
-            Option::None       => {
-                this.refuse_kept(String::from("the value of this block"), span, String::from("the value of this block keeps the borrow"),
-                    temporary, "the block", "the block ends");
-            }
+            return;
         }
+    }
+
+    /// E0455: `subject`, what `around` gives, would point into the local
+    /// `name` declared there, borrowed where `borrowed` names it.
+    private refuse_given(mut &this, subject: &String, borrowed: ExpressionId, name: LocalId, around: string) -> void {
+        if (this.told.contains(&borrowed)) { return; }
+        this.told.push(borrowed);
+        const spelled: string = this.spelling(name);
+        this.refused.push(Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER, f"{subject} would point into `{spelled}`, which is released when {around} ends")
+            .at_with_label(this.source.expression(borrowed).span, f"`{spelled}` is borrowed here")
+            .also_at(this.source.local(name).name_span, f"`{spelled}` is declared in {around}")
+            .help(f"declare `{spelled}` before {around}, or have {around} give `{spelled}` itself"));
+    }
+
+    /// The local that `place` is the name of; none for a temporary.
+    private local_at(&this, place: ExpressionId) -> Option<LocalId> {
+        return match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Local(name) => { Option::Some(name) }
+            _                               => { Option::None }
+        };
     }
 
     /// The macro called at `call` whose own code `value` is; none for a value
@@ -797,9 +842,13 @@ type struct BorrowCheck {
     /// The scope whose end is the end of all that is made in `block`.
     private static end_of(block: &ThirBlock) -> ScopeId { return block.kept.unwrap_or(block.scope); }
 
-    /// Whether `temporary` is released when `around` ends, or before.
-    private dies_with(&this, temporary: ExpressionId, around: ScopeId) -> boolean {
-        mut at: Option<ScopeId> = Option::Some(this.source.expression(temporary).scope);
+    /// Whether `held`, a temporary or a local's name, is released when
+    /// `around` ends, or before.
+    private dies_with(&this, held: ExpressionId, around: ScopeId) -> boolean {
+        mut at: Option<ScopeId> = Option::Some(match (this.local_at(held)) {
+            Option::Some(name) => { this.source.local(name).scope }
+            Option::None       => { this.source.expression(held).scope }
+        });
         while (true) {
             match (at) {
                 Option::Some(scope) => {
@@ -813,7 +862,9 @@ type struct BorrowCheck {
     }
 
     /// E0460: `subject`, written at `keeper`, would point into `temporary`.
-    private refuse_kept(mut &this, subject: String, keeper: SourceSpan, label: String, temporary: ExpressionId, statement: string, ends: string) -> void {
+    private refuse_kept(mut &this, subject: String, keeper: SourceSpan, label: String, temporary: ExpressionId, statement: string, ends: String) -> void {
+        if (this.told.contains(&temporary)) { return; }
+        this.told.push(temporary);
         mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0460_BORROWED_TEMPORARY_RELEASED,
             f"{subject} would point into a temporary that is released at the end of {statement}")
             .at_with_label(this.source.expression(temporary).span, f"this temporary is borrowed, and released when {ends}");
@@ -835,13 +886,14 @@ type struct BorrowCheck {
     /// The first temporary `value` points into that is released when `around`
     /// ends, or before.
     private outlived_in(&this, value: ExpressionId, around: ScopeId) -> Option<ExpressionId> {
-        for (temporary in this.held_in(value)) { if (this.dies_with(temporary, around)) { return Option::Some(temporary); } }
+        for (held in this.held_in(value)) { if (this.local_at(held).is_none() && this.dies_with(held, around)) { return Option::Some(held); } }
         return Option::None;
     }
 
-    /// The owning temporaries that `value` points into, in itself or in a
-    /// part of it.  One that dies with a block on the way is that block's to
-    /// refuse, and is left out.
+    /// The owning temporaries and the locals that `value` points into, in
+    /// itself or in a part of it.  One that dies with a block on the way is
+    /// that block's to refuse, and is left out.  A local that a call was lent
+    /// is not among them.
     private held_in(&this, value: ExpressionId) -> [ExpressionId] {
         mut found: [ExpressionId] = [];
         this.add_held(value, &found);
@@ -858,7 +910,7 @@ type struct BorrowCheck {
             ThirExpressionKind::Block(block)        => {
                 match (block.value) {
                     Option::Some(last) => {
-                        for (temporary in this.held_in(last)) { if (!this.dies_with(temporary, BorrowCheck::end_of(&block))) { found.push(temporary); } }
+                        for (held in this.held_in(last)) { if (!this.dies_with(held, BorrowCheck::end_of(&block))) { found.push(held); } }
                     }
                     Option::None       => { }
                 }
@@ -884,6 +936,7 @@ type struct BorrowCheck {
         if (!this.may_carry_borrow(given)) { return; }
         for (part in this.source.expression(value).kind.children()) {
             for (temporary in this.held_in(part)) {
+                if (this.local_at(temporary).is_some()) { continue; }
                 if (OwnershipQuery::can_point_into(this.ctx.type_arena, this.ctx.generic_registry, given, this.type_of(temporary))) { found.push(temporary); }
             }
         }
@@ -919,8 +972,8 @@ type struct BorrowCheck {
         }
     }
 
-    /// Add the value nothing names that `place` lies in, when it has
-    /// something to release; or what it points into, or the address on the
+    /// Add the local that `place` lies in, or the value nothing names when it
+    /// has something to release; or what it points into, or the address on the
     /// way to `place` does.
     private add_borrowed(&this, place: ExpressionId, found: mut &[ExpressionId]) -> void {
         match (&this.source.expression(place).kind) {
@@ -936,7 +989,10 @@ type struct BorrowCheck {
                     Option::None         => { }
                 }
             }
-            ThirExpressionKind::Local(_)                                              => { }
+            ThirExpressionKind::Local(name)                                           => {
+                const local: &ThirLocal = this.source.local(name);
+                if (local.name.is_valid() && local.kind != LocalKind::Alias && local.kind != LocalKind::Synthetic) { found.push(place); }
+            }
             _ if (this.ctx.needs_release_given(&this.body.copied, this.type_of(place))) => { found.push(place); }
             _                                                                         => { this.add_held(place, found); }
         }
