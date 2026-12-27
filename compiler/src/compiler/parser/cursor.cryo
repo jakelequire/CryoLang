@@ -18,6 +18,11 @@ import std::fmt;
 import std::fmt::display::{ Display };
 
 
+/// The stack a parser runs on: 64 MiB, reserved rather than committed.  It
+/// recurses once per level of nesting and refuses past its limit (E0111); a
+/// thread of its own with this stack trips the limit long before it runs out.
+const PARSER_STACK_BYTES: u64 = 64 << 20;
+
 /// A name just read: written, or inserted with `$`.
 type struct ReadName {
     name:  WrittenName;
@@ -134,6 +139,10 @@ type struct Parser {
     /// The token at which the parameter of a macro being read may say that it
     /// takes code, `#block`; -1 while no such parameter is being read.
     code_type_position: i64;
+
+    /// Whether what is read is a text that is made into code while compiling:
+    /// all of it is one piece of code.
+    reads_text: boolean;
 }
 
 implement struct Parser {
@@ -166,6 +175,7 @@ implement struct Parser {
             attribute_target:       null,
             in_macro:               false,
             code_type_position:     -1,
+            reads_text:             false,
         };
     }
 
@@ -514,9 +524,12 @@ implement struct Parser {
 
     /// Report an error at the current position.
     report_error<T>(mut &this, code: ErrorCode, message: T) -> void where T: Display {
+        // What is missing right after an error, or where a text ends after one, is
+        // that one's doing.
+        const is_told: boolean = this.reads_text && (this.panic_mode || (this.error_count > 0 && this.is_at_end()));
         this.panic_mode = true;
         this.error_count += 1;
-        this.ctx.diagnostics.error_at(code, message, this.current_span());
+        if (!is_told) { this.ctx.diagnostics.error_at(code, message, this.current_span()); }
     }
 
     /// Report a construct that parses cleanly but is not allowed here.
@@ -529,18 +542,20 @@ implement struct Parser {
         this.ctx.diagnostics.error_at(code, message, span);
     }
 
+    /// `tok` as a message says what was found: as it is written, or the end of
+    /// a text that is made into code.
+    found(&this, tok: Token) -> string {
+        return if (this.reads_text && tok.source_length == 0) { "the end of the text" } else { f"`{tok.lexeme}`".into_raw() };
+    }
+
     /// Report "expected X, found Y" error.
     error_expected(mut &this, expected: string) -> void {
-        const tok: Token = this.current();
-        const message: String = fmt::format("expected %s, found `%s`", expected, tok.lexeme);
-        this.report_error(ErrorCode::E0100_EXPECTED_TOKEN, message);
+        this.report_error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected {expected}, found {this.found(this.current())}");
     }
 
     /// Report "unexpected token X" error.
     error_unexpected(mut &this) -> void {
-        const tok: Token = this.current();
-        const message: String = fmt::format("unexpected token `%s`", tok.lexeme);
-        this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN, message);
+        this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN, f"unexpected token {this.found(this.current())}");
     }
 
 
@@ -755,6 +770,13 @@ implement struct Parser {
         }
     }
 
+    /// Whether the block being read ends `offset` tokens ahead: at its `}`, or
+    /// where the text it is all of does.
+    ends_block(&this, offset: i64) -> boolean {
+        const kind: TokenType = this.peek_at(offset).kind;
+        return kind == TokenType::RBrace || (this.reads_text && kind == TokenType::EOF);
+    }
+
     /// Whether the `if` at the cursor is the last statement of its block, with
     /// every branch in braces.
     is_last_if(&this) -> boolean {
@@ -770,19 +792,19 @@ implement struct Parser {
             at = this.after_group(at);
             break;
         }
-        return this.peek_at(at).kind == TokenType::RBrace;
+        return this.ends_block(at);
     }
 
     /// Whether the `match` at the cursor, or the `static match`, is the last
     /// statement of its block.
     is_last_match(&this) -> boolean {
         const body: i64 = this.body_after(if (this.check(TokenType::KwStatic)) { 2 } else { 1 });
-        return body >= 0 && this.peek_at(this.after_group(body)).kind == TokenType::RBrace;
+        return body >= 0 && this.ends_block(this.after_group(body));
     }
 
     /// Whether the block at the cursor is the last statement of its block.
     is_last_block(&this) -> boolean {
-        return this.check(TokenType::LBrace) && this.peek_at(this.after_group(0)).kind == TokenType::RBrace;
+        return this.check(TokenType::LBrace) && this.ends_block(this.after_group(0));
     }
 
     /// Whether the block at the cursor, which begins a statement, is followed

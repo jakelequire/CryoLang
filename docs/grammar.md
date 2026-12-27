@@ -566,7 +566,7 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    elements of an array and the arguments of a call that is no macro's, `#error` and `#warning` in a body, a
    call of the program's own function where a value, a statement or a type of
    a body is, `#type T` as a value,
-   `#block { ... }` and `#expression ...` too, the types `#field`, `#variant`,
+   `#block { ... }` and `#expression ...` too, what makes a text into code, the types `#field`, `#variant`,
    `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop` of
    what code that runs while compiling holds, and the last four of a macro's parameters.  *)
 
@@ -640,14 +640,15 @@ FormFor            ::= "#" "for" "("? (BindingName | TuplePattern) "in" Expr ")"
    code before `::`; a function that has one of those names is called by a path
    (`#checks::error()`).                                                   *)
 Run                ::= "#" ("error" | "warning" | "original") "(" MacroArgs? ")"
-                     | "#" ("block" | "expression" | "type" | "loop" | "struct" | "enum"
-                            | "function" | "field") "::" MemberName "(" MacroArgs? ")"
                      | "#" QualName TurbofishArgs? "(" MacroArgs? ")"
 
 (* A piece of code as a value: an expression.                               *)
 CodeValue          ::= "#" "block" CodeBlock
                      | "#" "expression" (Expr | "{" Expr "}")
                      | "#" "type" (Type | "{" Type "}")
+                     | "#" ("block" | "expression" | "type") "::" "parse" "(" Expr ")"
+                       (* the code that a text spells: statements, one Expr or
+                          one Type.  The text holds no Insertion (E0111).    *)
                      | Directive                         (* an attribute, to ask for
                                                             what is written *)
 

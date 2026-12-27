@@ -7,11 +7,11 @@
 namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{
-    CalledMacro, DeclaredInForm, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
+    CalledMacro, CodeReturns, DeclaredInForm, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, Res, ResBase, ResSlot, SymbolID, SymbolStr, QualifiedName };
-import compiler::diag::{ Applicability, Diagnostic, ErrorCode, find_best_candidate, SourceSpan, Suggestion };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
     AskedOfCode, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl,
@@ -54,7 +54,7 @@ type struct ReadMacroCall {
 implement struct NameResolver {
     /// Resolve the names in the call `e`, which is given `arguments`.
     walk_called(mut &this, e: ExpressionNode*, node: CallExpr*, arguments: &[ExpressionNode*]) -> void {
-        match (this.question_called(node)) {
+        match (this.question_called(e, node)) {
             Option::Some(question) => {
                 if (node.calls_macro()) {
                     const what: String = f"`{this.name_called(node.callee)}` is a function, not a macro";
@@ -274,10 +274,12 @@ implement struct NameResolver {
 
     // ---- Questions about the program ----
 
-    /// What the call `node` asks of a type, where it is of one of the functions
-    /// that are there in every program.  One of the name that the program has is
-    /// called before it.
-    private question_called(&this, node: CallExpr*) -> Option<CodeQuestion> {
+    /// What the call `e`, which is `node`, asks: of a text the code it spells, or
+    /// of a type, where it is of one of the functions that are there in every
+    /// program.  One of the name that the program has is called before it.
+    private question_called(&this, e: ExpressionNode*, node: CallExpr*) -> Option<CodeQuestion> {
+        const made: Option<CodeKind> = ExpressionNode::code_of_text(e);
+        if (made.is_some()) { return Option::Some(CodeQuestion::Parse(made.unwrap())); }
         const name: IdentifierExpr* = ExpressionNode::identifier_of(node.callee);
         if (name == null || this.names_own(name.name)) { return Option::None; }
         return CodeFunction::named(this.resolver.intern_table.resolve(name.name));
@@ -290,8 +292,18 @@ implement struct NameResolver {
     }
 
     /// Resolve the names in the call `e` of a function that asks `question` of
-    /// the one type it is given.
+    /// the one type, or the text, it is given.
     private walk_code_question(mut &this, e: ExpressionNode*, node: CallExpr*, question: CodeQuestion, arguments: &[ExpressionNode*]) -> void {
+        match (question) {
+            // The parser has counted what it is given.
+            CodeQuestion::Parse(_) => {
+                this.ctx.resolutions.read_as(node.callee.id, Reading::CodeFunction(question));
+                this.refuse_given_to_function(node, arguments, false);
+                for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_function_argument(arguments[i], false); }
+                return;
+            }
+            _                      => { }
+        }
         const name: string = ExpressionNode::spell(node.callee, this.resolver.intern_table);
         const count: i64 = arguments.length() + node.generic_args.length();
         if (arguments.length() == 1 && count == 1) {
@@ -971,8 +983,48 @@ implement struct NameResolver {
         }
         this.declare_parameters(&named, "block");
         this.visit_block_contents(block);
-        this.ctx.resolutions.open_block(block.id, PlacedNames { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), end: SymbolID::invalid() });
+        mut declared: PlacedNames = this.names_here();
+        declared.end = SymbolID::invalid();
+        this.ctx.resolutions.open_block(block.id, declared);
         this.resolver.exit_scope();
+    }
+
+    /// Resolve the names in `code` at `span`, a block given the values of
+    /// `parameters` or an expression that is put somewhere later, or a type.
+    walk_placed(mut &this, code: PieceOfCode, parameters: &[DeclarationNode*], span: SourceSpan) -> void {
+        const deferred: boolean = this.ctx.resolutions.defer(true);
+        const returned: CodeReturns = this.returns;
+        const repeated: boolean = this.in_loop;
+        const (placed, around): (boolean, boolean) = (this.in_placed, this.in_code);
+        this.returns = CodeReturns::FromPlaced;
+        this.in_loop = false;
+        this.in_placed = true;
+        this.in_code = true;
+        match (code) {
+            PieceOfCode::Block(block)      => { this.walk_code_block(block, parameters, span); }
+            PieceOfCode::Expression(value) => { this.walk_expr(value); }
+            PieceOfCode::Type(annotation)  => { this.stamp_annotation(annotation); }
+        }
+        this.in_placed = placed;
+        this.in_code = around;
+        this.in_loop = repeated;
+        this.returns = returned;
+        this.ctx.resolutions.defer(deferred);
+    }
+
+    /// Resolve the names in `code`, which was made from a text by what runs at
+    /// `place`.  A type, a path, a macro and a constant in a pattern are what
+    /// they are there; any other name that nothing in the text declares is looked
+    /// up where the code is put.
+    resolve_text(mut &this, code: PieceOfCode, place: &PlacedNames) -> void {
+        const outside: SourcePlace = this.place();
+        this.resolver.restore_scope(place.module, place.scope);
+        this.this_means = place.this_means;
+        this.resolver.enter_scope(ScopeKind::Text, "<text>", code.span());
+        this.walk_placed(code, &[], code.span());
+        this.resolver.exit_scope();
+        this.resolver.restore_scope(outside.module, outside.scope);
+        this.this_means = outside.this_means;
     }
 
     /// Resolve the names in `value`, an argument read as `given` for a
@@ -1353,8 +1405,13 @@ implement struct NameResolver {
     refuse_name_nowhere(&this, name: SymbolStr, is_called: boolean, span: SourceSpan, written_at: Option<PlacedNames>, places: &[PlacedNames], gone: SymbolID) -> void {
         const written: string = this.resolver.intern_table.resolve(name);
         const code: ErrorCode = if (is_called) { ErrorCode::E0202_UNDEFINED_FUNCTION } else { ErrorCode::E0201_UNDEFINED_VARIABLE };
-        mut d: Diagnostic = Diagnostic::error(code, f"cannot find {if (is_called) { "function" } else { "value" }} `{written}` where this code is written or where it is put");
-        d = d.at_with_label(span, "in neither scope");
+        const is_in_text: boolean = match (written_at) {
+            Option::Some(around) => { this.resolver.is_in_text(ScopeID::new(around.scope)) }
+            Option::None         => { false }
+        };
+        const looked_in: string = if (is_in_text) { "where this code is put" } else { "where this code is written or where it is put" };
+        mut d: Diagnostic = Diagnostic::error(code, f"cannot find {if (is_called) { "function" } else { "value" }} `{written}` {looked_in}");
+        d = d.at_with_label(span, if (is_in_text) { "not found there" } else { "in neither scope" });
         if (gone.is_valid()) {
             d = d.with_note_at(f"this `{written}` is a variable of a function that is over before the code runs", this.resolver.get_symbol(gone).declaring_span);
             this.ctx.diagnostics.emit(d.help("give the function that writes the code the value, and insert it there: `$name` for code, `name` for any other value"));
@@ -1369,9 +1426,12 @@ implement struct NameResolver {
         }
         mut seen: [string] = [];
         match (written_at) {
-            Option::Some(around) => { seen.append(&this.names_seen(&around, is_called)); }
-            Option::None         => { }
+            Option::Some(around) if (!is_in_text) => { seen.append(&this.names_seen(&around, is_called)); }
+            _                                     => { }
         }
+        // What pastes the place of a text's code.
+        const put: PastedFrom* = span.placed_by();
+        const around: PastedFrom* = if (put == null) { null } else { put.call.placed_by() };
         const own: i64 = seen.length();
         for (place in places.iterate_references()) { seen.append(&this.names_seen(place, is_called)); }
         mut spellings: [Str] = [];
@@ -1380,6 +1440,10 @@ implement struct NameResolver {
         this.ctx.diagnostics.emit(match (find_best_candidate(written, &spellings)) {
             Option::Some(best) if (best < own) => { d.similar_name(seen[best], kind, span, true) }
             Option::Some(best)                 => { d.help(f"where the code is put there is a {kind} with a similar name: `{seen[best]}`") }
+            Option::None if (is_in_text && around != null && !around.is_made) => {
+                d.help(f"the code of {around.titled()} does not see the names of its caller, and neither does a text put in it: write the code with `#expression` or `#block`, where `$name` keeps what the caller meant by it")
+            }
+            Option::None if (is_in_text)       => { d.help("a name in a text that is made into code means what it does where the code is put") }
             Option::None                       => { d.help("a name in code written as a value means what it does there, and one that nothing there has, what it does where the code is put") }
         });
     }

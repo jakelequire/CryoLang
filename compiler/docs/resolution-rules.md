@@ -13,9 +13,13 @@ Where the code breaks one, the code is the defect.
    later pass looks a name up again from its text. A consumer
    that finds an unanswered node treats it as a hard error, never as a cue to
    try another lookup.  A name put together with `$` is resolved once too,
-   when it is put together, in the scope the `$` is written in. A name an
-   earlier answer covers is never looked up again.  A stage that writes a name-bearing node of
-   its own - a derived implementation, a C import - knows what it refers
+   when it is put together, in the scope the `$` is written in.
+   Code made from text while compiling arrives later as a whole new piece,
+   which is frozen as soon as it is made; no node that was there before
+   changes.  Code made from text is written where it is placed: its names
+   are resolved once, in the scope of that place, when the piece arrives. A name an
+   earlier answer covers is never looked up again.  A stage that writes a
+   name-bearing node of its own - a derived implementation, a C import - knows what it refers
    to, so it creates the node already answered.
 2. **Stores are keyed by identity.** Every write into a declaration store
    takes its key from a definition, type or module identity, or from a door.

@@ -10,11 +10,11 @@ namespace compiler::typeck::given_code;
 import compiler::ast::{ CodeKind, CodeQuestion, ExpressionNode, PieceOfCode };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{
-    CodeLooking, HirCapturedId, HirCode, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirMadeCode, HirNamedCode, HirStanding,
+    CodeLooking, HirCapturedId, HirCode, HirExpressionId, HirExpressionKind, HirExtent, HirGivenCode, HirLook, HirLookedOperation, HirMadeCode, HirNamedCode, HirRunPlace, HirStanding,
     HirTemplate, HirTemplateId, HirTextPart, HirTypeId, HirUnsettled, NameRead, OwnerId,
 };
 import compiler::names::{ SymbolID };
-import compiler::typeck::{ BodyChecker, CapturedValue, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, GivenCode };
+import compiler::typeck::{ BodyChecker, CapturedValue, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, GivenCode, RunningCode };
 import compiler::types::{ CompileTimeValue, FoldedInteger, GenericBinding, StaticData, TypeKind, TypeRef, TypeSubstitution };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -158,6 +158,23 @@ implement struct BodyChecker {
         this.expression(root, TypeRef::invalid());
         this.release_code(root);
         return if (this.ctx.diagnostics.errors_since(said) > 0) { Option::None } else { this.number_of(root) };
+    }
+
+    /// The code of `kind` that `text` spells, made at `made_at` by what runs in
+    /// this body; none where it spells none, which is refused.
+    code_of_text(mut &this, kind: CodeKind, text: string, made_at: SourceSpan) -> Option<GivenCode> {
+        const running: RunningCode = this.running?;
+        const place: HirRunPlace = match (this.owner.run_place(running.called)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.ctx.ice_at("a text is made into code by what is no run of the body", running.span);
+                return Option::None;
+            }
+        };
+        // The file is named in the program too, which does not say where the library is.
+        const file: string = this.ctx.source.diag_renderer.hold_text(text, made_at, this.ctx.program_file_names.name_of(made_at.file));
+        const made: HirGivenCode = this.ctx.pasting.lowering.code_of_text(kind, text, file, made_at, &place, running.span)?;
+        return Option::Some(GivenCode { ctx: this.ctx, owner: this.owner.id, given: made, types: [] });
     }
 
     /// The type of the expression `code` where it is written.
@@ -313,6 +330,20 @@ implement struct CodeQuestions {
         const code: GivenCode = GivenCode { ctx: this.ctx, owner: running.owner.id, given: made.code, types: known };
         if (made.code.taken.kind == CodeKind::Type) { return running.type_made(&code); }
         return Option::Some(CodeQuestions::asked_in(this.ctx).values().held(CodeValue::Code(code)));
+    }
+
+    /// The code of `kind` that `text`, made into code at `made_at`, spells.
+    parsed(&this, kind: CodeKind, text: string, made_at: SourceSpan) -> CodeAnswer {
+        const running: mut BodyChecker* = this.ctx.running_in;
+        const code: GivenCode = match (running.code_of_text(kind, text, made_at)) {
+            Option::Some(made) => { made }
+            Option::None       => { return CodeAnswer::Refused; }
+        };
+        if (kind != CodeKind::Type) { return CodeAnswer::One(this.values().held(CodeValue::Code(code))); }
+        return match (running.type_made(&code)) {
+            Option::Some(number) => { CodeAnswer::One(number) }
+            Option::None         => { CodeAnswer::Refused }
+        };
     }
 
     /// The code `written` of the declaration `declared`, which reads nothing

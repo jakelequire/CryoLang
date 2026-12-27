@@ -2504,6 +2504,7 @@ type struct NameResolver {
     private walk_repeated_code(mut &this, repeated: CompileTimeFor*) -> void {
         const outside: boolean = this.ctx.resolutions.defer(true);
         const header: ForInStmt* = repeated.header.as_for_in();
+        this.runs_here(repeated.collection);
         this.resolver.enter_scope(ScopeKind::Block, "<block>", repeated.header.span);
         this.walk_iterated(repeated.header, header);
         this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", repeated.header.span);
@@ -3378,7 +3379,14 @@ type struct NameResolver {
 
     /// The names seen where the walk is.
     names_here(&this) -> PlacedNames {
-        return PlacedNames { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), end: this.resolver.last_declared() };
+        return PlacedNames { module: this.resolver.current_module_path(), scope: this.resolver.get_current_scope_id(), end: this.resolver.last_declared(), this_means: this.this_means };
+    }
+
+    /// Say that `e`, which stands where the walk is, runs while compiling: code
+    /// it makes from a text is read as written here.
+    runs_here(mut &this, e: ExpressionNode*) -> void {
+        this.ctx.resolutions.note_run();
+        this.ctx.resolutions.place(e.id, this.names_here());
     }
 
     /// Resolve the names of `body`, a function's, written at `place`: the
@@ -4540,6 +4548,13 @@ implement trait Walk for struct NameResolver {
         // declared first.
         mut sym_id: SymbolID = this.resolver.lookup_value(
             node.name, this.resolver.current_scope);
+        // A macro is known where its call is written.
+        if (sym_id.is_valid() && this.macro_callee != e && this.resolver.is_around_text(node.name, sym_id, this.resolver.current_scope)
+                && !this.names_macro(this.resolver.get_symbol(this.resolver.value_target(sym_id)).def)) {
+            this.ctx.resolutions.read_as(e.id, Reading::WherePut(this.callee == e));
+            this.stamp_type_argument_list(&node.generic_args);
+            return;
+        }
         if (!sym_id.is_valid()) {
             // A type is not a value.  Asking whether the name binds a type
             // chooses the message only - the answer is a refusal either way.
@@ -4549,8 +4564,7 @@ implement trait Walk for struct NameResolver {
                 this.stamp_type_argument_list(&node.generic_args);
                 return;
             }
-            // What code that is put somewhere later names may be there.  A
-            // macro is known where its call is written.
+            // What code that is put somewhere later names may be there.
             if (this.in_placed && this.macro_callee != e) {
                 this.ctx.resolutions.read_as(e.id, Reading::WherePut(this.callee == e));
                 this.stamp_type_argument_list(&node.generic_args);
@@ -4664,15 +4678,19 @@ implement trait Walk for struct NameResolver {
 
     /// A `#` runs a function: a macro has no code of its own to run.
     walk_run(mut &this, e: ExpressionNode*, node: RunExpr*) -> void {
-        this.ctx.resolutions.note_run();
         const callee: ExpressionNode* = ExpressionNode::call_of(node.call).callee;
         this.run_callee = callee;
         if (node.reports().is_some()) {
             this.walk_expr(callee);
             const written: &[ExpressionNode*] = &ExpressionNode::call_of(node.call).arguments;
-            for (mut i: i64 = 0; i < written.length(); i++) { this.walk_expr(NamedArgumentExpr::value_of(written[i])); }
+            for (mut i: i64 = 0; i < written.length(); i++) {
+                const given: ExpressionNode* = NamedArgumentExpr::value_of(written[i]);
+                this.runs_here(given);
+                this.walk_expr(given);
+            }
             return;
         }
+        this.runs_here(node.call);
         RunExpr::walk_children(node, this);
         const called: DefId = this.macro_called(callee);
         if (!called.is_valid()) { return; }
@@ -4724,16 +4742,12 @@ implement trait Walk for struct NameResolver {
     /// same one: no loop around it is around what it is pasted into, and it has
     /// nothing to return from.
     walk_code(mut &this, e: ExpressionNode*, node: CodeExpr*) -> void {
-        const deferred: boolean = this.ctx.resolutions.defer(this.ctx.resolutions.is_deferred() || node.is_template());
-        const returned: CodeReturns = this.returns;
-        const repeated: boolean = this.in_loop;
-        const (placed, code): (boolean, boolean) = (this.in_placed, this.in_code);
-        this.in_code = true;
         if (node.is_template()) {
-            this.returns = CodeReturns::FromPlaced;
-            this.in_loop = false;
-            this.in_placed = true;
+            this.walk_placed(node.code, &node.parameters, e.span);
+            return;
         }
+        const around: boolean = this.in_code;
+        this.in_code = true;
         match (node.code) {
             PieceOfCode::Block(block)      => { this.walk_code_block(block, &node.parameters, e.span); }
             PieceOfCode::Expression(value) => { this.walk_expr(value); }
@@ -4744,11 +4758,7 @@ implement trait Walk for struct NameResolver {
                 this.ctx.resolutions.hold_type(e.id, before);
             }
         }
-        this.in_placed = placed;
-        this.in_code = code;
-        this.in_loop = repeated;
-        this.returns = returned;
-        this.ctx.resolutions.defer(deferred);
+        this.in_code = around;
     }
 
     visits(mut &this, e: ExpressionNode*) -> boolean {
@@ -5008,6 +5018,7 @@ implement trait Walk for struct NameResolver {
             }
             CompileTimeForm::If(choice) => {
                 const outside: boolean = this.ctx.resolutions.defer(true);
+                this.runs_here(choice.condition);
                 this.walk_expr(choice.condition);
                 this.walk_entries(&choice.chosen, "#if");
                 this.walk_entries(&choice.otherwise, "#if");
@@ -5017,6 +5028,14 @@ implement trait Walk for struct NameResolver {
             CompileTimeForm::For(repeated) if (repeated.header != null) => {
                 this.walk_repeated_code(repeated);
                 return;
+            }
+            CompileTimeForm::Const(declared) => {
+                const value: ExpressionNode* = match (declared.kind) {
+                    DeclKind::Variable(variable) => { variable.initializer }
+                    DeclKind::Destructure(taken) => { taken.initializer }
+                    _                            => { null }
+                };
+                if (value != null) { this.runs_here(value); }
             }
             _ => { }
         }

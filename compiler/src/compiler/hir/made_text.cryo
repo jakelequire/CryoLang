@@ -1,0 +1,61 @@
+/// Code made from a text while compiling: `#block::parse(text)`.
+///
+/// It is written where the code that makes it runs, and is new tree: its nodes
+/// come after every one there was, its names are resolved once, as the text is
+/// read, and from then on it is code as any other.  The text is held as a file
+/// of its own, so whatever is wrong in it is shown on its own lines.
+
+namespace compiler::hir::made_text;
+
+import compiler::ast::{ CodeAnnotation, CodeKind, NodeNumbering, PieceOfCode };
+import compiler::diag::{ DiagnosticSnapshot, PastedFrom, SourceSpan };
+import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirGivenCode, HirLowering, HirPlace, HirRunPlace };
+import compiler::names::{ SymbolID };
+import compiler::parser::{ Parser };
+import compiler::passes::{ ConfigGatingPasses };
+import compiler::resolver::{ NameResolver, PlacedNames };
+import compiler::utils::{ OrderedJobs };
+
+implement struct HirLowering {
+    /// The code of `kind` that `text`, held as the file `file`, spells, made at
+    /// `made_at` by what runs at `place`, which is written at `run`; none where
+    /// it spells none, once that is reported.
+    code_of_text(mut &this, kind: CodeKind, text: string, file: string, made_at: SourceSpan, place: &HirRunPlace, run: SourceSpan) -> Option<HirGivenCode> {
+        const names: PlacedNames = match (this.answers.table().placed_at(place.written)) {
+            Option::Some(seen) => { seen }
+            Option::None       => {
+                this.ctx.diagnostics.ice_at("a text is made into code where no names are known", run);
+                return Option::None;
+            }
+        };
+        OrderedJobs::take_turn();
+        this.ctx.module_graph.read_as_part(file, run.file);
+        const from: PastedFrom* = PastedFrom::of_text(made_at, run);
+        this.ctx.diagnostics.begin_text(file, from);
+        const read: Option<PieceOfCode> = this.read_text(kind, text, file, &names);
+        this.ctx.diagnostics.end_text();
+        const piece: PieceOfCode = read?;
+        mut written: HirPlace = HirPlace::outside(this.environments.open_made(place.environment, &[], HirCapturedId { index: 0 }, &[], &[]));
+        written.pasted = from;
+        written.maker = new CodeMaker { name: "", declared: made_at, is_text: true };
+        return Option::Some(HirGivenCode {
+            name: SymbolID::invalid(), taken: new CodeAnnotation { kind: kind, parameters: [], lists_parameters: false, span: made_at },
+            code: HirCode { piece: piece, place: written }, block: null,
+        });
+    }
+
+    /// The tree of `text`, which is the file `file`, with what each name in it
+    /// means where `names` are seen.
+    private read_text(mut &this, kind: CodeKind, text: string, file: string, names: &PlacedNames) -> Option<PieceOfCode> {
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        const read: Option<PieceOfCode> = Parser::parse_text(text, file, kind, this.ctx.source);
+        this.ctx.resolutions.reserve_nodes(NodeNumbering::close());
+        this.answers.make_room();
+        const piece: PieceOfCode = read?;
+        ConfigGatingPasses::gate(piece, this.ctx.source);
+        mut resolver: NameResolver = NameResolver::new(this.ctx.resolver, this.ctx);
+        resolver.resolve_text(piece, names);
+        return if (this.ctx.diagnostics.errors_since(before) == 0) { Option::Some(piece) } else { Option::None };
+    }
+}

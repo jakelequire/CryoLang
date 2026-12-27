@@ -62,6 +62,19 @@ type enum GivenByRun {
     Code(HirExpressionId);
 }
 
+/// Code of a body that is running.
+type struct RunningCode {
+    called: HirExpressionId;
+    /// Where the program has it run.
+    span:   SourceSpan;
+}
+
+/// What was running before a run.
+type struct AroundRun {
+    checker: mut BodyChecker*;
+    running: Option<RunningCode>;
+}
+
 /// Code that runs while compiling, its types decided.
 type struct CheckedCode {
     given:  TypeRef;
@@ -159,22 +172,33 @@ implement struct BodyChecker {
         return this.choose(id, place);
     }
 
-    /// Have `runner` run `called`, which may ask this check about the code of
-    /// the body.
-    private run_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer<StaticData> {
-        const around: mut BodyChecker* = this.ctx.running_in;
+    /// Say that `called` runs for `span` until `end_run`, and may ask this check
+    /// about the code of the body.
+    private begin_run(mut &this, called: HirExpressionId, span: SourceSpan) -> AroundRun {
+        const around: AroundRun = AroundRun { checker: this.ctx.running_in, running: this.running };
         this.ctx.running_in = &this;
+        this.running = Option::Some(RunningCode { called: called, span: span });
+        return around;
+    }
+
+    private end_run(mut &this, around: AroundRun) -> void {
+        this.ctx.running_in = around.checker;
+        this.running = around.running;
+    }
+
+    /// Have `runner` run `called`.
+    private run_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer<StaticData> {
+        const around: AroundRun = this.begin_run(called, span);
         const given: CompileTimeAnswer<StaticData> = runner.run(&this.results, called, span);
-        this.ctx.running_in = around;
+        this.end_run(around);
         return given;
     }
 
     /// As by `run_here`, for the text that `called` gives.
     private text_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> Option<String> {
-        const around: mut BodyChecker* = this.ctx.running_in;
-        this.ctx.running_in = &this;
+        const around: AroundRun = this.begin_run(called, span);
         const given: Option<String> = runner.text(&this.results, called, span);
-        this.ctx.running_in = around;
+        this.end_run(around);
         return given;
     }
 
@@ -211,7 +235,7 @@ implement struct BodyChecker {
             this.run_checked(run, called, &code, span);
             return Option::Some(InsertedRun::Piece);
         }
-        if (this.is_message(code.given)) {
+        if (this.ctx.is_text(code.given)) {
             const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
             const written: Option<String> = this.text_here(runner, called, span);
             if (written.is_none() && this.ctx.diagnostics.errors_since(said) == 0) { this.ctx.const_table.times_lacking += 1; }
@@ -223,7 +247,7 @@ implement struct BodyChecker {
 
     /// Whether `$` inserts a value of type `given`: a piece of the program, or
     /// text that is a name.
-    is_inserted(&this, given: TypeRef) -> boolean { return this.ctx.type_arena.lookup(given).code_kind().is_some() || this.is_message(given); }
+    is_inserted(&this, given: TypeRef) -> boolean { return this.ctx.type_arena.lookup(given).code_kind().is_some() || this.ctx.is_text(given); }
 
     /// Say that `$` at `span` does not insert `shown`, a value of type `given`.
     refuse_inserted(&this, given: TypeRef, shown: string, span: SourceSpan) -> void {
@@ -275,10 +299,9 @@ implement struct BodyChecker {
         const span: SourceSpan = this.owner.expression(items).span;
         this.results.expressions[items.index as i64] = this.ctx.type_arena.get_void();
         const runner: virtual mut &CompileTimeRunner = this.check_code(called, span, TypeRef::invalid()).runner?;
-        const around: mut BodyChecker* = this.ctx.running_in;
-        this.ctx.running_in = &this;
+        const around: AroundRun = this.begin_run(called, span);
         const each: CompileTimeAnswer<[[StaticData]]> = runner.passes(&this.results, called, kept, span);
-        this.ctx.running_in = around;
+        this.end_run(around);
         return match (each) {
             CompileTimeAnswer::Given(passes) => {
                 mut shown: [[string]] = [];
@@ -336,7 +359,7 @@ implement struct BodyChecker {
     private message_of(mut &this, report: &HirReport, run: &HirRun, part: string, before: string, span: SourceSpan) -> Option<String> {
         const code: CheckedCode = this.check_code(run.called, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
-        if (this.is_message(code.given)) { return this.text_here(runner, run.called, span); }
+        if (this.ctx.is_text(code.given)) { return this.text_here(runner, run.called, span); }
         this.refuse_message(report, run, part, before, code.given);
         return Option::None;
     }
@@ -384,18 +407,6 @@ implement struct BodyChecker {
         }
         this.ctx.emit_diagnostic(said);
         if (report.reported == ReportedAs::Error) { this.ctx.diagnostics.note_refused_call(&span); }
-    }
-
-    /// Whether a value of type `given` is text a message can be: a `string`, a
-    /// `Str`, or what a format string gives.
-    private is_message(&this, given: TypeRef) -> boolean {
-        if (this.ctx.type_arena.kind_of(given) == TypeKind::String) { return true; }
-        const text: DefId = this.ctx.declared.wellknown(LangItem::Str);
-        if (text.is_valid() && given == this.ctx.decl_index.type_of_def(text)) { return true; }
-        const formatted: DefId = this.ctx.declared.wellknown(LangItem::FormatNew);
-        if (!formatted.is_valid()) { return false; }
-        const maker: OverloadId = this.ctx.decl_index.family_entries_of_def(formatted)[0];
-        return given == this.signature_rules().function(this.ctx.decl_index.entry_signature(maker)).return_type;
     }
 
     private refuse_message(&this, report: &HirReport, run: &HirRun, part: string, before: string, given: TypeRef) -> void {
