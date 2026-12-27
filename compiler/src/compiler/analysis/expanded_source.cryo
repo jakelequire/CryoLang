@@ -21,7 +21,7 @@ import compiler::ast::{
     WhileStmt, WrittenPath,
 };
 import compiler::analysis::{
-    BracketPairs, ConstantText, FilledText, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, TextPiece,
+    BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, TextPiece,
 };
 import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
 import compiler::hir::{
@@ -159,6 +159,20 @@ type struct FilledValue {
     /// Whether it is a closure that captures, which a parameter whose type is
     /// a function's takes and a variable of that type does not.
     is_capturing: boolean;
+    /// What in it is a variable of its own before it.
+    temporaries:  [HeldTemporary];
+}
+
+/// A part of a value that is written as a variable of its own, before the
+/// variable that is given the value.
+type struct PartWrittenApart {
+    span:       SourceSpan;
+    /// The variable, by its position in `FilledText.locals`.
+    local:      i64;
+    /// What it is given; none until the part is come to.
+    given:      Option<[TextPiece]>;
+    /// Whether what it is given is being written.
+    is_written: boolean;
 }
 
 /// An entry that stands in a list once each `#if` and `#for` among its entries
@@ -200,6 +214,8 @@ type struct ExpandedSource {
     values:  KnownValues;
     texts:   ConstantText;
     filled: FilledText;
+    /// The parts of the values being written that are variables of their own.
+    apart:  [PartWrittenApart];
     /// How many loops the text has so far.
     loops:  i64;
     /// How often something was met that decides code and that nothing decided.
@@ -234,7 +250,7 @@ type struct ExpandedSource {
             ctx: ctx, file: file, names: names, asked: asked, codes: [FilledCode::of_file()],
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
             pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
-            texts: ConstantText::of_file(names), filled: FilledText::new(), loops: 0, undecided: 0, nowhere: [],
+            texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [],
         };
     }
 
@@ -287,6 +303,7 @@ type struct ExpandedSource {
                     values.push(FilledValue {
                         steps:        ExpandedSource::steps_of(ctx.type_arena, results, site.values[j]),
                         is_capturing: ctx.type_arena.kind_of(given) != TypeKind::Function && ctx.type_resolver.call_signature_of(given).is_valid(),
+                        temporaries:  HeldTemporaries::of(ctx, owner, results, site.values[j]),
                     });
                 }
                 pasted.insert(site.id.index, FilledSite { called: piece.called, types: types, values: values });
@@ -566,6 +583,55 @@ type struct CodeFiller {
         line.push(TextPiece::Text(";\n"));
         line.push(TextPiece::Declares(local));
         return line;
+    }
+
+    /// What `value` is written as, and before it, added to `lines`, a variable for
+    /// each of `temporaries` in it, which live as long as what holds the value.
+    private value_held(&this, value: ExpressionNode*, temporaries: &[HeldTemporary], stands_alone: boolean, lines: mut &[TextPiece]) -> [TextPiece] {
+        const first: i64 = this.program.apart.length();
+        for (held in temporaries.iterate_references()) {
+            this.program.apart.push(PartWrittenApart { span: held.span, local: this.program.filled.declare("given", false), given: Option::None, is_written: false });
+        }
+        const written: [TextPiece] = this.expression(value, this.place, stands_alone);
+        for (mut i: i64 = 0; i < temporaries.length(); i++) {
+            const local: i64 = this.program.apart[first + i].local;
+            const given: [TextPiece] = match (this.program.apart[first + i].given.take()) {
+                Option::Some(given) => { given }
+                Option::None        => { continue; }
+            };
+            lines.push(TextPiece::Text(if (temporaries[i].is_changed) { "mut " } else { "const " }));
+            lines.push(TextPiece::Named(LocalUse { local: local, shorthand: "" }));
+            match (this.program.names.type_text(temporaries[i].held)) {
+                Option::Some(named) => { lines.push(TextPiece::Text(f": {named}".into_raw())); }
+                Option::None        => { }
+            }
+            lines.push(TextPiece::Text(" = "));
+            lines.append(&given);
+            lines.push(TextPiece::Text(";\n"));
+            lines.push(TextPiece::Declares(local));
+        }
+        this.program.apart.truncate(first);
+        return written;
+    }
+
+    /// The part written apart that `e` is, by its position; none for any other
+    /// code.  What pastes such a part is it.
+    private written_apart(&this, e: ExpressionNode*) -> Option<i64> {
+        if (this.program.apart.is_empty()) { return Option::None; }
+        const pasted: SourceSpan = match (this.code_inserted(e)) {
+            Option::Some(given) => {
+                match (given.argument.given) {
+                    PieceOfCode::Expression(code) => { code.span }
+                    _                             => { SourceSpan::none() }
+                }
+            }
+            Option::None        => { SourceSpan::none() }
+        };
+        for (mut i: i64 = this.program.apart.length() - 1; i >= 0; i--) {
+            const part: &PartWrittenApart = &this.program.apart[i];
+            if (!part.is_written && (part.span.is_where(&e.span) || part.span.is_where(&pasted))) { return Option::Some(i); }
+        }
+        return Option::None;
     }
 
     /// The statement that has a local hold `value`, given for the parameter
@@ -1233,6 +1299,8 @@ type struct CodeFiller {
         const last: DeclarationNode* = if (called.takes_any_number()) { called.parameters[called.parameters.length() - 1] } else { null };
         mut several: [TextPiece] = [];
         mut several_at: i64 = -1;
+        mut before_several: [TextPiece] = [];
+        const none_held: [HeldTemporary] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const declared: DeclarationNode* = called.parameters[chosen.parameters[i]];
             const parameter: VarDecl* = DeclarationNode::var_of(declared);
@@ -1247,14 +1315,20 @@ type struct CodeFiller {
                         Option::Some(filled) => { filled.values[values].is_capturing }
                         Option::None         => { false }
                     };
-                    values++;
+                    mut before: [TextPiece] = [];
                     mut given: [TextPiece] = [TextPiece::Text(steps)];
-                    given.append(&this.expression(value, this.place, steps == ""));
+                    given.append(&this.value_held(value, match (pasted) {
+                        Option::Some(filled) => { &filled.values[values].temporaries }
+                        Option::None         => { &none_held }
+                    }, steps == "", &before));
+                    values++;
                     if (parameter.is_several()) {
                         if (several_at < 0) { several_at = lines.length(); } else { several.push(TextPiece::Text(", ")); }
+                        before_several.append(&before);
                         several.append(&given);
                         continue;
                     }
+                    lines.append(&before);
                     lines.append(&this.parameter(declared, if (is_capturing) { null } else { parameter.type_annotation }, code, &given));
                 }
                 _ => { }
@@ -1264,7 +1338,8 @@ type struct CodeFiller {
             mut array: [TextPiece] = [TextPiece::Text("[")];
             array.append(&several);
             array.push(TextPiece::Text("]"));
-            const line: [TextPiece] = this.parameter(last, DeclarationNode::var_of(last).type_annotation, code, &array);
+            mut line: [TextPiece] = before_several;
+            line.append(&this.parameter(last, DeclarationNode::var_of(last).type_annotation, code, &array));
             const at: i64 = if (several_at < 0) { lines.length() } else { several_at };
             for (mut i: i64 = 0; i < line.length(); i++) { lines.insert(at + i, line[i]); }
         }
@@ -1507,6 +1582,17 @@ implement trait Walk for CodeFiller {
     /// What an expression was changed to stands in its place, and so does the
     /// value of one that reads a name the text does not have.
     visits(mut &this, e: ExpressionNode*) -> boolean {
+        match (this.written_apart(e)) {
+            Option::Some(part) => {
+                this.program.apart[part].is_written = true;
+                const given: [TextPiece] = this.expression(e, this.place, true);
+                this.program.apart[part].given = Option::Some(given);
+                const (start, end): (i64, i64) = this.extent(e);
+                this.put(start, end, [TextPiece::Local(LocalUse { local: this.program.apart[part].local, shorthand: this.shorthand })]);
+                return false;
+            }
+            Option::None       => { }
+        }
         match (this.changed(e)) {
             Option::Some(piece) => {
                 this.put_value(e, &piece, this.stands_alone(e));

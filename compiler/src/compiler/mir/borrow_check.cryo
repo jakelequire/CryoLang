@@ -6,7 +6,7 @@
 namespace compiler::mir::borrow_check;
 
 import compiler::declarations::{ InstanceTypes, SoughtFuture };
-import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, PastedFrom, SourceSpan };
 import compiler::typeck::{ ClosureRefusals, CompilationContext };
 import compiler::thir::{
     ExpressionId, LocalId, LocalKind, PatternId, ScopeId, ScopeKind, ThirBlock, ThirBody, ThirCall, ThirCallee, ThirExpression, ThirExpressionKind, ThirLocal, ThirPatternKind,
@@ -771,13 +771,27 @@ type struct BorrowCheck {
             Option::Some(last) => { last }
             Option::None       => { return; }
         };
-        match (this.outlived_in(value, BorrowCheck::end_of(block))) {
-            Option::Some(temporary) => {
+        const temporary: ExpressionId = match (this.outlived_in(value, BorrowCheck::end_of(block))) {
+            Option::Some(made) => { made }
+            Option::None       => { return; }
+        };
+        match (this.macro_giving(value, span)) {
+            Option::Some(name) => {
+                this.refuse_kept(f"what `{name}!` gives", span, f"what `{name}!` gives keeps the borrow", temporary, "the macro's code", "the macro's code ends");
+            }
+            Option::None       => {
                 this.refuse_kept(String::from("the value of this block"), span, String::from("the value of this block keeps the borrow"),
                     temporary, "the block", "the block ends");
             }
-            Option::None            => { }
         }
+    }
+
+    /// The macro called at `call` whose own code `value` is; none for a value
+    /// that no macro called there wrote.
+    private macro_giving(&this, value: ExpressionId, call: SourceSpan) -> Option<string> {
+        const pasted: PastedFrom* = this.source.expression(value).span.pasted;
+        if (pasted == null || pasted.is_made || pasted.pass != null || pasted.version != null || !pasted.call.equals(&call)) { return Option::None; }
+        return Option::Some(pasted.name);
     }
 
     /// The scope whose end is the end of all that is made in `block`.
@@ -876,7 +890,6 @@ type struct BorrowCheck {
     }
 
     /// Add the owning temporaries that what lies at `place` points into.
-    /// What an address leads to is not asked: it need not be of the same life.
     private add_held_at(&this, place: ExpressionId, found: mut &[ExpressionId]) -> void {
         match (&this.source.expression(place).kind) {
             ThirExpressionKind::Field(owner, _) | ThirExpressionKind::Index(owner, _) => { this.add_held_at(owner, found); }
@@ -886,8 +899,23 @@ type struct BorrowCheck {
                     Option::None         => { }
                 }
             }
-            ThirExpressionKind::Global(_) | ThirExpressionKind::Dereference(_, _)     => { }
+            ThirExpressionKind::Global(_)                                             => { }
+            ThirExpressionKind::Dereference(address, _)                               => { this.add_held_behind(address, found); }
             _                                                                         => { this.add_held(place, found); }
+        }
+    }
+
+    /// Add the owning temporaries that what lies at the address `address` gives
+    /// points into: that is in what a borrow is of, which a call may give a part
+    /// of, as `[]` gives an element.
+    private add_held_behind(&this, address: ExpressionId, found: mut &[ExpressionId]) -> void {
+        const written: &ThirExpression = this.source.expression(address);
+        match (&written.kind) {
+            ThirExpressionKind::Borrow(place, _)                       => { this.add_held_at(place, found); }
+            ThirExpressionKind::Call(_) | ThirExpressionKind::Convert(_, _) => {
+                for (part in written.kind.children()) { this.add_held_behind(part, found); }
+            }
+            _                                                          => { }
         }
     }
 
