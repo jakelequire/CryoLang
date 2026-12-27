@@ -1984,6 +1984,26 @@ The value is given to `this`, borrowed where that is a reference, and the rest i
 
 **Seeing what a call becomes.** `cryo expand` prints a file with its calls filled in ([section 24.1](#241-commands)). A debugger is shown a macro as a function whose code stands in line at the call: it steps into the macro's own lines or over them, stops at the macro by its name or at a line of it, and shows the code a call gives in the function that wrote it.
 
+#### Macros a Library Offers
+
+A macro of a library runs its code in the program that calls it, so what a new version of the library may change needs saying. The library's version says it, as for everything else a library offers ([section 23.5](#235-dependencies)).
+
+**What a version promises.** Until the next version that may break a program, for each macro the library lets other packages name:
+
+- its name and where it is imported from;
+- every call that is accepted. The names of its parameters are part of that, since a call may give arguments by name, and so are their order, the kind of code each takes, the bounds of its type parameters, and whether it may be called on a value;
+- the type of what a call gives, and what the documentation says the call does: how often and in what order it runs the code it is given, and whether it may return from the caller's function.
+
+A new version may take more: another macro of the same name for a call that was refused before, or a bound left out. A macro that refuses a call it accepted, with an `#error` of its own as much as by its parameters, breaks the programs that make it.
+
+**What it does not promise.** The code a macro writes is the library's own business, as the body of a function is: which functions it calls, what `cryo expand` prints, and the wording of its errors. What it writes may name what is `private` or `internal` in the library, so a macro never makes a helper public, and the helper may change with the macro.
+
+The private and the internal fields of a library's types are not promised either, although `fields_of` lists them: code that goes through the fields of another package's type is to expect fields it has not seen.
+
+**What its documentation says.** What a caller cannot see from the call: whether a block runs more than once or not at all, whether the macro returns from the function around it, and, where its code runs while compiling, which files, programs or hosts it reaches.
+
+**What it may reach while compiling.** Code a library runs while compiling runs on the machine that builds the program, with all that whoever builds may do ([section 3.1](#31-running-code-while-compiling)). Building a program is trusting the packages it depends on, as running it is ([section 23.5](#235-dependencies)).
+
 ---
 
 ## 5. Operators
