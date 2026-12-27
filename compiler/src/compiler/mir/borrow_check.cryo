@@ -9,8 +9,8 @@ import compiler::declarations::{ InstanceTypes, SoughtFuture };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ ClosureRefusals, CompilationContext };
 import compiler::thir::{
-    ExpressionId, LocalId, LocalKind, ScopeKind, ThirBlock, ThirBody, ThirCall, ThirCallee, ThirExpression, ThirExpressionKind, ThirLocal, ThirPatternKind,
-    ThirStatementKind,
+    ExpressionId, LocalId, LocalKind, PatternId, ScopeId, ScopeKind, ThirBlock, ThirBody, ThirCall, ThirCallee, ThirExpression, ThirExpressionKind, ThirLocal, ThirPatternKind,
+    ThirStatement, ThirStatementKind,
 };
 import compiler::mir::{
     Flow, FlowAnalysis, FlowJoin, Liveness, MirBody, MirCallee, MirFunction, MirLocal, MirLocalId, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue,
@@ -188,10 +188,13 @@ type struct BorrowCheck {
     source:  ThirBody*;
     body:    MirBody*;
     refused: mut &[Diagnostic];
+    /// By local, the value its name stands for a part of, where that is
+    /// followed.
+    sources: [Option<ExpressionId>];
 
     /// Add what is refused in `body`, built from `source`, to `refused`.
     static run(ctx: mut CompilationContext*, source: ThirBody*, body: MirBody*, refused: mut &[Diagnostic]) -> void {
-        mut check: BorrowCheck = BorrowCheck { ctx: ctx, source: source, body: body, refused: refused };
+        mut check: BorrowCheck = BorrowCheck { ctx: ctx, source: source, body: body, refused: refused, sources: [] };
         check.kept_temporaries();
         check.returned_references();
         check.pinned_moves();
@@ -633,26 +636,85 @@ type struct BorrowCheck {
     // ---- Borrows of temporaries ----
 
     private kept_temporaries(mut &this) -> void {
+        this.name_sources();
         for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
             match (&this.source.expressions[i].kind) {
-                ThirExpressionKind::Block(block) => { this.declared_borrows(&block); }
-                ThirExpressionKind::Assign(place, value) => {
-                    const temporary: ExpressionId = match (this.borrowed_temporary(value)) {
-                        Option::Some(made) if (this.may_carry_borrow(this.type_of(place))) => { made }
-                        _                                                                 => { continue; }
-                    };
-                    const at: SourceSpan = this.source.expression(place).span;
-                    match (&this.source.expression(place).kind) {
-                        ThirExpressionKind::Local(name) => {
-                            const spelled: string = this.spelling(name);
-                            this.refuse_kept(f"`{spelled}`", at, f"`{spelled}` keeps the borrow", temporary, "this assignment", "the assignment ends");
-                        }
-                        _ => {
-                            this.refuse_kept(String::from("the place assigned"), at, String::from("this place keeps the borrow"), temporary, "this assignment", "the assignment ends");
+                ThirExpressionKind::Block(block)         => {
+                    this.declared_borrows(&block);
+                    this.given_borrow(&block, this.source.expressions[i].span);
+                }
+                ThirExpressionKind::Assign(place, value) => { this.assigned_borrow(place, value, this.source.expressions[i].scope); }
+                _                                        => { }
+            }
+        }
+    }
+
+    /// Find what each name leads to that is given a part of a value without
+    /// being refused for it: one a `match` binds, and one whose declaration
+    /// keeps its temporaries.
+    private name_sources(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.source.locals.length(); i++) { this.sources.push(Option::None); }
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                ThirExpressionKind::Match(chosen) => {
+                    for (mut a: i64 = 0; a < chosen.arms.length(); a++) {
+                        for (mut p: i64 = 0; p < chosen.arms[a].patterns.length(); p++) { this.lead_to(chosen.arms[a].patterns[p], chosen.subject); }
+                    }
+                }
+                ThirExpressionKind::Block(block)  => {
+                    for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                        match (&block.statements[s].kind) {
+                            ThirStatementKind::Let(pattern, Option::Some(given)) if (this.keeps_temporaries(&block.statements[s])) => { this.lead_to(pattern, given); }
+                            _                                                                                                      => { }
                         }
                     }
                 }
-                _ => { }
+                _                                 => { }
+            }
+        }
+    }
+
+    private lead_to(mut &this, pattern: PatternId, value: ExpressionId) -> void {
+        mut names: [LocalId] = [];
+        this.names_in(pattern, &names);
+        for (name in names) { this.sources[name.index as i64] = Option::Some(value); }
+    }
+
+    /// Add the names `pattern` binds to `names`.
+    private names_in(&this, pattern: PatternId, names: mut &[LocalId]) -> void {
+        match (&this.source.pattern(pattern).kind) {
+            ThirPatternKind::Binding(local, _) => { names.push(local); }
+            ThirPatternKind::Variant(_, held)  => { for (part in held.iterate_references()) { this.names_in(*part, names); } }
+            ThirPatternKind::Fields(fields)    => { for (part in fields.iterate_references()) { this.names_in(part.pattern, names); } }
+            ThirPatternKind::Behind(led_to)    => { this.names_in(led_to, names); }
+            _                                  => { }
+        }
+    }
+
+    /// Whether the temporaries of the declaration `statement` live as long as
+    /// what it declares.
+    private keeps_temporaries(&this, statement: &ThirStatement) -> boolean {
+        return match (this.source.scope(statement.scope).kind) {
+            ScopeKind::BlockTemporaries => { true }
+            _                           => { false }
+        };
+    }
+
+    /// `value` is assigned to `place` by what gives up its temporaries with
+    /// `statement`.
+    private assigned_borrow(mut &this, place: ExpressionId, value: ExpressionId, statement: ScopeId) -> void {
+        const temporary: ExpressionId = match (this.outlived_in(value, statement)) {
+            Option::Some(made) => { made }
+            Option::None       => { return; }
+        };
+        const at: SourceSpan = this.source.expression(place).span;
+        match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Local(name) => {
+                const spelled: string = this.spelling(name);
+                this.refuse_kept(f"`{spelled}`", at, f"`{spelled}` keeps the borrow", temporary, "this assignment", "the assignment ends");
+            }
+            _                               => {
+                this.refuse_kept(String::from("the place assigned"), at, String::from("this place keeps the borrow"), temporary, "this assignment", "the assignment ends");
             }
         }
     }
@@ -660,34 +722,80 @@ type struct BorrowCheck {
     private declared_borrows(mut &this, block: &ThirBlock) -> void {
         for (mut s: i64 = 0; s < block.statements.length(); s++) {
             match (&block.statements[s].kind) {
-                ThirStatementKind::Let(pattern, value) => {
-                    const name: LocalId = match (&this.source.pattern(pattern).kind) {
-                        ThirPatternKind::Binding(local, _) => { local }
-                        _                                 => { continue; }
-                    };
-                    const given: ExpressionId = match (value) {
-                        Option::Some(written) => { written }
-                        Option::None          => { continue; }
-                    };
-                    // The temporaries of a declaration that keeps them live
-                    // as long as the local.
-                    const kept: boolean = match (this.source.scope(block.statements[s].scope).kind) {
-                        ScopeKind::BlockTemporaries => { true }
-                        _                           => { false }
-                    };
-                    const local: &ThirLocal = this.source.local(name);
-                    if (kept) { continue; }
-                    const spelled: string = this.spelling(name);
-                    match (this.borrowed_temporary(given)) {
-                        Option::Some(temporary) if (this.may_carry_borrow(local.local_type)) => {
-                            this.refuse_kept(f"`{spelled}`", local.name_span, f"`{spelled}` keeps the borrow", temporary, "its declaration", "the declaration ends");
-                        }
-                        _ => { }
-                    }
-                }
-                _ => { }
+                ThirStatementKind::Let(pattern, Option::Some(given)) => { this.declared_borrow(pattern, given); }
+                _                                                    => { }
             }
         }
+    }
+
+    /// `value` is given to the names of `pattern`.  One that takes a value
+    /// apart where its parts are written gives each part to its own names.
+    private declared_borrow(mut &this, pattern: PatternId, value: ExpressionId) -> void {
+        match (&this.source.pattern(pattern).kind) {
+            ThirPatternKind::Fields(fields) => {
+                match (&this.source.expression(value).kind) {
+                    ThirExpressionKind::Tuple(parts)  => {
+                        for (field in fields.iterate_references()) { this.declared_borrow(field.pattern, parts[field.field]); }
+                        return;
+                    }
+                    ThirExpressionKind::Struct(parts) => {
+                        for (field in fields.iterate_references()) {
+                            for (part in parts.iterate_references()) { if (part.field == field.field) { this.declared_borrow(field.pattern, part.value); } }
+                        }
+                        return;
+                    }
+                    _                                 => { }
+                }
+            }
+            _                               => { }
+        }
+        mut names: [LocalId] = [];
+        this.names_in(pattern, &names);
+        for (name in names) {
+            const local: &ThirLocal = this.source.local(name);
+            if (!this.has_room_for_address(local.local_type)) { continue; }
+            const temporary: ExpressionId = match (this.outlived_in(value, local.scope)) {
+                Option::Some(made) => { made }
+                Option::None       => { return; }
+            };
+            const spelled: string = this.spelling(name);
+            this.refuse_kept(f"`{spelled}`", local.name_span, f"`{spelled}` keeps the borrow", temporary, "its declaration", "the declaration ends");
+            return;
+        }
+    }
+
+    /// The value of `block`, written at `span`, outlives the temporaries that
+    /// are made in the block.
+    private given_borrow(mut &this, block: &ThirBlock, span: SourceSpan) -> void {
+        const value: ExpressionId = match (block.value) {
+            Option::Some(last) => { last }
+            Option::None       => { return; }
+        };
+        match (this.outlived_in(value, BorrowCheck::end_of(block))) {
+            Option::Some(temporary) => {
+                this.refuse_kept(String::from("the value of this block"), span, String::from("the value of this block keeps the borrow"),
+                    temporary, "the block", "the block ends");
+            }
+            Option::None            => { }
+        }
+    }
+
+    /// The scope whose end is the end of all that is made in `block`.
+    private static end_of(block: &ThirBlock) -> ScopeId { return block.kept.unwrap_or(block.scope); }
+
+    /// Whether `temporary` is released when `around` ends, or before.
+    private dies_with(&this, temporary: ExpressionId, around: ScopeId) -> boolean {
+        mut at: Option<ScopeId> = Option::Some(this.source.expression(temporary).scope);
+        while (true) {
+            match (at) {
+                Option::Some(scope) => {
+                    if (scope == around) { return true; }
+                    at = this.source.scope(scope).parent;
+                }
+                Option::None        => { return false; }
+            }
+        }
+        return false;
     }
 
     /// E0460: `subject`, written at `keeper`, would point into `temporary`.
@@ -699,50 +807,110 @@ type struct BorrowCheck {
         this.refused.push(diagnostic.help("bind the temporary to a local of its own first, and borrow that local"));
     }
 
-    /// Whether a value of type `t` could carry a borrow on: it is the future
-    /// of an `async` function, which keeps what the function was given, or
-    /// holds one; or it has room for an address, and owns nothing that would
-    /// make it a value of its own.
+    private has_room_for_address(&this, t: TypeRef) -> boolean { return !OwnershipQuery::cannot_hold_address(this.ctx.type_arena, this.ctx.generic_registry, t); }
+
+    /// Whether what a call gives, of type `t`, could carry on a borrow the
+    /// call was given: it is the future of an `async` function, which keeps
+    /// what the function was given, or holds one; or it has room for an
+    /// address, and owns nothing that would make it a value of its own.
     private may_carry_borrow(&this, t: TypeRef) -> boolean {
         if (this.ctx.needs_release_given(&this.body.copied, t)) { return InstanceTypes { ctx: this.ctx }.future_in(t, SoughtFuture::Any).is_some(); }
-        return !OwnershipQuery::cannot_hold_address(this.ctx.type_arena, this.ctx.generic_registry, t);
+        return this.has_room_for_address(t);
     }
 
-    /// The owning temporary that `value` borrows, reached through values
-    /// that could carry the borrow on to it.
-    private borrowed_temporary(&this, value: ExpressionId) -> Option<ExpressionId> {
-        match (&this.source.expression(value).kind) {
-            ThirExpressionKind::Call(call) => {
-                for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-                    const found: Option<ExpressionId> = this.carried_temporary(call.arguments[i]);
-                    if (found.is_some()) { return found; }
+    /// The first temporary `value` points into that is released when `around`
+    /// ends, or before.
+    private outlived_in(&this, value: ExpressionId, around: ScopeId) -> Option<ExpressionId> {
+        for (temporary in this.held_in(value)) { if (this.dies_with(temporary, around)) { return Option::Some(temporary); } }
+        return Option::None;
+    }
+
+    /// The owning temporaries that `value` points into, in itself or in a
+    /// part of it.  One that dies with a block on the way is that block's to
+    /// refuse, and is left out.
+    private held_in(&this, value: ExpressionId) -> [ExpressionId] {
+        mut found: [ExpressionId] = [];
+        this.add_held(value, &found);
+        return found;
+    }
+
+    private add_held(&this, value: ExpressionId, found: mut &[ExpressionId]) -> void {
+        if (!this.has_room_for_address(this.type_of(value))) { return; }
+        const written: &ThirExpression = this.source.expression(value);
+        match (&written.kind) {
+            ThirExpressionKind::Borrow(place, _)    => { this.add_borrowed(place, found); }
+            // What is read is a part of the value the place lies in.
+            ThirExpressionKind::Copy(place) | ThirExpressionKind::Move(place) => { this.add_held_at(place, found); }
+            ThirExpressionKind::Block(block)        => {
+                match (block.value) {
+                    Option::Some(last) => {
+                        for (temporary in this.held_in(last)) { if (!this.dies_with(temporary, BorrowCheck::end_of(&block))) { found.push(temporary); } }
+                    }
+                    Option::None       => { }
                 }
-                return Option::None;
             }
-            ThirExpressionKind::Borrow(place, _)    => { return this.released_temporary(place); }
-            ThirExpressionKind::Convert(address, _) => { return this.carried_temporary(address); }
-            _ => { return Option::None; }
+            ThirExpressionKind::If(choice)          => {
+                this.add_held(choice.then, found);
+                match (choice.otherwise) {
+                    Option::Some(other) => { this.add_held(other, found); }
+                    Option::None        => { }
+                }
+            }
+            ThirExpressionKind::Match(chosen)       => { for (arm in chosen.arms.iterate_references()) { this.add_held(arm.body, found); } }
+            ThirExpressionKind::StaticMatch(chosen) => { for (arm in chosen.arms.iterate_references()) { this.add_held(arm.body, found); } }
+            ThirExpressionKind::Call(_) | ThirExpressionKind::Await(_) => { this.add_carried(value, found); }
+            _                                       => { for (part in written.kind.children()) { this.add_held(part, found); } }
         }
     }
 
-    private carried_temporary(&this, value: ExpressionId) -> Option<ExpressionId> {
-        const found: ExpressionId = this.borrowed_temporary(value)?;
-        return if (this.may_carry_borrow(this.type_of(value))) { Option::Some(found) } else { Option::None };
+    /// Add the owning temporaries the call `value` was given that what it
+    /// gives could point into.
+    private add_carried(&this, value: ExpressionId, found: mut &[ExpressionId]) -> void {
+        const given: TypeRef = this.type_of(value);
+        if (!this.may_carry_borrow(given)) { return; }
+        for (part in this.source.expression(value).kind.children()) {
+            for (temporary in this.held_in(part)) {
+                if (OwnershipQuery::can_point_into(this.ctx.type_arena, this.ctx.generic_registry, given, this.type_of(temporary))) { found.push(temporary); }
+            }
+        }
     }
 
-    /// The value nothing names that `place` lies in, when it has something
-    /// to release, or the one an address on the way to `place` borrows.
-    private released_temporary(&this, place: ExpressionId) -> Option<ExpressionId> {
-        mut at: ExpressionId = place;
-        loop {
-            match (&this.source.expression(at).kind) {
-                ThirExpressionKind::Field(owner, _)         => { at = owner; }
-                ThirExpressionKind::Dereference(address, _) => { return this.carried_temporary(address); }
-                ThirExpressionKind::Call(_) | ThirExpressionKind::Struct(_) | ThirExpressionKind::Variant(_, _) => {
-                    return if (this.ctx.needs_release_given(&this.body.copied, this.type_of(at))) { Option::Some(at) } else { Option::None };
+    /// Add the owning temporaries that what lies at `place` points into.
+    /// What an address leads to is not asked: it need not be of the same life.
+    private add_held_at(&this, place: ExpressionId, found: mut &[ExpressionId]) -> void {
+        match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Field(owner, _) | ThirExpressionKind::Index(owner, _) => { this.add_held_at(owner, found); }
+            ThirExpressionKind::Local(name)                                           => {
+                match (this.sources[name.index as i64]) {
+                    Option::Some(source) => { this.add_held_at(source, found); }
+                    Option::None         => { }
                 }
-                _ => { return Option::None; }
             }
+            ThirExpressionKind::Global(_) | ThirExpressionKind::Dereference(_, _)     => { }
+            _                                                                         => { this.add_held(place, found); }
+        }
+    }
+
+    /// Add the value nothing names that `place` lies in, when it has
+    /// something to release; or what it points into, or the address on the
+    /// way to `place` does.
+    private add_borrowed(&this, place: ExpressionId, found: mut &[ExpressionId]) -> void {
+        match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Field(owner, _) | ThirExpressionKind::Index(owner, _) => { this.add_borrowed(owner, found); }
+            ThirExpressionKind::Dereference(address, _)                               => { this.add_held(address, found); }
+            // Each lies in the program, which never releases it.
+            ThirExpressionKind::Global(_) | ThirExpressionKind::Constant(_)           => { }
+            // A name a pattern gave stands for a part of what was matched,
+            // where that lies.
+            ThirExpressionKind::Local(name) if (this.source.local(name).kind == LocalKind::Pattern) => {
+                match (this.sources[name.index as i64]) {
+                    Option::Some(source) => { this.add_borrowed(source, found); }
+                    Option::None         => { }
+                }
+            }
+            ThirExpressionKind::Local(_)                                              => { }
+            _ if (this.ctx.needs_release_given(&this.body.copied, this.type_of(place))) => { found.push(place); }
+            _                                                                         => { this.add_held(place, found); }
         }
     }
 }
