@@ -146,6 +146,8 @@ type struct DiagRenderer {
     config:          RenderConfig;
     cached_files:    [string];
     cached_contents: [string];
+    /// Where each line of each of those starts, and where one more would.
+    private line_starts: [[i64]];
     file_index:      HashMap<string, i64, GlobalAllocator, FnvHasher>;
     /// Those of the files that are texts made while compiling.
     made_texts:      [MadeText];
@@ -156,6 +158,7 @@ type struct DiagRenderer {
             config:          config,
             cached_files:    [],
             cached_contents: [],
+            line_starts:     [],
             file_index:      HashMap::<string, i64, GlobalAllocator, FnvHasher>::new(),
             made_texts:      [],
             out:             null,
@@ -191,7 +194,9 @@ type struct DiagRenderer {
     hold_source(mut &this, filepath: string, content: string) -> void {
         const idx: i64 = this.cached_files.length() as i64;
         this.cached_files.push(filepath);
-        this.cached_contents.push(content + Lexer::text_start(Str::from(content)));
+        const text: string = content + Lexer::text_start(Str::from(content));
+        this.cached_contents.push(text);
+        this.line_starts.push(DiagRenderer::starts_of_lines(text));
         this.file_index.insert(filepath, idx);
     }
 
@@ -284,20 +289,20 @@ type struct DiagRenderer {
         return shown;
     }
 
+    private static starts_of_lines(text: string) -> [i64] {
+        const length: i64 = text.length() as i64;
+        mut starts: [i64] = [0];
+        for (mut at: i64 = 0; at < length; at++) {
+            if (text[at] == '\n') { starts.push(at + 1); }
+        }
+        starts.push(length + 1);
+        return starts;
+    }
+
     /// Check whether a file is already in the source cache.
     has_source(&this, filepath_text: string) -> boolean {
         const filepath: string = filepath_text;
         return this.file_index.contains_key(&filepath);
-    }
-
-    /// Get the content of a cached source file, or "" if not cached.
-    get_content(&this, filepath_text: string) -> string {
-        const filepath: string = filepath_text;
-        const opt: Option<i64> = this.file_index.get(&filepath);
-        if (opt.is_some()) {
-            return this.cached_contents[opt.unwrap()];
-        }
-        return "";
     }
 
     /// The source text under a single-line `span`, or "" when it spans lines
@@ -316,7 +321,15 @@ type struct DiagRenderer {
     /// where the program is not; empty where it is not readable.
     file_text(mut &this, file: string) -> string {
         if (!this.load_source(file)) { return ""; }
-        return this.cached_contents[this.file_index.get(&file).unwrap()];
+        return this.get_content(file);
+    }
+
+    /// The text held for `file`, or "" where none is.
+    private get_content(&this, file: string) -> string {
+        return match (this.file_index.get(&file)) {
+            Option::Some(found) => { this.cached_contents[found] }
+            Option::None        => { "" }
+        };
     }
 
     /// All that is written under `span`, its lines ended by a line feed; empty
@@ -337,46 +350,15 @@ type struct DiagRenderer {
     /// Extract a single line (1-indexed) from a cached source file.
     /// Returns "" if the file is not cached or the line doesn't exist.
     get_line(&this, filepath_text: string, line_num: u32) -> string {
-        const content: string = this.get_content(filepath_text);
-        if (content == "") {
-            return "";
-        }
-
-        const content_len: i64 = content.length() as i64;
-
-        // Walk through the content counting newlines to find the target line.
-        // Lines are 1-indexed.
-        mut current_line: u32 = 1;
-        mut line_start: i64 = 0;
-
-        // If the target is line 1, line_start is already 0.
-        // Otherwise, advance past newlines until we reach the target line.
-        if (line_num > 1) {
-            for (mut pos: i64 = 0; pos < content_len; pos++) {
-                const ch: i8* = (content as i8*) + pos;
-                if (*ch == 10) {  // '\n' = ASCII 10
-                    current_line += 1;
-                    if (current_line == line_num) {
-                        line_start = pos + 1;
-                        break;
-                    }
-                }
-            }
-            // If we didn't reach the target line, it doesn't exist.
-            if (current_line < line_num) {
-                return "";
-            }
-        }
-
-        // Find the end of this line (next newline or end of content).
-        mut line_end: i64 = content_len;
-        for (mut pos: i64 = line_start; pos < content_len; pos++) {
-            const ch: i8* = (content as i8*) + pos;
-            if (*ch == 10) {  // '\n'
-                line_end = pos;
-                break;
-            }
-        }
+        const index: i64 = match (this.file_index.get(&filepath_text)) {
+            Option::Some(found) => { found }
+            Option::None        => { return ""; }
+        };
+        const starts: &[i64] = &this.line_starts[index];
+        if (line_num == 0 || line_num as i64 >= starts.length()) { return ""; }
+        const content: string = this.cached_contents[index];
+        const line_start: i64 = starts[line_num as i64 - 1];
+        mut line_end: i64 = starts[line_num as i64] - 1;
 
         // Handle trailing '\r' for CRLF line endings.
         if (line_end > line_start) {

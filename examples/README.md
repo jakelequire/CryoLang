@@ -25,6 +25,8 @@ builds and executes it.
 | 17 | [17-http-get](17-http-get/)            | `Client::new()` + `await client.get(url)` (HTTP or HTTPS), `Url::parse`, `[link] system = ["ssl", "crypto"]`; reaches the network. |
 | 18 | [18-shelf](18-shelf/)                  | A project of several files: a generic container, an iterator chain, trait objects (`[virtual &Item]`), and tests run by `cryo test`. |
 | 19 | [19-c-header](19-c-header/)            | `extern module c := "C"`: a C library function and a project's own header's struct and enum, bound under `c::`. |
+| 20 | [20-morse](20-morse/)                  | Tables built while compiling: `#f()` calls, a constant array and a constant `HashMap`, and `#const`, `#if` and `#error` checking them in the build. |
+| 21 | [21-lander](21-lander/)                | A game whose settings are the fields of a struct: `fields_of`, `variants_of` and `#for`, a field's comment as its help, and a macro that shows the expression it was given. |
 
 ## Running
 
@@ -46,7 +48,8 @@ Reading the examples in numeric order doubles as a guided tour of
 the language. The first few cover only what's in the prelude plus
 `std::fmt`. By example 5, you've seen structs, enums, generics,
 traits, `Array<T>`, `String` and `Str`. The later examples layer in
-I/O, parsing, threads and a real network server.
+I/O, parsing, threads and a real network server, and the last two run
+code while the program is compiled.
 
 ## Notable patterns
 

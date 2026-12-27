@@ -2,11 +2,12 @@
 ///!
 ///! `Display` writes a float as the shortest text that reads back as the
 ///! same value (`to_buffer_roundtrip`, at the float's own width): `3.5`,
-///! `0.1`, `1e+20`, and a whole value with `.0` after it, `2.0`. The
-///! fixed forms write a set number of fractional digits, six unless a
-///! precision says otherwise; in them anything beyond |v| >= 1e16 or
-///! 0 < |v| < 1e-4 falls back to scientific notation so no precision
-///! vanishes into a giant zero-prefix or trailing-zero string.
+///! `0.1`, `1e+20`, and a whole value with `.0` after it, `2.0`. A
+///! precision in a format, `{x:.2}`, writes that many decimals of any
+///! value, large or small (`to_fixed_buffer`). `to_buffer` and
+///! `to_buffer_with` write into a buffer of a size known beforehand, so
+///! there anything beyond |v| >= 1e16 or 0 < |v| < 1e-4 is in scientific
+///! form.
 ///!
 ///! NaN / +/-Infinity / +/-0 are all handled explicitly. Negative zero
 ///! prints with its sign.
@@ -27,6 +28,7 @@ namespace std::fmt::float;
 import std::core::cmp;
 import std::core::convert::{ TryFrom };
 import std::core::intrinsics;
+import std::core::mem;
 import std::core::option::{ Option };
 import std::core::primitives;
 import std::core::slice::{ Slice };
@@ -51,6 +53,16 @@ public const F64_MAX_DIGITS: i64 = 32;
 /// integer digits (16 below the scientific threshold, one more when
 /// rounding carries) and the point. The scientific form is shorter.
 private const FIXED_FORM_HEAD: i64 = 19;
+
+/// The longest whole part of an f64 has 1024 bits, and the longest fraction
+/// 1074: the words of 32 bits that hold each.
+private const WHOLE_WORDS:    i64 = 32;
+private const FRACTION_WORDS: i64 = 34;
+
+/// As many decimal digits as a word of 32 bits holds whole, and the power
+/// of ten that has one more.
+private const CHUNK_DIGITS: i64 = 9;
+private const CHUNK:        u64 = 1000000000;
 
 /// Fractional places rounded by scaling into a `u64`. An f64 carries at
 /// most 17 significant decimal digits, so places past this are written as
@@ -142,6 +154,33 @@ implement f64 {
     /// decimal past 13; a shorter one is refused with `None`.
     public to_buffer_with(&this, buffer: mut &Slice<u8>, decimals: i64) -> Option<i64> {
         return write_float(buffer, this, decimals, false);
+    }
+
+    /// Write `this` with `decimals` fractional digits whatever its magnitude:
+    /// `1.0e-9` at 2 is `0.00`, and `1.0e20` at 1 is `100000000000000000000.0`.
+    /// The digits are those of the exact value, rounded at the last, a half
+    /// away from zero; a negative value keeps its sign where only zeros are
+    /// left. `buffer` needs `fixed_bytes(decimals)`; a shorter one is refused
+    /// with `None`.
+    internal to_fixed_buffer(&this, buffer: mut &Slice<u8>, decimals: i64) -> Option<i64> {
+        if (!this.is_finite()) { return this.to_buffer_with(buffer, decimals); }
+        if (buffer.length() < this.fixed_bytes(decimals)) { return Option::None; }
+        const out: mut u8* = buffer.as_mutable_pointer();
+        mut sign_length: i64 = 0;
+        if (this < 0.0 || this.is_negative_zero()) {
+            out[0] = 0x2D;   // '-'
+            sign_length = 1;
+        }
+        return Option::Some(sign_length + write_exact(out + sign_length, intrinsics::fabs64(this), decimals));
+    }
+
+    /// The bytes `to_fixed_buffer` needs for `this` at `decimals`.
+    internal fixed_bytes(&this, decimals: i64) -> i64 {
+        const exponent: i64 = (binary_exponent(this) + 52) as i64;
+        // log10(2) is a little under 0.30103.
+        const whole_digits: i64 = if (exponent > 0 && this.is_finite()) { exponent * 30103 / 100000 + 1 } else { 1 };
+        // A sign, a digit more where rounding carries, and the point.
+        return cmp::max(F64_MAX_DIGITS + decimals, whole_digits + 3 + decimals);
     }
 
     /// Write `this` in scientific form whatever its magnitude, `decimals`
@@ -290,6 +329,101 @@ private function write_float(buffer: mut &Slice<u8>, value: f64, decimals: i64, 
         return Option::Some(cursor + write_scientific(out + cursor, absolute, places));
     }
     return Option::Some(cursor + write_fixed(out + cursor, absolute, places));
+}
+
+/// The power of two that the last bit of `value`'s mantissa stands for.
+private function binary_exponent(value: f64) -> i32 {
+    const field: i32 = ((mem::transmute::<f64, u64>(value) >> 52) & 0x7FF) as i32;
+    return if (field == 0) { -1074 } else { field - 1075 };
+}
+
+/// `value`, finite and not negative, with `decimals` fractional digits.
+///
+/// The value is held whole, as a binary number with the point between two
+/// words: each step of the division below takes the last digits of its whole
+/// part, and each multiplication moves the next digits of its fraction past
+/// the point.
+private function write_exact(buffer: mut u8*, value: f64, decimals: i64) -> i64 {
+    const bits: u64 = mem::transmute::<f64, u64>(value);
+    const fraction_bits: u64 = bits & 0xFFFFFFFFFFFFF;
+    const mantissa: u64 = if ((bits >> 52) == 0) { fraction_bits } else { fraction_bits | (1 << 52) };
+
+    // The words, the lowest first: the fraction's, then the whole part's.
+    mut words: [u32; FRACTION_WORDS + WHOLE_WORDS] = [0; FRACTION_WORDS + WHOLE_WORDS];
+    const position: i64 = FRACTION_WORDS * 32 + binary_exponent(value) as i64;
+    mut placed: u128 = (mantissa as u128) << ((position % 32) as u128);
+    for (mut at: i64 = position / 32; placed != 0; at++) {
+        words[at] = placed as u32;
+        placed = placed >> 32;
+    }
+
+    mut cursor: i64 = write_whole(buffer, &words[FRACTION_WORDS]);
+    if (decimals > 0) {
+        buffer[cursor] = 0x2E;   // '.'
+        cursor += 1;
+    }
+    mut lowest: i64 = 0;   // the first word that is not zero
+    mut left: i64 = decimals;
+    while (left > 0) {
+        while (lowest < FRACTION_WORDS && words[lowest] == 0) { lowest++; }
+        if (lowest == FRACTION_WORDS) {
+            libc::memset(buffer + cursor, 0x30, left as u64);   // '0'
+            return cursor + left;
+        }
+        const count: i64 = cmp::min(left, CHUNK_DIGITS);
+        mut scale: u64 = CHUNK;
+        for (mut i: i64 = count; i < CHUNK_DIGITS; i++) { scale = scale / 10; }
+        mut carried: u64 = 0;
+        for (mut at: i64 = lowest; at < FRACTION_WORDS; at++) {
+            carried += (words[at] as u64) * scale;
+            words[at] = carried as u32;
+            carried = carried >> 32;
+        }
+        cursor += carried.to_decimal_padded_buffer(buffer + cursor, count);
+        left -= count;
+    }
+    const is_half_or_more: boolean = (words[FRACTION_WORDS - 1] >> 31) == 1;
+    return if (is_half_or_more) { round_up(buffer, cursor) } else { cursor };
+}
+
+/// The number whose `WHOLE_WORDS` words are at `words`, the lowest first,
+/// in decimal; nothing of it is left there.
+private function write_whole(buffer: mut u8*, words: mut u32*) -> i64 {
+    // Its digits in chunks, the last first: 309 at most.
+    mut chunks: [u64; 35] = [0; 35];
+    mut count: i64 = 0;
+    mut highest: i64 = WHOLE_WORDS - 1;
+    loop {
+        while (highest >= 0 && words[highest] == 0) { highest--; }
+        if (highest < 0) { break; }
+        mut remainder: u64 = 0;
+        for (mut at: i64 = highest; at >= 0; at--) {
+            const divided: u64 = (remainder << 32) | words[at] as u64;
+            words[at] = (divided / CHUNK) as u32;
+            remainder = divided % CHUNK;
+        }
+        chunks[count] = remainder;
+        count++;
+    }
+    mut cursor: i64 = chunks[cmp::max(count - 1, 0)].to_decimal_buffer(buffer);
+    for (mut i: i64 = count - 2; i >= 0; i--) { cursor += chunks[i].to_decimal_padded_buffer(buffer + cursor, CHUNK_DIGITS); }
+    return cursor;
+}
+
+/// The next number up from the one whose `length` bytes, digits and at most
+/// one point, are at `buffer`, with as many decimals: its length.
+private function round_up(buffer: mut u8*, length: i64) -> i64 {
+    for (mut at: i64 = length - 1; at >= 0; at--) {
+        if (buffer[at] == 0x2E) { continue; }   // '.'
+        if (buffer[at] != 0x39) {               // '9'
+            buffer[at] += 1;
+            return length;
+        }
+        buffer[at] = 0x30;   // '0'
+    }
+    libc::memmove(buffer + 1, buffer as void*, length as u64);
+    buffer[0] = 0x31;   // '1'
+    return length + 1;
 }
 
 private function write_literal(buffer: mut u8*, literal: u8*, length: i64) -> i64 {
