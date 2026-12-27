@@ -574,11 +574,13 @@ type struct OwnershipQuery {
     /// answer false.
     static cannot_hold_address(arena: mut TypeArena*, registry: GenericRegistry*,
                                ty: TypeRef) -> boolean {
-        return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, ty, 0);
+        return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, ty, false, 0);
     }
 
-    static cannot_hold_address_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
-                                        ty: TypeRef, depth: i32) -> boolean {
+    /// The same, or with `but_text`, that every address it has room for is a
+    /// `string`'s.
+    private static cannot_hold_address_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
+                                        ty: TypeRef, but_text: boolean, depth: i32) -> boolean {
         if (depth >= 32 || !ty.is_valid()) { return false; }
         const t: Type* = arena.lookup(ty);
         if (t == null) { return false; }
@@ -587,19 +589,20 @@ type struct OwnershipQuery {
                 || k == TypeKind::Char || k == TypeKind::Unit || k == TypeKind::Void) {
             return true;
         }
+        if (k == TypeKind::String) { return but_text; }
         if (k == TypeKind::Array) {
-            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_array().element, depth + 1);
+            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_array().element, but_text, depth + 1);
         }
         if (k == TypeKind::Optional) {
-            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_optional().wrapped, depth + 1);
+            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_optional().wrapped, but_text, depth + 1);
         }
         if (k == TypeKind::Tuple) {
-            return OwnershipQuery::no_part_can_hold_address(arena, registry, &t.as_tuple().elements, depth + 1);
+            return OwnershipQuery::no_part_can_hold_address(arena, registry, &t.as_tuple().elements, but_text, depth + 1);
         }
         if (k == TypeKind::Struct) {
             const fields: &[FieldInfo] = &t.as_struct().fields;
             for (mut i: i64 = 0; i < fields.length(); i++) {
-                if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, fields[i].field_type, depth + 1)) {
+                if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, fields[i].field_type, but_text, depth + 1)) {
                     return false;
                 }
             }
@@ -608,7 +611,7 @@ type struct OwnershipQuery {
         if (k == TypeKind::Enum) {
             const et: EnumType* = t.as_enum();
             for (mut i: i64 = 0; i < et.variants.length(); i++) {
-                if (!OwnershipQuery::no_part_can_hold_address(arena, registry, &et.variants[i].payload_types, depth + 1)) {
+                if (!OwnershipQuery::no_part_can_hold_address(arena, registry, &et.variants[i].payload_types, but_text, depth + 1)) {
                     return false;
                 }
             }
@@ -617,11 +620,11 @@ type struct OwnershipQuery {
         if (k == TypeKind::InstantiatedType) {
             const inst: InstantiatedType* = t.as_instantiated();
             if (inst.has_resolved_type()) {
-                return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, inst.resolved_type, depth + 1);
+                return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, inst.resolved_type, but_text, depth + 1);
             }
             match (OwnershipQuery::instance_components(arena, registry, inst)) {
                 Option::Some(components) => {
-                    return OwnershipQuery::no_part_can_hold_address(arena, registry, &components, depth + 1);
+                    return OwnershipQuery::no_part_can_hold_address(arena, registry, &components, but_text, depth + 1);
                 }
                 Option::None => { return false; }
             }
@@ -629,11 +632,66 @@ type struct OwnershipQuery {
         return false;
     }
 
-    static no_part_can_hold_address(arena: mut TypeArena*, registry: GenericRegistry*,
-                                    parts: &[TypeRef], depth: i32) -> boolean {
+    private static no_part_can_hold_address(arena: mut TypeArena*, registry: GenericRegistry*,
+                                    parts: &[TypeRef], but_text: boolean, depth: i32) -> boolean {
         for (mut i: i64 = 0; i < parts.length(); i++) {
-            if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, parts[i], depth)) { return false; }
+            if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, parts[i], but_text, depth)) { return false; }
         }
+        return true;
+    }
+
+    /// Whether an address in a value of type `held` could lead into a value of
+    /// type `into`, or to what that leads to: a `string` leads to characters
+    /// alone, so one never leads into a value that has none.
+    static can_point_into(arena: mut TypeArena*, registry: GenericRegistry*, held: TypeRef, into: TypeRef) -> boolean {
+        if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, held, true, 0)) { return true; }
+        mut asked: [TypeRef] = [];
+        return !OwnershipQuery::has_no_text(arena, registry, into, &asked);
+    }
+
+    /// Whether neither a value of type `ty` nor anything it leads to can be
+    /// characters.  What an untyped pointer, a function value or a type
+    /// parameter leads to is not known.  A type in `asked` was asked about on
+    /// the way here.
+    private static has_no_text(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, asked: mut &[TypeRef]) -> boolean {
+        for (seen in asked.iterate_references()) { if (*seen == ty) { return true; } }
+        asked.push(ty);
+        const t: Type* = arena.lookup(ty);
+        if (t == null) { return false; }
+        return match (t.kind) {
+            TypeKind::Bool | TypeKind::Float | TypeKind::Unit => { true }
+            TypeKind::Int       => { t.int_kind().bit_width() != 8 }
+            TypeKind::Pointer   => { OwnershipQuery::has_no_text(arena, registry, t.as_pointer().pointee, asked) }
+            TypeKind::Reference => { OwnershipQuery::has_no_text(arena, registry, t.as_reference().referent, asked) }
+            TypeKind::Array     => { OwnershipQuery::has_no_text(arena, registry, t.as_array().element, asked) }
+            TypeKind::Optional  => { OwnershipQuery::has_no_text(arena, registry, t.as_optional().wrapped, asked) }
+            TypeKind::Tuple     => { OwnershipQuery::no_part_has_text(arena, registry, &t.as_tuple().elements, asked) }
+            TypeKind::Struct    => {
+                for (field in t.as_struct().fields.iterate_references()) {
+                    if (!OwnershipQuery::has_no_text(arena, registry, field.field_type, asked)) { return false; }
+                }
+                true
+            }
+            TypeKind::Enum      => {
+                for (variant in t.as_enum().variants.iterate_references()) {
+                    if (!OwnershipQuery::no_part_has_text(arena, registry, &variant.payload_types, asked)) { return false; }
+                }
+                true
+            }
+            TypeKind::InstantiatedType => {
+                const instance: InstantiatedType* = t.as_instantiated();
+                if (instance.has_resolved_type()) { return OwnershipQuery::has_no_text(arena, registry, instance.resolved_type, asked); }
+                match (OwnershipQuery::instance_components(arena, registry, instance)) {
+                    Option::Some(components) => { OwnershipQuery::no_part_has_text(arena, registry, &components, asked) }
+                    Option::None             => { false }
+                }
+            }
+            _                   => { false }
+        };
+    }
+
+    private static no_part_has_text(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], asked: mut &[TypeRef]) -> boolean {
+        for (part in parts.iterate_references()) { if (!OwnershipQuery::has_no_text(arena, registry, *part, asked)) { return false; } }
         return true;
     }
 
