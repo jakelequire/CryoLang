@@ -227,27 +227,9 @@ implement struct Parser {
                 continue;
             }
             const group_open: i64 = this.pos;
+            if (op.kind == TokenType::RAngle) { this.note_angles(left); }
             const right: mut ExpressionNode* = this.parse_binary_expression(prec + 1);
             if (right == null) {
-                // `a < b >` with nothing an expression can start with after
-                // it is the shape a generic-argument list spelled without its
-                // `::` leaves behind - `Name<T>::m`, `Name<T> { .. }`,
-                // `f<T>` as a value - since `<` after a name is a comparison.
-                // Name the spelling; the reader is otherwise sent to fix a
-                // comparison they never wrote.
-                const left_bin: BinaryExpr* = ExpressionNode::binary_of(left);
-                if (op.kind == TokenType::RAngle && left_bin != null
-                        && left_bin.op.kind == TokenType::LAngle) {
-                    this.panic_mode = true;
-                    this.error_count += 1;
-                    mut diag: Diagnostic = Diagnostic::error(
-                        ErrorCode::E0102_EXPECTED_EXPRESSION,
-                        fmt::format("expected expression after `%s`", op.lexeme));
-                    diag = diag.at(this.current_span());
-                    diag = diag.with_note("`<` after a name is a comparison; generic arguments in expression position follow `::` - `Name::<T>::member`, `f::<T>(x)`, `Name::<T> { .. }`");
-                    this.ctx.diagnostics.emit(diag);
-                    return left;
-                }
                 this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION,
                     fmt::format("expected expression after `%s`", op.lexeme));
                 return left;
@@ -287,15 +269,8 @@ implement struct Parser {
         if (angle == null || angle.op.kind != TokenType::LAngle) { return null; }
         if (angle.left == null || angle.right == null || right == null) { return null; }
         const callee: ExpressionNode* = angle.left;
-        const identifier: IdentifierExpr* = ExpressionNode::identifier_of(callee);
-        const scope: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(callee);
-        const member: MemberAccessExpr* = ExpressionNode::member_access_of(callee);
-        const callee_bare: boolean =
-            (identifier != null && identifier.generic_args.length() == 0)
-            || (scope != null && scope.generic_args.length() == 0 && scope.impl_trait == null)
-            || (member != null && member.generic_args.length() == 0 && !member.parenthesized);
         const type_name: IdentifierExpr* = ExpressionNode::identifier_of(angle.right);
-        if (!callee_bare || type_name == null || type_name.generic_args.length() > 0) { return null; }
+        if (!Parser::is_bare_name(callee) || type_name == null || type_name.generic_args.length() > 0) { return null; }
         if (group_open >= this.tokens.length() || this.tokens[group_open].kind != TokenType::LParen) {
             return null;
         }
@@ -340,6 +315,40 @@ implement struct Parser {
             Expansion::writable(ExpressionNode::call_of(call)).add_argument(right);
         }
         return call;
+    }
+
+    /// Whether `named` is a name, a path or a member written without generic
+    /// arguments, which it may be given.
+    private static is_bare_name(named: ExpressionNode*) -> boolean {
+        const identifier: IdentifierExpr* = ExpressionNode::identifier_of(named);
+        const scope: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(named);
+        const member: MemberAccessExpr* = ExpressionNode::member_access_of(named);
+        return (identifier != null && identifier.generic_args.length() == 0)
+            || (scope != null && scope.generic_args.length() == 0 && scope.impl_trait == null)
+            || (member != null && member.generic_args.length() == 0 && !member.parenthesized);
+    }
+
+    /// Note that a value is read at the cursor, after the `>` that follows
+    /// `left`: where `left` is a name, `<` and more, and no value is there, the
+    /// two are around generic arguments.
+    private note_angles(mut &this, left: ExpressionNode*) -> void {
+        const compared: BinaryExpr* = ExpressionNode::binary_of(left);
+        if (compared == null || compared.op.kind != TokenType::LAngle || !Parser::is_bare_name(compared.left)) { return; }
+        this.angles_end = this.pos;
+        this.angles_open = this.span_from_token(compared.op);
+    }
+
+    /// Whether what stands at the cursor, which is no value, follows generic
+    /// arguments written without `::`.  It is refused, for that.
+    private refuse_arguments_without_colons(mut &this) -> boolean {
+        if (this.angles_end != this.pos) { return false; }
+        this.give_up_here();
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected expression, found {this.found(this.current())}");
+        diag = diag.at_with_label(this.current_span(), "no value to compare with");
+        diag = diag.also_at(this.angles_open, "compares, as `<` after a name does");
+        this.ctx.diagnostics.emit(diag.suggest(Suggestion::machine_applicable(this.angles_open.start_point(), "::", "write `::` before generic arguments")));
+        return true;
     }
 
     /// Whether the token after a `..` closes the range there: what follows
@@ -779,8 +788,9 @@ implement struct Parser {
             return id;
         }
 
-        this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION,
-            f"expected expression, found {this.found(tok)}");
+        if (!this.refuse_arguments_without_colons()) {
+            this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected expression, found {this.found(tok)}");
+        }
         return null;
     }
 
@@ -1871,7 +1881,7 @@ implement struct Parser {
                 SuggestionPart::new(open.start_point(), "("), SuggestionPart::new(closed.end_point(), ")"),
             ], "put a block that is a value in parentheses here", Applicability::MachineApplicable));
         } else {
-            this.panic_mode = true;
+            this.give_up_here();
             diag = diag.at(open);
         }
         this.ctx.diagnostics.emit(diag);
@@ -1884,12 +1894,15 @@ implement struct Parser {
     refuse_unnamed_literal(mut &this) -> boolean {
         const length: i64 = this.member_name_length(1);
         if (length == 0 || this.peek_at(1 + length).kind != TokenType::Colon) { return false; }
-        this.error_count += 1;
-        const field: string = this.tokens_text(this.pos + 1, this.pos + 1 + length);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, "expected expression, found the fields of a struct");
-        diag = diag.at_with_label(this.current_span(), "no type is named before this");
-        this.ctx.diagnostics.emit(diag.help(f"write the name of the struct before its fields, `Name {{ {field}: ... }}`"));
+        if (!this.refuse_arguments_without_colons()) {
+            this.error_count += 1;
+            const field: string = this.tokens_text(this.pos + 1, this.pos + 1 + length);
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, "expected expression, found the fields of a struct");
+            diag = diag.at_with_label(this.current_span(), "no type is named before this");
+            this.ctx.diagnostics.emit(diag.help(f"write the name of the struct before its fields, `Name {{ {field}: ... }}`"));
+        }
         this.pos += this.after_group(0);
+        this.gave_up_at = this.pos;
         return true;
     }
 

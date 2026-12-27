@@ -12,7 +12,7 @@ import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind };
 import compiler::interpret::{ AllocationKind,
-    Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, KeptTypes, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, Scalar, Stop, Threads,
+    Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, KeptTypes, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, RunThread, Scalar, Stop, Threads, ThreadWork,
     Translation, hold_signals, sends_signals,
 };
 import compiler::types::{ GlobalEntry, OverloadId, StaticAddress, StaticBlock, StaticBlockId, StaticData, Type, TypeRef };
@@ -31,6 +31,27 @@ private type enum Task {
     /// A body that takes nothing, and what makes the value it gives ready to be
     /// a constant.
     Body(MirInstance*, KeptTypes*);
+}
+
+/// A run's `task`, on the program's thread `first`.
+private type struct WholeTask {
+    interpreter: mut MirInterpreter*;
+    task:        Task*;
+    first:       mut ProgramThread*;
+}
+
+implement trait ThreadWork for struct WholeTask {
+    do_work(mut &this) -> void {
+        // All it needs is read here: a run that ends while this is in a call
+        // of C takes the rest with it.
+        const interpreter: mut MirInterpreter* = this.interpreter;
+        const task: Task* = this.task;
+        const first: mut ProgramThread* = this.first;
+        const threads: mut Threads* = &interpreter.machine.threads;
+        threads.enter(first);
+        threads.end_program(MirInterpreter::guarded(() -> Result<Option<Scalar>, Stop> { return interpreter.done(task); }));
+        first.let_go();
+    }
 }
 
 type struct MirInterpreter {
@@ -72,26 +93,21 @@ type struct MirInterpreter {
     /// Do `task`, the one this interpreter is for, on a thread with the
     /// stack it takes, and put the process back as it was.  The interpreter
     /// stays where it is meanwhile, for the program's threads, and
-    /// afterwards too where those of C `outlive_the_run`.
+    /// afterwards too where those of C `outlive_the_run`.  C may change what
+    /// a thread of the host is like, so only one it was not called on is kept.
     private run(mut &this, task: Task) -> Result<Option<Scalar>, Stop> {
-        const interpreter: mut MirInterpreter* = &this;
-        const asked: Task* = &task;
         const threads: mut Threads* = &this.machine.threads;
         const first: mut ProgramThread* = threads.current;
-        this.machine.c.called_back_in(interpreter);
-        const begun: Result<thread::JoinHandle<()>, thread::SpawnError> = thread::Builder::new()
-            .stack_size(Machine::STACK_BYTES)
-            .try_spawn(move () -> () {
-                threads.enter(first);
-                threads.end_program(MirInterpreter::guarded(() -> Result<Option<Scalar>, Stop> { return interpreter.done(asked); }));
-                first.let_go();
-            });
-        match (begun) {
-            Result::Ok(host) => { first.host = Option::Some(host); }
-            Result::Err(_)   => { return Result::Err(Machine::not_covered("a program the host has no thread for", SourceSpan::none())); }
-        }
+        this.machine.c.called_back_in(&this);
+        const host: mut RunThread* = match (RunThread::take()) {
+            Result::Ok(taken) => { taken }
+            Result::Err(_)    => { return Result::Err(Machine::not_covered("a program the host has no thread for", SourceSpan::none())); }
+        };
+        mut run: WholeTask = WholeTask { interpreter: &this, task: &task, first: first };
+        host.begin(&run);
         const held: HeldSignals = hold_signals();
         const ending: Result<Option<Scalar>, Stop> = threads.close();
+        if (first.is_in_c()) { host.leave(); } else if (this.machine.memory.c.is_seen) { host.end(); } else { host.keep(); }
         this.machine.process.restore();
         this.machine.stop_hearing();
         held.hold_again();
