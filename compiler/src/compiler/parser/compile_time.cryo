@@ -426,14 +426,15 @@ implement struct Parser {
     }
 
     /// Whether the parentheses `offset` tokens ahead, where the name of a declaration
-    /// stands, hold a sum or a call, `($a + b)` or `($a.part())`, or a second pair,
-    /// `($(a + "_b"))`, which makes no name there: nothing else that may be there
-    /// begins so.
+    /// stands, hold a sum or a call, `($a + b)` or `($a.part())`, a text without its
+    /// `$`, `("a_" + b)`, or a second pair, `($(a + "_b"))`, which makes no name
+    /// there: nothing else that may be there begins so.
     opens_failed_name(&this, offset: i64) -> boolean {
         if (this.peek_at(offset).kind != TokenType::LParen || this.insertion_length(offset) > 0) { return false; }
         if (this.opens_name_in_parentheses(offset)) { return true; }
         const name: i64 = if (this.peek_at(offset + 1).kind == TokenType::Dollar) { offset + 2 } else { offset + 1 };
         const after: TokenType = this.peek_at(name + 1).kind;
+        if (this.peek_at(name).kind.is_text()) { return after == TokenType::Plus || after == TokenType::RParen; }
         return this.peek_at(name).kind == TokenType::Identifier && (after == TokenType::Plus || after == TokenType::Period);
     }
 
@@ -445,7 +446,8 @@ implement struct Parser {
     }
 
     /// Refuse the parentheses at the cursor, for which `opens_failed_name` holds,
-    /// and read past them.  A sum of names alone is offered as the text it means.
+    /// and read past them.  A sum of names alone is offered as the text it means,
+    /// and one with a text in it with the `$` it lacks.
     refuse_failed_name(mut &this) -> void {
         const length: i64 = this.after_group(0);
         if (this.opens_name_in_parentheses(0)) {
@@ -457,9 +459,16 @@ implement struct Parser {
                 "remove the inner pair", Applicability::MachineApplicable)));
             return;
         }
+        const has_mark: boolean = this.peek_at(1).kind == TokenType::Dollar;
+        mut has_text: boolean = false;
+        for (mut at: i64 = 1; at < length - 1; at++) { has_text = has_text || this.peek_at(at).kind.is_text(); }
+        if (has_text && !has_mark) {
+            this.refuse_name_without_mark(length);
+            return;
+        }
         mut text: String = String::from("($f\"");
         mut is_sum: boolean = true;
-        const first: i64 = if (this.peek_at(1).kind == TokenType::Dollar) { 2 } else { 1 };
+        const first: i64 = if (has_mark) { 2 } else { 1 };
         for (mut at: i64 = first; at < length - 1; at++) {
             const part: Token = this.peek_at(at);
             if ((at - first) % 2 == 0) {
@@ -477,6 +486,28 @@ implement struct Parser {
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "these parentheses make no name").at_with_label(span, "the name of a declaration stands here");
         this.ctx.diagnostics.emit(if (is_sum) {
             refusal.suggest(Suggestion::machine_applicable(span, text.into_raw(), "write the name as a text with the values in it"))
+        } else {
+            refusal.help("a name is `$name`, or a text put together: `($name + \"_next\")` or `($f\"{prefix}_{name}\")`")
+        });
+    }
+
+    /// `refuse_failed_name` for parentheses of `length` tokens that hold a text
+    /// and begin with no `$`.
+    private refuse_name_without_mark(mut &this, length: i64) -> void {
+        // A format string is a name by itself, and nothing adds to one.
+        mut is_name: boolean = length == 3 || this.peek_at(1).kind != TokenType::FStringLiteral;
+        for (mut at: i64 = 2; at < length - 1; at++) {
+            const kind: TokenType = this.peek_at(at).kind;
+            is_name = is_name && (if (at % 2 == 0) { kind == TokenType::Plus } else { kind == TokenType::Identifier || kind == TokenType::StringLiteral });
+        }
+        const open: Token = this.current();
+        const first: SourceSpan = this.span_from_token(this.peek_at(1));
+        this.pass_group();
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a name that is put together begins with `$`")
+            .at_with_label(this.span_from(open), "the name of a declaration stands here");
+        this.ctx.diagnostics.emit(if (is_name) {
+            refusal.suggest(Suggestion::machine_applicable(first.start_point(), "$", "write the `$`"))
         } else {
             refusal.help("a name is `$name`, or a text put together: `($name + \"_next\")` or `($f\"{prefix}_{name}\")`")
         });
