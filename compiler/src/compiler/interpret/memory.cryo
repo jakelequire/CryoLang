@@ -68,10 +68,24 @@ type struct Page {
     start: u64;
     /// The bytes of each piece.
     piece: u64;
-    /// The place of the first piece's allocation, and how many pieces there
-    /// are.  What is left of a page past the last is in none.
-    first: i64;
+    /// How many pieces there are.  What is left of a page past the last is in
+    /// none.
     count: u64;
+    /// Which of the memory's batches the first of them is in.
+    batch: i64;
+}
+
+/// The pieces of one size that nothing lies in.
+type struct FreePieces {
+    /// The places of those that have one.
+    places: [i64];
+    /// Those of the page divided last that have none yet: how many, where the
+    /// first starts, and the batch it is the first of.
+    left:  u64;
+    start: u64;
+    batch: i64;
+
+    static none() -> FreePieces { return FreePieces { places: [], left: 0, start: 0, batch: 0 }; }
 }
 
 /// A size pieces are made in: how many units, and which size of all.
@@ -140,11 +154,16 @@ type struct Memory {
     table:   mut Allocation*;
     /// The pages of the region that have been divided.
     private pages:  [Page];
-    /// The free places of each size below a page, then those of whole pages.
-    private small:  [[i64]];
+    /// The place of the first piece of each batch of a page, or `UNPLACED`.
+    /// The places of a batch follow each other, and are made when the first
+    /// of them is asked for: most runs ask for few.
+    private batches: [i64];
+    /// The free pieces of each size below a page, then the free places of
+    /// whole pages.
+    private small:  [FreePieces];
     private large:  [[i64]];
-    /// The free places among the pages that hold code.
-    private code:   [i64];
+    /// The free pieces of the pages that hold code.
+    private code:   FreePieces;
     /// The host's memory that is C's, once the program has called it.
     c:      HostMemory;
     /// Whether the host has refused storage the program did not ask the
@@ -158,7 +177,12 @@ type struct Memory {
     /// every allocation is.
     const UNIT: u64 = 16;
 
-    static new() -> Memory { return Memory { region: Region::reserve(), places: [], table: null, pages: [], small: [], large: [], code: [], c: HostMemory::unseen(), exhausted: false }; }
+    /// How many pieces are given their places at once.
+    private const BATCH: u64 = 64;
+
+    private const UNPLACED: i64 = -1;
+
+    static new() -> Memory { return Memory { region: Region::reserve(), places: [], table: null, pages: [], batches: [], small: [], large: [], code: FreePieces::none(), c: HostMemory::unseen(), exhausted: false }; }
 
     // ---- Allocations ----
 
@@ -201,21 +225,17 @@ type struct Memory {
     /// bytes there, no part of the program's storage, are the machine's code
     /// of a jump to `target` that says which function was called.
     standing_for_code(mut &this, meaning: Meaning, target: CodeTarget) -> Address {
-        if (this.code.is_empty()) {
-            const count: u64 = Region::PAGE / CodeTarget::BYTES;
-            const first: i64 = match (this.divide(1, CodeTarget::BYTES, count, 0)) {
-                Option::Some(made) => { made }
-                Option::None       => {
-                    this.exhausted = true;
-                    return Address::null();
-                }
-            };
-            // A host that runs no code there still runs the program, which
-            // calls a function by what its address stands for.
-            this.region.let_run(this.places[first].start, Region::PAGE);
-            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { this.code.push(first + i); }
-        }
-        const made: mut &Allocation = &this.places[this.code.pop().unwrap()];
+        const place: i64 = match (this.free_piece(&this.code, CodeTarget::BYTES, 0)) {
+            Option::Some(free) => { free }
+            Option::None       => {
+                this.exhausted = true;
+                return Address::null();
+            }
+        };
+        const made: mut &Allocation = &this.places[place];
+        // A host that runs no code there still runs the program, which calls
+        // a function by what its address stands for.
+        if (made.start % Region::PAGE == 0) { this.region.let_run(made.start, Region::PAGE); }
         made.live = true;
         made.kind = AllocationKind::Literal;
         made.bytes = 0;
@@ -227,17 +247,33 @@ type struct Memory {
 
     /// A free piece of the size `size`, whose bytes hold nothing.
     private small_place(mut &this, size: &StorageSize) -> Option<i64> {
-        while (this.small.length() <= size.size) { this.small.push([]); }
-        const free: mut &[i64] = &this.small[size.size];
-        if (free.is_empty()) {
-            const count: u64 = Region::PAGE / size.piece;
-            const first: i64 = this.divide(1, size.piece, count, size.size)?;
-            // The first pieces are taken first.
-            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { free.push(first + i); }
-        }
-        const place: i64 = free.pop()?;
+        while (this.small.length() <= size.size) { this.small.push(FreePieces::none()); }
+        const place: i64 = this.free_piece(&this.small[size.size], size.piece, size.size)?;
         libc::memset((this.places[place].start + Region::SPAN) as mut u8*, 0, size.piece);
         return Option::Some(place);
+    }
+
+    /// The place of one of `free`, the pieces of `piece` bytes, the size
+    /// `size`: the one freed last, or else the next of a page, which is a new
+    /// one where the last has no more.
+    private free_piece(mut &this, free: mut &FreePieces, piece: u64, size: i64) -> Option<i64> {
+        if (free.places.is_empty()) {
+            if (free.left == 0) {
+                const count: u64 = Region::PAGE / piece;
+                const page: Page = this.divide(1, piece, count)?;
+                free.left = count;
+                free.start = page.start;
+                free.batch = page.batch;
+            }
+            const count: u64 = if (free.left < Memory::BATCH) { free.left } else { Memory::BATCH };
+            const first: i64 = this.make_places(free.batch, free.start, piece, count, size);
+            // The first pieces are taken first.
+            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { free.places.push(first + i); }
+            free.left -= count;
+            free.start += count * piece;
+            free.batch += 1;
+        }
+        return free.places.pop();
     }
 
     /// Whole pages for storage of the size `asked`, which hold nothing; none
@@ -253,27 +289,39 @@ type struct Memory {
                 this.large[size.index].push(place);
                 Option::None
             }
-            Option::None        => { this.divide(size.units, piece, 1, size.index) }
+            Option::None        => {
+                const page: Page = this.divide(size.units, piece, 1)?;
+                Option::Some(this.make_places(page.batch, page.start, piece, 1, size.index))
+            }
         };
     }
 
     /// Give memory to the next `pages` pages of the region, divided into
-    /// `count` pieces of `piece` bytes, the size `size`: the first one's
-    /// place, or none where the host has no memory or the region no room.
-    private divide(mut &this, pages: u64, piece: u64, count: u64, size: i64) -> Option<i64> {
+    /// `count` pieces of `piece` bytes that have no places yet: the first of
+    /// them, or none where the host has no memory or the region no room.
+    private divide(mut &this, pages: u64, piece: u64, count: u64) -> Option<Page> {
         const before: u64 = this.pages.length() as u64;
         const start: u64 = this.region.start + before * Region::PAGE;
         if (before + pages > Region::SPAN / Region::PAGE || !this.region.commit(start, pages * Region::PAGE)) { return Option::None; }
+        const divided: Page = Page { start: start, piece: piece, count: count, batch: this.batches.length() };
+        for (_ in 0..pages) { this.pages.push(divided); }
+        for (_ in 0..(count + Memory::BATCH - 1) / Memory::BATCH) { this.batches.push(Memory::UNPLACED); }
+        return Option::Some(divided);
+    }
+
+    /// Give the `count` pieces of the batch `batch`, which start at `start`,
+    /// their places: the first one's.
+    private make_places(mut &this, batch: i64, start: u64, piece: u64, count: u64, size: i64) -> i64 {
         const first: i64 = this.places.length();
-        for (mut i: u64 = 0; i < pages; i++) { this.pages.push(Page { start: start, piece: piece, first: first, count: count }); }
         for (mut i: u64 = 0; i < count; i++) {
             this.places.push(Allocation {
                 number: first + i as i64, start: start + i * piece, bytes: 0, writable: 0, live: false, kind: AllocationKind::Stack, meaning: Meaning::Storage,
                 piece: piece, size: size,
             });
         }
+        this.batches[batch] = first;
         this.table = this.places.as_mutable_pointer();
-        return Option::Some(first);
+        return first;
     }
 
     /// End `allocation`: every later access through an address made from it
@@ -286,7 +334,7 @@ type struct Memory {
         ended.number += Memory::PLACE + 1;
         ended.meaning = Meaning::Storage;
         if (ended.piece < Region::PAGE) {
-            this.small[ended.size].push(place);
+            this.small[ended.size].places.push(place);
         } else {
             this.region.withdraw(ended.start, ended.piece);
             this.large[ended.size].push(place);
@@ -328,7 +376,9 @@ type struct Memory {
         const page: &Page = this.page_of(address.at);
         const index: u64 = (address.at - page.start) / page.piece;
         if (index >= page.count) { return address; }
-        const held: &Allocation = &this.places[page.first + index as i64];
+        const first: i64 = this.batches[page.batch + (index / Memory::BATCH) as i64];
+        if (first == Memory::UNPLACED) { return address; }
+        const held: &Allocation = &this.places[first + (index % Memory::BATCH) as i64];
         if (!held.live || address.at - held.start > held.bytes as u64) { return address; }
         return Address { allocation: held.number, at: address.at };
     }
