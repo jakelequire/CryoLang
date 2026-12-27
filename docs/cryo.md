@@ -1513,9 +1513,9 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 
 | Of a | Questions |
 |---|---|
-| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `has_default()`, `default`, an `#expression` |
+| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression` |
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation` |
-| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_async()` |
+| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()` |
 | `#parameter` | `name`, `type` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
@@ -6040,7 +6040,7 @@ A branching expression's value is the value of the branch that ran, so where an 
 
 A `break` leaves its loop with whatever was moved on the path that reached it. A binding declared outside the loop and moved before a `break` (`while (more()) { if (done()) { take(a); break; } }`) is possibly moved after the loop, and at scope exit it is released only when the loop ended some other way. A binding moved before a loop and assigned a new value only in its body is the other way round: it holds a value after the loop on the paths that ran the body and none on the path that ran it zero times. Its release at scope exit runs only where it holds one, and each value the body displaces is released when the next is stored; using it after a `while` or `for` is a use after a move (`E0452`), since such a loop may be left before its body runs, with the moves it began with. After a loop a binding is moved if it is moved on any path that leaves the loop: a `do-while` runs its body at least once and is left by its condition, and a `loop` is left by a `break` alone, so a binding either one assigns on every path to its exits holds a value after it and may be used there.
 
-**A constant is not moved out.** A `const` global that owns something is there for as long as the program runs, so nothing takes it, a field or an element of it, or what a `match` on it by value would bind (`E0453`): what took it would release it, and the constant would be used afterwards. Borrow it, `f(&NAMES)` and `for (name in NAMES.iterate_references())`, or take a copy, `NAMES.clone()`.
+**A global is not moved out.** A global that owns something, `const` or `mut`, holds it for as long as the program runs, so nothing takes it, a field or an element of it, or what a `match` on it by value would bind (`E0453`): what took it would release it, and the global would be used afterwards. Borrow it, `f(&NAMES)` and `for (name in NAMES.iterate_references())`, or take a copy, `NAMES.clone()`. What a `mut` global holds is taken by leaving another value in its place, `mem::swap(&mine, &current)`, or `None` in an `Option`, `waiting.take()`.
 
 References (`&T` / `mut &T`) and raw pointers borrow; passing `&x` keeps `x` usable. Reassigning a binding re-initialises it, so `consume(x); x = make();` is legal and `x` is live again after the assignment. A moved-from binding holds nothing, so that second assignment releases nothing - the callee owns what it took (see [section 15.2](#152-the-drop-trait) for what assignment does release).
 

@@ -363,28 +363,47 @@ type struct MoveOutCheck {
             ThirExpressionKind::Index(_, _)                  => { this.element(place, "an element out of an array"); }
             ThirExpressionKind::Dereference(address, origin) => { this.dereference(place, address, origin, matched); }
             ThirExpressionKind::Global(definition)           => {
-                if (!matched && this.is_constant(definition)) { this.constant(place, definition); }
+                if (!matched) { this.global(place, definition); }
             }
             _ => { }
         }
     }
 
-    private is_constant(&this, definition: DefId) -> boolean { return !this.ctx.decl_index.global_entry_of_def(definition).mutable; }
-
-    /// E0453: the value at `place`, the constant `definition` or a part of
-    /// it, given away.
-    private constant(mut &this, place: ExpressionId, definition: DefId) -> void {
+    /// E0453: the value at `place`, the global `definition` or a part of it,
+    /// given away.
+    private global(mut &this, place: ExpressionId, definition: DefId) -> void {
         if (!this.owns(place)) { return; }
         const span: SourceSpan = this.span_of(place);
+        const is_mutable: boolean = this.ctx.decl_index.global_entry_of_def(definition).mutable;
         const name: string = this.ctx.intern_table.resolve(this.ctx.decl_index.global_entry_of_def(definition).leaf);
-        const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move a value out of the constant `{name}`")
-            .at_with_label(span, "what takes this would release it, and a constant is there for as long as the program runs")
+        mut refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE,
+                if (is_mutable) { f"cannot move a value out of the global `{name}`" } else { f"cannot move a value out of the constant `{name}`" })
+            .at_with_label(span, if (is_mutable) {
+                "what takes this would release it, and the global would still hold it"
+            } else {
+                "what takes this would release it, and a constant is there for as long as the program runs"
+            })
             .help(if (this.is_owning_array(this.type_of(place))) {
                 "borrow it with `&`, or go through its elements with `iterate_references()`, which borrows each"
             } else {
                 "borrow it with `&`, or call a method that borrows it"
             });
+        if (is_mutable) { refused = this.with_exchange(refused, place); }
         this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+    }
+
+    /// `refused` with what takes the value at `place`, a global that may be
+    /// written, and leaves another there; as it is where `place` is no name
+    /// that can be written again.
+    private with_exchange(&this, refused: Diagnostic, place: ExpressionId) -> Diagnostic {
+        const written: String = match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Global(_) | ThirExpressionKind::Field(_, _) => { this.ctx.written_text(this.span_of(place)) }
+            _                                                               => { return refused; }
+        };
+        if (this.ctx.decl_index.def_of(this.type_of(place), this.ctx.type_arena) == this.ctx.declared.wellknown(LangItem::Option)) {
+            return refused.help_with_example("to take the value and leave `None`", f"{written}.take()");
+        }
+        return refused.help_with_example("to take the value, put another in its place with `std::core::mem::swap`", f"mem::swap(&other, &{written});");
     }
 
     /// The outermost value that `place` is, or is a field of.
@@ -456,8 +475,8 @@ type struct MoveOutCheck {
             Option::None => { }
         }
         match (&this.source.expression(this.whole_of(part.subject)).kind) {
-            ThirExpressionKind::Global(definition) if (this.is_constant(definition)) => {
-                this.constant(place, definition);
+            ThirExpressionKind::Global(definition) => {
+                this.global(place, definition);
                 return;
             }
             _ => { }
@@ -546,8 +565,8 @@ type struct MoveOutCheck {
                 }
             }
             ThirExpressionKind::Global(definition) => {
-                if (!matched && owned && this.is_constant(definition)) {
-                    this.constant(place, definition);
+                if (!matched && owned) {
+                    this.global(place, definition);
                     return;
                 }
             }
