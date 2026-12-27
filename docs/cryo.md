@@ -518,7 +518,7 @@ Every length, capacity, position and size in the standard library is an `i64`, w
 - `reserve`, `reserve_exact` and `with_capacity` treat zero or less as nothing to do;
 - `take(n)` with `n` negative yields nothing, and `skip(n)` skips nothing; `nth(n)` answers `None` and takes nothing.
 
-The `N` in `[T; N]` is a **compile-time integer**: an integer literal, a named `const` (declared in this module or another, written bare or qualified, or a local `const` whose initializer is a compile-time integer, so `[0; n]` with `const n: i64 = 4;` is a `[T; 4]`), an enum variant, a cast between integer types, or arithmetic, comparison, logical, and bitwise operators over those. The repeat expression `[value; N]` accepts exactly the same set and yields `[T; N]`, so a field and the initializer that fills it can share one name for their length; a count that is *not* a compile-time integer is legal there and yields a dynamic `[T]` sized at run time. A size that is neither is E0239. `value` is evaluated once and the same bits are stored in every slot, so its type must be a plain-copy type (one that satisfies `Copy`); an element that releases what it owns would be released once per slot, and is refused (E0453).
+The `N` in `[T; N]` is a **compile-time integer**: an integer literal, a named `const` (declared in this module or another, written bare or qualified, or a local `const` whose initializer is a compile-time integer, so `[0; n]` with `const n: i64 = 4;` is a `[T; 4]`), an enum variant, a cast between integer types, what a function gives while compiling (`#size()`, [section 3.1](#31-running-code-while-compiling)), a macro's call whose value is one ([section 4.7](#47-macros)), or arithmetic, comparison, logical, and bitwise operators over those. The call of a function without the `#` runs only when the program does, so it is not one. The repeat expression `[value; N]` accepts exactly the same set and yields `[T; N]`, so a field and the initializer that fills it can share one name for their length; a count that is *not* a compile-time integer is legal there and yields a dynamic `[T]` sized at run time. A size that is neither is E0239. `value` is evaluated once and the same bits are stored in every slot, so its type must be a plain-copy type (one that satisfies `Copy`); an element that releases what it owns would be released once per slot, and is refused (E0453).
 
 A compile-time integer is the value the running program computes: each operation is computed in its operands' types, wherever the value lands - an array size, a constant of a wider type, a static assertion. An operand has the type it has in the program: a constant its declared type (an unannotated one its initializer's, and one made only of literals `i32`, or `i64` or `u64` where `i32` does not hold its value), a cast its target type, a suffixed literal its suffix, `sizeof` and `alignof` `u64`. An operation is computed in the wider of its operands' types, a shift in its left operand's, so a complement flips the bits of its operand's width and a left shift drops the bits shifted past it: with `const N: u8 = 0xF0;`, `const W: u16 = ~N;` is `15`, `N << 4` is `0`, and `[T; ~N]` is a `[T; 15]`. An expression made only of unsuffixed literals has no type of its own: it is computed exactly, as a number from `i128::MIN` to `u128::MAX`, so `0xFFFF_FFFF_FFFF_FFFF >> 60` is `15` and `u128::MAX / 2 + 1` is `i128::MAX as u128 + 1`; beside a typed operand, or as a constant's initializer, it takes that type, a complement as its bit pattern ([section 1.4](#14-literals)). A step whose result leaves that range, and a division by zero, are not compile-time integers. An operation whose value its type does not hold overflows and is refused (E0465), an array size's included. A cast to an integer type wraps the value to that type as the running program does, so `-1 as u64` is `0xFFFF_FFFF_FFFF_FFFF`. An array's length is at most `i64::MAX`; a larger size is refused (E0010).
 
@@ -2342,6 +2342,19 @@ Arguments are given in order and then by name, `retry!(3, body: { ... })`, the n
 
 **The value of a call** is the macro's last line, written without its `;`. A macro declares no return type.
 
+Where that value is a constant and nothing but constants are declared before it, the call is a constant too: it may be the length of an array, the value of an enum's variant or the value of a `const`, as the code would be if it were written there. The same goes for code that a function gives and for what `#if` chooses:
+
+```cryo
+macro padded(size: i32) { const block: i32 = 8; (size + block - 1) / block * block }
+
+type struct Packet { header: [u8; padded!(5)]; body: [u8; padded!(20)]; }
+type enum Room { Small = padded!(1); Large = padded!(100); }
+
+function main() -> i32 { return sizeof(Packet) as i32 + Room::Large as i32 - 136; }
+```
+
+A value given to a parameter with a type is a constant of that type, so an operation on it is computed in that type.
+
 **Type parameters.** A macro may have type parameters and a `where` clause. A call's type arguments are found from what it gives, or written, and held to the bounds as a function's are (`E0214`, `E0306`, `E0307`). In the pasted code each parameter is the type that call gives it.
 
 **Blocks that are given values.**
@@ -3812,7 +3825,7 @@ type enum ErrorCode {
 }
 ```
 
-A variant's value is its **discriminant**, and it is written as a compile-time integer: the set an array size accepts (an integer literal, a named `const`, a variant written through its enum, a cast between integer types, and arithmetic, comparison, logical and bitwise operators over those). A variant with none takes the one after its predecessor's, and a first variant with none 0, so `{ A = 4; B; }` is 4 and 5.
+A variant's value is its **discriminant**, and it is written as a compile-time integer: the set an array size accepts (an integer literal, a named `const`, a variant written through its enum, a cast between integer types, what a function gives while compiling, a macro's call whose value is one, and arithmetic, comparison, logical and bitwise operators over those). A variant with none takes the one after its predecessor's, and a first variant with none 0, so `{ A = 4; B; }` is 4 and 5.
 
 ```cryo
 type enum Access : u32 {

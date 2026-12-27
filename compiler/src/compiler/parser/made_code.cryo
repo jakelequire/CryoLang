@@ -9,9 +9,14 @@ import compiler::ast::{ CodeKind, CodeQuestion, CompileTimeFunction, Expansion, 
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan };
 import compiler::lex::{ Lexer, Token, TokenType };
 import compiler::modules::{ SourceContext };
-import compiler::parser::{ BlockUse, DecidedForm, Parser, PARSER_STACK_BYTES, ReadItems, ReadMember, ReadName };
+import compiler::parser::{ BlockUse, DecidedForm, Parser, ReadItems, ReadMember, ReadName };
 import std::core::option::{ Option };
 import std::thread;
+
+/// The stack a parser runs on: 64 MiB, reserved rather than committed.  It
+/// recurses once per level of nesting and refuses past its limit (E0111); a
+/// thread of its own with this stack trips the limit long before it runs out.
+private const PARSER_STACK_BYTES: u64 = 64 << 20;
 
 implement struct Parser {
     // The call
@@ -87,11 +92,25 @@ implement struct Parser {
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         mut parser: Parser = Parser::of_text(text, name, ctx);
         const parser_at: mut Parser* = &parser;
-        const parsing: thread::JoinHandle<PieceOfCode> = thread::Builder::new()
-            .stack_size(PARSER_STACK_BYTES)
-            .spawn(move () -> PieceOfCode { return parser_at.parse_whole_text(kind); });
-        const read: PieceOfCode = parsing.join().unwrap();
+        const read: PieceOfCode = Parser::on_its_own_stack(move () -> PieceOfCode { return parser_at.parse_whole_text(kind); });
         return if (ctx.diagnostics.errors_since(before) == 0) { Option::Some(read) } else { Option::None };
+    }
+
+    /// What `parse` gives, run with the stack that a parser's nesting needs.
+    static on_its_own_stack<F, T>(parse: F) -> T
+    where F: () -> T + Send, T: Send {
+        return thread::Builder::new().stack_size(PARSER_STACK_BYTES).spawn::<F, T>(parse).join().unwrap();
+    }
+
+    /// The parser of the tokens `written` in the braces at `span`, code that
+    /// `pasted` puts in a list.
+    private static of_entries(written: &[Token], span: SourceSpan, pasted: PastedFrom*, ctx: mut SourceContext*) -> Parser {
+        mut tokens: [Token] = [];
+        tokens.append(written);
+        mut parser: Parser = Parser::new(tokens, span.file, ctx);
+        parser.pasted = pasted;
+        parser.in_form_items = true;
+        return parser;
     }
 
     // Items
@@ -100,18 +119,11 @@ implement struct Parser {
     /// their own, which `pasted` puts there; each of `names` is spelled where
     /// `$` inserts it, and `decided` are the forms among the members of an item.
     static read_items_again(entries: &FormEntries, names: [KnownName], decided: [DecidedForm*], pasted: PastedFrom*, ctx: mut SourceContext*) -> ReadItems {
-        mut tokens: [Token] = [];
-        tokens.append(&entries.tokens);
-        mut parser: Parser = Parser::new(tokens, entries.span.file, ctx);
-        parser.pasted = pasted;
+        mut parser: Parser = Parser::of_entries(&entries.tokens, entries.span, pasted, ctx);
         parser.known_names = names;
         parser.decided_forms = decided;
-        parser.in_form_items = true;
         const parser_at: mut Parser* = &parser;
-        const parsing: thread::JoinHandle<[Node]> = thread::Builder::new()
-            .stack_size(PARSER_STACK_BYTES)
-            .spawn(move () -> [Node] { return parser_at.parse_items(true); });
-        const items: [Node] = parsing.join().unwrap();
+        const items: [Node] = Parser::on_its_own_stack(move () -> [Node] { return parser_at.parse_items(true); });
         mut members: [ReadMember] = [];
         members.append(&parser.read_members);
         return ReadItems { items: items, members: members };
@@ -128,16 +140,9 @@ implement struct Parser {
     /// Read `items`, code that `pasted` puts in `list`, as entries of it, for what
     /// decides what they are.
     static read_code_in(items: ItemsOfCode*, list: ListKind, pasted: PastedFrom*, ctx: mut SourceContext*) -> FormEntries* {
-        mut tokens: [Token] = [];
-        tokens.append(&items.list.tokens);
-        mut parser: Parser = Parser::new(tokens, items.list.span.file, ctx);
-        parser.pasted = pasted;
-        parser.in_form_items = true;
+        mut parser: Parser = Parser::of_entries(&items.list.tokens, items.list.span, pasted, ctx);
         const parser_at: mut Parser* = &parser;
-        const parsing: thread::JoinHandle<[Node]> = thread::Builder::new()
-            .stack_size(PARSER_STACK_BYTES)
-            .spawn(move () -> [Node] { return parser_at.parse_members(list); });
-        const entries: [Node] = parsing.join().unwrap();
+        const entries: [Node] = Parser::on_its_own_stack(move () -> [Node] { return parser_at.parse_members(list); });
         const held: mut FormEntries* = new FormEntries { entries: entries, span: items.list.span, ends_in_value: false };
         held.tokens.append(&items.list.tokens);
         held.names.append(&parser.inserted_names);
