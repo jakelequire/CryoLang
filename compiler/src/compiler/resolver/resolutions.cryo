@@ -15,9 +15,10 @@
 
 namespace compiler::resolver::resolutions;
 
-import compiler::ast::{ CodeExpr, CodeQuestion, DeclarationNode, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
+import compiler::ast::{ CodeExpr, CodeQuestion, DeclarationNode, InsertedPart, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
+import compiler::diag::{ SourceSpan };
 import compiler::modules::{ ModulePath };
-import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID };
+import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ SourcePlace, ThisMeaning };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
@@ -104,6 +105,37 @@ type enum NameOwner {
     AroundIt(SymbolID);
     /// In the module.
     Module(DefId);
+    /// Nowhere: the items it is in are read again with it, and it is such a part
+    /// of them.
+    InItems(InsertedPart);
+}
+
+/// What stands where `$` inserts something.
+type enum InsertedAs with [Eq] {
+    /// A value, or the name of one, which is no member.
+    Value;
+    Name;
+    /// A type, or the name of one.
+    Type;
+}
+
+implement enum NameOwner {
+    /// What stands where the name is written.
+    stands_as(&this) -> InsertedAs {
+        return match (this) {
+            NameOwner::AroundIt(_)                              => { InsertedAs::Value }
+            NameOwner::InItems(part) if (part != InsertedPart::Name) => { InsertedAs::Type }
+            _                                                   => { InsertedAs::Name }
+        };
+    }
+}
+
+/// A name that stands for that of a type, whatever else is called so.
+type struct NamedType {
+    name:       SymbolStr;
+    definition: DefId;
+    /// Where the type is asked for by it.
+    span:       SourceSpan;
 }
 
 /// A name that `$` inserts, which nothing answers before it is known.
@@ -160,6 +192,8 @@ type enum GivenAnswer {
     Block(u64);
     Runs(u64);
     InType(u64);
+    /// `This` where a type stands, which means the definition.
+    Enclosing(DefId);
 }
 
 /// The names of one piece of the program being resolved to see whether each is
@@ -167,6 +201,41 @@ type enum GivenAnswer {
 type struct AnswerTrial {
     given:    [GivenAnswer];
     recorded: u64;
+    /// Which of them were given in what an item's declaration is made of.
+    made_of:  [TrialExtent];
+}
+
+/// What names stand in that an item's declaration is made of.
+type enum MadeOf with [Eq] {
+    /// Code that runs to say what the item declares.
+    Run;
+    /// A length, or the value of a variant.
+    Value;
+    /// Code that runs for the value of a constant that the item, a type, has.
+    Constant;
+}
+
+/// The answers of a trial from the position `first` up to `end`, which stand in
+/// `part`.
+type struct TrialExtent {
+    part:  MadeOf;
+    first: i64;
+    end:   i64;
+}
+
+/// The definitions an item names.
+type struct NamedDefinitions {
+    all:       [DefId];
+    /// Those named by code that runs to say what the item declares: such code
+    /// needs them declared before it.
+    by_runs:   [DefId];
+    /// Those that a length or a variant's value is made of.
+    by_values: [DefId];
+    /// Those named by code that runs for the item's own constants, which its
+    /// lengths may be made of.
+    by_constants: [DefId];
+
+    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [] }; }
 }
 
 type struct Resolutions {
@@ -257,6 +326,7 @@ private:
             GivenAnswer::Block(at)      => { this.block_scopes.remove(&at); }
             GivenAnswer::Runs(at)       => { this.runs.remove(&at); }
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
+            GivenAnswer::Enclosing(_)   => { }
         }
     }
 
@@ -312,7 +382,33 @@ public:
     /// each is known yet.  The imports of a file are never tried: they are
     /// bound before anything that names what they bring in.
     begin_trial(mut &this) -> void {
-        this.trial = Option::Some(AnswerTrial { given: [], recorded: this.recorded });
+        this.trial = Option::Some(AnswerTrial { given: [], recorded: this.recorded, made_of: [] });
+    }
+
+    /// Note that `This`, which means `owner`, stands where a type does.
+    name_this(mut &this, owner: ResBase) -> void {
+        match (owner) {
+            ResBase::Def(d) => { this.note(GivenAnswer::Enclosing(d)); }
+            _               => { }
+        }
+    }
+
+    /// How many answers the trial has given; none while every answer is given
+    /// for good.
+    given_in_trial(&this) -> i64 {
+        return match (&this.trial) {
+            Option::Some(trial) => { trial.given.length() }
+            Option::None        => { 0 }
+        };
+    }
+
+    /// Say that the answers the trial gave after the first `count` stand in
+    /// `part` of what an item's declaration is made of.
+    made_of(mut &this, count: i64, part: MadeOf) -> void {
+        match (&this.trial) {
+            Option::Some(trial) => { trial.made_of.push(TrialExtent { part: part, first: count, end: trial.given.length() }); }
+            Option::None        => { }
+        }
     }
 
     /// End the trial, its answers given for good where `is_kept` and else taken
@@ -331,13 +427,27 @@ public:
     }
 
     /// The definitions the piece tried since `begin_trial` names.
-    named_in_trial(&this) -> [DefId] {
-        mut named: [DefId] = [];
+    named_in_trial(&this) -> NamedDefinitions {
         const trial: &AnswerTrial = match (this.trial.as_reference()) {
             Option::Some(found) => { found }
-            Option::None        => { return named; }
+            Option::None        => { return NamedDefinitions::none(); }
         };
-        for (given in trial.given.iter()) {
+        mut named: NamedDefinitions = NamedDefinitions::none();
+        this.add_named(trial.given[0..trial.given.length()], &named.all);
+        for (extent in trial.made_of.iterate_references()) {
+            this.add_named(trial.given[extent.first..extent.end], match (extent.part) {
+                MadeOf::Run      => { &named.by_runs }
+                MadeOf::Value    => { &named.by_values }
+                MadeOf::Constant => { &named.by_constants }
+            });
+        }
+        return named;
+    }
+
+    /// Add the definitions that `answers` name to `named`.
+
+    private add_named(&this, answers: &Slice<GivenAnswer>, named: mut &[DefId]) -> void {
+        for (given in answers.iter()) {
             match (given) {
                 GivenAnswer::Name(at)      => {
                     match (this.names[at as i64]) {
@@ -348,13 +458,13 @@ public:
                     }
                 }
                 GivenAnswer::Member(at)    => { named.push(this.members[at as i64]); }
+                GivenAnswer::Enclosing(d)  => { named.push(d); }
                 GivenAnswer::MacroCall(at) => {
                     for (called in this.macro_calls.get_reference(&at).unwrap().macros.iterate_references()) { named.push(called.definition); }
                 }
                 _                          => { }
             }
         }
-        return named;
     }
 
     /// Room for every node of the compilation, once every module's tree is

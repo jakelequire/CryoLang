@@ -7,8 +7,8 @@
 namespace compiler::parser::cursor;
 
 import compiler::lex::{ Lexer, Token, TokenType };
-import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::ast::{ DeclarationNode, ExpressionNode, WrittenName };
+import compiler::diag::{ Diagnostic, ErrorCode, PastedFrom, SourceSpan };
+import compiler::ast::{ DeclarationNode, ExpressionNode, InsertedInItems, InsertedPart, WrittenName };
 import compiler::modules::{ SourceContext };
 import compiler::parser::{ UnavailableForm };
 import compiler::names::{ SymbolStr };
@@ -29,6 +29,14 @@ type struct ReadName {
     /// The first token of it, or the one found where a name was expected.
     token: Token;
     span:  SourceSpan;
+}
+
+/// What `$` inserts in items that are read again, where a name or a type stands.
+type struct KnownName {
+    /// Where the `$` is written, or the parenthesis before it.
+    inserted: SourceSpan;
+    /// The name it is; none for a type, which stands there itself.
+    name:     Option<SymbolStr>;
 }
 
 /// The recursive-descent parser over one file's tokens.
@@ -139,6 +147,23 @@ type struct Parser {
     /// Whether what is read is a text that is made into code while compiling:
     /// all of it is one piece of code.
     reads_text: boolean;
+
+    /// How many times code that runs while compiling was read outside every body.
+    runs_outside_bodies: i64 = 0;
+
+    /// Whether what is read is items in the braces of a form, whose names `$`
+    /// may insert.
+    in_form_items: boolean = false;
+
+    /// What `$` inserted in them so far where a name or a type stands, and that
+    /// is not known.
+    inserted_names: [InsertedInItems] = [];
+
+    /// What pastes the items that are read again; null for a file's own.
+    pasted: PastedFrom* = null;
+
+    /// What `$` inserts in those items.
+    known_names: [KnownName] = [];
 }
 
 implement struct Parser {
@@ -298,7 +323,7 @@ implement struct Parser {
     /// seen that a name is there.
     take_name(mut &this) -> ReadName {
         const taken: ReadName = this.take_name_or_code();
-        this.note_inserted_name(&taken);
+        this.note_inserted_name(&taken, InsertedPart::Name);
         return taken;
     }
 
@@ -309,17 +334,33 @@ implement struct Parser {
         const start: Token = this.current();
         if (this.insertion_length(0) > 0) {
             const inserted: ExpressionNode* = this.parse_insertion();
-            return ReadName { name: WrittenName::Insertion(inserted), token: start, span: inserted.span };
+            const known: Option<SymbolStr> = match (this.known_name(inserted)) {
+                Option::Some(found) => { found.name }
+                Option::None        => { Option::None }
+            };
+            const name: WrittenName = match (known) {
+                Option::Some(spelled) => { WrittenName::Spelling(spelled) }
+                Option::None          => { WrittenName::Insertion(inserted) }
+            };
+            return ReadName { name: name, token: start, span: inserted.span };
         }
         this.advance();
         return ReadName { name: WrittenName::Spelling(this.intern_lexeme(start)), token: start, span: this.span_from_token(start) };
+    }
+
+    /// What `inserted`, in items that are read again, is known to be.
+    known_name(&this, inserted: ExpressionNode*) -> Option<&KnownName> {
+        for (known in this.known_names.iterate_references()) {
+            if (known.inserted.is_at(&inserted.span.pasted_by(known.inserted.pasted))) { return Option::Some(known); }
+        }
+        return Option::None;
     }
 
     /// Read a name.  Where none is, the error says `what` was expected, and
     /// the name is the token found there, which is not consumed.
     read_name(mut &this, what: string) -> ReadName {
         const name: ReadName = this.read_name_or_code(what);
-        this.note_inserted_name(&name);
+        this.note_inserted_name(&name, InsertedPart::Name);
         return name;
     }
 
@@ -333,7 +374,7 @@ implement struct Parser {
     /// `read_name` where a keyword is a name too.
     read_member_name(mut &this, what: string) -> ReadName {
         const name: ReadName = this.read_member_name_or_code(what);
-        this.note_inserted_name(&name);
+        this.note_inserted_name(&name, InsertedPart::Name);
         return name;
     }
 
@@ -358,7 +399,7 @@ implement struct Parser {
             this.source_file,
             tok.line as u32, tok.column as u32,
             tok.line as u32, end_col
-        );
+        ).pasted_by(this.pasted);
     }
 
     /// Get the span of the current token.
@@ -382,7 +423,7 @@ implement struct Parser {
                 this.source_file,
                 start.line as u32, start.column as u32,
                 end_tok.line as u32, end_col
-            );
+            ).pasted_by(this.pasted);
         }
         return this.span_from_token(start);
     }

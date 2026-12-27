@@ -7,11 +7,12 @@
 
 namespace compiler::typeck::inserted_names;
 
-import compiler::ast::{ CodeKind, CodeQuestion };
+import compiler::ast::{ CodeKind, CodeQuestion, InsertedPart };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirSegment, HirStanding };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirRun, HirSegment, HirStanding };
 import compiler::lex::{ Lexer, TokenType };
-import compiler::names::{ SymbolStr };
+import compiler::names::{ DefId, SymbolStr };
+import compiler::resolver::{ InsertedAs, NameOwner };
 import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedInPlace, InsertedRun };
 import compiler::types::{ CompileTimeValue, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ Keyword };
@@ -20,33 +21,57 @@ import std::collections::string::{ String };
 implement struct BodyChecker {
     // ---- What is inserted ----
 
-    /// The code that `run` runs, which gives what `$` inserts.
-    private run_by(&this, run: HirExpressionId) -> HirExpressionId {
-        return match (&this.owner.expression(run).kind) {
-            HirExpressionKind::Run(found) => { found.called }
-            _                             => { run }
-        };
-    }
 
-    /// Run `run`, which gives what `$` inserts: code, a piece of the program,
-    /// whose name stands there, or a text that is a name.  `stands_alone` is
-    /// whether nothing before it says what it is a member of.  None where it is
-    /// refused, or nothing runs in this build.
-    inserted_in_place(mut &this, run: HirExpressionId, stands_alone: boolean) -> Option<InsertedInPlace> {
+    /// Run `run`, which gives what `$` inserts: code, a type, a piece of the
+    /// program, whose name stands there, or a text that is a name.  `sought` says
+    /// where the name is looked up.  None where it is refused, or nothing runs in
+    /// this build.
+    inserted_in_place(mut &this, run: HirExpressionId, sought: &NameOwner) -> Option<InsertedInPlace> {
         const span: SourceSpan = this.owner.expression(run).span;
-        const called: HirExpressionId = this.run_by(run);
-        match (this.inserted_run(run, called, span)?) {
+        const running: &HirRun = this.owner.run_at(run)?;
+        const called: HirExpressionId = running.called;
+        const stands_as: InsertedAs = sought.stands_as();
+        const stands_alone: boolean = stands_as == InsertedAs::Value;
+        const inserted: InsertedRun = this.inserted_run(run, running, stands_as, span)?;
+        match (inserted) {
             InsertedRun::Piece         => {
+                match (sought) {
+                    // Where a type stands, what is none is refused as it is anywhere.
+                    NameOwner::InItems(InsertedPart::Type)        => { return Option::Some(InsertedInPlace::Other(HirStanding::Type)); }
+                    NameOwner::InItems(InsertedPart::Implemented) => { return this.implemented(this.type_inserted(run, called, &inserted), called, span); }
+                    _                                             => { }
+                }
                 match (this.piece_given(run)?) {
-                    CodeValue::Code(code) if (stands_alone) => { return Option::Some(InsertedInPlace::Code(this.placed(&code))); }
+                    CodeValue::Code(code) if (stands_alone) => { return Option::Some(InsertedInPlace::Other(HirStanding::Code(this.placed(&code)))); }
                     _                                       => { return Option::Some(InsertedInPlace::Name(this.name_of_piece(run, called, stands_alone, span)?)); }
                 }
             }
             InsertedRun::Text(written) => {
-                if (!this.is_name(&written, stands_alone, span)) { return Option::None; }
+                if (!this.is_name(&written, sought, span)) { return Option::None; }
                 return Option::Some(InsertedInPlace::Name(this.ctx.intern_table.intern(written.as_str())));
             }
         }
+    }
+
+    /// What stands for the type `named`, which `called` gives at `span`, where
+    /// methods are implemented for it; none where no implementation is for it, and
+    /// where it is invalid.
+    private implemented(&this, named: TypeRef, called: HirExpressionId, span: SourceSpan) -> Option<InsertedInPlace> {
+        if (!named.is_valid()) { return Option::None; }
+        const primitive: SymbolStr = this.ctx.type_arena.primitive_key_of(named, this.ctx.intern_table);
+        if (primitive.is_valid()) { return Option::Some(InsertedInPlace::Name(primitive)); }
+        const definition: DefId = this.ctx.decl_index.registered_def(named);
+        const template: TypeRef = this.ctx.type_arena.inst_generic_base(named);
+        if (definition.is_valid() && !template.is_valid()) { return Option::Some(InsertedInPlace::Other(HirStanding::Implemented(definition))); }
+        const written: string = this.ctx.source_text(this.owner.expression(called).span);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"the name of a type stands here, and `{written}` is `{this.short_name(named)}`");
+        this.ctx.emit_diagnostic(if (template.is_valid()) {
+            const name: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(this.ctx.decl_index.registered_def(template)).spelling());
+            refusal.at_with_label(span, "a type with arguments, not a name").help(f"write the name `{name}` here, and insert what its arguments are: `{name}<...>`")
+        } else {
+            refusal.at_with_label(span, "a type that has no name").help("methods are implemented for a struct, an enum, a union or a primitive type")
+        });
+        return Option::None;
     }
 
     /// The code that `run`, at `span`, gave by running `called`; none where what
@@ -67,8 +92,7 @@ implement struct BodyChecker {
     /// code, or what is written there.  None where it is refused.
     settled(mut &this, run: HirExpressionId) -> Option<HirStanding> {
         const span: SourceSpan = this.owner.expression(run).span;
-        const called: HirExpressionId = this.run_by(run);
-        match (this.inserted_run(run, called, span)?) {
+        match (this.inserted_run(run, this.owner.run_at(run)?, InsertedAs::Value, span)?) {
             InsertedRun::Piece         => {
                 const number: u64 = this.piece_number(run)?;
                 return Option::Some(match (this.ctx.code_values.at(number)?) {
@@ -85,11 +109,20 @@ implement struct BodyChecker {
     /// it is refused, or nothing runs in this build.
     inserted_type(mut &this, run: HirExpressionId) -> TypeRef {
         const span: SourceSpan = this.owner.expression(run).span;
-        const called: HirExpressionId = this.run_by(run);
-        const inserted: InsertedRun = match (this.inserted_run(run, called, span)) {
+        const running: &HirRun = match (this.owner.run_at(run)) {
             Option::Some(found) => { found }
             Option::None        => { return TypeRef::invalid(); }
         };
+        return match (this.inserted_run(run, running, InsertedAs::Type, span)) {
+            Option::Some(inserted) => { this.type_inserted(run, running.called, &inserted) }
+            Option::None           => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type that `inserted` is, which `run` gave by running `called`; invalid,
+    /// and refused, for what is none.
+    private type_inserted(mut &this, run: HirExpressionId, called: HirExpressionId, inserted: &InsertedRun) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(run).span;
         const what: string = match (inserted) {
             InsertedRun::Text(_) => { "a text" }
             InsertedRun::Piece   => {
@@ -153,6 +186,7 @@ implement struct BodyChecker {
         const written: string = this.ctx.source_text(this.owner.expression(called).span);
         const inserted: string = this.ctx.source_text(span);
         const help: string = match (piece) {
+            CodeValue::Type(_) if (stands_alone)        => { f"to ask the type something, leave out the `$`: `{written}.text()`".into_raw() }
             CodeValue::Type(_) | CodeValue::Row(_)     => { "" }
             CodeValue::Code(_)                         => { f"the name that code is, is its text: `(${written}.text())`".into_raw() }
             CodeValue::Field(_, _) if (stands_alone)    => { f"a field is read from a value: `value.{inserted}`".into_raw() }
@@ -235,13 +269,18 @@ implement struct BodyChecker {
     private short_name(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
 
     /// Whether `written`, a text that `$` at `span` inserts, can be a name
-    /// there; refused where it cannot.
-    private is_name(&this, text: &String, stands_alone: boolean, span: SourceSpan) -> boolean {
+    /// that is looked up as `sought` says; refused where it cannot.
+    private is_name(&this, text: &String, sought: &NameOwner, span: SourceSpan) -> boolean {
         const written: string = text.as_c_string();
         mut fits: boolean = written.length() as i64 == text.length() as i64 && written.length() > 0 && Lexer::is_identifier_start(written[0]);
         for (mut i: i64 = 1; i < written.length() as i64; i++) { fits = fits && Lexer::is_identifier_continue(written[i]); }
-        // A member may be called by a word of the language.
-        const is_word: boolean = fits && stands_alone && TokenType::from_keyword(Keyword::new(written)) != TokenType::Unknown;
+        // A member may be called by a word of the language, and a primitive type is.
+        const word: TokenType = if (fits) { TokenType::from_keyword(Keyword::new(written)) } else { TokenType::Unknown };
+        const is_word: boolean = word != TokenType::Unknown && match (sought.stands_as()) {
+            InsertedAs::Value => { true }
+            InsertedAs::Name  => { false }
+            InsertedAs::Type  => { !word.is_primitive_type() }
+        };
         if (fits && !is_word) { return true; }
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
             if (written.length() == 0) { String::from("`$` makes a name here, and the text is empty") }

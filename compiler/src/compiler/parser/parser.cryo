@@ -10,8 +10,8 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Sugge
 import compiler::ast::{
     AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssocTypeDeclNode, AssociatedTypeBinding, BlockStmt, CallExpr, DeclarationNode,
     DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumDecl, EnumVariant, Expansion,
-    ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, IntrinsicDecl, KindKeyword,
-    MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, PrimitiveAnnotation, ProgramNode, ReceiverForm,
+    ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedPart, IntrinsicDecl, KindKeyword,
+    MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, NamedAnnotation, Node, NodeId, NodeNumbering, ProgramNode, ReceiverForm,
     ReferenceAnnotation, StaticAssertItem, StaticMatchArmNode, StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound, TraitDecl, TraitRef,
     TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName, WrittenPath,
 };
@@ -78,9 +78,13 @@ implement struct Parser {
         sub.in_macro = this.in_macro;
         sub.scope_depth = this.scope_depth;
         sub.reads_text = this.reads_text;
+        sub.pasted = this.pasted;
+        sub.in_form_items = this.in_form_items;
+        sub.known_names.append(&this.known_names);
         const parsed: mut ExpressionNode* = sub.parse_expression();
         this.error_count += sub.error_count;
         this.unavailable_forms.append(&sub.unavailable_forms);
+        this.inserted_names.append(&sub.inserted_names);
         return parsed;
     }
 
@@ -385,7 +389,7 @@ implement struct Parser {
                 const doc: string = this.take_documentation();
                 const first: Token = this.current();
                 const modules: [DeclarationNode*] = this.parse_module_declarations();
-                if (in_braces) { this.note_unavailable("`module` in an `#if`", this.span_from(first), this.span_from_token(first)); }
+                if (in_braces) { this.note_unavailable("`module` in the braces of an `#if` or a `#for`", this.span_from(first), this.span_from_token(first)); }
                 for (mut m: i64 = 0; m < modules.length(); m++) {
                     if (doc != "") { Expansion::writable(modules[m]).set_documentation(doc); }
                     for (mut i: i64 = 0; i < pending.length(); i++) {
@@ -398,9 +402,11 @@ implement struct Parser {
 
             const errors_before: int = this.error_count;
             const first: Token = this.current();
+            const runs_before: i64 = this.runs_outside_bodies;
             const node: Node = this.parse_top_level(&pending);
+            if (this.runs_outside_bodies > runs_before && node.as_decl() != null) { Expansion::writable(node.as_decl()).runs_code = true; }
             if (in_braces && DeclarationNode::import_of(node.as_decl()) != null) {
-                this.note_unavailable("`import` in an `#if`", this.span_from(first), this.span_from_token(first));
+                this.note_unavailable("`import` in the braces of an `#if` or a `#for`", this.span_from(first), this.span_from_token(first));
             }
             // A file holds declarations; a statement runs only in a
             // function's body, and one kept here would reach code
@@ -421,6 +427,7 @@ implement struct Parser {
                             StmtKind::If(_) => {
                                 diag.suggest(Suggestion::machine_applicable(statement.span.start_point(), "#", "to choose while compiling which declarations the file has, write `#if`"))
                             }
+                            StmtKind::ForIn(_) => { diag.help("to declare something for each item while compiling, write `#for`; what runs in the program goes into the body of a function") }
                             _               => { diag.help("a file holds declarations only: move the statement into the body of `main` or of another function") }
                         };
                         this.ctx.diagnostics.emit(diag);
@@ -1262,11 +1269,7 @@ implement struct Parser {
         // test that shapes every written annotation cannot be reached
         // from here; asking the keyword table restores it.
         if (TokenType::from_keyword(Keyword::new(this.current_type_name)).is_primitive_type()) {
-            const prim_ann: PrimitiveAnnotation* = new PrimitiveAnnotation {
-                name: this.ctx.intern_table.intern(this.current_type_name),
-                span: span,
-            };
-            inner = new TypeAnnotation::Primitive(prim_ann);
+            inner = this.type_named(WrittenName::Spelling(this.ctx.intern_table.intern(this.current_type_name)), span);
         } else if (this.current_type_name == "()") {
             // The unit target is spelled `()`, which is not a keyword,
             // so the primitive test above cannot reach it.  A WRITTEN
@@ -2677,7 +2680,7 @@ implement struct Parser {
         mut trait_ann: TypeAnnotation* = null;
         if (this.check(TokenType::KwTrait)) {
             this.advance(); // consume 'trait'
-            trait_ann = this.parse_type_annotation();
+            trait_ann = this.parse_trait_annotation();
             this.consume(TokenType::KwFor, "`for`");
         } else {
             // Detect trait-impl heads that are missing the `trait` keyword
@@ -2778,7 +2781,8 @@ implement struct Parser {
         //     (e.g. `HashMap<T, ()>` underpinning `HashSet<T>`).
         //   * `$name` is the type it gives.
         const is_unit: boolean = this.check(TokenType::LParen) && this.peek_at(1).kind == TokenType::RParen;
-        const target: ReadName = if (is_unit) { this.take_name() } else { this.read_member_name("type name") };
+        const target: ReadName = if (is_unit) { this.take_name() } else { this.read_member_name_or_code("type name") };
+        this.note_inserted_name(&target, InsertedPart::Implemented);
         mut type_name: WrittenName = target.name;
         // `()` is two tokens, and the name of the type is both.  It types the
         // `&this` receiver below: `(` alone names nothing.
@@ -2882,6 +2886,16 @@ implement struct Parser {
         this.current_type_name = "";
         decl.span = this.span_from(start);
         return decl;
+    }
+
+    /// Parse the trait that an implementation's head names, with its arguments:
+    /// `$` inserts a name there, and no type.
+    private parse_trait_annotation(mut &this) -> TypeAnnotation* {
+        const before: i64 = this.inserted_names.length();
+        const is_bare: boolean = this.insertion_length(0) > 0;
+        const written: TypeAnnotation* = this.parse_type_annotation();
+        if (is_bare && this.inserted_names.length() > before) { this.inserted_names[before].part = InsertedPart::Name; }
+        return written;
     }
 
     /// Parse the members of an `implement` block, or of a form among them, up

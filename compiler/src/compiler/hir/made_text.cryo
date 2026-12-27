@@ -1,19 +1,24 @@
-/// Code made from a text while compiling: `#block::parse(text)`.
+/// Tree that is made while compiling, whose nodes come after every one there
+/// was: code made from a text, and items a form declares.
 ///
-/// It is written where the code that makes it runs, and is new tree: its nodes
-/// come after every one there was, its names are resolved once, as the text is
-/// read, and from then on it is code as any other.  The text is held as a file
-/// of its own, so whatever is wrong in it is shown on its own lines.
+/// `#block::parse(text)` is written where the code that makes it runs.  Its
+/// names are resolved once, as the text is read, and from then on it is code as
+/// any other.  The text is held as a file of its own, so whatever is wrong in it
+/// is shown on its own lines.
+///
+/// The items in the braces of a `#for` are read again for each pass, and so are
+/// those whose names `$` inserts once these are known: what each declares is a
+/// declaration of its own, as any other of a file.
 
 namespace compiler::hir::made_text;
 
-import compiler::ast::{ CodeAnnotation, CodeKind, NodeNumbering, PieceOfCode };
+import compiler::ast::{ CodeAnnotation, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, InsertedPart, Node, NodeNumbering, PieceOfCode };
 import compiler::diag::{ DiagnosticSnapshot, PastedFrom, SourceSpan };
-import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirGivenCode, HirLowering, HirPlace, HirRunPlace };
-import compiler::names::{ SymbolID };
-import compiler::parser::{ Parser };
-import compiler::passes::{ ConfigGatingPasses };
-import compiler::resolver::{ NameResolver, PlacedNames };
+import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEnvironmentId, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirRunPlace, HirStanding };
+import compiler::names::{ SymbolID, SymbolStr };
+import compiler::parser::{ KnownName, Parser };
+import compiler::passes::{ ASTValidationPass, ConfigGatingPasses };
+import compiler::resolver::{ NamedType, NameResolver, PlacedNames };
 import compiler::utils::{ OrderedJobs };
 
 implement struct HirLowering {
@@ -50,12 +55,102 @@ implement struct HirLowering {
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         NodeNumbering::go_on(this.ctx.resolutions.node_count());
         const read: Option<PieceOfCode> = Parser::parse_text(text, file, kind, this.ctx.source);
-        this.ctx.resolutions.reserve_nodes(NodeNumbering::close());
-        this.answers.make_room();
+        this.end_tree();
         const piece: PieceOfCode = read?;
         ConfigGatingPasses::gate(piece, this.ctx.source);
         mut resolver: NameResolver = NameResolver::new(this.ctx.resolver, this.ctx);
         resolver.resolve_text(piece, names);
         return if (this.ctx.diagnostics.errors_since(before) == 0) { Option::Some(piece) } else { Option::None };
+    }
+
+    /// The items of `entries` as declarations of their own, where `environment`
+    /// says what each name is that `$` inserts in them.
+    private items_of(mut &this, entries: &FormEntries, environment: HirEnvironmentId) -> [Node] {
+        mut names: [KnownName] = [];
+        for (each in entries.names.iterate_references()) {
+            const name: Option<SymbolStr> = match (this.environments.name_of(environment, each.inserted)) {
+                Option::Some(named)                                     => { Option::Some(named.name) }
+                Option::None if (each.part == InsertedPart::Implemented) => { Option::Some(this.name_of_type(each.inserted)) }
+                Option::None                                            => { Option::None }
+            };
+            names.push(KnownName { inserted: each.inserted.span, name: name });
+        }
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        const are_named: boolean = !names.is_empty();
+        const read: [Node] = Parser::read_items_again(entries, names, this.environments.pass_around(environment), this.ctx.source);
+        this.end_tree();
+        const items: [Node] = ConfigGatingPasses::gate_items(&read, this.ctx.source);
+        // What is wrong with items as they are written was said of them there.
+        if (are_named) { ASTValidationPass::check_items(&items, this.ctx.source); }
+        return items;
+    }
+
+    /// What stands for the name of a type that `inserted` gives in items: how it
+    /// is written, which is the name of nothing else.
+    private name_of_type(&this, inserted: ExpressionNode*) -> SymbolStr { return this.intern.intern(ExpressionNode::spell(inserted, this.intern)); }
+
+    /// The types that methods are implemented for in the items that `placed`
+    /// leaves in place of `form`, each with what stands for its name in them.
+    types_named(&this, form: CompileTimeForm*, placed: &HirPlacedEntries) -> [NamedType] {
+        mut types: [NamedType] = [];
+        match (*form) {
+            CompileTimeForm::Named(items) => {
+                for (each in items.names.iterate_references()) {
+                    match (this.environments.standing(placed.environment, each.inserted)) {
+                        Option::Some(HirStanding::Implemented(definition)) => {
+                            types.push(NamedType { name: this.name_of_type(each.inserted), definition: definition, span: each.inserted.span });
+                        }
+                        _                                                  => { }
+                    }
+                }
+            }
+            _                             => { }
+        }
+        return types;
+    }
+
+    /// The items that `placed` leaves in place of `form`, written at `span`:
+    /// where `$` inserts a name in them, a form of its own first, which stands
+    /// for them until the name is known.
+    left_by(mut &this, form: CompileTimeForm*, placed: &HirPlacedEntries, span: SourceSpan) -> &[Node] {
+        const items: [Node] = this.items_in_place(form, placed, span);
+        this.left.push(HirLeftItems { placed: *placed, items: items });
+        return &this.left[this.left.length() - 1].items;
+    }
+
+    /// The items that `placed` left in place of its form; none where that is
+    /// no item of a module.
+    items_left(&this, placed: &HirPlacedEntries) -> Option<&[Node]> {
+        for (left in this.left.iterate_references()) {
+            if (left.placed.entries == placed.entries && left.placed.environment.index == placed.environment.index) { return Option::Some(&left.items); }
+        }
+        return Option::None;
+    }
+
+    private items_in_place(mut &this, form: CompileTimeForm*, placed: &HirPlacedEntries, span: SourceSpan) -> [Node] {
+        match (*form) {
+            CompileTimeForm::Named(_) => { return this.items_of(placed.entries, placed.environment); }
+            _                         => { }
+        }
+        if (!placed.entries.names.is_empty()) {
+            NodeNumbering::go_on(this.ctx.resolutions.node_count());
+            const named: DeclarationNode* = DeclarationNode::of(DeclKind::Form(new CompileTimeForm::Named(placed.entries)), span);
+            this.end_tree();
+            return [Node::Decl(named)];
+        }
+        match (*form) {
+            CompileTimeForm::For(_) => { return this.items_of(placed.entries, placed.environment); }
+            _                       => { }
+        }
+        mut items: [Node] = [];
+        items.append(&placed.entries.entries);
+        return items;
+    }
+
+    /// Stop numbering the nodes of a tree, and make room for what is said of
+    /// them.
+    private end_tree(mut &this) -> void {
+        this.ctx.resolutions.reserve_nodes(NodeNumbering::close());
+        this.answers.make_room();
     }
 }

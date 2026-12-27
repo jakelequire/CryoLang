@@ -9,12 +9,13 @@ import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf,
-    DeclarationNode, DeclKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, MacroDecl, MatchArmNode,
+    DeclarationNode, DeclKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems, InsertedPart, InsertionExpr, MacroDecl, MatchArmNode,
     NamedArgumentExpr, Node, PastedAnnotation, Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, TraitBound,
     TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
 import compiler::names::{ SymbolStr };
 import compiler::parser::{ BlockUse, ForInHeader, GenericParameterList, Parser, ReadName };
+import std::core::mem;
 
 
 /// A form that was read and that nothing expands.
@@ -50,8 +51,10 @@ type enum ListKind {
 }
 
 implement enum ListKind {
-    /// Whether `#if` is expanded in the list: one of a body, of a value, or of
-    /// a file.
+    is_items(&this) -> boolean { return match (this) { ListKind::Items => { true } _ => { false } }; }
+
+    /// Whether `#if` and `#for` are expanded in the list: one of a body, of a
+    /// value, or of a file.
     takes_choices(&this) -> boolean {
         return match (this) {
             ListKind::Statements(_) | ListKind::Arms(_) | ListKind::Elements | ListKind::Arguments | ListKind::Items => { true }
@@ -59,13 +62,6 @@ implement enum ListKind {
         };
     }
 
-    /// Whether `#for` is expanded in the list.
-    takes_passes(&this) -> boolean {
-        return match (this) {
-            ListKind::Items => { false }
-            _               => { this.takes_choices() }
-        };
-    }
 }
 
 
@@ -101,6 +97,13 @@ implement struct Parser {
     holds_unavailable_form(&this, written: SourceSpan) -> boolean {
         const count: i64 = this.unavailable_forms.length();
         return count > 0 && this.unavailable_forms[count - 1].written.within(&written);
+    }
+
+    /// Whether a name in `written`, the construct just read, is known only when
+    /// the items it is among are read again.
+    holds_inserted_name(&this, written: SourceSpan) -> boolean {
+        const count: i64 = this.inserted_names.length();
+        return count > 0 && this.inserted_names[count - 1].inserted.span.within(&written);
     }
 
 
@@ -516,10 +519,14 @@ implement struct Parser {
         return value;
     }
 
-    /// Keep `name`, the last thing read, for `refuse_unavailable_forms` when
-    /// `$` inserts it.
-    note_inserted_name(mut &this, name: &ReadName) -> void {
+    /// Keep `name`, the last thing read, which stands where `part` says, when `$`
+    /// inserts it: for the items it is in to be read again once it is known, and
+    /// for `refuse_unavailable_forms` anywhere else.
+    note_inserted_name(mut &this, name: &ReadName, part: InsertedPart) -> void {
         match (name.name) {
+            WrittenName::Insertion(inserted) if (this.in_form_items && !this.in_macro) => {
+                if (this.known_name(inserted).is_none()) { this.inserted_names.push(InsertedInItems { inserted: inserted, part: part }); }
+            }
             WrittenName::Insertion(inserted) => {
                 const text: string = this.tokens_text(this.consumed_index_of(name.token), this.last_consumed_index() + 1);
                 this.note_unavailable(f"inserting `{text}`".into_raw(), inserted.span, inserted.span);
@@ -1286,6 +1293,7 @@ implement struct Parser {
     /// one that a word of the language names.  It `gives_value` where a value
     /// is, and stands for a type otherwise.
     private parse_run(mut &this, gives_value: boolean) -> mut ExpressionNode* {
+        if (this.scope_depth == 0 && !this.in_macro) { this.runs_outside_bodies += 1; }
         const start: Token = this.advance(); // consume '#'
         if (this.is_statement_keyword()) {
             this.refuse_marked_statement(start);
@@ -1549,8 +1557,7 @@ implement struct Parser {
             _                   => { this.parse_replacement(list, start) }
         };
         const is_expanded: boolean = match (word.kind) {
-            TokenType::KwIf | TokenType::KwElse => { list.takes_choices() }
-            TokenType::KwFor                    => { list.takes_passes() }
+            TokenType::KwIf | TokenType::KwElse | TokenType::KwFor => { list.takes_choices() }
             TokenType::KwConst                  => { match (list) { ListKind::Statements(_) => { true } _ => { false } } }
             TokenType::KwReturn                 => { true }
             _                                   => { false }
@@ -1739,6 +1746,10 @@ implement struct Parser {
             _ => { }
         }
         this.advance(); // consume '{'
+        const first: i64 = this.last_consumed_index() + 1;
+        const around: boolean = this.in_form_items;
+        this.in_form_items = list.is_items();
+        mem::swap(&held.names, &this.inserted_names);
         held.entries = match (list) {
             ListKind::Statements(_)                      => { [] }
             ListKind::Items                              => { this.parse_items(true) }
@@ -1752,6 +1763,9 @@ implement struct Parser {
             ListKind::Elements                           => { this.parse_elements(TokenType::RBrace) }
             ListKind::Arguments                          => { this.parse_argument_entries(TokenType::RBrace) }
         };
+        if (this.in_form_items) { held.tokens.append(this.tokens[first..this.pos]); }
+        this.in_form_items = around;
+        mem::swap(&held.names, &this.inserted_names);
         this.consume(TokenType::RBrace, "`}`");
         held.span = this.span_from(brace);
         return held;
