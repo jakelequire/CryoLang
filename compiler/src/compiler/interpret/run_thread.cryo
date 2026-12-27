@@ -1,0 +1,106 @@
+/// The host's thread a run is on.  A build runs code thousands of times, most
+/// of it shorter than a host takes to make a thread, so one is kept for the
+/// next run.
+
+namespace compiler::interpret::run_thread;
+
+import compiler::interpret::{ Machine };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::core::mem;
+import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::sync::condition_variable::{ ConditionVariable };
+import std::sync::mutex::{ Mutex, MutexGuard };
+import std::thread;
+
+/// What is to be done on a run's thread.
+type trait ThreadWork {
+    /// Do it.  A panic does not come out of it.
+    do_work(mut &this) -> void;
+}
+
+/// The thread of a run that has ended, for the next one to take; 0 where there
+/// is none.
+private const g_left: Atomic<u64> = Atomic::<u64>::new(0);
+
+type struct RunThread {
+    private lock: Mutex<()>;
+    /// Told when there is work, when it is done, and when the thread is to end.
+    private told: ConditionVariable;
+    private work: Option<virtual mut &ThreadWork>;
+    private ends: boolean;
+    private host: Option<thread::JoinHandle<()>>;
+
+    /// A thread with the stack a run takes and nothing to do: the one the last
+    /// run left, or a new one.  It stays where it is, and goes by `keep`, `end`
+    /// or `leave`.
+    static take() -> Result<mut RunThread*, thread::SpawnError> {
+        const left: u64 = g_left.swap(0, MemoryOrder::AcqRel);
+        if (left != 0) { return Result::Ok(left as mut RunThread*); }
+        const made: mut RunThread* = Box::new(RunThread { lock: Mutex::new(()), told: ConditionVariable::new(), work: Option::None, ends: false, host: Option::None }).into_raw();
+        match (thread::Builder::new().stack_size(Machine::STACK_BYTES).try_spawn(move () -> () { made.serve(); })) {
+            Result::Ok(host)    => { made.host = Option::Some(host); }
+            Result::Err(reason) => {
+                Box::from_raw(made);
+                return Result::Err(reason);
+            }
+        }
+        return Result::Ok(made);
+    }
+
+    /// Have it do `work`, which stays until that is done.
+    begin(mut &this, work: virtual mut &ThreadWork) -> void {
+        const _held: MutexGuard<(), GlobalAllocator> = this.lock.lock();
+        this.work = Option::Some(work);
+        this.told.notify_all();
+    }
+
+    /// What the thread itself does: work, until it is to end.
+    private serve(mut &this) -> void {
+        mut held: MutexGuard<(), GlobalAllocator> = this.lock.lock();
+        loop {
+            while (this.work.is_none() && !this.ends) { this.told.wait(&this.lock, &held); }
+            const work: virtual mut &ThreadWork = match (this.work) {
+                Option::Some(given) => { given }
+                Option::None        => { return; }
+            };
+            mem::drop(held);
+            work.do_work();
+            held = this.lock.lock();
+            this.work = Option::None;
+            this.told.notify_all();
+        }
+    }
+
+    /// Leave it for the next run once its work is done, or end it where one is
+    /// left already.
+    keep(mut &this) -> void {
+        {
+            mut held: MutexGuard<(), GlobalAllocator> = this.lock.lock();
+            while (this.work.is_some()) { this.told.wait(&this.lock, &held); }
+        }
+        const left: mut RunThread* = &this;
+        if (g_left.compare_exchange(0, left as u64, MemoryOrder::AcqRel, MemoryOrder::Relaxed).is_err()) { this.end(); }
+    }
+
+    /// Wait for its work to be done, and end it.
+    end(mut &this) -> void {
+        this.let_end();
+        this.host.take().unwrap().join().unwrap();
+        const ended: mut RunThread* = &this;
+        Box::from_raw(ended);
+    }
+
+    /// Have it end when its work is done, which may be never: what it uses
+    /// stays until the process ends.
+    leave(mut &this) -> void {
+        this.let_end();
+        this.host.take().unwrap().detach();
+    }
+
+    private let_end(mut &this) -> void {
+        const _held: MutexGuard<(), GlobalAllocator> = this.lock.lock();
+        this.ends = true;
+        this.told.notify_all();
+    }
+}
