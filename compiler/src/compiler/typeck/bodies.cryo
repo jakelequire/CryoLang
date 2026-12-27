@@ -13,7 +13,7 @@ import compiler::ast::{ ReceiverForm };
 import compiler::declarations::{ OpaqueResult, TypeBounds };
 import compiler::diag::{ CheckAround, DiagnosticSnapshot, SourceSpan };
 import compiler::typeck::{
-    FunctionVersion,
+    FunctionVersion, InstanceParts,
     HeldPiece, BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenByRun, GivenTo, LiteralRules, ReceiverUse, RunningCode, TypeckResults, WaitingExpression,
 };
 import compiler::hir::{
@@ -164,7 +164,26 @@ type struct BodyChecker {
     /// nothing; no body is built of it.
     static check(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId, form: Option<u32>, scope: &ResolutionContext) -> TypeckResults {
         const owner: &HirOwner = program.owner(id);
-        const is_of_versions: boolean = BodyChecker::has_versions(program, owner, form);
+        const has_versions: boolean = BodyChecker::has_versions(ctx, program, owner, form);
+        if (!has_versions && BodyChecker::may_read_parts(ctx, program, owner)) {
+            const around: boolean = ctx.versions.reads_parts;
+            ctx.versions.reads_parts = InstanceParts::derivation(ctx, id).is_some();
+            const found: TypeckResults = BodyChecker::check_as(ctx, program, id, form, scope, true);
+            const reads_parts: boolean = ctx.versions.reads_parts;
+            ctx.versions.reads_parts = around;
+            if (reads_parts) {
+                ctx.versions.note_reading(id);
+                return found;
+            }
+        }
+        return BodyChecker::check_as(ctx, program, id, form, scope, has_versions);
+    }
+
+    /// The check of `id` as `check` makes it, which refuses nothing where the
+    /// function `is_of_versions`.
+    private static check_as(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId, form: Option<u32>, scope: &ResolutionContext,
+                            is_of_versions: boolean) -> TypeckResults {
+        const owner: &HirOwner = program.owner(id);
         const around: CheckAround = ctx.diagnostics.begin_check(is_of_versions);
         ctx.versions.begin(id);
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
@@ -189,14 +208,15 @@ type struct BodyChecker {
             HirItemKind::Form(choice)                                            => { check.form_among_items(choice); }
             _                                                                    => { }
         }
-        if (!check.code_held.is_empty()) {
-            const holds: &HirExpression = owner.expression(check.code_held[0]);
+
+        for (held in check.code_held) {
+            const holds: &HirExpression = owner.expression(held);
             const is_template: boolean = match (&holds.kind) {
                 HirExpressionKind::Template(_)                             => { true }
                 HirExpressionKind::Ask(question, _) if (question.is_of_text()) => { true }
                 _                                                          => { false }
             };
-            check.results.only_compiles = Option::Some(HeldPiece { span: holds.span, held: check.results.type_of(check.code_held[0]), is_template: is_template });
+            check.results.code_held.push(HeldPiece { span: holds.span, held: check.results.type_of(held), is_template: is_template });
         }
         check.results.is_refused = check.has_refused_run || ctx.diagnostics.errors_since(before) > 0;
         check.results.lacks_constant = ctx.const_table.times_lacking > lacking;

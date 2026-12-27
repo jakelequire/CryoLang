@@ -9,6 +9,10 @@
 /// parameter left in it.  A version is read as if the types were written where
 /// the parameters are.
 ///
+/// So is a generic function that reads parts of a type which has other parts for
+/// other types (`InstanceParts`): where a field lies there, only the type says.
+/// That it does is found by checking it.
+///
 /// The check of the function as it is written says what is known of it for every
 /// type, and refuses nothing: what is wrong in it is said of the versions.
 
@@ -16,12 +20,13 @@ namespace compiler::typeck::versions;
 
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ SourceSpan, UsedVersion };
-import compiler::hir::{ HirGenericParameter, HirOwner, HirProgram, OwnerId };
-import compiler::typeck::{ BodyChecker, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
+import compiler::hir::{ HirGenerated, HirGenericParameter, HirOwner, HirProgram, OwnerId };
+import compiler::typeck::{ BodyChecker, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstanceParts, InstantiationDepth };
 import compiler::types::{ ResolutionContext, TypeArena, TypeRef, TypeSubstitution };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 import std::collections::str::{ Str };
 import std::core::hash::{ FnvHasher };
 
@@ -52,13 +57,24 @@ private:
     ends:       boolean;
     /// The position of each, by its own number.
     by_id:      HashMap<u32, i64, GlobalAllocator, FnvHasher>;
+    /// The functions that read parts which are others for other types.
+    reading:    HashSet<u32>;
 
 public:
+    /// Whether the function that is being checked does.
+    reads_parts: boolean;
+
     static new() -> FunctionVersions {
         return FunctionVersions {
             versions: [], open: [], ends: false, by_written: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(), by_id: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
+            reading: HashSet::<u32>::new(), reads_parts: false,
         };
     }
+
+    /// The function `written` reads parts which are others for other types.
+    note_reading(mut &this, written: OwnerId) -> void { this.reading.insert(written.index); }
+
+    is_reading(&this, written: OwnerId) -> boolean { return !this.reading.is_empty() && this.reading.contains(&written.index); }
 
     count(&this) -> i64 { return this.versions.length(); }
 
@@ -127,10 +143,16 @@ public:
 }
 
 implement struct BodyChecker {
-    /// Whether the function `owner`, or the `form` of it that takes closures, is
-    /// checked once for each set of types it is used with.
-    static has_versions(program: &HirProgram, owner: &HirOwner, form: Option<u32>) -> boolean {
-        return owner.runs_code && owner.version_of.is_none() && (form.is_some() || program.has_type_parameters(owner.id));
+    /// Whether the function `owner`, which was checked as it is written, or the
+    /// `form` of it that takes closures, is checked once for each set of types it is
+    /// used with.
+    static has_versions(ctx: CompilationContext*, program: &HirProgram, owner: &HirOwner, form: Option<u32>) -> boolean {
+        return ctx.versions.is_reading(owner.id) || (owner.runs_code && owner.version_of.is_none() && (form.is_some() || program.has_type_parameters(owner.id)));
+    }
+
+    /// Whether the function `owner` may be found to have versions by its check.
+    static may_read_parts(ctx: CompilationContext*, program: &HirProgram, owner: &HirOwner) -> boolean {
+        return InstanceParts::are_in(ctx) && owner.version_of.is_none() && owner.body.is_some() && program.has_type_parameters(owner.id);
     }
 
     /// The version of the function `written`, or of the `form` of it, for the
@@ -157,8 +179,18 @@ implement struct BodyChecker {
             }
             Option::None         => { }
         }
-        const used: UsedVersion* = new UsedVersion { said: f"this is in {BodyChecker::version_shown(ctx, program, written, &types)}".into_raw(), asked: asked };
-        const id: OwnerId = ctx.pasting.version(written, used);
+        mut generated: Option<HirGenerated> = Option::None;
+        match (InstanceParts::derivation(ctx, written)) {
+            Option::Some(derivation) => {
+                mut scope: ResolutionContext = BodyChecker::written_scope(ctx, program, program.owner(written));
+                BodyChecker::give_types(ctx, &scope, &types);
+                generated = InstanceParts::derived(ctx, derivation, scope.this_type);
+                if (generated.is_none()) { return Option::None; }
+            }
+            Option::None             => { }
+        }
+        const used: UsedVersion* = new UsedVersion { shown: BodyChecker::version_shown(ctx, program, written, &types), asked: asked };
+        const id: OwnerId = ctx.pasting.version(written, used, generated);
         ctx.versions.add(FunctionVersion { id: id, written: written, form: form, bindings: types });
         return Option::Some(id);
     }
@@ -214,9 +246,14 @@ implement struct BodyChecker {
     }
 
     /// What the body of `version` is read in: every type parameter that may be
-    /// named there is the type it stands for.
+    /// named there is the type it stands for.  A version with a source of its own
+    /// has names of its own for those of the function.
     static version_scope(ctx: mut CompilationContext*, program: &HirProgram, version: &FunctionVersion) -> ResolutionContext {
-        mut scope: ResolutionContext = BodyChecker::written_scope(ctx, program, program.owner(version.id));
+        mut scope: ResolutionContext = BodyChecker::written_scope(ctx, program, program.owner(version.written));
+        const written: &Slice<HirGenericParameter> = program.owner(version.written).item.generics();
+        for ((i, generic) in program.owner(version.id).item.generics().enumerate()) {
+            if (generic.symbol != written[i].symbol) { scope.add_binding(generic.symbol, scope.lookup_binding(written[i].symbol)); }
+        }
         BodyChecker::give_types(ctx, &scope, &version.bindings);
         return scope;
     }

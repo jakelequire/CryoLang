@@ -12,8 +12,8 @@
 namespace compiler::lints::uncalled;
 
 import compiler::ast::{ DeclarationNode, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr, Visibility, Walk, WrittenName };
-import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
-import compiler::hir::{ HirItemKind, HirModule, HirOrigin, HirOwner, HirProgram, OwnerId };
+import compiler::typeck::{ BodyChecker, CompilationContext, InstanceParts, TypeckResults };
+import compiler::hir::{ HirItemKind, HirLowering, HirModule, HirOrigin, HirOwner, HirProgram, OwnerId };
 import compiler::lints::{ LintWarnings, WrittenBodies };
 import compiler::modules::{ ModuleOrigin };
 import compiler::names::{ DefId, DefKey, SymbolStr };
@@ -71,7 +71,26 @@ type struct UncalledFunctions {
             const members: &Slice<OwnerId> = program.owner(*id).item.members();
             for (mut i: i64 = 0; i < members.length(); i++) { lint.collect_pasted(program.owner(members[i])); }
         }
+        lint.collect_varying();
         for (id in items.iterate_references()) { lint.item(*id); }
+        // What an instance of a type has of its own is checked where it is used.
+        for (id in program.written_owners().iter()) {
+            const owner: &HirOwner = program.owner(id);
+            if (owner.is_of_instance && ctx.checked_bodies.of(id).is_some() && ctx.module_graph.get_module(owner.module_index as i64).origin == ModuleOrigin::Local) {
+                WrittenBodies::check(ctx, owner);
+            }
+        }
+    }
+
+    /// The members named in what only some instances of a type have: which those
+    /// are, the types it is given say, and they may be given in another package.
+    private collect_varying(mut &this) -> void {
+        if (!InstanceParts::are_in(this.ctx)) { return; }
+        const lowering: mut &HirLowering = &this.ctx.pasting.lowering;
+        for (kept in lowering.varying.values_mutable()) { this.pasted.walk_decl(kept.form); }
+        for (blocks in lowering.varying_blocks.values_mutable()) {
+            for (block in blocks.iterate_references()) { this.pasted.walk_decl(block.written.form); }
+        }
     }
 
     private collect_pasted(mut &this, owner: &HirOwner) -> void {
@@ -79,7 +98,7 @@ type struct UncalledFunctions {
             HirItemKind::Macro(_) => {
                 this.pasted.walk_stmt(DeclarationNode::macro_of(this.ctx.declared.declaration_of(owner.item.definition)).body);
             }
-            HirItemKind::Function(_) if (owner.body.is_some() && BodyChecker::has_versions(this.program, owner, Option::None)) => {
+            HirItemKind::Function(_) if (owner.body.is_some() && BodyChecker::has_versions(this.ctx, this.program, owner, Option::None)) => {
                 this.pasted.walk_decl(this.ctx.declared.declaration_of(owner.item.definition));
             }
             _ => { }
@@ -108,7 +127,7 @@ type struct UncalledFunctions {
     /// made once for each set of types holds, only those made say; of one
     /// nothing uses nothing is said.
     private written(&this, owner: &HirOwner) -> void {
-        if (!BodyChecker::has_versions(this.program, owner, Option::None)) {
+        if (!BodyChecker::has_versions(this.ctx, this.program, owner, Option::None)) {
             WrittenBodies::check(this.ctx, owner);
             return;
         }

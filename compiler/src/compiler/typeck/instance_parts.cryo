@@ -1,0 +1,276 @@
+/// The parts that an instance of a generic type has of its own.
+///
+/// A form among the members of a generic type may ask about the type's
+/// parameters, and what it leaves there is then known only once they are given:
+/// one instance has fields that another has not.  Each instance of such a type is
+/// read and lowered for its own types when its parts are first asked for, as if
+/// they were written where the parameters are, and holds what is left there.
+///
+/// Where the types given name a type parameter themselves, nothing can be asked
+/// of them, and the instance has the parts written outside every such form.
+
+namespace compiler::typeck::instance_parts;
+
+import compiler::ast::{ DeclarationNode, Visibility };
+import compiler::declarations::{
+    ConflictRefusals, ContentDeclarations, DeclarationChecks, DerivationChecks, DirectiveDeclarations, FutureDeclarations, ImplementationHead, InstanceTypes, MethodPlace,
+    OpaqueResult, SignatureDeclarations,
+};
+import compiler::diag::{ CheckAround, SourceSpan, UsedVersion };
+import compiler::hir::{ HirDerivation, HirEnvironmentId, HirGenerated, HirItemGroup, HirItemKind, HirItemList, HirOwner, HirPlacedEntries, HirVaryingBlock, HirVaryingItem, OwnerId };
+import compiler::names::{ DefId, SymbolID };
+import compiler::typeck::{ BodyChecker, CompilationContext, MethodHeads, TypeckResults };
+import compiler::types::{ FamilyOwner, HeadUnifier, OverloadId, TypeKey, TypeRef, TypeSubstitution };
+import std::core::intrinsics;
+
+/// What a call gives a method.
+type struct MethodTakes {
+    /// Whether it is given no value to run on.
+    is_static:     boolean;
+    generic_count: i64;
+    arguments:     [TypeRef];
+
+    /// What `method`, recorded as `entry`, takes where `bindings` say what the
+    /// parameters of its type are.
+    static of(ctx: mut CompilationContext*, method: &HirOwner, entry: OverloadId, bindings: &TypeSubstitution) -> MethodTakes {
+        const taken: &[TypeRef] = &ctx.type_arena.lookup(ctx.decl_index.entry_signature(entry)).as_function().param_types;
+        const is_static: boolean = match (&method.item.kind) {
+            HirItemKind::Function(signature) => { signature.is_static }
+            _                                => { true }
+        };
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = if (is_static) { 0 } else { 1 }; i < taken.length(); i++) {
+            arguments.push(ctx.type_arena.concrete(ctx.type_resolver.apply_reduced(bindings, taken[i])));
+        }
+        return MethodTakes { is_static: is_static, generic_count: method.item.generics().length(), arguments: arguments };
+    }
+
+    is_same(&this, other: &MethodTakes) -> boolean {
+        return this.is_static == other.is_static && this.generic_count == other.generic_count && this.arguments == other.arguments;
+    }
+}
+
+type struct InstanceParts {
+    /// Whether `instance` holds what the types it is given say, and they are
+    /// known.
+    static has_own(ctx: CompilationContext*, instance: TypeRef) -> boolean {
+        return InstanceParts::varying(ctx, instance).is_some() && !ctx.type_arena.contains_generic_param(instance);
+    }
+
+    /// Whether a type of the program has other parts, or other methods, for other
+    /// types.
+    static are_in(ctx: CompilationContext*) -> boolean {
+        return ctx.pasting != null && (!ctx.pasting.lowering.varying.is_empty() || !ctx.pasting.lowering.varying_blocks.is_empty());
+    }
+
+    /// The parts of `ty` are about to be read: make them, where it has its own.
+    /// Where only the types that the function being checked is used with say what
+    /// they are, that function is one for each.
+    static read(ctx: mut CompilationContext*, ty: TypeRef) -> void {
+        if (InstanceParts::varying(ctx, ty).is_none()) { return; }
+        if (ctx.type_arena.contains_generic_param(ty)) { ctx.versions.reads_parts = true; } else { InstanceTypes { ctx: ctx }.made(ty); }
+    }
+
+    /// The methods of `ty` are about to be looked for: make them, as `read` makes
+    /// its parts, where it has its own, in its body or in a block for it.
+    static read_methods(ctx: mut CompilationContext*, ty: TypeRef) -> void {
+        if (!InstanceParts::are_in(ctx)) { return; }
+        InstanceParts::read(ctx, ty);
+        const template: DefId = ctx.decl_index.registered_def(ctx.type_arena.inst_generic_base(ty));
+        const blocks: &[HirVaryingBlock] = match (ctx.pasting.lowering.varying_blocks_of(template)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        if (ctx.type_arena.contains_generic_param(ty)) {
+            ctx.versions.reads_parts = true;
+            return;
+        }
+        const key: TypeKey = ctx.type_arena.concrete(ty).table_key();
+        for (mut i: i64 = ctx.generic_registry.given_blocks.get(&key).unwrap_or(0); i < blocks.length(); i++) {
+            // One of them may ask about the methods of the type itself.
+            ctx.generic_registry.given_blocks.insert(key, i + 1);
+            InstanceParts::implement(ctx, &blocks[i], ty);
+        }
+    }
+
+    /// The definition of what declares the parts of `ty`: of a generic type's
+    /// instance the generic type, unless the instance has its own.
+    static declaring(ctx: CompilationContext*, ty: TypeRef) -> DefId {
+        return if (InstanceParts::has_own(ctx, ty)) { ctx.decl_index.registered_def(ty) } else { ctx.decl_index.def_of(ty, ctx.type_arena) };
+    }
+
+    /// Whether `definition` is an instance whose own parts are not known, since what
+    /// says them was refused.
+    static are_refused(ctx: CompilationContext*, definition: DefId) -> boolean {
+        return definition.is_valid() && ctx.defs.is_refused(definition) && ctx.program.owner_of(ctx.defs.table_key(definition)).is_none();
+    }
+
+    /// Whether what the generic type `template` holds depends on the types it is
+    /// given.
+    static are_of(ctx: CompilationContext*, template: TypeRef) -> boolean {
+        return ctx.pasting.lowering.varying_type(ctx.decl_index.registered_def(template)).is_some();
+    }
+
+    /// What `instance` is an instance of, where that holds what the types it is
+    /// given say.
+    private static varying(ctx: CompilationContext*, instance: TypeRef) -> Option<&HirVaryingItem> {
+        if (!InstanceParts::are_in(ctx)) { return Option::None; }
+        return ctx.pasting.lowering.varying_type(ctx.decl_index.registered_def(ctx.type_arena.inst_generic_base(instance)));
+    }
+
+    /// What the `with` clause of a generic type asked for, where the function
+    /// `method` was generated for that and what the type holds depends on the types
+    /// it is given; none for any other function.
+    static derivation(ctx: CompilationContext*, method: OwnerId) -> Option<&HirDerivation> {
+        if (!InstanceParts::are_in(ctx)) { return Option::None; }
+        return match (&ctx.program.owner(ctx.program.holder_of(method)?).item.kind) {
+            HirItemKind::Implementation(declared) => {
+                match (&declared.derived) {
+                    Option::Some(derivation) if (ctx.pasting.lowering.varying_type(derivation.derived_for).is_some()) => { Option::Some(&derivation) }
+                    _                                                                                                => { Option::None }
+                }
+            }
+            _                                     => { Option::None }
+        };
+    }
+
+    /// The implementation that `derivation` is for `instance`, generated from what
+    /// that holds; none where a part of it lacks what the implementation needs,
+    /// refused here.
+    static derived(ctx: mut CompilationContext*, derivation: &HirDerivation, instance: TypeRef) -> Option<HirGenerated> {
+        InstanceParts::read(ctx, instance);
+        const definition: DefId = ctx.decl_index.registered_def(instance);
+        const holder: OwnerId = ctx.program.owner_of(ctx.defs.table_key(definition))?;
+        const around: CheckAround = ctx.diagnostics.begin_check(false);
+        const are_met: boolean = DerivationChecks::are_met(ctx, &ctx.program, derivation, ctx.program.owner(holder));
+        ctx.diagnostics.end_check(around);
+        if (!are_met) { return Option::None; }
+        for (made in ctx.pasting.lowering.derived_for.get_reference(&ctx.defs.table_key(definition))?.iter()) {
+            if (DeclarationNode::impl_of(made.block).derived_trait.unwrap() == derivation.implemented) { return Option::Some(made); }
+        }
+        return Option::None;
+    }
+
+    /// Give `instance`, which is a type of its own with no parts yet, those that
+    /// its declaration has for the types it is given.
+    static give(ctx: mut CompilationContext*, instance: TypeRef) -> void {
+        const definition: DefId = InstanceTypes { ctx: ctx }.definition_of(instance, DefId::invalid());
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < ctx.type_arena.inst_type_arg_count(instance); i++) { given.push(ctx.type_arena.inst_type_arg_at(instance, i)); }
+        ctx.generic_registry.parted.push(ctx.type_arena.concrete(instance));
+        InstanceParts::declare(ctx, InstanceParts::varying(ctx, instance).unwrap(), instance, definition, &given);
+        ctx.generic_registry.parted.pop();
+    }
+
+    /// Declare the methods that `block` has for `instance`, where it is for that.
+    private static implement(ctx: mut CompilationContext*, block: &HirVaryingBlock, instance: TypeRef) -> void {
+        const owner: &HirOwner = ctx.program.owner(block.open);
+        match (&owner.item.kind) {
+            HirItemKind::Implementation(declared) => {
+                const head: ImplementationHead = ImplementationHead::read(ctx, &ctx.program, owner, &declared);
+                mut parameters: [TypeRef] = [];
+                for (generic in declared.generics.iterate_references()) { parameters.push(head.scope.lookup_binding(generic.symbol)); }
+                mut unifier: HeadUnifier = HeadUnifier::selecting(ctx.type_arena, &parameters);
+                if (!unifier.unify(head.scope.this_type, instance)) { return; }
+                mut given: [TypeRef] = [];
+                for (parameter in parameters.iter()) { given.push(unifier.bindings.get(parameter)); }
+                InstanceParts::declare(ctx, &block.written, instance, DefId::invalid(), &given);
+            }
+            _                                     => { panic("a block of methods was lowered to no implementation", intrinsics::location()); }
+        }
+    }
+
+    /// Declare what `varying` holds where its type parameters are the types
+    /// `given`: the parts of `instance`, the definition `definition`, or the
+    /// methods a block has for it.
+    private static declare(ctx: mut CompilationContext*, varying: &HirVaryingItem, instance: TypeRef, definition: DefId, given: &[TypeRef]) -> void {
+        // What is wrong with an instance is said whatever asks for it.
+        const around: CheckAround = ctx.diagnostics.begin_check(false);
+        const declares: boolean = match (ctx.runner) { Option::Some(runner) => { runner.declares(true) } Option::None => { false } };
+        const used: UsedVersion* = new UsedVersion { shown: f"`{ctx.type_resolver.message_display(instance)}`".into_raw(), asked: SourceSpan::none() };
+        const (environment, parameters): (HirEnvironmentId, [SymbolID]) = ctx.pasting.lowering.open_instance(varying, used);
+        for (mut i: i64 = 0; i < parameters.length(); i++) { ctx.type_resolver.made_parameters.insert(parameters[i].table_key(), given[i]); }
+        match (InstanceParts::left_for(ctx, varying, environment)) {
+            Option::Some(placed) => {
+                const stood_in: i64 = ctx.source.active_module_index;
+                ctx.names.switch_to_module(varying.module_index as i64);
+                const item: DeclarationNode* = ctx.pasting.lowering.instance_item(varying, &placed, definition);
+                InstanceParts::declare_item(ctx, varying, instance, ctx.pasting.lowering.lower_apart(varying, item, placed.environment));
+                if (stood_in >= 0) { ctx.names.switch_to_module(stood_in); }
+            }
+            Option::None         => { if (definition.is_valid()) { ctx.defs.record_refused(definition); } }
+        }
+        match (ctx.runner) { Option::Some(runner) => { runner.declares(declares); } Option::None => { } }
+        ctx.diagnostics.end_check(around);
+    }
+
+    /// What the form that stands for `varying` leaves in `environment`; none where
+    /// it is refused.
+    private static left_for(ctx: mut CompilationContext*, varying: &HirVaryingItem, environment: HirEnvironmentId) -> Option<HirPlacedEntries> {
+        const form: OwnerId = ctx.pasting.lowering.lower_apart(varying, varying.form, environment);
+        const results: &TypeckResults = match (BodyChecker::checked(ctx, &ctx.program, form)) {
+            Option::Some(decided) => { decided }
+            Option::None          => { panic("a form among a module's items has no check", intrinsics::location()); }
+        };
+        return match (&results.declares) {
+            Option::Some(left) => { Option::Some(left[0]) }
+            Option::None       => { Option::None }
+        };
+    }
+
+    /// Declare the item `id`, which is `varying` for `instance`.
+    private static declare_item(ctx: mut CompilationContext*, varying: &HirVaryingItem, instance: TypeRef, id: OwnerId) -> void {
+        const lowered: &HirOwner = ctx.program.owner(id);
+        BodyChecker::run_ahead(ctx, &ctx.program, id);
+        const visibility: Option<Visibility> = match (&lowered.item.kind) {
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { Option::Some(declared.visibility) }
+            HirItemKind::Enum(declared)                                  => { Option::Some(declared.visibility) }
+            _                                                            => { Option::None }
+        };
+        if (visibility.is_some()) { ctx.decl_index.register_type(lowered.item.definition, instance, visibility.unwrap()); }
+        const declared: [OwnerId] = [id];
+        const items: HirItemList = HirItemList {
+            groups: [HirItemGroup { module_: ctx.program.module_at(varying.module_index).unwrap(), items: &declared, opens_module: false }],
+        };
+        mut waiting: i64 = 0;
+        FutureDeclarations::run(ctx, &ctx.program, &items);
+        SignatureDeclarations::run(ctx, &ctx.program, &items, &waiting);
+        ContentDeclarations::run(ctx, &ctx.program, &items, &waiting);
+        DirectiveDeclarations::run(ctx, &ctx.program, &items);
+        DeclarationChecks::run(ctx, &ctx.program, &items);
+        for (member in lowered.item.members().iter()) {
+            const method: &HirOwner = ctx.program.owner(member);
+            InstanceParts::refuse_repeated(ctx, instance, method);
+            // What gives one its result is said before anything calls it.
+            match (&method.item.kind) {
+                HirItemKind::Function(signature) if (OpaqueResult::is_decided_by_body(ctx, method, &signature)) => { BodyChecker::checked(ctx, &ctx.program, member); }
+                _                                                                                              => { }
+            }
+        }
+    }
+
+    /// Refuse `method`, which `instance` has of its own, where the instance had one
+    /// before it that takes the same.
+    private static refuse_repeated(ctx: mut CompilationContext*, instance: TypeRef, method: &HirOwner) -> void {
+        const entries: [OverloadId] = ctx.decl_index.lookup_family_entries(FamilyOwner::Type(ctx.decl_index.method_owner(instance, ctx.type_arena)), method.item.name);
+        const own: OverloadId = ctx.decl_index.entry_of_def(method.item.definition);
+        const heads: MethodHeads = MethodHeads::new(ctx, &ctx.program);
+        for (entry in entries.iter()) {
+            if (entry == own) { return; }
+            if (ctx.decl_index.entry_trait(entry).is_valid()) { continue; }
+            const before: &HirOwner = match (heads.owner_defining(ctx.decl_index.entry_definition(entry))) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            const head: HeadUnifier = match (heads.head_of(entry, instance, &[])) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            if (!MethodTakes::of(ctx, method, own, &TypeSubstitution::empty()).is_same(&MethodTakes::of(ctx, before, entry, &head.bindings))) { continue; }
+            ConflictRefusals { ctx: ctx }.identical_methods(ctx.resolve_str(method.item.name),
+                MethodPlace { definition: method.item.definition, name_span: method.item.name_span },
+                MethodPlace { definition: before.item.definition, name_span: before.item.name_span });
+            return;
+        }
+    }
+}

@@ -14,13 +14,14 @@
 namespace compiler::hir::made_text;
 
 import compiler::ast::{ BlockStmt, CodeAnnotation, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, FormEntries, ImplBlock, InsertedPart, ItemsOfCode, KnownName, ListKind, Node, NodeId, NodeNumbering, PieceOfCode, Stmt, WrittenName };
-import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan };
-import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirPutPlace, HirRunPlace, HirStanding, HirWrittenSite };
-import compiler::names::{ SymbolID, SymbolStr };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan, UsedVersion };
+import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGenerated, HirGivenCode, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirPutPlace, HirRunPlace, HirStanding, HirVaryingItem, HirWrittenSite };
+import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::parser::{ DecidedForm, DecidedList, Parser, ReadItems };
 import compiler::passes::{ ASTValidationPass, ConfigGatingPasses };
-import compiler::resolver::{ LeftOutBy, NamedType, NameResolutionPass, NameResolver, PlacedNames, PutCode };
+import compiler::resolver::{ LeftOutBy, NamedType, NameResolutionPass, NameResolver, OpenItem, PlacedNames, PutCode, UnknownName };
 import compiler::utils::{ OrderedJobs };
+import std::core::intrinsics;
 
 /// Where the members stand that a form among the members of an item leaves.
 type struct MemberPlace {
@@ -90,7 +91,7 @@ implement struct HirLowering {
             const forms: [DeclarationNode*] = DeclarationNode::member_forms(entry.as_decl());
             if (forms.is_empty()) { continue; }
             for (item in read.items.iter()) {
-                if (item.span().is_at(&entry.span().pasted_by(item.span().pasted))) { this.leave_out_members(&forms, item.as_decl(), environment); }
+                if (HirLowering::is_read_from(item, entry)) { this.leave_out_members(&forms, item.as_decl(), environment); }
             }
         }
         for (mut i: i64 = 0; i < places.length(); i++) {
@@ -114,6 +115,60 @@ implement struct HirLowering {
         // What is wrong with items as they are written was said of them there.
         if (is_changed) { ASTValidationPass::check_items(&items, this.ctx.source); }
         return items;
+    }
+
+    /// Whether `item` is `entry` read again.
+    private static is_read_from(item: Node, entry: Node) -> boolean { return item.span().is_at(&entry.span().pasted_by(item.span().pasted)); }
+
+    /// Keep each generic type among `items`, which `form` left of `entries`, and
+    /// each block of methods for one, that holds what the types it is given say.
+    /// The form stands where `names` are seen, in the module at `module_index`.
+    keep_varying(mut &this, form: DeclarationNode*, entries: &FormEntries, items: &[Node], names: Option<PlacedNames>, environment: Option<HirEnvironmentId>,
+                 put: PutCode*, module_index: u32) -> void {
+        for (entry in entries.entries.iter()) {
+            const written: DeclarationNode* = entry.as_decl();
+            if (written == null || this.answers.table().parameters_asked(written.id).is_none()) { continue; }
+            for (item in items.iter()) {
+                if (!HirLowering::is_read_from(item, entry)) { continue; }
+                const open: DeclarationNode* = item.as_decl();
+                const kept: HirVaryingItem = HirVaryingItem {
+                    item: written, open: open, form: form, names: names, environment: environment, put: put, module_index: module_index,
+                };
+                // The type a block is for is known once its names are.
+                if (DeclarationNode::impl_of(open) != null) {
+                    this.read_blocks.insert(open.id.position(), kept);
+                    continue;
+                }
+                const definition: DefId = this.answers.definition(open.id);
+                if (definition.is_valid()) { this.varying.insert(this.defs.table_key(definition), kept); }
+            }
+        }
+    }
+
+    /// The item `varying` as `placed`, which its form leaves for one set of types,
+    /// declares it: a type with the definition `definition`, its names resolved.
+    instance_item(mut &this, varying: &HirVaryingItem, placed: &HirPlacedEntries, definition: DefId) -> DeclarationNode* {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(varying.form));
+        const items: &[Node] = this.left_by(form, placed, varying.form.span);
+        for (item in items.iter()) {
+            if (!HirLowering::is_read_from(item, Node::Decl(varying.item))) { continue; }
+            Parser::as_instance(item.as_decl(), varying.open);
+            NameResolutionPass::declare_instance(this.ctx, item.as_decl(), definition);
+            mut declared: [Node] = [item];
+            mut generated: [HirGenerated] = [];
+            for (beside in items.iter()) {
+                const block: ImplBlock* = DeclarationNode::impl_of(beside.as_decl());
+                if (block == null || block.derived_for != item.as_decl()) { continue; }
+                Parser::as_instance(beside.as_decl(), varying.open);
+                declared.push(beside);
+                generated.push(HirGenerated { block: beside.as_decl(), environment: placed.environment });
+            }
+            if (!generated.is_empty()) { this.derived_for.insert(this.defs.table_key(definition), generated); }
+            mut open: [OpenItem] = OpenItem::each_of(&declared);
+            NameResolutionPass::resolve_items(this.ctx, &open, this.answers.table().placed_at(varying.item.id), varying.put, UnknownName::Refused);
+            return item.as_decl();
+        }
+        panic("a generic item is not among what its form leaves", intrinsics::location());
     }
 
     /// What `$` inserts in `entries`, where `environment` says what each name is.
@@ -151,10 +206,16 @@ implement struct HirLowering {
     private leave_out_of(&this, written: DeclarationNode*, owner: SymbolStr, environment: HirEnvironmentId) -> void {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
         const placed: [HirPlacedEntries] = this.placed_by(form, environment).unwrap();
+        if (this.is_left_open(form, environment)) {
+            for (list in form.lists().iter()) { this.ctx.leave_out(list, owner, written.span, LeftOutBy::OfEachType(form)); }
+            return;
+        }
         match (*form) {
             CompileTimeForm::If(_) => {
+                const version: UsedVersion* = written.span.pasted_by(this.environments.pass_around(environment)).in_version();
+                const chosen_for: LeftOutBy = LeftOutBy::NotChosen(if (version == null) { "" } else { version.shown });
                 for (list in form.lists().iter()) {
-                    if (placed.is_empty() || placed[0].entries != list) { this.ctx.leave_out(list, owner, written.span, LeftOutBy::NotChosen); }
+                    if (placed.is_empty() || placed[0].entries != list) { this.ctx.leave_out(list, owner, written.span, chosen_for); }
                 }
             }
             _                      => { }
@@ -183,15 +244,16 @@ implement struct HirLowering {
             for (entry in placed.entries.entries.iter()) {
                 if (CompileTimeForm::in_place_of(entry) != null) { within.push(this.decided_form(entry.as_decl(), placed.environment, seen, places)); }
             }
+            const is_member: boolean = match (*form) { CompileTimeForm::Member(_) => { true } _ => { false } };
             // `#else #if` has no braces of its own: what stands there is what the
             // second form leaves.
-            if (placed.entries.tokens.is_empty()) {
+            if (placed.entries.tokens.is_empty() && !is_member) {
                 for (inner in within.iter()) { lists.append(&inner.lists); }
                 continue;
             }
             lists.push(new DecidedList {
                 entries: placed.entries, known: this.known_in(placed.entries, placed.environment), forms: within,
-                pasted: this.environments.pass_around(placed.environment), number: places.length(),
+                pasted: this.environments.pass_around(placed.environment), number: places.length(), is_put: own.is_some(),
             });
             places.push(MemberPlace { names: seen, code: this.code_around(placed.environment), placed: *placed });
         }

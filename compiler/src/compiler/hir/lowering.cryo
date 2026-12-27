@@ -44,6 +44,7 @@ import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
+import std::core::intrinsics;
 import std::core::pointer;
 
 /// Syntax lowering has no form for, and where it is.
@@ -137,6 +138,36 @@ type struct HirPlacedEntries {
     entries:     FormEntries*;
     environment: HirEnvironmentId;
     put_by:      HirEntriesOf = HirEntriesOf::Form;
+}
+
+/// A generic item that holds what the types it is given say.
+type struct HirVaryingItem {
+    /// The item as the form that stands for it holds it, and as that is read with
+    /// each form left open that asks about its type parameters.
+    item:         DeclarationNode*;
+    open:         DeclarationNode*;
+    /// That form, and where it stands: the names seen there, none for those of
+    /// the module alone, what they stand for, and the code it is in.
+    form:         DeclarationNode*;
+    names:        Option<PlacedNames>;
+    environment:  Option<HirEnvironmentId>;
+    put:          PutCode*;
+    module_index: u32;
+}
+
+/// A block of methods for a generic type that holds what the types it is given
+/// say.
+type struct HirVaryingBlock {
+    written: HirVaryingItem;
+    /// What it is for every type.
+    open:    OwnerId;
+}
+
+/// An implementation generated for one instance of a generic type.
+type struct HirGenerated {
+    block:       DeclarationNode*;
+    /// What the type parameters it names are.
+    environment: HirEnvironmentId;
 }
 
 /// The items that entries among a module's items, or the members that entries
@@ -262,6 +293,16 @@ type struct HirLowering {
     /// What each form among a module's items, or an item's members, left in its
     /// place.
     left:     [HirLeftItems];
+    /// The generic types that hold what the types they are given say, by their
+    /// definitions.
+    varying:  HashMap<DefKey, HirVaryingItem, GlobalAllocator, FnvHasher>;
+    /// The blocks of methods that do, by the type they are for, and those not
+    /// lowered yet, by their nodes.
+    varying_blocks: HashMap<DefKey, [HirVaryingBlock], GlobalAllocator, FnvHasher>;
+    read_blocks:    HashMap<u64, HirVaryingItem>;
+    /// The implementations that the `with` clause of such a type generated from
+    /// what an instance of it holds, by the instance's definition.
+    derived_for:    HashMap<DefKey, [HirGenerated], GlobalAllocator, FnvHasher>;
     /// Every site met so far, and how many of them came before the owner
     /// being lowered.
     sites:    [HirWrittenSite];
@@ -295,6 +336,9 @@ type struct HirLowering {
             ctx: ctx, answers: AnswersRead::over(ctx.resolutions), object: null, nowhere: HashSet::<u64>::new(), defs: ctx.defs, declared: ctx.declared,
             intern: ctx.intern_table, program: program, module_index: 0, nodes: HirNodes::new(), environments: environments, place: place,
             around: Option::None, declared_in: HashMap::<u32, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(),
+            varying: HashMap::<DefKey, HirVaryingItem, GlobalAllocator, FnvHasher>::new(),
+            varying_blocks: HashMap::<DefKey, [HirVaryingBlock], GlobalAllocator, FnvHasher>::new(), read_blocks: HashMap::<u64, HirVaryingItem>::new(),
+            derived_for: HashMap::<DefKey, [HirGenerated], GlobalAllocator, FnvHasher>::new(),
             members_in: HashMap::<u64, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(), left_members: HashSet::<u64>::new(), left: [],
             put_codes: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(),
             sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, parted: [], lambdas: lambdas, failures: [],
@@ -305,15 +349,78 @@ type struct HirLowering {
     /// `environment` says what the names around them stand for; none for items
     /// with nothing around them.  Gives how many items the module has after each.
     lower_placed(mut &this, index: u32, items: &[Node], environment: Option<HirEnvironmentId>) -> [i64] {
+        this.stand_among_items(environment);
+        const ends: [i64] = this.lower_items(index, items);
+        this.around = Option::None;
+        return ends;
+    }
+
+    private stand_among_items(mut &this, environment: Option<HirEnvironmentId>) -> void {
         this.answers.defer(false);
         this.nodes = HirNodes::new();
         this.pasted_at = Option::None;
         this.around = environment;
         this.place = HirPlace::outside(this.environments.open(environment));
         this.stand_in(this.place.environment);
-        const ends: [i64] = this.lower_items(index, items);
+    }
+
+    /// Lower `item`, which stands where `varying` does and is made for one set of
+    /// types, in the environment `environment`.  It is no item of the module.
+    lower_apart(mut &this, varying: &HirVaryingItem, item: DeclarationNode*, environment: HirEnvironmentId) -> OwnerId {
+        this.stand_among_items(Option::Some(environment));
+        this.module_index = varying.module_index;
+        mut lowered: [OwnerId] = [];
+        this.lower_top_level(item, &lowered);
         this.around = Option::None;
-        return ends;
+        this.program.give_to_instance(lowered[0]);
+        this.report_failures();
+        return lowered[0];
+    }
+
+    /// An environment where `varying` stands, for the one set of types that `used`
+    /// says, and what each of its type parameters is there.
+    open_instance(mut &this, varying: &HirVaryingItem, used: UsedVersion*) -> (HirEnvironmentId, [SymbolID]) {
+        const environment: HirEnvironmentId = this.environments.open(varying.environment);
+        this.environments.put_by(environment, new PastedFrom::of_version(used));
+        mut given: [SymbolID] = [];
+        for (declared in this.answers.table().parameters_asked(varying.item.id).unwrap().iter()) {
+            const parameter: SymbolID = this.ctx.resolver.alloc_synthetic_binding();
+            this.environments.paste_parameter(environment, declared, parameter);
+            given.push(parameter);
+        }
+        return (environment, given);
+    }
+
+    /// The generic type `definition`, where what it holds depends on the types it
+    /// is given; none for any other.
+    varying_type(&this, definition: DefId) -> Option<&HirVaryingItem> {
+        if (this.varying.is_empty() || !definition.is_valid()) { return Option::None; }
+        return this.varying.get_reference(&this.defs.table_key(definition));
+    }
+
+    /// The blocks of methods for the type `definition` whose methods depend on the
+    /// types it is given.
+    varying_blocks_of(&this, definition: DefId) -> Option<&[HirVaryingBlock]> {
+        if (this.varying_blocks.is_empty() || !definition.is_valid()) { return Option::None; }
+        return this.varying_blocks.get_reference(&this.defs.table_key(definition));
+    }
+
+    /// Note that `owner` is what the implementation `d` was lowered to, where what
+    /// it holds depends on the types its own type is given.
+    private note_block(mut &this, d: DeclarationNode*, owner: OwnerId) -> void {
+        if (this.read_blocks.is_empty()) { return; }
+        match (this.read_blocks.remove(&d.id.position())) {
+            Option::Some(written) => {
+                match (this.answers.table().name(d.id)) {
+                    ResSlot::Answered(Res::Def(target)) => {
+                        const blocks: mut [HirVaryingBlock]* = this.varying_blocks.get_or_insert(this.defs.table_key(target), []);
+                        (*blocks).push(HirVaryingBlock { written: written, open: owner });
+                    }
+                    _                                   => { }
+                }
+            }
+            Option::None          => { }
+        }
     }
 
     /// Make what starts each `async` function that is called from outside the
@@ -681,11 +788,25 @@ type struct HirLowering {
         return false;
     }
 
+    /// Whether `form`, written in `environment` among the members of a generic
+    /// item, asks about a type parameter of the item that stands for itself there:
+    /// it is decided for each type that is given.
+    is_left_open(&this, form: CompileTimeForm*, environment: HirEnvironmentId) -> boolean {
+        const decider: ExpressionNode* = form.decided_by();
+        if (decider == null) { return false; }
+        return match (this.answers.table().parameter_asked(decider.id)) {
+            Option::Some(parameter) => { this.environments.parameter_of(environment, parameter) == parameter }
+            Option::None            => { false }
+        };
+    }
+
     /// What `form`, written in `environment`, puts in its place in a list: what
     /// an `#if` chose, or what a `#for` repeats, once for each pass.  Nothing
-    /// for any other form, and none for one that is not decided.
+    /// for any other form and for one that is left open, and none for one that is
+    /// not decided.
     placed_by(&this, form: CompileTimeForm*, environment: HirEnvironmentId) -> Option<[HirPlacedEntries]> {
         mut placed: [HirPlacedEntries] = [];
+        if (this.is_left_open(form, environment)) { return Option::Some(placed); }
         match (*form) {
             CompileTimeForm::If(choice)    => {
                 placed.push(HirPlacedEntries { entries: choice.entries(this.environments.decided(environment, choice)?), environment: environment });
@@ -699,6 +820,7 @@ type struct HirLowering {
                 placed.push(HirPlacedEntries { entries: items, environment: environment });
             }
             CompileTimeForm::Code(given, _) => { placed.append(this.environments.put_at(environment, given)?); }
+            CompileTimeForm::Member(made)   => { placed.push(HirPlacedEntries { entries: &made.entries, environment: environment }); }
             _ => { }
         }
         return Option::Some(placed);
@@ -1472,20 +1594,37 @@ type struct HirLowering {
     }
 
     /// Lower the function `written` once more, for the version of it that `used`
-    /// is.
-    lower_version(mut &this, written: OwnerId, used: UsedVersion*) -> HirOwner {
+    /// is.  Where that has a source of its own, a method of the implementation
+    /// `generated`, that is lowered in its place.
+    lower_version(mut &this, written: OwnerId, used: UsedVersion*, generated: Option<HirGenerated>) -> HirOwner {
         const owner: &HirOwner = this.program.owner(written);
         this.module_index = owner.module_index;
         this.nodes = HirNodes::new();
         this.nodes.version_lambdas = Option::Some(0);
-        this.place = HirPlace::outside(this.environments.open(this.declared_in.get(&written.index)));
+        const (source, around): (DeclarationNode*, Option<HirEnvironmentId>) = match (generated) {
+            Option::Some(made) => { (HirLowering::generated_method(made.block, owner.item.name), Option::Some(made.environment)) }
+            Option::None       => { (this.declared.declaration_of(owner.item.definition), this.declared_in.get(&written.index)) }
+        };
+        this.place = HirPlace::outside(this.environments.open(around));
         this.place.pasted = new PastedFrom::of_version(used);
         this.pasted_at = Option::None;
-        const lowered: LoweredFunction = this.lower_declared_function(this.declared.declaration_of(owner.item.definition));
+        mut lowered: LoweredFunction = this.lower_declared_function(source);
+        lowered.item.definition = owner.item.definition;
         this.report_failures();
         const nodes: HirNodes = pointer::read(&this.nodes);
         pointer::write(&this.nodes, HirNodes::new());
         return HirOwner::new(lowered.item, lowered.origin, lowered.body, nodes);
+    }
+
+    /// The method `name` of the generated implementation `block`.
+    private static generated_method(block: DeclarationNode*, name: SymbolStr) -> DeclarationNode* {
+        for (method in DeclarationNode::methods_of(block).iter()) {
+            match (DeclarationNode::name_of(method)) {
+                Option::Some(written) if (written.spelling() == name) => { return method; }
+                _                                                     => { }
+            }
+        }
+        panic("an implementation generated again has another method", intrinsics::location());
     }
 
     /// A function written at `span`, or a method's function with the
@@ -1774,8 +1913,10 @@ type struct HirLowering {
             bounds: this.lower_bounds(&b.where_bounds),
             associated_types: associated, methods: methods,
         };
-        return this.finish(HirLowering::item_of(d, definition, b.target_type.spelling(), HirItemKind::Implementation(lowered)),
+        const owner: OwnerId = this.finish(HirLowering::item_of(d, definition, b.target_type.spelling(), HirItemKind::Implementation(lowered)),
             HirLowering::origin_of(d), Option::None);
+        this.note_block(d, owner);
+        return owner;
     }
 
     lower_alias(mut &this, d: DeclarationNode*, a: TypeAliasDecl*) -> OwnerId {

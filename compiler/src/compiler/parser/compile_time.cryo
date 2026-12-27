@@ -9,12 +9,13 @@ import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf,
-    DeclarationNode, DeclKind, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems, InsertedPart, InsertionExpr, ItemsOfCode, KnownName, ListKind, MacroDecl, MatchArmNode,
+    DeclarationNode, DeclKind, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems, InsertedPart, InsertionExpr, ItemsOfCode, KnownName, ListKind, MacroDecl, MadeMember, MatchArmNode,
     NamedArgumentExpr, Node, PastedAnnotation, Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound,
     TraitDecl, TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
 import compiler::names::{ SymbolStr };
-import compiler::parser::{ BlockUse, DecidedList, ForInHeader, GenericParameterList, MembersOfCode, Parser, ReadMember, ReadName };
+import compiler::parser::{ BlockUse, CodeOutsideBodies, DecidedForm, DecidedList, ForInHeader, GenericParameterList, MembersOfCode, Parser, ReadMember, ReadName };
+import std::core::intrinsics;
 import std::core::mem;
 
 
@@ -672,25 +673,23 @@ implement struct Parser {
     /// what the form leaves in its place where that is known, and otherwise the
     /// form, for which the item waits.
     parse_member_form(mut &this, list: ListKind, directives: &[DirectiveNode*], doc: string, members: mut &[Node]) -> void {
-        const (runs, waits): (i64, boolean) = (this.runs_outside_bodies, this.waits_for_members);
+        const (code, waits): (i64, boolean) = (this.code_outside_bodies.length(), this.waits_for_members);
         const form: DeclarationNode* = this.parse_declaration_form(list, directives, doc);
         // The item does not wait for the forms that this one holds: what it leaves
         // says what they are.
         this.waits_for_members = waits;
-        for (mut i: i64 = 0; i < this.decided_forms.length(); i++) {
-            const written: SourceSpan = this.decided_forms[i].written;
-            if (!written.is_at(&form.span.pasted_by(written.pasted))) { continue; }
-            // What the form does not leave there runs nothing.
-            this.runs_outside_bodies = runs;
-            for (mut k: i64 = 0; k < this.decided_forms[i].lists.length(); k++) {
-                const left: DecidedList* = this.decided_forms[i].lists[k];
-                members.append(&this.read_members_of(left, list));
+        match (this.decided_at(&form.span)) {
+            Option::Some(decided) => {
+                // What the form does not leave there runs nothing.
+                this.code_outside_bodies.truncate(code);
+                for (left in decided.lists.iter()) { members.append(&this.read_members_of(left, list)); }
             }
-            return;
+            Option::None          => {
+                // A type is refused in the body of a function, which waits for nothing.
+                this.waits_for_members = this.scope_depth == 0;
+                members.push(Node::Decl(form));
+            }
         }
-        // A type is refused in the body of a function, which waits for nothing.
-        this.waits_for_members = this.scope_depth == 0;
-        members.push(Node::Decl(form));
     }
 
     /// Refuse what is at the cursor, which begins no member of `list`, and read to
@@ -802,7 +801,10 @@ implement struct Parser {
         sub.decided_forms.append(&left.forms);
         sub.in_form_items = true;
         sub.current_type_name = this.current_type_name;
+        if (!left.is_put) { sub.item_parameters.append(&this.item_parameters); }
         const read: [Node] = sub.parse_members(list);
+        // It would be left out of the item with no word said.
+        if (sub.waits_for_members) { panic("a member that a form left waits for another", intrinsics::location()); }
         // Those a form among them left say so already, in the same order.
         mut inner: i64 = 0;
         for (member in read.iter()) {
@@ -810,7 +812,7 @@ implement struct Parser {
             this.read_members.push(if (is_left_by_inner) { sub.read_members[inner] } else { ReadMember { member: member, list: left.number } });
             if (is_left_by_inner) { inner += 1; }
         }
-        this.runs_outside_bodies += sub.runs_outside_bodies;
+        for (found in sub.code_outside_bodies.iter()) { this.code_outside_bodies.push(CodeOutsideBodies { code: found.code, names_parameter: false }); }
         this.end_beside(&sub);
         return read;
     }
@@ -818,15 +820,85 @@ implement struct Parser {
     /// Parse the entries of `list`, declarations of a file or members of an item,
     /// up to the `}`.
     parse_members(mut &this, list: ListKind) -> [Node] {
+        const (code, left): (i64, i64) = (this.code_outside_bodies.length(), this.read_members.length());
         return match (list) {
-            ListKind::Items                              => { this.parse_items(true) }
-            ListKind::Members(visibility)                => { this.parse_type_members(visibility) }
-            ListKind::Variants                           => { this.parse_enum_variants() }
-            ListKind::TraitMembers                       => { this.parse_trait_members() }
-            ListKind::ImplementationMembers(is_of_trait) => { this.parse_implementation_members(is_of_trait) }
-            ListKind::ExternMembers(visibility)          => { this.parse_extern_members(visibility) }
-            _                                            => { [] }
+            ListKind::Items                       => { this.parse_items(true) }
+            ListKind::Members(visibility)         => { this.made_members(this.parse_type_members(visibility), code, left) }
+            ListKind::Variants                    => { this.made_members(this.parse_enum_variants(), code, left) }
+            ListKind::TraitMembers                => { this.parse_trait_members() }
+            // A trait says what its implementation has.
+            ListKind::ImplementationMembers(is_of_trait) if (is_of_trait) => { this.parse_implementation_members(true) }
+            ListKind::ImplementationMembers(_)    => { this.made_members(this.parse_implementation_members(false), code, left) }
+            ListKind::ExternMembers(visibility)   => { this.parse_extern_members(visibility) }
+            _                                     => { [] }
         };
+    }
+
+    /// `members`, read just now in a generic item, where code that names a type
+    /// parameter of the item gives a part of some, outside their bodies.  Such a
+    /// member is a form, for which the item waits, until it is decided for which
+    /// types it is read, and what that leaves in its place after.  The code was
+    /// read from the position `code` on, and what other forms left there from
+    /// `left` on.
+    private made_members(mut &this, members: [Node], code: i64, left: i64) -> [Node] {
+        if (this.item_parameters.is_empty() || this.code_outside_bodies.length() == code) { return members; }
+        mut by_forms: [ReadMember] = [];
+        by_forms.append(this.read_members[left..this.read_members.length()]);
+        this.read_members.truncate(left);
+        mut held: [Node] = [];
+        mut inner: i64 = 0;
+        for (member in members.iter()) {
+            if (inner < by_forms.length() && by_forms[inner].member.span().is_at(&member.span())) {
+                this.read_members.push(by_forms[inner]);
+                inner += 1;
+            }
+            const declared: DeclarationNode* = member.as_decl();
+            const is_declared: boolean = declared != null && CompileTimeForm::in_place_of(member) == null;
+            const making: [ExpressionNode*] = if (!is_declared) { [] } else { this.take_code_in(declared.outer_span(), code) };
+            if (making.is_empty()) {
+                held.push(member);
+                continue;
+            }
+            const written: SourceSpan = declared.outer_span();
+            match (this.decided_at(&written)) {
+                Option::Some(decided) => {
+                    for (list in decided.lists.iter()) {
+                        held.push(member);
+                        this.read_members.push(ReadMember { member: member, list: list.number });
+                        for (each in making.iter()) { this.code_outside_bodies.push(CodeOutsideBodies { code: each, names_parameter: false }); }
+                    }
+                }
+                Option::None          => {
+                    mut entries: FormEntries = this.no_entries();
+                    entries.entries.push(member);
+                    entries.span = written;
+                    held.push(Node::Decl(DeclarationNode::of(DeclKind::Form(new CompileTimeForm::Member(new MadeMember { code: making, entries: entries })), written)));
+                    this.waits_for_members = true;
+                }
+            }
+        }
+        return held;
+    }
+
+    /// Take the code at `span` that names a type parameter from what was read
+    /// from the position `first` on.
+    private take_code_in(mut &this, span: SourceSpan, first: i64) -> [ExpressionNode*] {
+        mut taken: [ExpressionNode*] = [];
+        mut others: [CodeOutsideBodies] = [];
+        for (found in this.code_outside_bodies[first..this.code_outside_bodies.length()].iter()) {
+            if (found.names_parameter && found.code.span.within(&span)) { taken.push(found.code); } else { others.push(found); }
+        }
+        this.code_outside_bodies.truncate(first);
+        this.code_outside_bodies.append(&others);
+        return taken;
+    }
+
+    /// The form at `span` among those that are decided.
+    private decided_at(&this, span: &SourceSpan) -> Option<DecidedForm*> {
+        for (form in this.decided_forms.iter()) {
+            if (form.written.is_at(&span.pasted_by(form.written.pasted))) { return Option::Some(form); }
+        }
+        return Option::None;
     }
 
     /// `item`, whose tokens begin at the position `first`, as what is read again
@@ -1035,7 +1107,7 @@ implement struct Parser {
         const depth: int = this.scope_depth;
         const unavailable: i64 = this.unavailable_forms.length();
         const inserted: i64 = this.inserted_names.length();
-        const runs: i64 = this.runs_outside_bodies;
+        const code: i64 = this.code_outside_bodies.length();
         const (in_items, is_read_again): (boolean, boolean) = (this.in_form_items, this.is_read_again);
         this.scope_depth = 0;
         this.in_form_items = true;
@@ -1063,7 +1135,7 @@ implement struct Parser {
         this.is_read_again = is_read_again;
         this.unavailable_forms.truncate(unavailable);
         this.inserted_names.truncate(inserted);
-        this.runs_outside_bodies = runs;
+        this.code_outside_bodies.truncate(code);
     }
 
     // A macro's call
@@ -1092,7 +1164,7 @@ implement struct Parser {
     /// after the `!`: `callee!::<T>(arguments)`.  The cursor is on the `!`.
     parse_macro_call(mut &this, callee: mut ExpressionNode*) -> mut ExpressionNode* {
         if (this.is_call_too_deep()) { return null; }
-        this.note_code_outside_bodies();
+        const (code, first): (i64, i64) = (this.code_outside_bodies.length(), this.pos);
         const mark: SourceSpan = this.span_from_token(this.advance());
         const is_named: boolean = Parser::may_name_macro(callee);
         if (!is_named) {
@@ -1113,6 +1185,7 @@ implement struct Parser {
         const open: Token = this.consume(TokenType::LParen, "`(`");
         const end: Token = if (this.panic_mode) { open } else { this.parse_arguments(written) };
         call.span = Parser::merge_spans(callee.span, this.span_from_token(end));
+        this.note_code_outside_bodies(call, first, code);
         return call;
     }
 
@@ -1639,17 +1712,23 @@ implement struct Parser {
             .help("it reads what the function around it knows, so a parameter of the function gives it a value"));
     }
 
-    /// Count what is at the cursor, a run or a macro's call, where it is outside
-    /// every body: what is declared there is made of it.
-    private note_code_outside_bodies(mut &this) -> void {
-        if (this.scope_depth == 0 && !this.in_macro) { this.runs_outside_bodies += 1; }
+    /// Note `code`, a run or a macro's call whose tokens begin at the position
+    /// `first`, where it is outside every body: what is declared there is made of
+    /// it.  What was noted after the first `before` is a part of it.
+    private note_code_outside_bodies(mut &this, code: ExpressionNode*, first: i64, before: i64) -> void {
+        if (this.scope_depth != 0 || this.in_macro || code == null) { return; }
+        this.code_outside_bodies.truncate(before);
+        const names_parameter: boolean = !this.item_parameters.is_empty() && this.tokens[first..this.pos].iter().any((token: Token) -> boolean {
+            return (token.kind == TokenType::Identifier || token.kind == TokenType::KwThisType) && this.item_parameters.contains(&token.lexeme);
+        });
+        this.code_outside_bodies.push(CodeOutsideBodies { code: code, names_parameter: names_parameter });
     }
 
     /// Parse `#name(arguments)`: a call of a function named by a path, or of
     /// one that a word of the language names.  It `gives_value` where a value
     /// is, and stands for a type otherwise.
     private parse_run(mut &this, gives_value: boolean) -> mut ExpressionNode* {
-        this.note_code_outside_bodies();
+        const (code, first): (i64, i64) = (this.code_outside_bodies.length(), this.pos);
         const start: Token = this.advance(); // consume '#'
         if (this.is_statement_keyword()) {
             this.refuse_marked_statement(start);
@@ -1660,7 +1739,11 @@ implement struct Parser {
         }
         const made: Option<CodeKind> = if (this.peek_at(1).kind == TokenType::ColonColon) { CodeKind::named(this.current().lexeme) } else { Option::None };
         match (made) {
-            Option::Some(kind) => { return this.parse_code_of_text(kind, start, gives_value); }
+            Option::Some(kind) => {
+                const given: mut ExpressionNode* = this.parse_code_of_text(kind, start, gives_value);
+                this.note_code_outside_bodies(given, first, code);
+                return given;
+            }
             Option::None       => { }
         }
         mut called: mut ExpressionNode* = this.parse_compile_time_function();
@@ -1693,7 +1776,9 @@ implement struct Parser {
             _ if (is_word) => { this.note_unavailable(f"`#{ExpressionNode::spell(call.callee, this.ctx.intern_table)}`".into_raw(), span, head); }
             _ => { }
         }
-        return ExpressionNode::of(ExprKind::Run(run), span);
+        const running: mut ExpressionNode* = ExpressionNode::of(ExprKind::Run(run), span);
+        this.note_code_outside_bodies(running, first, code);
+        return running;
     }
 
     /// Refuse what is at the cursor, where a `#` that runs code needs
