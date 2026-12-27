@@ -60,6 +60,10 @@ the editor asks whether to run it. If you allow it, the code runs after each
 save, in a process of its own, and its errors are shown with the others. They
 stay, moved along with their lines, until the next save.
 
+The code has 5 seconds in all after each save. Code still running then is
+stopped, the editor says which call it was, and what the last whole run found
+stays. A build has no such limit.
+
 The answer holds for the folder you have open, and is kept by the editor on
 this computer, never in the project: a project you download cannot allow
 itself. **Cryo: Choose Whether Compile-Time Code Runs on Save** changes it.
@@ -74,6 +78,7 @@ Allow it only for a project you trust, as you would before building it.
 | `cryo.languageServer.debug` | `false` | Log the compiler's work at debug level, to the "CryoLSP" output channel or the log file. |
 | `cryo.languageServer.logFile` | `""` | Write the server's log to this file instead of the output channel. |
 | `cryo.languageServer.analyseWhileTypingLimit` | empty (3000) | Analyse a project while you type when its analysis takes at most this many milliseconds; `0` analyses only on save. |
+| `cryo.languageServer.codeRunLimit` | empty (5000) | How long a project's compile-time code may run after each save, in milliseconds, once you have allowed it; `0` gives it any time. |
 
 ## Commands
 

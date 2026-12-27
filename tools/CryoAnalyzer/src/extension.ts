@@ -221,6 +221,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
             ...(config.analyseWhileTypingLimit === null
                 ? {}
                 : { analyseWhileTypingLimit: config.analyseWhileTypingLimit }),
+            ...(config.codeRunLimit === null ? {} : { codeRunLimit: config.codeRunLimit }),
             // Tells the server that this editor asks the user, too.
             runCode: storedAnswers(context),
         },

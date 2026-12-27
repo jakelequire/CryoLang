@@ -73,7 +73,7 @@ import compiler::ast::declaration;
 import lsp::protocol::conv;
 import lsp::server::docs;
 import lsp::server::diag_render_cache;
-import lsp::server::code_runs::{ CodeRun, Findings, RunAnswer, RunPermissions };
+import lsp::server::code_runs::{ CodeRun, Findings, RunAnswer, RunEnd, RunPermissions };
 import std::ffi::libc;
 
 
@@ -183,6 +183,9 @@ type struct Project {
     run:       Option<CodeRun>;
     /// What the last run of its code found that its analysis had not.
     found:     Findings;
+    /// What is said of the last run where it did not come to its end; `found`
+    /// is then what an earlier one found.
+    cut_short: Findings;
 
     static new(key: str::Str, config: str::Str, layout: ProjectConfig) -> Project {
         return Project {
@@ -204,6 +207,7 @@ type struct Project {
             saved:       false,
             run:         Option::None,
             found:       Findings::none(),
+            cut_short:   Findings::none(),
         };
     }
 
@@ -505,8 +509,9 @@ type struct Project {
     /// Stop the run of its code, and forget what the last one found.
     forget_run(mut &this) -> void {
         this.run = Option::None;
-        if (this.found.files.is_empty()) { return; }
+        if (this.found.files.is_empty() && this.cut_short.files.is_empty()) { return; }
         this.found = Findings::none();
+        this.cut_short = Findings::none();
         this.unpublished = true;
     }
 
@@ -543,6 +548,12 @@ type struct Projects {
     typing_limit_milliseconds: u64;
     /// Which projects' code may run.
     permissions: RunPermissions;
+    /// How long a project's code may run after a save, in milliseconds; 0 for
+    /// any time.
+    run_limit_milliseconds: u64;
+
+    /// The time code has unless the editor sets another.
+    const RUN_LIMIT_MILLISECONDS: u64 = 5000;
 
     /// A project that analyses in at most this many milliseconds is
     /// analysed while typing, unless the editor sets another limit.
@@ -558,7 +569,8 @@ type struct Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
                           analysing: false, analyses: 0, release_owed: false, run_owed: false,
                           typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS,
-                          permissions: RunPermissions::new() };
+                          permissions: RunPermissions::new(),
+                          run_limit_milliseconds: Projects::RUN_LIMIT_MILLISECONDS };
     }
 
     /// Run project `p`'s owed analysis, unless one is already running.
@@ -720,7 +732,7 @@ type struct Projects {
             match (this.permissions.of(p.directory())) {
                 Option::Some(allowed) => {
                     p.saved = false;
-                    if (allowed) { p.run = CodeRun::start(p, docs); }
+                    if (allowed) { p.run = CodeRun::start(p, docs, this.run_limit_milliseconds); }
                 }
                 Option::None          => { this.permissions.note_unanswered(p.directory()); }
             }
@@ -762,12 +774,17 @@ type struct Projects {
     /// Take what each run that has ended found, to be published.
     take_ended_runs(mut &this) -> void {
         for (p in this.by_key.values_mutable()) {
-            const found: Findings = match (&p.run) {
-                Option::Some(_) => { match (p.run.unwrap_pointer().ended()) { Option::Some(found) => { found } Option::None => { continue; } } }
-                Option::None    => { continue; }
+            if (p.run.is_none()) { continue; }
+            const end: RunEnd = match (p.run.unwrap_pointer().ended()) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
             };
             p.run = Option::None;
-            p.found = found;
+            p.cut_short = Findings::none();
+            match (end) {
+                RunEnd::Whole(found)   => { p.found = found; }
+                RunEnd::CutShort(said) => { p.cut_short = said; }
+            }
             p.unpublished = true;
         }
     }
