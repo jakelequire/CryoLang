@@ -9,16 +9,16 @@
 namespace compiler::hir::lower_expressions;
 
 import compiler::ast::{
-    annotation_span, CallExpr, CodeKind, CompileTimeForm, DecidesCode, DeclarationNode, ExpressionNode, ExprKind, FieldInit, FormatPiece,
-    IdentifierExpr, InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NewExpr, Node, NodeId, PieceOfCode, ReportedAs, RunExpr, ScopeResolutionExpr,
+    annotation_span, CallExpr, CodeKind, CodePass, CompileTimeForm, DecidesCode, DeclarationNode, ExpressionNode, ExprKind, FieldInit, FormatPiece, IdentifierExpr,
+    InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NewExpr, Node, NodeId, NodeInPass, PieceOfCode, ReportedAs, RunExpr, ScopeResolutionExpr,
     StaticMatchArmNode, Stmt, StructExpr, TypeAnnotation, VarDecl,
 };
-import compiler::diag::{ Diagnostic, ErrorCode, PastedCode, PastedFrom, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, PastedCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, BlockForm, CodeMaker, HirArm, HirArray, HirChange, HirChosenCode, HirCode, HirCodeId, HirEnvironmentId, HirExpressionId, HirExpressionKind,
     HirFieldValue, HirGivenCode, HirInsertedName, HirLambda, HirLiteral, HirLocalId, HirLocalKind, HirLoopsAround, HirLowering, HirMeaning, HirMethodCall, HirNamedCode, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath,
-    HirPatternId, HirPatternKind, HirPlace, HirPlacedName, HirPlacement, HirReport, HirRun, HirRunPlace, HirSegment, HirSite, HirStanding, HirStatementId, HirStatementKind, HirStaticArm,
-    HirStaticMatch, HirTemplate, HirTypeId, HirTypeKind, HirTypeValue, UnaryOperator, UnmarkedArguments,
+    HirPatternId, HirPatternKind, HirPlace, HirPlacedName, HirPlacement, HirReport, HirRun, HirRunPlace, HirSegment, HirStanding, HirStatementId, HirStatementKind, HirStaticArm,
+    HirStaticMatch, HirTemplate, HirTypeId, HirTypeValue, UnaryOperator, UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
@@ -35,7 +35,7 @@ type struct LoweredStatements {
     span:        SourceSpan;
     place:       HirPlace;
     /// What names, after `$`, the block they are of.
-    handed_on:   [NodeId];
+    handed_on:   [NodeInPass];
     /// Where what follows them is put.
     end:         HirPlacement*;
 }
@@ -70,12 +70,12 @@ implement struct HirLowering {
 
     /// `e`, an entry of a list: the type it spells, where it is read as one.
     private lower_given_expression(mut &this, e: ExpressionNode*) -> HirExpressionId {
-        return match (this.answers.reading(e.id)) {
+        return match (this.answers.reading(this.node(e.id))) {
             Option::Some(Reading::TypeValue(annotation)) => {
                 const written: HirTypeId = this.lower_type(annotation);
                 const named: HirExpressionId = this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: false }), e.span,
                     HirOrigin::Written);
-                this.nodes.wrote_expression(e.id, named);
+                this.nodes.wrote_expression(this.node(e.id), named);
                 named
             }
             _                                            => { this.lower_expression(e) }
@@ -98,7 +98,7 @@ implement struct HirLowering {
         const around: HirPlace = this.enter_run();
         const called: HirExpressionId = this.lower_expression(e);
         this.place = around;
-        this.nodes.run_places.push(HirRunPlace { called: called, written: e.id, environment: around.environment });
+        this.nodes.run_places.push(HirRunPlace { called: called, written: this.node(e.id), environment: around.environment });
         return HirRun { called: called, pass: Option::None, first_expression: first_expression };
     }
 
@@ -146,7 +146,7 @@ implement struct HirLowering {
     private run_named(mut &this, written: &[ExpressionNode*], name: string) -> Option<HirRun> {
         for (mut i: i64 = 0; i < written.length(); i++) {
             match (written[i].kind) {
-                ExprKind::NamedArgument(named) if (named.name.text(this.intern) == name) => { return Option::Some(this.run(named.value)); }
+                ExprKind::NamedArgument(named) if (named.name.text(this.intern, this.pass()) == name) => { return Option::Some(this.run(named.value)); }
                 _                                                                           => { }
             }
         }
@@ -178,7 +178,7 @@ implement struct HirLowering {
             Option::Some(stands) => { this.lower_code(&stands, e.id, e.span) }
             Option::None         => { this.lower_written(e) }
         };
-        this.nodes.wrote_expression(e.id, lowered);
+        this.nodes.wrote_expression(this.node(e.id), lowered);
         return lowered;
     }
 
@@ -200,7 +200,7 @@ implement struct HirLowering {
             ExprKind::ScopeResolution(n) => { this.lower_scope_resolution(e, n, [], origin) }
             ExprKind::MemberAccess(n) => {
                 const object: HirExpressionId = this.lower_object(n.object);
-                this.answers.name(e.id);
+                this.answers.name(this.node(e.id));
                 const arguments: [HirTypeId] = this.lower_types(&n.generic_args);
                 const member: HirSegment = this.segment_of(&n.member, arguments, n.member_span);
                 this.add_expression(HirExpressionKind::Member(object, member), span, origin)
@@ -213,7 +213,7 @@ implement struct HirLowering {
                 call
             }
             ExprKind::Binary(n) => {
-                match (this.answers.reading(e.id)) {
+                match (this.answers.reading(this.node(e.id))) {
                     Option::Some(Reading::CallWithTypeArguments) => { return this.lower_expression(n.call_reading); }
                     _ => { }
                 }
@@ -278,7 +278,7 @@ implement struct HirLowering {
             ExprKind::Insertion(n) if (this.environments.name_of(this.place.environment, e).is_some()) => { this.lower_inserted_name(e, n, [], origin) }
             ExprKind::Insertion(_) => { this.lower_inserted_code(e, span) }
             ExprKind::NamedArgument(n) => {
-                if (!this.answers.refused(e.id)) { this.fail("an argument by name that no macro is given", span); }
+                if (!this.answers.refused(this.node(e.id))) { this.fail("an argument by name that no macro is given", span); }
                 const value: HirExpressionId = this.lower_expression(n.value);
                 this.error_of([value], span, origin)
             }
@@ -286,13 +286,13 @@ implement struct HirLowering {
             ExprKind::Code(code) => {
                 const block: Stmt* = code.block_as_value();
                 if (block != null) { return this.lower_block(block.as_block(), BlockForm::Value, span, origin); }
-                const is_refused: boolean = this.answers.refused(e.id);
+                const is_refused: boolean = this.answers.refused(this.node(e.id));
                 match (code.code) {
                     PieceOfCode::Block(_) | PieceOfCode::Expression(_) if (code.is_template() && !is_refused) => { return this.lower_template(code, span, origin); }
                     // A type that a variable of the function says is known only
                     // as the function runs.
                     PieceOfCode::Type(_) if (code.names_kind && !is_refused && this.reads_variable(code.code, this.place.environment)) => {
-                        this.answers.leave_type(e.id);
+                        this.answers.leave_type(this.node(e.id));
                         return this.lower_template(code, span, origin);
                     }
                     PieceOfCode::Type(annotation) if (!is_refused) => {
@@ -405,7 +405,7 @@ implement struct HirLowering {
             ExprKind::Pipe(n) => {
                 const call: CallExpr* = ExpressionNode::call_of(n.callable);
                 // A macro is given the value as code, and no value yet.
-                if (this.answers.table().macro_call(n.callable.id).is_some() || this.answers.table().refused(n.callable.id)) {
+                if (this.answers.table().macro_call(this.node(n.callable.id)).is_some() || this.answers.table().refused(this.node(n.callable.id))) {
                     return this.lower_call(n.callable, call, [], [], HirOrigin::Pipe);
                 }
                 const value: HirExpressionId = this.lower_expression(n.value);
@@ -416,10 +416,10 @@ implement struct HirLowering {
                 this.add_expression(HirExpressionKind::Call(callee, [value]), span, HirOrigin::Pipe)
             }
             ExprKind::Coalesce(n) => {
-                const option: ResSlot = this.answers.name(e.id);
+                const option: ResSlot = this.answers.name(this.node(e.id));
                 const value: HirExpressionId = this.lower_expression(n.value);
                 const fallback: HirExpressionId = this.lower_expression(n.fallback);
-                const held: HirLocalId = this.declare(this.answers.binding(n.binding), n.binding_name,
+                const held: HirLocalId = this.declare(this.answers.binding(this.node(n.binding)), n.binding_name,
                     HirLocalKind::Generated, false, n.operator, SourceSpan::none());
                 const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(held), n.operator, HirOrigin::NullCoalescing);
                 const some: HirPatternId = this.option_variant(option, LangItem::OptionSome, [bound], n.operator,
@@ -435,7 +435,7 @@ implement struct HirLowering {
                 this.add_expression(HirExpressionKind::Match(value, arms), span, HirOrigin::NullCoalescing)
             }
             ExprKind::Range(n) => {
-                const answer: ResSlot = this.answers.name(e.id);
+                const answer: ResSlot = this.answers.name(this.node(e.id));
                 mut arguments: [HirExpressionId] = [];
                 if (n.start != null) { arguments.push(this.lower_expression(n.start)); }
                 if (n.end != null) { arguments.push(this.lower_expression(n.end)); }
@@ -454,7 +454,7 @@ implement struct HirLowering {
                 }
             }
             ExprKind::ThreeWayComparison(n) => {
-                const answer: ResSlot = this.answers.name(e.id);
+                const answer: ResSlot = this.answers.name(this.node(e.id));
                 const left: HirExpressionId = this.lower_expression(n.left);
                 const right: HirExpressionId = this.lower_expression(n.right);
                 match (answer) {
@@ -520,7 +520,7 @@ implement struct HirLowering {
     /// code a change put there, that goes on where the changed code is put.
     put_in_place_of(&this, node: NodeId, around: HirPlacement*) -> HirPlacement* {
         const outer: HirPlacement* = if (HirChange::at(this.place.changes, node).is_some()) { HirPlacement::then(around, this.place.changed_at) } else { around };
-        return match (this.answers.table().placed_at(node)) {
+        return match (this.answers.table().placed_at(this.node(node))) {
             Option::Some(names) => { new HirPlacement { node: node, names: names, place: this.place, around: outer } }
             Option::None        => { outer }
         };
@@ -530,7 +530,7 @@ implement struct HirLowering {
     /// none where `e` is neither, or one that is refused.
     code_inserted(mut &this, e: ExpressionNode*) -> Option<HirGivenCode> {
         const value: ExpressionNode* = ExpressionNode::pasted_value(e);
-        if (value == null || this.answers.refused(e.id)) { return Option::None; }
+        if (value == null || this.answers.refused(this.node(e.id))) { return Option::None; }
         // What a run gives is read by the run.
         const pasted: HirGivenCode = match (HirChange::at(this.place.changes, e.id)) {
             Option::Some(changed) => { changed }
@@ -538,7 +538,7 @@ implement struct HirLowering {
                 match (this.environments.standing(this.place.environment, e)) {
                     Option::Some(HirStanding::Code(given)) => { given }
                     _                                      => {
-                        match (this.answers.name(value.id)) {
+                        match (this.answers.name(this.node(value.id))) {
                             ResSlot::Answered(Res::Local(name)) => { this.environments.code_of(this.place.environment, name)? }
                             _                                   => { return Option::None; }
                         }
@@ -720,7 +720,7 @@ implement struct HirLowering {
                     }
                     lowered.end = inner.end;
                     lowered.handed_on.append(&inner.handed_on);
-                    lowered.handed_on.push(code.id);
+                    lowered.handed_on.push(this.node(code.id));
                 }
                 PieceOfCode::Type(annotation) => { this.fail("a type given as a block", annotation_span(annotation)); }
             }
@@ -734,8 +734,8 @@ implement struct HirLowering {
     /// declares, and what is around them where they are written.
     private names_after(&this, block: Stmt*) -> Option<PlacedNames> {
         // One statement of a block that was taken apart is in the block's scope.
-        if (!block.generated || block.as_block().statements.is_empty()) { return Option::Some(this.answers.table().names_of_block(block.id)?.inside); }
-        mut names: PlacedNames = this.answers.table().placed_at(block.as_block().statements[0].id)?;
+        if (!block.generated || block.as_block().statements.is_empty()) { return Option::Some(this.answers.table().names_of_block(this.node(block.id))?.inside); }
+        mut names: PlacedNames = this.answers.table().placed_at(this.node(block.as_block().statements[0].id))?;
         names.end = SymbolID::invalid();
         return Option::Some(names);
     }
@@ -760,7 +760,7 @@ implement struct HirLowering {
             const local: HirLocalId = if (name == null) {
                 this.declare(this.ctx.resolver.alloc_synthetic_binding(), this.intern.intern("value"), HirLocalKind::Generated, false, span, SourceSpan::none())
             } else {
-                this.declare(this.answers.binding(name.id), DeclarationNode::var_of(name).name.spelling(), HirLocalKind::Parameter, false, span,
+                this.declare(this.answers.binding(this.node(name.id)), DeclarationNode::var_of(name).name.spelling(this.pass()), HirLocalKind::Parameter, false, span,
                     SourceSpan::none())
             };
             const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(local), span, HirOrigin::Written);
@@ -773,7 +773,7 @@ implement struct HirLowering {
     /// A call of the f-string builder the name layer answered the node `id`
     /// with, on `arguments`.
     builder_call(mut &this, id: NodeId, arguments: [HirExpressionId], span: SourceSpan) -> HirExpressionId {
-        return match (this.answers.name(id)) {
+        return match (this.answers.name(this.node(id))) {
             ResSlot::Answered(Res::Def(builder)) => {
                 const callee: HirExpressionId = this.add_expression(
                     HirExpressionKind::Path(HirPath::unwritten(ResBase::Def(builder), [], [], this.here(span))), span, HirOrigin::FormattedString);
@@ -788,11 +788,11 @@ implement struct HirLowering {
     lower_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*, extra: [HirTypeId], origin: HirOrigin) -> HirExpressionId {
         mut arguments: [HirTypeId] = this.lower_types(&n.generic_args);
         arguments.append(&extra);
-        match (this.answers.table().left_open(e.id)) {
+        match (this.answers.table().left_open(this.node(e.id))) {
             Option::Some(is_called) => { return this.lower_open_name(e, n, is_called, arguments, origin); }
             Option::None            => { }
         }
-        const answer: Option<Res> = this.answer_of(this.answers.name(e.id), e.span);
+        const answer: Option<Res> = this.answer_of(this.answers.name(this.node(e.id)), e.span);
         return this.lower_name(answer, HirSegment::written(n.name, arguments, this.here(e.span)), e.span, origin);
     }
 
@@ -800,7 +800,8 @@ implement struct HirLowering {
     /// means what it does where that code is put, or where the code around that is.
     /// What a function declares that was over by then is not there.
     private lower_open_name(mut &this, e: ExpressionNode*, n: IdentifierExpr*, is_called: boolean, arguments: [HirTypeId], origin: HirOrigin) -> HirExpressionId {
-        mut names: NameResolver = NameResolver::new(this.ctx.resolver, this.ctx);
+        const outside: CodePass = this.ctx.read(this.pass());
+        mut names: NameResolver = NameResolver::new(this.ctx);
         mut looked: [PlacedNames] = [];
         mut gone: SymbolID = SymbolID::invalid();
         mut at: HirPlacement* = this.place.put_at;
@@ -815,6 +816,7 @@ implement struct HirLowering {
                     continue;
                 }
                 const meant: Res = names.placed_meaning(bound, n.name, &at.names, this.here(e.span));
+                this.ctx.read(outside);
                 match (this.environments.made_around(this.place.environment)) {
                     Option::Some(made) => { this.environments.place_name(made, HirPlacedName { name: e.id, at: at.node, res: meant }); }
                     Option::None       => { }
@@ -829,7 +831,8 @@ implement struct HirLowering {
             at = at.around;
         }
         // Each time the code is put there is the one mistake.
-        if (this.nowhere.insert(e.id.position())) { names.refuse_name_nowhere(n.name, is_called, this.here(e.span), this.answers.table().placed_at(e.id), &looked, gone); }
+        if (this.nowhere.insert(this.node(e.id).position())) { names.refuse_name_nowhere(n.name, is_called, this.here(e.span), this.answers.table().placed_at(this.node(e.id)), &looked, gone); }
+        this.ctx.read(outside);
         return this.error_of([], e.span, origin);
     }
 
@@ -937,11 +940,11 @@ implement struct HirLowering {
         const member: HirSegment = this.segment_of(&n.member_name, member_arguments, n.member_span);
         const member_name: SymbolStr = member.name;
         segments.push(member);
-        const reading: Option<Reading> = this.answers.reading(e.id);
-        mut module_member: DefId = this.answers.member(e.id);
-        mut answer: Option<Res> = this.answer_of(this.answers.name(e.id), e.span);
-        if (n.member_name.inserted() != null) {
-            match (this.environments.name_of(this.place.environment, n.member_name.inserted())) {
+        const reading: Option<Reading> = this.answers.reading(this.node(e.id));
+        mut module_member: DefId = this.answers.member(this.node(e.id));
+        mut answer: Option<Res> = this.answer_of(this.answers.name(this.node(e.id)), e.span);
+        if (n.member_name.inserted(this.pass()) != null) {
+            match (this.environments.name_of(this.place.environment, n.member_name.inserted(this.pass()))) {
                 Option::Some(named) if (named.meant.answer.is_some()) => {
                     answer = named.meant.answer;
                     module_member = named.meant.member;
@@ -1022,21 +1025,21 @@ implement struct HirLowering {
     /// A call, with `before` and `after` passed around the arguments it
     /// writes (a pipe's value).  A call of a member is the call of a method.
     lower_call(mut &this, e: ExpressionNode*, n: CallExpr*, before: [HirExpressionId], after: [HirExpressionId], origin: HirOrigin) -> HirExpressionId {
-        if (this.answers.refused(e.id)) {
+        if (this.answers.refused(this.node(e.id))) {
             mut parts: [HirExpressionId] = before;
             // Whether the member there is, is not asked: the refusal is of
             // what is called.
             const refused: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);
-            if (refused != null) { this.answers.name(n.callee.id); }
+            if (refused != null) { this.answers.name(this.node(n.callee.id)); }
             parts.push(this.lower_expression(if (refused == null) { n.callee } else { refused.object }));
             parts.append(&after);
             return this.error_of(parts, e.span, origin);
         }
-        if (this.answers.macro_call(e.id).is_some()) {
-            this.answers.name(n.callee.id);
-            this.answers.member(n.callee.id);
+        if (this.answers.macro_call(this.node(e.id)).is_some()) {
+            this.answers.name(this.node(n.callee.id));
+            this.answers.member(this.node(n.callee.id));
             const site: HirExpressionId = this.add_expression(HirExpressionKind::Site(this.site(e, n, false)), e.span, origin);
-            if (ExpressionNode::member_access_of(n.callee) != null) { this.nodes.wrote_expression(n.callee.id, site); }
+            if (ExpressionNode::member_access_of(n.callee) != null) { this.nodes.wrote_expression(this.node(n.callee.id), site); }
             return site;
         }
         match (this.code_inserted(n.callee)) {
@@ -1049,7 +1052,7 @@ implement struct HirLowering {
             }
             _ => { }
         }
-        match (this.answers.reading(n.callee.id)) {
+        match (this.answers.reading(this.node(n.callee.id))) {
             Option::Some(Reading::CodeFunction(question)) => {
                 const asked: [HirExpressionId] = this.lower_expressions(&n.arguments);
                 if (asked.length() == 1) {
@@ -1067,7 +1070,7 @@ implement struct HirLowering {
         if (member != null && !member.parenthesized) {
             const receiver: HirExpressionId = this.lower_object(member.object);
             mut required: DefId = DefId::invalid();
-            match (this.answers.name(n.callee.id)) {
+            match (this.answers.name(this.node(n.callee.id))) {
                 ResSlot::Answered(Res::Def(t)) => { required = t; }
                 _                              => { }
             }
@@ -1083,23 +1086,23 @@ implement struct HirLowering {
                 method: method,
                 arguments: arguments, required_trait: required,
             }), e.span, origin);
-            this.nodes.wrote_expression(n.callee.id, call);
+            this.nodes.wrote_expression(this.node(n.callee.id), call);
             return call;
         }
         const callee: HirExpressionId = match (n.callee.kind) {
             ExprKind::Identifier(c) => {
                 const named: HirExpressionId = this.lower_identifier(n.callee, c, type_arguments, HirLowering::origin_of_expression(n.callee));
-                this.nodes.wrote_expression(n.callee.id, named);
+                this.nodes.wrote_expression(this.node(n.callee.id), named);
                 named
             }
             ExprKind::ScopeResolution(c) => {
                 const named: HirExpressionId = this.lower_scope_resolution(n.callee, c, type_arguments, HirLowering::origin_of_expression(n.callee));
-                this.nodes.wrote_expression(n.callee.id, named);
+                this.nodes.wrote_expression(this.node(n.callee.id), named);
                 named
             }
             ExprKind::Insertion(c) if (this.environments.name_of(this.place.environment, n.callee).is_some()) => {
                 const named: HirExpressionId = this.lower_inserted_name(n.callee, c, type_arguments, HirLowering::origin_of_expression(n.callee));
-                this.nodes.wrote_expression(n.callee.id, named);
+                this.nodes.wrote_expression(this.node(n.callee.id), named);
                 named
             }
             _ => {
@@ -1134,7 +1137,7 @@ implement struct HirLowering {
         mut lowered: [HirFieldValue] = [];
         for (mut i: i64 = 0; i < fields.length(); i++) {
             lowered.push(HirFieldValue {
-                name: fields[i].field_name.spelling(), value: this.lower_expression(fields[i].value), span: this.here(fields[i].span),
+                name: fields[i].field_name.spelling(this.pass()), value: this.lower_expression(fields[i].value), span: this.here(fields[i].span),
             });
         }
         return lowered;
@@ -1144,7 +1147,7 @@ implement struct HirLowering {
         const arguments: [HirTypeId] = this.lower_types(&n.generic_args);
         const fields: [HirFieldValue] = this.lower_field_values(&n.field_inits);
         const segments: [HirSegment] = this.segments_of(&n.type_path);
-        return match (this.type_path_of(segments, arguments, this.answers.name(e.id), e.span)) {
+        return match (this.type_path_of(segments, arguments, this.answers.name(this.node(e.id)), e.span)) {
             Option::Some(path) => { this.add_expression(HirExpressionKind::Struct(path, fields), e.span, origin) }
             Option::None => {
                 mut parts: [HirExpressionId] = [];
@@ -1169,8 +1172,8 @@ implement struct HirLowering {
             if (ExpressionNode::struct_of(n.struct_init) == null) {
                 this.fail("a `new` whose fields are no struct literal", n.struct_init.span);
             } else {
-                const allocated: DefId = HirLowering::definition_answered(this.answers.name(e.id));
-                if (allocated != HirLowering::definition_answered(this.answers.name(n.struct_init.id))) {
+                const allocated: DefId = HirLowering::definition_answered(this.answers.name(this.node(e.id)));
+                if (allocated != HirLowering::definition_answered(this.answers.name(this.node(n.struct_init.id)))) {
                     this.fail("a `new` whose struct literal names another type than it does", n.struct_init.span);
                 }
             }
@@ -1179,7 +1182,7 @@ implement struct HirLowering {
                 e.span, origin);
         }
         const arguments: [HirTypeId] = this.lower_types(&n.generic_args);
-        const of_variant: boolean = match (this.answers.reading(e.id)) {
+        const of_variant: boolean = match (this.answers.reading(this.node(e.id))) {
             Option::Some(Reading::NewOfVariant) => { true }
             _                                   => { false }
         };
@@ -1188,7 +1191,7 @@ implement struct HirLowering {
         if (of_variant) { variant = segments.pop(); }
         mut content: HirNewContent = HirNewContent::Nothing;
         if (n.has_array_size()) { content = HirNewContent::Elements(this.lower_expression(n.array_size)); }
-        const answered: ResSlot = this.answers.name(e.id);
+        const answered: ResSlot = this.answers.name(this.node(e.id));
         match (this.type_path_of(segments, arguments, answered, e.span)) {
             Option::Some(path) => {
                 mut made: HirPath = path;

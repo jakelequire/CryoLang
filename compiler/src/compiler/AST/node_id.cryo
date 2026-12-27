@@ -17,9 +17,23 @@
 /// so the numbering under way is one value for the process: begun by the
 /// stage that writes the compilation's trees, and opened and closed by it
 /// around each module's.
+///
+/// Declarations in a `#for` are there once for each pass, those in a macro's code
+/// once for each call that puts them, and the members of a generic type that ask
+/// about its parameters once for each set of types.  The tree holds them once, and
+/// a name in them may mean something else each time.  So what is said of a node is
+/// kept by the node and the pass it is in, `NodeInPass`, which only a `CodePass`
+/// makes of a node: a question that leaves the pass out cannot be asked.
+///
+/// The nodes of a piece of code are numbered one after another, and each pass over
+/// it takes as many numbers of its own.  What is kept by node and pass is an array,
+/// and a node that is there once has the same number in it as in the tree.
 
 namespace compiler::ast::node_id;
 
+import compiler::ast::{ DirectiveNode };
+import compiler::diag::{ PastedFrom, RepeatedCode, SourceSpan };
+import compiler::names::{ SymbolStr };
 import std::core::hash::{ Hash };
 import std::core::intrinsics;
 
@@ -27,7 +41,7 @@ import std::core::intrinsics;
 ///
 /// Only `NodeNumbering` makes a valid one: the field is private to this
 /// module, so no other can assemble an id from a number.
-type struct NodeId with [Eq, Hash] {
+type struct NodeId with [Eq] {
 private:
     /// Position in the module's numbering; `0xFFFFFFFF` for none.
     index: u32;
@@ -43,15 +57,153 @@ public:
         return this.index != 4294967295;
     }
 
-    /// The node's position in its module's numbering, for a table kept as
-    /// an array by node.  Not asked of `none()`.
-    position(&this) -> u64 {
+    /// The number itself, for a name that no other node's is.  What is said of a
+    /// node is kept by `NodeInPass`.
+    number(&this) -> u64 {
         return this.index as u64;
     }
 }
 
 implement trait Clone for struct NodeId {
     clone(&this) -> NodeId { return *this; }
+}
+
+/// A node of the tree in one pass over the code it is in.
+type struct NodeInPass with [Eq, Hash] {
+private:
+    /// Its position in what is kept by node and pass; `0xFFFFFFFF` for none.
+    index: u32;
+
+public:
+    static none() -> NodeInPass { return NodeInPass { index: 4294967295 }; }
+
+    /// Whether the node was numbered.
+    is_valid(&this) -> boolean { return this.index != 4294967295; }
+
+    /// Its position in an array kept by node and pass.  Not asked of `none()`.
+    position(&this) -> u64 { return this.index as u64; }
+}
+
+implement trait Clone for struct NodeInPass {
+    clone(&this) -> NodeInPass { return *this; }
+}
+
+/// The nodes of a piece of code, which are numbered one after another.
+type struct NodeRun with [Clone] {
+private:
+    first: u32;
+    count: u32;
+
+public:
+    static none() -> NodeRun { return NodeRun { first: 0, count: 0 }; }
+
+    /// How many numbers a pass over the code takes.
+    length(&this) -> u64 { return this.count as u64; }
+
+    is_empty(&this) -> boolean { return this.count == 0; }
+}
+
+/// One pass over a piece of code.
+type struct CodePass {
+private:
+    /// The nodes of the code, and the numbers they have in this pass; null for the
+    /// program as it is written.
+    run: mut PassedNodes*;
+
+public:
+    /// Code that is there once, as the program writes it.
+    static as_written() -> CodePass { return CodePass { run: null }; }
+
+    /// A pass over `nodes`, which are written at `written` in code of the pass
+    /// `around`: `from` puts them there, `$` inserts `names` in them, and the
+    /// first of them has the number `numbered_from`.
+    static over(nodes: NodeRun, numbered_from: u64, names: [NameOfPass], written: SourceSpan, from: PastedFrom*, around: CodePass) -> CodePass {
+        return CodePass { run: new PassedNodes {
+            nodes: nodes, numbered_from: numbered_from as u32, names: names,
+            code: new RepeatedCode { written: written, from: from, around: around.code() }, around: around.run, given: [],
+        } };
+    }
+
+    /// The code of `nodes`, written at `written`, where it is written: `$` inserts
+    /// `names` in it.
+    static standing_in(nodes: NodeRun, names: [NameOfPass], written: SourceSpan, around: CodePass) -> CodePass {
+        return CodePass::over(nodes, around.of(NodeId { index: nodes.first }).position(), names, written, null, around);
+    }
+
+    /// Say that each of `items` has `directives` in this pass too, which are
+    /// written above what leaves it there.
+    give_directives(mut &this, items: [NodeId], directives: &[DirectiveNode*]) -> void {
+        mut given: GivenDirectives = GivenDirectives { items: items, directives: [] };
+        given.directives.append(directives);
+        this.run.given.push(given);
+    }
+
+    /// The directives that `item` has in this pass besides its own.
+    directives_given(&this, item: NodeId) -> [DirectiveNode*] {
+        mut found: [DirectiveNode*] = [];
+        for (mut run: PassedNodes* = this.run; run != null; run = run.around) {
+            for (given in run.given.iterate_references()) { if (given.items.contains(&item)) { found.append(&given.directives); } }
+        }
+        return found;
+    }
+
+    /// The code it is a pass over, as it is read in it; null for the program as it
+    /// is written.
+    code(&this) -> RepeatedCode* { return if (this.run == null) { null } else { this.run.code }; }
+
+    /// The place in the program of what is written at `span`.
+    at(&this, span: SourceSpan) -> SourceSpan { return RepeatedCode::place(this.code(), span); }
+
+    is_same(&this, other: &CodePass) -> boolean { return this.run == other.run; }
+
+    /// The node `node` in this pass.  One outside the code is the one of the pass
+    /// that the code is in.
+    of(&this, node: NodeId) -> NodeInPass {
+        if (!node.is_valid()) { return NodeInPass::none(); }
+        const at: u32 = node.index;
+        for (mut run: PassedNodes* = this.run; run != null; run = run.around) {
+            if (at >= run.nodes.first && at - run.nodes.first < run.nodes.count) { return NodeInPass { index: run.numbered_from + (at - run.nodes.first) }; }
+        }
+        return NodeInPass { index: at };
+    }
+
+    /// The name that `$` inserts in this pass by the node `insertion`; none where
+    /// the pass does not say it.
+    name_at(&this, insertion: NodeId) -> Option<SymbolStr> {
+        for (mut run: PassedNodes* = this.run; run != null; run = run.around) {
+            for (known in run.names.iterate_references()) { if (known.insertion == insertion) { return Option::Some(known.name); } }
+        }
+        return Option::None;
+    }
+}
+
+implement trait Clone for struct CodePass {
+    clone(&this) -> CodePass { return *this; }
+}
+
+/// The nodes of a piece of code in one pass over it.
+type struct PassedNodes {
+    nodes:         NodeRun;
+    /// The number of the first of them in this pass.
+    numbered_from: u32;
+    /// What `$` inserts as a name in this pass.
+    names:         [NameOfPass];
+    code:          RepeatedCode*;
+    /// The pass over the code that this code is in; null for none.
+    around:        PassedNodes*;
+    given:         [GivenDirectives];
+}
+
+/// Directives written above what leaves `items` where they are.
+type struct GivenDirectives {
+    items:      [NodeId];
+    directives: [DirectiveNode*];
+}
+
+/// A name that `$` inserts in one pass over the code it is in.
+type struct NameOfPass with [Clone] {
+    insertion: NodeId;
+    name:      SymbolStr;
 }
 
 /// The numbering of the compilation whose trees are being written.
@@ -94,6 +246,12 @@ public:
         g_node_numbering.open = false;
         return g_node_numbering.next as u64;
     }
+
+    /// Where the numbering is now, for `since`.
+    static here() -> NodeRun { return NodeRun { first: g_node_numbering.next, count: 0 }; }
+
+    /// The nodes numbered since it was at `start`.
+    static since(start: NodeRun) -> NodeRun { return NodeRun { first: start.first, count: g_node_numbering.next - start.first }; }
 
     /// The id of a node being constructed: the next one while a module's
     /// tree is being written, none otherwise.

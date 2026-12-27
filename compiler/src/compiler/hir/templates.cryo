@@ -8,8 +8,8 @@
 namespace compiler::hir::templates;
 
 import compiler::ast::{
-    BinaryExpr, BlockStmt, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr, PieceOfCode, Stmt,
-    TypeAnnotation, Walk,
+    BinaryExpr, BlockStmt, CodeAnnotation, CodeExpr, CodeKind, CodePass, CompileTimeForm, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertionExpr,
+    PieceOfCode, Stmt, TypeAnnotation, Walk,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{
@@ -62,10 +62,12 @@ type struct NameRead {
 /// Finds the bindings that some code reads, each once.
 type struct NamesRead {
     resolutions: Resolutions*;
+    /// The pass over the code.
+    pass:        CodePass;
     found:       [NameRead];
 
-    static in_code(code: PieceOfCode, resolutions: Resolutions*) -> [NameRead] {
-        mut reader: NamesRead = NamesRead { resolutions: resolutions, found: [] };
+    static in_code(code: PieceOfCode, resolutions: Resolutions*, pass: CodePass) -> [NameRead] {
+        mut reader: NamesRead = NamesRead { resolutions: resolutions, pass: pass, found: [] };
         match (code) {
             PieceOfCode::Block(block)      => { reader.walk_stmt(block); }
             PieceOfCode::Expression(value) => { reader.walk_expr(value); }
@@ -85,7 +87,7 @@ type struct NamesRead {
 
 implement trait Walk for struct NamesRead {
     walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
-        match (this.resolutions.name(e.id)) {
+        match (this.resolutions.name(this.pass.of(e.id))) {
             ResSlot::Answered(Res::Local(symbol)) if (!this.is_found(symbol)) => { this.found.push(NameRead { name: n.name, symbol: symbol, first: e, is_code: false, inserted: SourceSpan::none() }); }
             _                                                                 => { }
         }
@@ -94,7 +96,7 @@ implement trait Walk for struct NamesRead {
 
     walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void {
         InsertionExpr::walk_children(n, this);
-        match (this.resolutions.name(n.value.id)) {
+        match (this.resolutions.name(this.pass.of(n.value.id))) {
             ResSlot::Answered(Res::Local(symbol)) => {
                 for (mut i: i64 = 0; i < this.found.length(); i++) {
                     if (this.found[i].symbol == symbol && !this.found[i].inserted.has_location()) { this.found[i].inserted = e.span; }
@@ -116,7 +118,7 @@ implement trait Walk for struct NamesRead {
 
     /// `f<T>(x)` is the call it is read as, where that is what it is.
     walk_binary(mut &this, e: ExpressionNode*, n: BinaryExpr*) -> void {
-        match (this.resolutions.reading(e.id)) {
+        match (this.resolutions.reading(this.pass.of(e.id))) {
             Option::Some(Reading::CallWithTypeArguments) => { this.walk_expr(n.call_reading); }
             _                                            => { BinaryExpr::walk_children(n, this); }
         }
@@ -142,7 +144,7 @@ implement struct HirLowering {
     template_of(mut &this, piece: PieceOfCode, taken: CodeAnnotation*, block: CodeExpr*) -> HirTemplate {
         mut names: [NameRead] = [];
         mut captured: [HirExpressionId] = [];
-        for (read in NamesRead::in_code(piece, this.answers.table())) {
+        for (read in NamesRead::in_code(piece, this.answers.table(), this.pass())) {
             if (!this.is_captured(read.symbol)) { continue; }
             const is_code: boolean = this.environments.meaning_of(this.place.environment, read.symbol).is_none()
                 && match (this.environments.code_of(this.place.environment, read.symbol)) {
@@ -170,7 +172,7 @@ implement struct HirLowering {
     /// `#for` names is known before the function runs.
     reads_variable(&this, piece: PieceOfCode, environment: HirEnvironmentId) -> boolean {
         if (this.place.runs > 0) { return false; }
-        for (read in NamesRead::in_code(piece, this.answers.table())) {
+        for (read in NamesRead::in_code(piece, this.answers.table(), this.pass())) {
             const is_variable: boolean = match (this.environments.meaning_of(environment, read.symbol)) {
                 Option::Some(HirMeaning::Local(_, runs)) => { runs == 0 }
                 Option::Some(_)                          => { false }

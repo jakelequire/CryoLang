@@ -11,13 +11,13 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
-    annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, Expansion,
-    ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation, InferredAnnotation,
-    InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, NamedAnnotation, NewExpr, Node, NodeId,
-    NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern, PatternBinding, PatternElement, PatternKind, PatternLiteralFloat,
-    PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation, PointerMark, PrimitiveAnnotation, ProjectionAnnotation, RangePattern,
-    ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind, StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr,
-    TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenPath, WrittenName,
+    annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern,
+    Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation,
+    InferredAnnotation, InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr,
+    NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
+    PatternBinding, PatternElement, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation, PointerMark,
+    PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind,
+    StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenName, WrittenPath,
 };
 import compiler::parser::{ BlockUse, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
@@ -125,7 +125,7 @@ implement struct Parser {
             const span: SourceSpan = Parser::merge_spans(left.span, right.span);
             const binding: NodeId = NodeNumbering::take();
             const binding_name: SymbolStr = this.ctx.intern_table.intern(
-                fmt::format("__cryo_coalesce_%llu", binding.position()).into_raw());
+                fmt::format("__cryo_coalesce_%llu", binding.number()).into_raw());
             left = ExpressionNode::coalesce_expr(left, right, binding, binding_name,
                                                  this.span_from_token(op_tok), span);
         }
@@ -1464,7 +1464,7 @@ implement struct Parser {
         mut scope: WrittenPath = WrittenPath::empty();
         match (*target_ann) {
             TypeAnnotation::Named(n)     => { scope = n.path.copy(); }
-            TypeAnnotation::Primitive(p) => { scope = WrittenPath::single(WrittenName::Spelling(p.name), p.span); }
+            TypeAnnotation::Primitive(p) => { scope = WrittenPath::single(WrittenName::spelled(p.name), p.span); }
             TypeAnnotation::Generic(g)   => {
                 match (*g.base) {
                     TypeAnnotation::Named(n) => {
@@ -2179,11 +2179,7 @@ implement struct Parser {
 
         if (this.insertion_length(0) > 0) {
             const read: ReadName = this.take_name();
-            return match (read.name) {
-                // Known, and read as one written out is.
-                WrittenName::Spelling(name)      => { Pattern::binding(name, read.span) }
-                WrittenName::Insertion(inserted) => { Pattern::of(PatternKind::Pasted(inserted), read.span) }
-            };
+            return Pattern::binding(read.name, read.span);
         }
 
         if (this.check(TokenType::LParen)) {
@@ -2214,7 +2210,7 @@ implement struct Parser {
         // Identifier pattern (binding)
         if (this.check(TokenType::Identifier)) {
             const id_tok: Token = this.advance();
-            return Pattern::binding(this.intern_lexeme(id_tok), this.span_from(start));
+            return Pattern::binding(WrittenName::spelled(this.intern_lexeme(id_tok)), this.span_from(start));
         }
 
         if (this.check(TokenType::Hash)) { return this.refuse_run_pattern(); }
@@ -2589,8 +2585,8 @@ implement struct Parser {
                 const inner_span: SourceSpan = Parser::merge_spans(
                     object.span, tok_span);
                 const inner: mut ExpressionNode* = ExpressionNode::member_access_expr(
-                    object, WrittenName::Spelling(first_sym), tok_span, inner_span);
-                return ExpressionNode::member_access_expr(inner, WrittenName::Spelling(rest_sym), tok_span, inner_span);
+                    object, WrittenName::spelled(first_sym), tok_span, inner_span);
+                return ExpressionNode::member_access_expr(inner, WrittenName::spelled(rest_sym), tok_span, inner_span);
             }
         }
 
@@ -2626,10 +2622,7 @@ implement struct Parser {
     /// copied, since `psr` owns its own.
     continued_scope(&this, psr: ScopeResolutionExpr*) -> WrittenPath {
         mut scope: WrittenPath = WrittenPath::empty();
-        const unnamed: boolean = psr.scope.length() == 1 && match (psr.scope.segments[0].name) {
-            WrittenName::Spelling(name) => { !name.is_valid() }
-            WrittenName::Insertion(_)   => { false }
-        };
+        const unnamed: boolean = psr.scope.length() == 1 && psr.scope.segments[0].name.is_missing();
         if (!unnamed) {
             for (mut i: i64 = 0; i < psr.scope.length(); i++) {
                 const segment: PathSegment* = &psr.scope.segments[i];
@@ -3191,8 +3184,8 @@ implement struct Parser {
     /// The type `name` is at `span`.  A name that `$` makes of a text may be that
     /// of a primitive type, which no declaration has.
     type_named(&this, name: WrittenName, span: SourceSpan) -> TypeAnnotation* {
-        return match (name) {
-            WrittenName::Spelling(spelled) if (TokenType::from_keyword(Keyword::new(this.ctx.intern_table.resolve(spelled))).is_primitive_type()) => {
+        return match (name.in_pass(CodePass::as_written())) {
+            NameInPass::Spelling(spelled) if (TokenType::from_keyword(Keyword::new(this.ctx.intern_table.resolve(spelled))).is_primitive_type()) => {
                 new TypeAnnotation::Primitive(new PrimitiveAnnotation { name: spelled, span: span })
             }
             _                                                                                                                                => { TypeAnnotation::written(name, span) }
@@ -3575,9 +3568,9 @@ implement struct Parser {
         const node: ExpressionNode* = expr;
         const id: IdentifierExpr* = ExpressionNode::identifier_of(node);
         if (id != null) {
-            return WrittenName::Spelling(id.name);
+            return WrittenName::spelled(id.name);
         }
-        if (ExpressionNode::insertion_of(node) != null) { return WrittenName::Insertion(node); }
+        if (ExpressionNode::insertion_of(node) != null) { return WrittenName::insertion(node); }
         const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(node);
         if (sr != null) {
             return sr.member_name;
@@ -3586,7 +3579,7 @@ implement struct Parser {
             const call: CallExpr* = ExpressionNode::call_of(expr);
             return this.get_expr_name(call.callee);
         }
-        return WrittenName::Spelling(SymbolStr::empty());
+        return WrittenName::spelled(SymbolStr::empty());
     }
 
     // Find the first '.' in a numeric lexeme like "1.0": returns its byte
