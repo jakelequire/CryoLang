@@ -4,8 +4,9 @@
 ///! is in, or write to the server's own output.  A process of the server's
 ///! binary (`--run-code`) reads a request from its input - the project and
 ///! every text the server's analysis read in place of a file - analyses the
-///! project with its code run, and writes what is wrong with each file to the
-///! file the request names.  Its own output is no part of the answer: the code
+///! project with its code run, and writes what is wrong with each file, or what
+///! the macro call it is asked about becomes, to the file the request names.
+///! Its own output is no part of the answer: the code
 ///! may write there.
 ///!
 ///! It gives the code so long to run, counted while it runs: analysing the
@@ -50,6 +51,7 @@ import compiler::diag::{ Severity, SourceSpan };
 import compiler::driver::{ RunWatch };
 import compiler::modules::{ ModuleGraph, ModuleOrigin };
 
+import lsp::handlers::filled_call::{ CallPlace, FilledCall };
 import lsp::protocol::conv;
 import lsp::protocol::lsp;
 import lsp::server::diag_render_cache::{ DiagRenderCache };
@@ -69,6 +71,9 @@ type struct RunRequest {
     limit:   u64;
     /// Columns count bytes in the answer, as in what the server sends.
     utf8:    boolean;
+    /// The macro call whose text is asked for; none where the question is what
+    /// is wrong.
+    call:    Option<CallPlace>;
     /// The texts read in place of their files.
     buffers: Array<BufferText>;
 }
@@ -94,6 +99,28 @@ implement struct RunRequest {
         };
     }
 
+    /// The request to run the code of `project` as its analysis read it.
+    static over(project: &session::Project, open: &docs::Docs, limit: u64, call: Option<CallPlace>) -> RunRequest {
+        mut buffers: Array<BufferText> = Array::<BufferText>::new();
+        for (document in open.by_uri.value_references()) {
+            // One opened since the analysis is still as it is on disk.
+            match (project.current.text_read(document.path.as_str())) {
+                Option::Some(text) => { buffers.push(BufferText { uri: document.uri.clone(), text: String::from_str(text) }); }
+                Option::None       => { }
+            }
+        }
+        const name: String = f"cryolsp-run-{process::id()}-{Instant::now().as_nanoseconds()}.json";
+        return RunRequest {
+            config:  project.config.clone(),
+            focus:   project.focus.clone(),
+            answer:  String::from_str(env::temporary_directory().as_path().join(name.as_str()).as_path().as_str()),
+            limit:   limit,
+            utf8:    open.utf8,
+            call:    call,
+            buffers: buffers,
+        };
+    }
+
     to_json(&this) -> value::Value {
         mut buffers: Array<value::Value> = Array::<value::Value>::new();
         for (buffer in this.buffers.iterate_references()) {
@@ -108,6 +135,16 @@ implement struct RunRequest {
         request.put("answer", value::Value::from(this.answer.as_str()));
         request.put("limit", value::Value::unsigned_integer_value(this.limit));
         request.put("utf8", value::Value::Bool(this.utf8));
+        match (&this.call) {
+            Option::Some(place) => {
+                mut call: value::Object = value::Object::new();
+                call.put("path", value::Value::from(place.path.as_str()));
+                call.put("line", value::Value::unsigned_integer_value(place.line as u64));
+                call.put("column", value::Value::unsigned_integer_value(place.col as u64));
+                request.put("call", value::Value::Object(call));
+            }
+            Option::None        => { }
+        }
         request.put("buffers", value::Value::Array(buffers));
         return value::Value::Object(request);
     }
@@ -121,12 +158,23 @@ implement struct RunRequest {
             const entry: &value::Value = written.at(i)?;
             buffers.push(BufferText { uri: RunRequest::text_of(entry, "uri")?, text: RunRequest::text_of(entry, "text")? });
         }
+        const call: Option<CallPlace> = match (read.get(str::Str::from("call"))) {
+            Option::Some(place) => {
+                Option::Some(CallPlace {
+                    path: RunRequest::text_of(place, "path")?,
+                    line: place.get(str::Str::from("line"))?.as::<u64>()? as u32,
+                    col:  place.get(str::Str::from("column"))?.as::<u64>()? as u32,
+                })
+            }
+            Option::None        => { Option::None }
+        };
         return Option::Some(RunRequest {
             config:  RunRequest::text_of(&read, "config")?,
             focus:   RunRequest::text_of(&read, "focus")?,
             answer:  RunRequest::text_of(&read, "answer")?,
             limit:   read.get(str::Str::from("limit"))?.as::<u64>()?,
             utf8:    read.get(str::Str::from("utf8"))?.as::<boolean>()?,
+            call:    call,
             buffers: buffers,
         });
     }
@@ -147,8 +195,8 @@ implement struct RunRequest {
         return open;
     }
 
-    /// Analyse the project with its code run, and write what is wrong with
-    /// each of its files where the request says.
+    /// Analyse the project with its code run, and write the answer where the
+    /// request says.
     answer_it(&this) -> boolean {
         mut open: docs::Docs = this.documents();
         mut projects: session::Projects = session::Projects::new();
@@ -160,7 +208,10 @@ implement struct RunRequest {
         project.refresh(&open, projects.yield_hook);
         project.instance.run_watch = null;
         project.published_analysis().publish_arena();
-        const answer: value::Value = Findings::of(&project, &open).to_json();
+        const answer: value::Value = match (&this.call) {
+            Option::Some(place) => { FilledCall::at(project.published_analysis().ctx, place, true).to_json() }
+            Option::None        => { Findings::of(&project, &open).to_json() }
+        };
         return File::write_text(path::Path::from(this.answer.as_str()), json::Json::to_text(&answer).as_str()).is_ok();
     }
 }
@@ -270,16 +321,71 @@ type enum RunEnd {
     CutShort(Findings);
 }
 
-/// The process running a project's code, from its start until what it found is
-/// read.  It is stopped when this is dropped.
-type struct CodeRun {
+/// A process running a project's code, from its start until its answer is read.
+/// It is stopped when this is dropped.
+type struct CodeProcess {
     process: Child;
     answer:  String;
-    /// The file whose save asked for it.
-    focus:   String;
     limit:   u64;
     /// The texts it was given.
     texts:   docs::Docs;
+}
+
+/// What a process that has ended left.
+type struct ProcessEnd {
+    /// What it answered; nothing where it did not come to its end.
+    text:       String;
+    /// Whether it was stopped for running as long as it may.
+    time_is_up: boolean;
+}
+
+implement struct CodeProcess {
+    /// Start the process that answers `request`; none where none can be started.
+    static start(request: &RunRequest) -> Option<CodeProcess> {
+        mut command: Command = Command::new(env::current_executable()?.as_str());
+        command.argument(str::Str::from(RunRequest::FLAG));
+        // What the code writes is for no one: the output is the server's, and
+        // so is the error stream, the editor's log.
+        command.stdin(Stdio::Piped).stdout(Stdio::Null).stderr(Stdio::Null).group_descendants();
+        mut started: CodeProcess = CodeProcess { process: command.spawn().ok()?, answer: request.answer.clone(), limit: request.limit, texts: request.documents() };
+        // Closed once written: the request ends where the input does.
+        mut input: Option<ChildStdin> = started.process.stdin.take();
+        const text: String = json::Json::to_text(&request.to_json());
+        const is_asked: boolean = match (&input) {
+            Option::Some(_) => { input.unwrap_pointer().write(text.as_str()).is_ok() }
+            Option::None    => { false }
+        };
+        mem::drop(input);
+        if (!is_asked) { return Option::None; }
+        return Option::Some(started);
+    }
+
+    /// What it left, once it has ended.
+    ended(mut &this) -> Option<ProcessEnd> {
+        const code: Option<i32> = match (this.process.try_wait()) {
+            Result::Ok(Option::None)         => { return Option::None; }
+            Result::Ok(Option::Some(status)) => { status.exit_code() }
+            Result::Err(_)                   => { Option::None }
+        };
+        return Option::Some(ProcessEnd {
+            text:       File::read_text(path::Path::from(this.answer.as_str())).unwrap_or(String::new()),
+            time_is_up: code == Option::Some(CodeWatch::TIME_IS_UP),
+        });
+    }
+
+    /// The time its code may run for, as a person reads it.
+    time_allowed(&this) -> String {
+        if (this.limit == 1000) { return String::from("1 second"); }
+        if (this.limit % 1000 == 0) { return f"{this.limit / 1000} seconds"; }
+        return f"{this.limit} milliseconds";
+    }
+}
+
+/// A run of a project's code for what is wrong with it.
+type struct CodeRun {
+    process: CodeProcess;
+    /// The file whose save asked for it.
+    focus:   String;
     /// What the server's analysis of the same texts says.
     known:   Findings;
 }
@@ -288,76 +394,36 @@ implement struct CodeRun {
     /// Start running the code of `project` as its analysis read it; none
     /// where no process can be started.
     static start(project: &session::Project, open: &docs::Docs, limit: u64) -> Option<CodeRun> {
-        const request: RunRequest = CodeRun::request(project, open, limit);
-        mut command: Command = Command::new(env::current_executable()?.as_str());
-        command.argument(str::Str::from(RunRequest::FLAG));
-        // What the code writes is for no one: the output is the server's, and
-        // so is the error stream, the editor's log.
-        command.stdin(Stdio::Piped).stdout(Stdio::Null).stderr(Stdio::Null).group_descendants();
-        mut process: Child = command.spawn().ok()?;
+        const request: RunRequest = RunRequest::over(project, open, limit, Option::None);
+        const process: CodeProcess = CodeProcess::start(&request)?;
         project.current.publish_arena();
-        const known: Findings = Findings::of(project, &request.documents());
-        mut run: CodeRun = CodeRun { process: process, answer: request.answer.clone(), focus: request.focus.clone(), limit: limit, texts: request.documents(), known: known };
-        // Closed once written: the request ends where the input does.
-        mut input: Option<ChildStdin> = run.process.stdin.take();
-        const text: String = json::Json::to_text(&request.to_json());
-        const is_asked: boolean = match (&input) {
-            Option::Some(_) => { input.unwrap_pointer().write(text.as_str()).is_ok() }
-            Option::None    => { false }
-        };
-        mem::drop(input);
-        if (!is_asked) { return Option::None; }
-        return Option::Some(run);
-    }
-
-    private static request(project: &session::Project, open: &docs::Docs, limit: u64) -> RunRequest {
-        mut buffers: Array<BufferText> = Array::<BufferText>::new();
-        for (document in open.by_uri.value_references()) {
-            // One opened since the analysis is still as it is on disk.
-            match (project.current.text_read(document.path.as_str())) {
-                Option::Some(text) => { buffers.push(BufferText { uri: document.uri.clone(), text: String::from_str(text) }); }
-                Option::None       => { }
-            }
-        }
-        const name: String = f"cryolsp-run-{process::id()}-{Instant::now().as_nanoseconds()}.json";
-        return RunRequest {
-            config:  project.config.clone(),
-            focus:   project.focus.clone(),
-            answer:  String::from_str(env::temporary_directory().as_path().join(name.as_str()).as_path().as_str()),
-            limit:   limit,
-            utf8:    open.utf8,
-            buffers: buffers,
-        };
+        const known: Findings = Findings::of(project, &process.texts);
+        return Option::Some(CodeRun { process: process, focus: request.focus.clone(), known: known });
     }
 
     /// What the run found that the server's analysis had not, once it has
     /// ended.
     ended(mut &this) -> Option<RunEnd> {
-        const code: Option<i32> = match (this.process.try_wait()) {
-            Result::Ok(Option::None)         => { return Option::None; }
-            Result::Ok(Option::Some(status)) => { status.exit_code() }
-            Result::Err(_)                   => { Option::None }
-        };
-        const text: String = File::read_text(path::Path::from(this.answer.as_str())).unwrap_or(String::new());
-        return Option::Some(match (Findings::parse(text.as_str())) {
+        const end: ProcessEnd = this.process.ended()?;
+        return Option::Some(match (Findings::parse(end.text.as_str())) {
             Option::Some(found) => { RunEnd::Whole(found.beyond(&this.known)) }
-            Option::None        => { RunEnd::CutShort(this.cut_short(code == Option::Some(CodeWatch::TIME_IS_UP))) }
+            Option::None        => { RunEnd::CutShort(this.cut_short(end.time_is_up)) }
         });
     }
 
     /// What is said where the process ended without an answer, at the code
     /// that was running, or else at the start of the file that was saved.
     private cut_short(&this, time_is_up: boolean) -> Findings {
-        const notes: String = File::read_text(path::Path::from(RunningNote::beside(this.answer.as_str()).as_str())).unwrap_or(String::new());
+        const notes: String = File::read_text(path::Path::from(RunningNote::beside(this.process.answer.as_str()).as_str())).unwrap_or(String::new());
         const running: Option<RunningNote> = RunningNote::last(notes.as_str());
         const kept: string = "what an earlier run found is still shown";
         const message: String = if (time_is_up) {
-            f"this code was stopped, since code may run for only {CodeRun::seconds(this.limit)} after a save; {kept}. A build sets no limit, and `cryo.languageServer.codeRunLimit` changes this one"
+            f"this code was stopped, since code may run for only {this.process.time_allowed()} after a save; {kept}. A build sets no limit, and `cryo.languageServer.codeRunLimit` changes this one"
         } else {
             f"running this project's code while compiling ended the process it runs in; {kept}. `cryo build` shows what it does"
         };
         const place: lsp::Range = match (&running) {
-            Option::Some(note) => { this.texts.range_of_span(note.span) }
+            Option::Some(note) => { this.process.texts.range_of_span(note.span) }
             Option::None       => { lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0)) }
         };
         const file: String = match (&running) {
@@ -367,20 +433,38 @@ implement struct CodeRun {
         mut found: Array<Finding> = Array::<Finding>::new();
         found.push(Finding { diagnostic: conv::DiagnosticConverter::notice_json(place, Severity::Warning, message), report: String::new() });
         mut findings: Findings = Findings::none();
-        const text: String = this.texts.analysed_text(file.as_str()).unwrap_or(String::new());
+        const text: String = this.process.texts.analysed_text(file.as_str()).unwrap_or(String::new());
         findings.files.push(FileFindings { path: file, text: text, found: found });
         return findings;
     }
+}
 
-    /// `milliseconds` as the seconds a person reads.
-    private static seconds(milliseconds: u64) -> String {
-        if (milliseconds == 1000) { return String::from_str(str::Str::from("1 second")); }
-        if (milliseconds % 1000 == 0) { return f"{milliseconds / 1000} seconds"; }
-        return f"{milliseconds} milliseconds";
+/// A run of a project's code for what one macro call becomes, and the request
+/// that is answered once it ends.
+type struct FilledCallRun {
+    process: CodeProcess;
+    id:      value::Value;
+    /// The macro as the call names it.
+    name:    String;
+}
+
+implement struct FilledCallRun {
+    /// The answer to the request, once there is one.
+    ended(mut &this) -> Option<value::Value> {
+        const end: ProcessEnd = this.process.ended()?;
+        match (json::Json::parse(end.text.as_str())) {
+            Result::Ok(answer) => { return Option::Some(answer); }
+            Result::Err(_)     => { }
+        }
+        return Option::Some(FilledCall::Unknown(if (end.time_is_up) {
+            f"What `{this.name}` becomes is not known: the project's compile-time code was stopped, since it may run for only {this.process.time_allowed()}. `cryo.languageServer.codeRunLimit` changes that, and `cryo expand` in a terminal sets no limit."
+        } else {
+            f"What `{this.name}` becomes is not known: running the project's compile-time code ended the process it runs in. `cryo build` shows what it does."
+        }).to_json());
     }
 }
 
-implement trait Drop for struct CodeRun {
+implement trait Drop for struct CodeProcess {
     drop(mut &this) -> void {
         match (this.process.try_wait()) {
             Result::Ok(Option::None) => {

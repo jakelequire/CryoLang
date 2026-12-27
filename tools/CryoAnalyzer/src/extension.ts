@@ -15,6 +15,7 @@ import { createStatusBar, updateStatus, disposeStatusBar } from './statusBar';
 import { registerCommands } from './commands';
 import { chooseCodeRuns, registerCodeRuns, storedAnswers } from './codeRuns';
 import { registerDiagnosticView } from './diagnosticView';
+import { registerFilledCalls } from './filledCall';
 import { extendMarkdownIt, initHighlighter } from './markdownPreview';
 import { initInactiveRegions, registerInactiveRegions } from './inactiveRegions';
 
@@ -104,6 +105,7 @@ export async function activate(
     // Both grab the LanguageClient lazily so they survive server
     // restarts without a re-registration step.
     registerDiagnosticView(context, () => client, outputChannel);
+    registerFilledCalls(context, () => client);
 
     context.subscriptions.push(
         vscode.commands.registerCommand('cryo.chooseCodeRuns', () => chooseCodeRuns(client, context))

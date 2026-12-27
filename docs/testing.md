@@ -1080,6 +1080,9 @@ can sit.
      "new_name": "...", "refused": "part of the reason"},
     {"name": "...", "method": "codeAction", "at": "...", "code": "W0001",
      "old": "x", "new_text": "_x", "fix_at": "...", "fix_old": ""},
+    {"name": "...", "method": "filledCall", "at": "...",
+     "content": "the whole text shown" | "message": "part of why there is none",
+     "offered": "the title of the action offered there"},
     {"name": "...", "method": "formatting", "file": "src/main.cryo",
      "expect": "the whole laid-out text" | null}
   ]

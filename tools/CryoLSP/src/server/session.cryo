@@ -40,6 +40,7 @@
 namespace lsp::server::session;
 
 import std::core::option;
+import std::core::pair::{ Pair };
 import std::core::result;
 import std::core::drop;
 import std::core::intrinsics;
@@ -48,6 +49,7 @@ import std::collections::str;
 import std::collections::string::{ String };
 import std::collections::array::{ Array };
 import std::collections::hashmap::{ HashMap };
+import std::encoding::value;
 import std::io::stdio;
 
 import std::alloc::arena;
@@ -70,10 +72,12 @@ import compiler::ast::node;
 import compiler::ast::node_locator;
 import compiler::ast::declaration;
 
+import lsp::handlers::filled_call::{ CallPlace };
 import lsp::protocol::conv;
+import lsp::protocol::jsonrpc;
 import lsp::server::docs;
 import lsp::server::diag_render_cache;
-import lsp::server::code_runs::{ CodeRun, Findings, RunAnswer, RunEnd, RunPermissions };
+import lsp::server::code_runs::{ CodeProcess, CodeRun, FilledCallRun, Findings, RunAnswer, RunEnd, RunPermissions, RunRequest };
 import std::ffi::libc;
 
 
@@ -548,6 +552,8 @@ type struct Projects {
     typing_limit_milliseconds: u64;
     /// Which projects' code may run.
     permissions: RunPermissions;
+    /// Each run that finds what a macro call becomes for a request.
+    filled_calls: Array<FilledCallRun>;
     /// How long a project's code may run after a save, in milliseconds; 0 for
     /// any time.
     run_limit_milliseconds: u64;
@@ -569,7 +575,7 @@ type struct Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
                           analysing: false, analyses: 0, release_owed: false, run_owed: false,
                           typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS,
-                          permissions: RunPermissions::new(),
+                          permissions: RunPermissions::new(), filled_calls: Array::<FilledCallRun>::new(),
                           run_limit_milliseconds: Projects::RUN_LIMIT_MILLISECONDS };
     }
 
@@ -760,6 +766,7 @@ type struct Projects {
 
     /// Whether the code of a project is running.
     runs_code(&this) -> boolean {
+        if (!this.filled_calls.is_empty()) { return true; }
         for (p in this.by_key.value_references()) {
             if (p.run.is_some()) { return true; }
         }
@@ -768,7 +775,47 @@ type struct Projects {
 
     /// Stop every run of code.
     stop_code_runs(mut &this) -> void {
+        this.filled_calls = Array::<FilledCallRun>::new();
         for (p in this.by_key.values_mutable()) { p.run = Option::None; }
+    }
+
+    /// Start running the code of the project of `place` for what the call of
+    /// `name` there becomes, which answers the request `id`.  Not where the
+    /// code may not run: the user is then asked, once.
+    start_filled_call(mut &this, docs: &docs::Docs, id: &value::Value, place: &CallPlace, name: str::Str) -> boolean {
+        const p: mut Project* = this.project_for(place.path.as_str());
+        if (p == null) { return false; }
+        match (this.permissions.of(p.directory())) {
+            Option::Some(allowed) => { if (!allowed) { return false; } }
+            Option::None          => {
+                this.permissions.note_unanswered(p.directory());
+                this.run_owed = true;
+                return false;
+            }
+        }
+        match (CodeProcess::start(&RunRequest::over(p, docs, this.run_limit_milliseconds, Option::Some(place.clone())))) {
+            Option::Some(process) => {
+                this.filled_calls.push(FilledCallRun { process: process, id: jsonrpc::JsonRpcCodec::clone_value(id), name: String::from_str(name) });
+                return true;
+            }
+            Option::None          => { return false; }
+        }
+    }
+
+    /// Take each request a run that has ended answers, with its answer.
+    take_filled_calls(mut &this) -> Array<Pair<value::Value, value::Value>> {
+        mut answered: Array<Pair<value::Value, value::Value>> = Array::<Pair<value::Value, value::Value>>::new();
+        mut i: i64 = 0;
+        while (i < this.filled_calls.length()) {
+            match (this.filled_calls[i].ended()) {
+                Option::Some(answer) => {
+                    const run: FilledCallRun = this.filled_calls.remove(i);
+                    answered.push(Pair { first: jsonrpc::JsonRpcCodec::clone_value(&run.id), second: answer });
+                }
+                Option::None         => { i++; }
+            }
+        }
+        return answered;
     }
 
     /// Take what each run that has ended found, to be published.

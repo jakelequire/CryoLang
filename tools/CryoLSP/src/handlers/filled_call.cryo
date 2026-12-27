@@ -1,0 +1,211 @@
+///! `cryo/filledCall`: custom request - what the macro call at a position
+///! becomes, `{ "title": <text>, "content": <text> }`, or why that is not
+///! known, `{ "message": <text> }`.
+///!
+///! What a call becomes is what `cryo expand` prints in its place.  Where code
+///! that runs while compiling decides it, the server, which runs none, asks a
+///! process that does (`code_runs::FilledCallRun`) and answers once that has.
+
+namespace lsp::handlers::filled_call;
+
+import std::collections::array::{ Array };
+import std::collections::str;
+import std::collections::string::{ String };
+import std::core::option;
+import std::core::result::{ Result };
+import std::encoding::value;
+import std::fs::path;
+
+import compiler::analysis::{ ExpandedSource };
+import compiler::ast::{ CallExpr, DeclarationNode, ExpressionNode, MemberAccessExpr, ProgramNode };
+import compiler::diag::{ Diagnostic, Severity, SourceSpan };
+import compiler::format::{ SourceFormatter };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::handlers::identity::{ Asked, Locator };
+import lsp::protocol::jsonrpc;
+import lsp::server::docs;
+import lsp::server::session;
+
+/// A place in a file as an analysis has it.
+type struct CallPlace with [Clone] {
+    path: String;
+    line: u32;
+    col:  u32;
+}
+
+/// The innermost macro call that holds a place.
+type struct FoundCall {
+    call:     ExpressionNode*;
+    /// The macro as the call names it, its `!` included.
+    name:     String;
+    /// Whether the call is in the code of a macro.
+    in_macro: boolean;
+    /// The file it is in, and that file's tree.
+    file:     string;
+    program:  ProgramNode*;
+}
+
+implement struct FoundCall {
+    static at(ctx: CompilationContext*, place: &CallPlace) -> Option<FoundCall> {
+        if (ctx == null || place.line == 0) { return Option::None; }
+        const position: i64 = ctx.module_graph.find_module_by_path(place.path.as_str());
+        if (position < 0) { return Option::None; }
+        const program: ProgramNode* = ctx.module_graph.get_module_ast(position as u32);
+        mut locator: Locator = Locator::new(ctx, place.line, place.col);
+        locator.descend(program);
+        mut found: ExpressionNode* = null;
+        mut in_macro: boolean = false;
+        for (mut i: i64 = 0; i < locator.chain.length(); i++) {
+            const e: ExpressionNode* = locator.chain[i].as_expr();
+            if (DeclarationNode::macro_of(locator.chain[i].as_decl()) != null) { in_macro = true; }
+            if (e == null) { continue; }
+            const call: CallExpr* = ExpressionNode::call_of(e);
+            if (call != null && call.calls_macro()) { found = e; }
+        }
+        if (found == null) { return Option::None; }
+        return Option::Some(FoundCall {
+            call: found, name: FoundCall::name_of(ctx, ExpressionNode::call_of(found)), in_macro: in_macro,
+            file: ctx.module_graph.modules[position].file_path, program: program,
+        });
+    }
+
+    /// Whether `place` is on the macro's name or its `!`.
+    is_named_at(&this, place: &CallPlace) -> boolean {
+        const call: CallExpr* = ExpressionNode::call_of(this.call);
+        const mark: SourceSpan = call.macro_mark;
+        const name: SourceSpan = FoundCall::name_span(call);
+        return name.start_line == place.line && name.start_col <= place.col && mark.end_line == place.line && place.col <= mark.end_col;
+    }
+
+    private static name_of(ctx: CompilationContext*, call: CallExpr*) -> String {
+        return f"{ctx.source_text(FoundCall::name_span(call))}!";
+    }
+
+    /// Where the macro is named: of a call on a value, without the value.
+    private static name_span(call: CallExpr*) -> SourceSpan {
+        const member: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+        return if (member == null) { call.callee.span } else { member.member_span };
+    }
+}
+
+/// What is said of a macro call.
+type enum FilledCall {
+    /// Its text, under a title.
+    Filled(String, String);
+    /// Why there is none.
+    Unknown(String);
+    /// Code that runs while compiling decides it, and the analysis ran none:
+    /// the call's name.
+    NeedsRun(String);
+}
+
+implement enum FilledCall {
+    /// What the call at `place` becomes, in an analysis that ran the code that
+    /// runs while compiling where `has_run`.
+    static at(ctx: CompilationContext*, place: &CallPlace, has_run: boolean) -> FilledCall {
+        const found: FoundCall = match (FoundCall::at(ctx, place)) {
+            Option::Some(found) => { found }
+            Option::None        => { return FilledCall::Unknown(String::from("There is no macro call here. Put the cursor on one, such as `name!(...)`.")); }
+        };
+        if (found.in_macro) {
+            return FilledCall::Unknown(f"This call of `{found.name}` is in a macro, and what it becomes depends on how that macro is called. Ask at a call of that macro.");
+        }
+        match (ExpandedSource::text_of_call(ctx, found.program, found.file, found.call.id)) {
+            Option::Some(text) => {
+                const laid_out: String = match (SourceFormatter::format(text.as_str())) {
+                    Result::Ok(laid_out) => { laid_out }
+                    Result::Err(_)       => { text }
+                };
+                const file: str::Str = path::Path::from(found.file).file_name().unwrap_or(str::Str::from(found.file));
+                return FilledCall::Filled(f"{found.name} at line {found.call.span.start_line}", f"// What `{found.name}` at line {found.call.span.start_line} of {file} becomes.\n\n{laid_out.as_str().trim()}\n");
+            }
+            Option::None       => { }
+        }
+        if (FilledCall::has_errors(ctx)) {
+            return FilledCall::Unknown(f"What `{found.name}` becomes is not known while the project has errors. Fix them, then ask again.");
+        }
+        if (!has_run) { return FilledCall::NeedsRun(found.name.clone()); }
+        return FilledCall::Unknown(f"What `{found.name}` becomes is not the same each time: it depends on the types that the function around it is used with, or no build has the code it is in.");
+    }
+
+    private static has_errors(ctx: CompilationContext*) -> boolean {
+        const reports: [Diagnostic] = ctx.diagnostics.reports();
+        for (mut i: i64 = 0; i < reports.length(); i++) {
+            match (reports[i].severity) {
+                Severity::Error => { return true; }
+                _               => { }
+            }
+        }
+        return false;
+    }
+
+    /// The answer an editor is given.
+    to_json(&this) -> value::Value {
+        mut answer: value::Object = value::Object::new();
+        match (this) {
+            FilledCall::Filled(title, content) => {
+                answer.put("title", value::Value::from(title.as_str()));
+                answer.put("content", value::Value::from(content.as_str()));
+            }
+            FilledCall::Unknown(why)           => { answer.put("message", value::Value::from(why.as_str())); }
+            FilledCall::NeedsRun(name)         => {
+                answer.put("message", value::Value::from(f"What `{name}` becomes is decided by code that runs while compiling, and the editor may not run this project's code. Allow it with the command \"Cryo: Choose Whether Compile-Time Code Runs on Save\", or use `cryo expand` in a terminal.".as_str()));
+            }
+        }
+        return value::Value::Object(answer);
+    }
+}
+
+/// The place `params` asks about, as the analysis that answers has it.
+public function place_of(asked: &Asked, docs: &docs::Docs) -> Option<CallPlace> {
+    const document: &docs::Document = docs.get(asked.uri)?;
+    return Option::Some(CallPlace { path: document.path.clone(), line: asked.cursor.line, col: asked.cursor.col });
+}
+
+/// Answer the request `id`; none where the answer comes once a process that
+/// runs the project's code has it.
+public function handle(docs: mut &docs::Docs, projects: mut &session::Projects, id: &value::Value, params: &value::Value) -> Option<value::Value> {
+    const asked: Asked = Asked::from(docs, projects, params);
+    const place: CallPlace = match (place_of(&asked, docs)) {
+        Option::Some(place) => { place }
+        Option::None        => { return Option::Some(FilledCall::Unknown(String::from("The language server has not read this file.")).to_json()); }
+    };
+    if (asked.ctx != null && place.line == 0) {
+        return Option::Some(FilledCall::Unknown(String::from("This line was changed and has not been read again yet. Ask once more in a moment.")).to_json());
+    }
+    const filled: FilledCall = FilledCall::at(asked.ctx, &place, false);
+    match (&filled) {
+        FilledCall::NeedsRun(name) => {
+            if (projects.start_filled_call(docs, id, &place, name.as_str())) { return Option::None; }
+        }
+        _                          => { }
+    }
+    return Option::Some(filled.to_json());
+}
+
+/// The action that shows what the call at the start of the range `params` asks
+/// about becomes; none where the range starts on no macro's name.
+public function action(docs: mut &docs::Docs, projects: mut &session::Projects, params: &value::Value) -> Option<value::Value> {
+    const document: &value::Value = params.get(str::Str::from("textDocument"))?;
+    const start: &value::Value = params.get(str::Str::from("range"))?.get(str::Str::from("start"))?;
+    mut position: value::Object = value::Object::new();
+    position.put("textDocument", jsonrpc::JsonRpcCodec::clone_value(document));
+    position.put("position", jsonrpc::JsonRpcCodec::clone_value(start));
+    const at: value::Value = value::Value::Object(position);
+    const asked: Asked = Asked::from(docs, projects, &at);
+    const place: CallPlace = place_of(&asked, docs)?;
+    const found: FoundCall = FoundCall::at(asked.ctx, &place)?;
+    if (found.in_macro || !found.is_named_at(&place)) { return Option::None; }
+    const title: String = f"Show what `{found.name}` becomes";
+    mut arguments: Array<value::Value> = Array::<value::Value>::new();
+    arguments.push(at);
+    mut command: value::Object = value::Object::new();
+    command.put("title", value::Value::from(title.as_str()));
+    command.put("command", value::Value::from("cryo.showFilledCall"));
+    command.put("arguments", value::Value::Array(arguments));
+    mut action: value::Object = value::Object::new();
+    action.put("title", value::Value::from(title.as_str()));
+    action.put("command", value::Value::Object(command));
+    return Option::Some(value::Value::Object(action));
+}

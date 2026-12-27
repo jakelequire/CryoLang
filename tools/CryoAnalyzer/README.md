@@ -51,6 +51,17 @@ that runs to the end, so a project's mode follows how long it takes on
 your machine. Until an analysis finishes, questions are answered from the
 last one, with positions carried over to the text you have typed since.
 
+## What a macro call becomes
+
+With the cursor on the name of a macro, as in `guard!(...)`, the lightbulb
+offers **Show what `guard!` becomes**. It opens the code the compiler puts in
+place of the call, beside your file. **Cryo: Show What the Macro Call Becomes**
+does the same from anywhere in the call. It is the text `cryo expand` prints
+for the call.
+
+A macro with an `#if` or a `#for` becomes what code that runs while compiling
+decides, so for a call of one the editor has to be allowed to run that code.
+
 ## Code that runs while compiling
 
 What a call such as `#table()`, an `#if` or an `#error` comes to is known
@@ -62,7 +73,8 @@ stay, moved along with their lines, until the next save.
 
 The code has 5 seconds in all after each save. Code still running then is
 stopped, the editor says which call it was, and what the last whole run found
-stays. A build has no such limit.
+stays. A build has no such limit. Code run to show what a macro
+call becomes has the same 5 seconds.
 
 The answer holds for the folder you have open, and is kept by the editor on
 this computer, never in the project: a project you download cannot allow
