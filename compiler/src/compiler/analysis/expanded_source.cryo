@@ -14,7 +14,7 @@
 namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
-    AssociatedTypeBinding, annotation_span, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, DeclStmt,
+    AssociatedTypeBinding, annotation_span, ArrayExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, DeclStmt,
     DestructureBinding, DestructureDecl, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, IdentifierExpr, IfExpr, IfStmt, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement,
     PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr, ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, VarDecl, Walk,
@@ -429,11 +429,13 @@ type struct CodeFiller {
     /// The member being filled in where the form is written that left it in its
     /// item; elsewhere such a member is passed over.
     left_member: NodeId;
+    /// Where the entries being filled in are written; none outside a form.
+    entries_at:  SourceSpan;
 
     static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
         return CodeFiller {
             program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], shorthand: "",
-            declares_at: -1, is_unnamed: false, is_template: false, left_member: NodeId::none(),
+            declares_at: -1, is_unnamed: false, is_template: false, left_member: NodeId::none(), entries_at: SourceSpan::none(),
         };
     }
 
@@ -1626,9 +1628,11 @@ type struct CodeFiller {
     /// and the forms among the entries.
     private fill_members(mut &this, placed: &HirPlacedEntries, members: &[Node]) -> void {
         const entries: FormEntries* = placed.entries;
+        const around: SourceSpan = this.entries_at;
+        this.entries_at = entries.span;
         this.program.read_again.push(entries);
         for (member in members.iter()) {
-            this.write_given_directives(member, &entries.span);
+            this.write_given_directives(member);
             this.left_member = member.member_id();
             this.walk_node(member);
             this.left_member = NodeId::none();
@@ -1636,6 +1640,7 @@ type struct CodeFiller {
         for (entry in entries.entries.iter()) { if (CompileTimeForm::in_place_of(entry) != null) { this.walk_node(entry); } }
         this.write_names(this.start(&entries.span), this.end(&entries.span));
         this.program.read_again.pop();
+        this.entries_at = around;
     }
 
     /// Whether the member `member` is filled in elsewhere: where the form is that
@@ -1650,21 +1655,31 @@ type struct CodeFiller {
             Option::Some(left)                       => { &left.items }
             Option::None                             => { &placed.entries.entries }
         };
+        const around: SourceSpan = this.entries_at;
+        this.entries_at = placed.entries.span;
         for (item in items.iter()) {
-            this.write_given_directives(item, &placed.entries.span);
+            this.write_given_directives(item);
             this.walk_node(item);
         }
+        this.entries_at = around;
     }
 
-    /// Write above `item`, which a form left out of the entries at `written`, the
-    /// directives it has from above that form.  Another form gives them on.
-    private write_given_directives(mut &this, item: Node, written: &SourceSpan) -> void {
+    /// Whether `directive` is written where the code being filled in is, and not
+    /// given from above a form around it.
+    private is_written_here(&this, directive: DirectiveNode*) -> boolean {
+        const around: &SourceSpan = &this.entries_at;
+        return !around.has_location()
+            || (directive.span.file == around.file && this.start(&directive.span) >= this.start(around) && this.end(&directive.span) <= this.end(around));
+    }
+
+    /// Write above `item`, which a form left out of its entries, the directives
+    /// it has from above that form.  Another form gives them on.
+    private write_given_directives(mut &this, item: Node) -> void {
         const declaration: DeclarationNode* = item.as_decl();
         if (declaration == null || CompileTimeForm::in_place_of(item) != null) { return; }
         const at: SourceSpan = SourceSpan::covering(declaration.span, declaration.modifier_span);
         for (directive in declaration.attached_directives.iter()) {
-            const is_own: boolean = directive.span.file == written.file && this.start(&directive.span) >= this.start(written) && this.end(&directive.span) <= this.end(written);
-            if (!is_own) { this.mark(this.start(&at), TextPiece::Text(f"![{directive.to_text()}] ".into_raw())); }
+            if (!this.is_written_here(directive)) { this.mark(this.start(&at), TextPiece::Text(f"![{directive.to_text()}] ".into_raw())); }
         }
     }
 
@@ -1778,7 +1793,7 @@ implement trait Walk for CodeFiller {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(d));
         // What is above a form is written above each declaration it leaves.
         if (form != null && !this.is_template && this.placed_by(form, this.place.pass).is_some()) {
-            for (directive in d.attached_directives.iter()) { this.replace(&directive.span, ""); }
+            for (directive in d.attached_directives.iter()) { if (this.is_written_here(directive)) { this.replace(&directive.span, ""); } }
         }
         return true;
     }
