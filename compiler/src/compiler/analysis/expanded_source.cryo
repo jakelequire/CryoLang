@@ -18,7 +18,8 @@ import compiler::ast::{
     CompileTimeForm, DeclarationNode, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl,
     MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
-    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, VarDecl, Walk, WhileStmt, WrittenName, WrittenPath,
+    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
+    WrittenPath,
 };
 import compiler::analysis::{
     BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, TextPiece,
@@ -28,6 +29,7 @@ import compiler::hir::{
     HirChange, HirCode, HirDecidedPlace, HirEntriesOf, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLeftItems, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirSite,
     HirSiteId, HirStanding, HirWrittenSite, NamesRead,
 };
+import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall };
 import compiler::typeck::{ Adjustment, AdjustmentStep, CapturedValue, CodeValue, CompilationContext, PastedPiece, TypeckResults };
@@ -418,6 +420,8 @@ type struct CodeFiller {
     /// The expressions around which the syntax ends, so that what is put in
     /// place of one needs no parentheses.
     alone:       [NodeId];
+    /// The expressions whose reference is taken, `&name`.
+    borrowed:    [NodeId];
     /// The field the next name is a value for, where the name stands for it
     /// too; empty elsewhere.
     shorthand:   string;
@@ -436,7 +440,7 @@ type struct CodeFiller {
 
     static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
         return CodeFiller {
-            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], shorthand: "",
+            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], borrowed: [], shorthand: "",
             declares_at: -1, is_unnamed: false, is_template: false, left_member: NodeId::none(), entries_at: SourceSpan::none(),
         };
     }
@@ -798,8 +802,51 @@ type struct CodeFiller {
     /// Put `piece` in place of the expression `e`.
     private put_value(mut &this, e: ExpressionNode*, piece: &FilledPiece, stands_alone: boolean) -> void {
         const (start, end): (i64, i64) = this.extent(e);
+        if (this.borrowed.contains(&e.id)) {
+            match (CodeFiller::literal_in(&piece.pieces)) {
+                Option::Some(literal) => {
+                    this.put(start, end, [TextPiece::Text(CodeFiller::with_place(literal))]);
+                    return;
+                }
+                Option::None          => { }
+            }
+        }
         this.put(start, end, CodeFiller::as_value(piece, stands_alone));
     }
+
+    /// The literal that `pieces` are; none where they are more, or other code.
+    private static literal_in(pieces: &[TextPiece]) -> Option<string> {
+        if (pieces.length() != 1) { return Option::None; }
+        return match (pieces[0]) {
+            TextPiece::Text(written) if (CodeFiller::is_literal(written)) => { Option::Some(written) }
+            _                                                             => { Option::None }
+        };
+    }
+
+    /// Whether `written`, the text of a value, is a literal and nothing more.
+    private static is_literal(written: string) -> boolean {
+        if (written == "true" || written == "false") { return true; }
+        const length: i64 = written.length();
+        if (length == 0) { return false; }
+        const first: char = written[0];
+        if (first == '"' || first == '\'') {
+            mut at: i64 = 1;
+            while (at < length && written[at] != first) { at += written[at] == '\\' ? 2 : 1; }
+            return at + 1 == length;
+        }
+        if (first < '0' || first > '9') { return false; }
+        for (mut at: i64 = 1; at < length; at++) {
+            const letter: char = written[at];
+            const is_part: boolean = (letter >= '0' && letter <= '9') || (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z')
+                || letter == '_' || letter == '.';
+            if (!is_part) { return false; }
+        }
+        return true;
+    }
+
+    /// The literal `written` where its reference is taken: `&3` is refused, for
+    /// `3` has no place, and the value of a block has one.
+    private static with_place(written: string) -> string { return f"{{ {written} }}".into_raw(); }
 
     // ---- Names ----
 
@@ -1874,8 +1921,12 @@ implement trait Walk for CodeFiller {
             Option::None          => { return true; }
         };
         const field: string = if (this.shorthand == "") { "" } else { f"{this.shorthand}: ".into_raw() };
-        const is_apart: boolean = (written[0] == '-' || written[0] == '{') && !this.stands_alone(e);
         const (start, end): (i64, i64) = this.extent(e);
+        if (this.borrowed.contains(&e.id) && CodeFiller::is_literal(written)) {
+            this.put(start, end, [TextPiece::Text(CodeFiller::with_place(written))]);
+            return false;
+        }
+        const is_apart: boolean = (written[0] == '-' || written[0] == '{') && !this.stands_alone(e);
         this.put(start, end, [TextPiece::Text(if (is_apart) { f"{field}({written})" } else { f"{field}{written}" }.into_raw())]);
         return false;
     }
@@ -2043,7 +2094,12 @@ implement trait Walk for CodeFiller {
         CompileTimeForm::walk_children(n, this);
     }
 
-    // ---- Values that stand alone ----
+    // ---- Values that stand alone, and those a reference is taken of ----
+
+    walk_unary(mut &this, e: ExpressionNode*, n: UnaryExpr*) -> void {
+        if (n.op.kind == TokenType::Amp && n.operand != null) { this.borrowed.push(n.operand.id); }
+        UnaryExpr::walk_children(n, this);
+    }
 
     walk_array_literal(mut &this, e: ExpressionNode*, n: ArrayExpr*) -> void {
         this.fill_values(&n.elements);

@@ -425,14 +425,15 @@ implement struct Parser {
     }
 
     /// Whether the parentheses `offset` tokens ahead, where the name of a declaration
-    /// stands, hold a sum or a call, `($a + b)` or `($a.part())`, or a second pair,
-    /// `($(a + "_b"))`, which makes no name there: nothing else that may be there
-    /// begins so.
+    /// stands, hold a sum or a call, `($a + b)` or `($a.part())`, a text without its
+    /// `$`, `("a_" + b)`, or a second pair, `($(a + "_b"))`, which makes no name
+    /// there: nothing else that may be there begins so.
     opens_failed_name(&this, offset: i64) -> boolean {
         if (this.peek_at(offset).kind != TokenType::LParen || this.insertion_length(offset) > 0) { return false; }
         if (this.opens_name_in_parentheses(offset)) { return true; }
         const name: i64 = if (this.peek_at(offset + 1).kind == TokenType::Dollar) { offset + 2 } else { offset + 1 };
         const after: TokenType = this.peek_at(name + 1).kind;
+        if (this.peek_at(name).kind.is_text()) { return after == TokenType::Plus || after == TokenType::RParen; }
         return this.peek_at(name).kind == TokenType::Identifier && (after == TokenType::Plus || after == TokenType::Period);
     }
 
@@ -444,7 +445,8 @@ implement struct Parser {
     }
 
     /// Refuse the parentheses at the cursor, for which `opens_failed_name` holds,
-    /// and read past them.  A sum of names alone is offered as the text it means.
+    /// and read past them.  A sum of names alone is offered as the text it means,
+    /// and one with a text in it with the `$` it lacks.
     refuse_failed_name(mut &this) -> void {
         const length: i64 = this.after_group(0);
         if (this.opens_name_in_parentheses(0)) {
@@ -456,9 +458,16 @@ implement struct Parser {
                 "remove the inner pair", Applicability::MachineApplicable)));
             return;
         }
+        const has_mark: boolean = this.peek_at(1).kind == TokenType::Dollar;
+        mut has_text: boolean = false;
+        for (mut at: i64 = 1; at < length - 1; at++) { has_text = has_text || this.peek_at(at).kind.is_text(); }
+        if (has_text && !has_mark) {
+            this.refuse_name_without_mark(length);
+            return;
+        }
         mut text: String = String::from("($f\"");
         mut is_sum: boolean = true;
-        const first: i64 = if (this.peek_at(1).kind == TokenType::Dollar) { 2 } else { 1 };
+        const first: i64 = if (has_mark) { 2 } else { 1 };
         for (mut at: i64 = first; at < length - 1; at++) {
             const part: Token = this.peek_at(at);
             if ((at - first) % 2 == 0) {
@@ -476,6 +485,103 @@ implement struct Parser {
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "these parentheses make no name").at_with_label(span, "the name of a declaration stands here");
         this.ctx.diagnostics.emit(if (is_sum) {
             refusal.suggest(Suggestion::machine_applicable(span, text.into_raw(), "write the name as a text with the values in it"))
+        } else {
+            refusal.help("a name is `$name`, or a text put together: `($name + \"_next\")` or `($f\"{prefix}_{name}\")`")
+        });
+    }
+
+    /// `refuse_failed_name` for parentheses of `length` tokens that hold a text
+    /// and begin with no `$`.
+    private refuse_name_without_mark(mut &this, length: i64) -> void {
+        // A format string is a name by itself, and nothing adds to one.
+        mut is_name: boolean = length == 3 || this.peek_at(1).kind != TokenType::FStringLiteral;
+        for (mut at: i64 = 2; at < length - 1; at++) {
+            const kind: TokenType = this.peek_at(at).kind;
+            is_name = is_name && (if (at % 2 == 0) { kind == TokenType::Plus } else { kind == TokenType::Identifier || kind == TokenType::StringLiteral });
+        }
+        const open: Token = this.current();
+        const first: SourceSpan = this.span_from_token(this.peek_at(1));
+        this.pass_group();
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a name that is put together begins with `$`")
+            .at_with_label(this.span_from(open), "the name of a declaration stands here");
+        this.ctx.diagnostics.emit(if (is_name) {
+            refusal.suggest(Suggestion::machine_applicable(first.start_point(), "$", "write the `$`"))
+        } else {
+            refusal.help("a name is `$name`, or a text put together: `($name + \"_next\")` or `($f\"{prefix}_{name}\")`")
+        });
+    }
+
+    /// How many tokens a name takes that is put together `offset` tokens ahead, where
+    /// a declaration's name stands, without parentheses: `get_$f`, `$f.name`,
+    /// `$f + "_x"` or a format string; 0 where none is.
+    loose_name_length(&this, offset: i64) -> i64 {
+        mut parts: i64 = 0;
+        mut has_mark: boolean = false;
+        mut at: i64 = offset;
+        while (true) {
+            const kind: TokenType = this.peek_at(at).kind;
+            const inserts: boolean = kind == TokenType::Dollar && this.peek_at(at + 1).kind == TokenType::Identifier;
+            if (!inserts && kind != TokenType::Identifier && !kind.is_text()) { return 0; }
+            parts += if (kind == TokenType::FStringLiteral) { 2 } else { 1 };
+            has_mark = has_mark || inserts || kind.is_text();
+            at += if (inserts) { 2 } else { 1 };
+            while (inserts && this.peek_at(at).kind == TokenType::Period && this.peek_at(at + 1).kind == TokenType::Identifier) {
+                parts += 1;
+                at += 2;
+            }
+            if (this.peek_at(at).kind == TokenType::Plus) {
+                at += 1;
+            } else if (!this.touches_next_mark(at)) {
+                break;
+            }
+        }
+        return if (parts > 1 && has_mark) { at - offset } else { 0 };
+    }
+
+    /// Whether a `$` stands `offset` tokens ahead with nothing between it and the
+    /// token before it.
+    private touches_next_mark(&this, offset: i64) -> boolean {
+        const (before, mark): (Token, Token) = (this.peek_at(offset - 1), this.peek_at(offset));
+        return mark.kind == TokenType::Dollar && mark.line == before.line && mark.column == before.column + before.source_length;
+    }
+
+    /// Refuse the name at the cursor, `length` tokens long, that is put together
+    /// without parentheses, and read past it.
+    refuse_loose_name(mut &this, length: i64) -> void {
+        const start: Token = this.current();
+        mut joined: String = String::from("($f\"");
+        mut (has_sum, has_format, has_touching): (boolean, boolean, boolean) = (false, false, false);
+        for (mut at: i64 = 0; at < length; at++) {
+            const part: Token = this.peek_at(at);
+            has_sum = has_sum || part.kind == TokenType::Plus;
+            has_format = has_format || part.kind == TokenType::FStringLiteral;
+            has_touching = has_touching || (at > 0 && this.touches_next_mark(at));
+            if (part.kind == TokenType::Dollar) {
+                joined.append("{");
+                while (this.peek_at(at + 2).kind == TokenType::Period && at + 2 < length) {
+                    joined.append(this.peek_at(at + 1).lexeme).append(".");
+                    at += 2;
+                }
+                joined.append(this.peek_at(at + 1).lexeme).append("}");
+                at += 1;
+            } else {
+                joined.append(part.lexeme);
+            }
+        }
+        joined.append("\")");
+        for (mut at: i64 = 0; at < length; at++) { this.advance(); }
+        this.error_count += 1;
+        const span: SourceSpan = this.span_from(start);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a name that is put together stands in parentheses")
+            .at_with_label(span, "the name of a declaration stands here");
+        this.ctx.diagnostics.emit(if (has_touching && !has_sum && !has_format) {
+            refusal.suggest(Suggestion::machine_applicable(span, joined.into_raw(), "write the name as a text with the values in it"))
+        } else if (!has_touching && !(has_sum && has_format)) {
+            refusal.suggest(Suggestion::multipart([
+                SuggestionPart::new(span.start_point(), if (start.kind == TokenType::Dollar) { "(" } else { "($" }),
+                SuggestionPart::new(span.end_point(), ")"),
+            ], "write the parentheses", Applicability::MachineApplicable))
         } else {
             refusal.help("a name is `$name`, or a text put together: `($name + \"_next\")` or `($f\"{prefix}_{name}\")`")
         });
@@ -1948,11 +2054,22 @@ implement struct Parser {
     /// `start`; the cursor is at its `if`.
     private parse_compile_time_if(mut &this, list: ListKind, start: Token) -> CompileTimeForm* {
         this.advance(); // consume 'if'
+        return this.parse_choice(list, start);
+    }
+
+    /// Parse what follows the `if` of the form begun at `start`.
+    private parse_choice(mut &this, list: ListKind, start: Token) -> CompileTimeForm* {
         const condition: ExpressionNode* = this.parse_paren_condition();
         const chosen: FormEntries = this.parse_form_entries(list, start);
-        const has_otherwise: boolean = this.check(TokenType::Hash) && this.peek_at(1).kind == TokenType::KwElse;
+        const is_one_word: boolean = this.at_choice_in_one_word();
+        const has_otherwise: boolean = is_one_word || (this.check(TokenType::Hash) && this.peek_at(1).kind == TokenType::KwElse);
         mut otherwise: FormEntries = this.no_entries();
-        if (has_otherwise) {
+        if (is_one_word) {
+            const hash: Token = this.advance(); // consume '#'
+            const word: Token = this.advance();
+            this.refuse_choice(this.span_from(hash), f"another condition is written `#else #if`, not `#{word.lexeme}`".into_raw(), "#else #if", "write `#else #if`");
+            otherwise = this.parse_second_choice(list, word);
+        } else if (has_otherwise) {
             const hash: Token = this.advance(); // consume '#'
             this.advance();                     // consume 'else'
             if (this.check(TokenType::KwIf)) { this.refuse_unmarked("`{` or `#if`", "write `#else #if`"); }
@@ -1962,6 +2079,10 @@ implement struct Parser {
                 const form: CompileTimeForm* = this.parse_compile_time_if(list, second);
                 otherwise.span = this.span_from(second);
                 otherwise.entries.push(Parser::form_entry(list, form, otherwise.span));
+            } else if (this.check(TokenType::LParen) && this.peek_at(this.after_group(0)).kind == TokenType::LBrace) {
+                const open: Token = this.current();
+                this.refuse_choice(this.current_span().start_point(), "`#else` takes no condition", "#if ", "write `#else #if` for another condition");
+                otherwise = this.parse_second_choice(list, open);
             } else {
                 otherwise = this.parse_form_entries(list, hash);
             }
@@ -1969,6 +2090,30 @@ implement struct Parser {
         return new CompileTimeForm::If(new CompileTimeIf {
             condition: condition, chosen: chosen, otherwise: otherwise, has_otherwise: has_otherwise,
         });
+    }
+
+    /// Parse the condition at the cursor and what it chooses, which follow a mistake
+    /// for `#else #if` that begins at `start`.
+    private parse_second_choice(mut &this, list: ListKind, start: Token) -> FormEntries {
+        mut otherwise: FormEntries = this.no_entries();
+        const form: CompileTimeForm* = this.parse_choice(list, start);
+        otherwise.span = this.span_from(start);
+        otherwise.entries.push(Parser::form_entry(list, form, otherwise.span));
+        return otherwise;
+    }
+
+    /// Whether `#elif`, `#elseif` or `#elsif` is at the cursor, before a condition.
+    private at_choice_in_one_word(&this) -> boolean {
+        const word: Token = this.peek_at(1);
+        return this.check(TokenType::Hash) && word.kind == TokenType::Identifier && this.peek_at(2).kind == TokenType::LParen
+            && (word.lexeme == "elif" || word.lexeme == "elseif" || word.lexeme == "elsif");
+    }
+
+    /// Refuse what stands for `#else #if` at `place`: `written` goes there.
+    private refuse_choice(mut &this, place: SourceSpan, message: string, written: string, fix: string) -> void {
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, message);
+        this.ctx.diagnostics.emit(refusal.at(place).suggest(Suggestion::machine_applicable(place, written, fix)));
     }
 
     /// Refuse the word at the cursor, which continues an `#if` and has no `#`

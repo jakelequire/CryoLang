@@ -854,6 +854,16 @@ the comparison reads:
   SOURCE moves nothing there in the default run, which builds this tree's
   stdlib with both compilers; a run against the baseline's own stdlib (below)
   shows what it moves.
+- `added-archive:<module>` in `tests/started-passing` - a module the change
+  adds to the standard library, by its full name
+  (`added-archive:std::target`).  Its objects are in the tree's archives
+  alone and are left out of the archive comparison.  The line fails when the
+  baseline's archives hold the module too, when none of the tree's does, and
+  when it names no module of the standard library; an added module that no
+  line declares fails as an object only one run has.  Only a run against the
+  baseline's own stdlib (below) judges it: in the default run both sides
+  build the module.  A module above others in `lib.cryo` can move objects of
+  those below it, which `moved-archive:` declares.
 - `moved-instances:<module>` in `tests/started-passing` - a standard-library
   module, by its full name, whose object in the unit suite's own build the
   change moves on purpose.  That object holds the generic instances of the
