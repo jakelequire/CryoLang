@@ -525,6 +525,10 @@ Pattern            ::= "_"
                      | Literal
                      | Ident                              (* binding *)
                      | QualName ("(" PatElem ("," PatElem)* ")")?  (* enum *)
+                     | "This" "::" Ident ("(" PatElem ("," PatElem)* ")")?
+                                                          (* a variant or constant
+                                                             of the type the pattern
+                                                             is written in *)
                      | Primitive "::" Ident               (* a primitive's
                                                              constant, `u32::MAX` *)
                      | RangeBound "..=" RangeBound        (* range, both bounds
@@ -541,14 +545,14 @@ MatchTuplePattern  ::= "(" MatchTupleElement "," ")"
                      | "(" MatchTupleElement ("," MatchTupleElement)+ ","? ")"
 MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
                      | RangeBound "..=" RangeBound
-                     | QualName ("(" PatElem ("," PatElem)* ")")?
+                     | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?
                      | Primitive "::" Ident
                      | MatchTuplePattern
 (* A PatElem may itself be a (qualified) enum pattern or a tuple pattern,
    giving nested destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`,
    `Some((k, v))`.                                                       *)
 PatElem            ::= "_" | "mut"? Ident | Literal
-                     | QualName ("(" PatElem ("," PatElem)* ")")?  (* nested *)
+                     | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
                      | MatchTuplePattern
 

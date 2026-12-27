@@ -4811,6 +4811,21 @@ implement struct Pair<T> {
 }
 ```
 
+A pattern names the enclosing type the same way: `This::Low` is the variant or the constant `Low` of the type it is written in, and `This::High(n)` takes the variant apart. As with an enum's own name, a generic enum's arguments are those of the value matched. In a trait's own declaration `This` is no type yet, so a pattern that names a member of it is refused (`E0113`).
+
+```cryo
+type enum Level { Low; High(i32); }
+
+implement enum Level {
+    rank(&this) -> i32 {
+        return match (this) {
+            This::Low     => { 0 }
+            This::High(n) => { n }
+        };
+    }
+}
+```
+
 In a trait's own declaration `This` is whichever type implements the trait. `This::member` in a default body names the trait's member, typed by the trait's declaration of it, and each implementation's copy of the default calls that implementation's member, its own or the trait's default:
 
 ```cryo
