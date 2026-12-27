@@ -15,13 +15,14 @@
 
 namespace compiler::resolver::resolutions;
 
-import compiler::ast::{ BlockStmt, CodeExpr, CodeQuestion, DeclarationNode, InsertedPart, NodeId, PieceOfCode, TraitRef, TypeAnnotation };
+import compiler::ast::{ BlockStmt, CodeExpr, CodeQuestion, DeclarationNode, InsertedPart, NodeId, PieceOfCode, Stmt, TraitRef, TypeAnnotation };
 import compiler::diag::{ Diagnostic, SourceSpan };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ SourcePlace, ThisMeaning };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
 import std::core::mem;
@@ -162,6 +163,15 @@ type struct PlacedNames {
     this_means: ThisMeaning;
 }
 
+/// The names seen in a block of code.
+type struct NamesOfBlock {
+    /// Those it declares among them.
+    inside:      PlacedNames;
+    /// Those seen in it where it is put among declarations, which declare anew
+    /// what it does.
+    among_items: PlacedNames;
+}
+
 /// Code that a call puts among a module's items.
 type struct PutCode {
     /// The names seen in it: those of what it declares, and what is around it
@@ -205,6 +215,7 @@ type enum GivenAnswer {
     Sought(u64);
     Placed(u64);
     Block(u64);
+    InBody(u64);
     Runs(u64);
     InType(u64);
     ThisOf(u64);
@@ -304,11 +315,18 @@ private:
     placed:      HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
     /// The code that each member put in an item is written in.
     codes:       HashMap<u64, PutCode*, GlobalAllocator, FnvHasher>;
-    /// What is wrong with code read as variants where it is put in a body, by its
-    /// first statement: a name in it that nothing has.
-    unknown_in_body: HashMap<u64, Diagnostic, GlobalAllocator, FnvHasher>;
-    /// The scope that a block of code opens, by the node of the block.
-    block_scopes: HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
+    /// What is wrong with code where it is put in a body, and may not be where it
+    /// is put among declarations or variants, by its first statement.
+    wrong_in_body: HashMap<u64, [Diagnostic], GlobalAllocator, FnvHasher>;
+    /// Each block given to a call among declarations in which a name was not there
+    /// when it was looked up last, by the block's node.
+    lacking:      HashSet<u64>;
+    /// The blocks that such a call puts among declarations, or may, and those it
+    /// puts in a body.
+    among_items:  HashSet<u64>;
+    in_bodies:    HashSet<u64>;
+    /// The names of each block of code, by the node of the block.
+    block_names: HashMap<u64, NamesOfBlock, GlobalAllocator, FnvHasher>;
     /// What each function and each macro is written with that runs while
     /// compiling, by its declaration's node; nothing for one with none.
     runs:        HashMap<u64, WrittenRuns, GlobalAllocator, FnvHasher>;
@@ -363,7 +381,8 @@ private:
             GivenAnswer::Argument(at)   => { this.given_to.remove(&at); }
             GivenAnswer::Sought(at)     => { this.sought.remove(&at); }
             GivenAnswer::Placed(at)     => { this.placed.remove(&at); }
-            GivenAnswer::Block(at)      => { this.block_scopes.remove(&at); }
+            GivenAnswer::Block(at)      => { this.block_names.remove(&at); }
+            GivenAnswer::InBody(at)     => { this.wrong_in_body.remove(&at); }
             GivenAnswer::Runs(at)       => { this.runs.remove(&at); }
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
             GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
@@ -419,8 +438,9 @@ public:
             sought: HashMap::<u64, SoughtName, GlobalAllocator, FnvHasher>::new(),
             placed: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
             codes: HashMap::<u64, PutCode*, GlobalAllocator, FnvHasher>::new(),
-            unknown_in_body: HashMap::<u64, Diagnostic, GlobalAllocator, FnvHasher>::new(),
-            block_scopes: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
+            wrong_in_body: HashMap::<u64, [Diagnostic], GlobalAllocator, FnvHasher>::new(),
+            lacking: HashSet::<u64>::new(), among_items: HashSet::<u64>::new(), in_bodies: HashSet::<u64>::new(),
+            block_names: HashMap::<u64, NamesOfBlock, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
             in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), this_of: HashMap::<u64, DeclarationNode*, GlobalAllocator, FnvHasher>::new(),
             runs_here: WrittenRuns::none(),
@@ -805,16 +825,57 @@ public:
         return match (this.reading(block.statements[0].id)) { Option::Some(Reading::Variants) => { true } _ => { false } };
     }
 
-    /// Record that code whose first statement is `first`, read as variants, is
-    /// refused with `refusal` in a body.
-    refuse_in_body(mut &this, first: NodeId, refusal: Diagnostic) -> void { this.unknown_in_body.insert(first.position(), refusal); }
+    /// Record that `found` is wrong with code whose first statement is `first`
+    /// where it is put in a body.
+    refuse_in_body(mut &this, first: NodeId, found: [Diagnostic]) -> void {
+        this.wrong_in_body.insert(first.position(), found);
+        this.note(GivenAnswer::InBody(first.position()));
+    }
 
-    /// What refuses `block`, whose statements are read as variants, in a body where
-    /// a name in it may be a mistake; none for any other.
-    refused_in_body(&this, block: BlockStmt*) -> Option<&Diagnostic> {
-        if (block.statements.is_empty()) { return Option::None; }
+    /// What is wrong with `block` in a body; none where nothing is that depends on
+    /// where it is put.
+    refused_in_body(&this, block: BlockStmt*) -> Option<&[Diagnostic]> {
+        if (block.items == null || block.statements.is_empty()) { return Option::None; }
         const at: u64 = block.statements[0].id.position();
-        return this.unknown_in_body.get_reference(&at);
+        return this.wrong_in_body.get_reference(&at);
+    }
+
+    put_among_items(mut &this, block: NodeId) -> void { this.among_items.insert(block.position()); }
+    is_put_among_items(&this, block: NodeId) -> boolean { return this.among_items.contains(&block.position()); }
+
+    put_in_body(mut &this, block: NodeId) -> void { this.in_bodies.insert(block.position()); }
+    is_put_in_body(&this, block: NodeId) -> boolean { return this.in_bodies.contains(&block.position()); }
+
+    /// Whether a name in `block`, given to a call among declarations, was not there
+    /// when it was looked up last.
+    is_lacking(&this, block: NodeId) -> boolean { return this.lacking.contains(&block.position()); }
+
+    lack_names(mut &this, block: NodeId) -> void { this.lacking.insert(block.position()); }
+
+    /// Say that every name in `block` is there, or that what is not was refused.
+    settle_given(mut &this, block: Stmt*) -> void {
+        this.lacking.remove(&block.id.position());
+        const code: BlockStmt* = block.as_block();
+        if (!code.statements.is_empty()) { this.wrong_in_body.remove(&code.statements[0].id.position()); }
+    }
+
+    /// Say that a name in `block` is not there, and leave it as it was before the
+    /// answers given since there were `before`, for it to be resolved again: only
+    /// what is seen in it is kept.
+    leave_given(mut &this, block: Stmt*, before: i64) -> void {
+        this.lack_names(block.id);
+        const names: Option<NamesOfBlock> = this.names_of_block(block.id);
+        match (&this.trial) {
+            Option::Some(trial) => {
+                while (trial.given.length() > before) { this.take_back(trial.given.pop().unwrap()); }
+                trial.made_of.retain((extent: &TrialExtent) -> boolean { return extent.end <= before; });
+            }
+            Option::None        => { return; }
+        }
+        match (names) {
+            Option::Some(seen) => { this.open_block(block.id, seen); }
+            Option::None       => { }
+        }
     }
 
     /// Record that `member`, one of an item, is written in `code`, where `names`
@@ -832,15 +893,15 @@ public:
         };
     }
 
-    /// Record the scope the block of code `node` opens.
-    open_block(mut &this, node: NodeId, names: PlacedNames) -> void {
-        this.block_scopes.insert(Resolutions::slot(node, this.names.length(), "a block of code") as u64, names);
+    /// Record the names of the block of code `node`.
+    open_block(mut &this, node: NodeId, names: NamesOfBlock) -> void {
+        this.block_names.insert(Resolutions::slot(node, this.names.length(), "a block of code") as u64, names);
         this.note(GivenAnswer::Block(node.position()));
     }
 
-    in_block(&this, node: NodeId) -> Option<PlacedNames> {
+    names_of_block(&this, node: NodeId) -> Option<NamesOfBlock> {
         if (!node.is_valid()) { return Option::None; }
-        return this.block_scopes.get(&node.position());
+        return this.block_names.get(&node.position());
     }
 
     /// Record that the brace entry at position `entry` of the import `node`

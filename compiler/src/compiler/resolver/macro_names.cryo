@@ -7,14 +7,14 @@
 namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{
-    CalledMacro, CodeReturns, DeclaredInForm, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
+    CalledMacro, CodeReturns, DeclaredInForm, GivenBlock, GivenNames, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, Res, ResBase, ResSlot, SymbolID, SymbolStr, QualifiedName };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    AskedOfCode, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl,
+    AskedOfCode, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl,
     MemberAccessExpr, Node, PieceOfCode, ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenName, WrittenPath,
 };
 import compiler::lex::{ TokenType };
@@ -1095,8 +1095,7 @@ implement struct NameResolver {
             if (DeclarationNode::var_of(parameters[i]).name.text(this.resolver.intern_table) != "_") { named.push(parameters[i]); }
         }
         this.declare_parameters(&named, "block");
-        this.visit_block_contents(block);
-        this.open_code(block);
+        this.visit_code(block);
         this.resolver.exit_scope();
     }
 
@@ -1152,23 +1151,61 @@ implement struct NameResolver {
                 this.handed_on = outer;
             }
             PieceOfCode::Block(block)     => {
-                const outside: boolean = this.in_loop;
-                this.in_loop = outside || code.kind == CodeKind::Loop;
-                // What it declares for a file may name what the code around it
-                // there declares: what is wrong is said there.
-                const said: Option<CheckAround> = if (block.as_block().declares()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None };
-                match (value.kind) {
-                    ExprKind::Code(written) => { this.walk_code_block(block, &written.parameters, value.span); }
-                    _                       => { this.walk_expr(value); }
-                }
-                match (said) {
-                    Option::Some(around) => { this.ctx.diagnostics.end_check(around); }
-                    Option::None         => { }
-                }
-                this.in_loop = outside;
+                const written: GivenBlock = GivenBlock {
+                    block: block, value: value, code: code, call: this.put_here, place: this.place(), put: this.put, items_of: this.items_of,
+                    item: this.members_decided, stands: this.item_stands,
+                };
+                this.walk_given_block(&written);
             }
         }
         this.in_code = around;
+    }
+
+    /// Resolve the names in `given`.  One that declares something for a file may
+    /// name what the code around it there declares: what is wrong is said there.
+    /// Constants may be put there or in a body, and what is wrong in a body is
+    /// kept.
+    walk_given_block(mut &this, given: &GivenBlock) -> void {
+        const outside: boolean = this.in_loop;
+        this.in_loop = outside || given.code.kind == CodeKind::Loop;
+        const block: BlockStmt* = given.block.as_block();
+        const is_put_here: boolean = given.call != null && !this.ctx.diagnostics.is_keeping && (block.declares() || block.may_stand_anywhere());
+        if (is_put_here) { this.ctx.blocks_given.push(*given); }
+        const is_kept: boolean = is_put_here && (block.declares() || this.ctx.given_names != GivenNames::Known);
+        const answered: i64 = this.ctx.resolutions.given_in_trial();
+        const said: Option<CheckAround> = if (is_kept) { Option::Some(this.ctx.diagnostics.begin_keeping()) } else {
+            if (block.declares()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None }
+        };
+        match (given.value.kind) {
+            ExprKind::Code(written) => { this.walk_code_block(given.block, &written.parameters, given.value.span); }
+            _                       => { this.walk_expr(given.value); }
+        }
+        match (said) {
+            Option::Some(around) if (is_kept) => { this.judge_given(given, this.ctx.diagnostics.end_keeping(around), answered); }
+            Option::Some(around)              => { this.ctx.diagnostics.end_check(around); }
+            Option::None                      => { }
+        }
+        this.in_loop = outside;
+    }
+
+    /// Take note of `found`, what is wrong in `given`: said, where nothing can
+    /// declare a name in it any more and the call puts it nowhere among
+    /// declarations.  `answered` is how many answers there were before it.
+    private judge_given(mut &this, given: &GivenBlock, found: [Diagnostic], answered: i64) -> void {
+        const block: Stmt* = given.block;
+        this.ctx.resolutions.settle_given(block);
+        if (found.is_empty()) { return; }
+        if (this.ctx.given_names != GivenNames::Judged || this.ctx.resolutions.is_put_among_items(block.id)) {
+            this.ctx.resolutions.leave_given(block, answered);
+            if (!block.as_block().declares()) { this.ctx.resolutions.refuse_in_body(block.as_block().statements[0].id, found); }
+            return;
+        }
+        const is_in_body: boolean = this.ctx.resolutions.is_put_in_body(block.id);
+        for (wrong in found.iterate_references()) {
+            this.ctx.diagnostics.emit(if (is_in_body) {
+                wrong.clone().with_note_at("this call puts the code in a body, where it sees only what is around the call", given.call.span)
+            } else { wrong.clone() });
+        }
     }
 
     /// `value`, given for the parameter of `taken` at position
@@ -1273,7 +1310,7 @@ implement struct NameResolver {
     private code_inserted(&this, insertion: InsertionExpr*) -> CodeAnnotation* {
         const name: IdentifierExpr* = ExpressionNode::identifier_of(insertion.value);
         if (name == null) { return null; }
-        return this.code_named(Res::Local(this.resolver.lookup_value(name.name, this.resolver.current_scope)));
+        return this.ctx.code_parameters.get(&this.resolver.lookup_value(name.name, this.resolver.current_scope).table_key()).unwrap_or(null);
     }
 
     /// Refuse `value`, which is not what the parameter `declared` of `taken`
@@ -1376,15 +1413,10 @@ implement struct NameResolver {
     /// The one piece of code `answer` names, taken by a parameter of the macro
     /// being walked; null when it names anything else.
     code_named(&this, answer: Res) -> CodeAnnotation* {
-        match (answer) {
-            Res::Local(named) => {
-                for (mut i: i64 = 0; i < this.code_parameters.length(); i++) {
-                    if (this.code_parameters[i].first == named) { return this.code_parameters[i].second; }
-                }
-            }
-            _ => { }
-        }
-        return null;
+        return match (answer) {
+            Res::Local(named) if (this.in_macro) => { this.ctx.code_parameters.get(&named.table_key()).unwrap_or(null) }
+            _                                    => { null }
+        };
     }
 
     /// Resolve the names in what the insertion `e` inserts, and say what it

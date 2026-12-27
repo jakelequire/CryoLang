@@ -18,12 +18,12 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ CompileTimeForm, DeclarationNode, Node, ProgramNode };
+import compiler::ast::{ CompileTimeForm, DeclarationNode, Node, NodeId, ProgramNode };
 import compiler::diag::{ ErrorCode };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemGroup, HirItemList, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::names::{ DefId, DefKey, SymbolStr };
-import compiler::resolver::{ LeftOutBy, NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
+import compiler::resolver::{ GivenNames, LeftOutBy, NamedType, NameResolutionPass, OpenItem, PlacedNames, PutCode, StampCheck, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
 import std::core::cmp::{ Ordering };
@@ -95,6 +95,9 @@ type enum RoundKind {
     /// A type whose methods wait may be named: the strict round before added
     /// nothing, and a form that names such a type may ask for none of them.
     Lenient;
+    /// The constants that a call among declarations is given may name what is not
+    /// declared: a lenient round added nothing, and the call may declare it.
+    GivenConstants;
     /// Nothing is left that could declare a name.
     Last;
 }
@@ -109,6 +112,10 @@ type struct Rounds {
     stamps:  mut StampCheck*;
     /// What is not lowered yet.
     next:    [RoundItems];
+    /// The forms lowered that hold a call which is given a block.
+    calls:   [RoundItems];
+    /// The blocks in which a name is not declared yet, by the block's node.
+    unready: HashSet<u64>;
     /// The forms lowered in this round, by the number of the owner each is.
     forms:   HashMap<u32, FormPlace, GlobalAllocator, FnvHasher>;
     /// How many items of each module were declared, by its position.
@@ -130,7 +137,7 @@ type struct Rounds {
     static of(ctx: mut CompilationContext*, program: mut HirProgram*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*,
               stamps: mut StampCheck*) -> Rounds {
         return Rounds {
-            ctx: ctx, program: program, runs: runs, checked: checked, stamps: stamps, next: [], forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
+            ctx: ctx, program: program, runs: runs, checked: checked, stamps: stamps, next: [], calls: [], unready: HashSet::<u64>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
             undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
         };
@@ -181,7 +188,11 @@ type struct Rounds {
             this.decide(&added);
             kind = if (this.has_undecided) { RoundKind::Last } else {
                 if (!added.is_empty()) { RoundKind::Strict } else {
-                    if (kind == RoundKind::Strict) { RoundKind::Lenient } else { RoundKind::Last }
+                    match (kind) {
+                        RoundKind::Strict  => { RoundKind::Lenient }
+                        RoundKind::Lenient => { RoundKind::GivenConstants }
+                        _                  => { RoundKind::Last }
+                    }
                 }
             };
         }
@@ -304,6 +315,7 @@ type struct Rounds {
     /// to run before it that needs one of this round.
     private take_known(mut &this, kind: RoundKind) -> [KnownItems] {
         this.ctx.names.waiting.clear();
+        this.unready.clear();
         if (kind == RoundKind::Last) {
             this.undeclared.clear();
             this.made_by_run.clear();
@@ -312,7 +324,8 @@ type struct Rounds {
         }
         mut has_changed: boolean = kind != RoundKind::Last;
         while (has_changed) {
-            const before: i64 = this.ctx.names.waiting.length();
+            const before: i64 = this.ctx.names.waiting.length() + this.unready.length();
+            for (held in this.calls.iterate_references()) { this.find_unready(held, kind); }
             for (mut m: i64 = 0; m < this.next.length(); m++) {
                 NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
                 for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
@@ -322,7 +335,7 @@ type struct Rounds {
                     if (kind == RoundKind::Strict) { this.wait_for(NameResolutionPass::implements_for(this.ctx.names, item, this.next[m].place.names)); }
                 }
             }
-            has_changed = this.ctx.names.waiting.length() > before;
+            has_changed = this.ctx.names.waiting.length() + this.unready.length() > before;
         }
         mut open_items: [RoundItems] = [];
         mem::swap(&open_items, &this.next);
@@ -339,6 +352,7 @@ type struct Rounds {
                 }
                 taken.push(open.item);
                 if (this.has_code) { positions.push(Rounds::position_in(&within, open.position)); }
+                if (!open.given.is_empty()) { this.calls.push(RoundItems { place: place, within: within.clone(), items: [open] }); }
             }
             if (!taken.is_empty()) { known.push(KnownItems { place: place, items: taken, positions: positions }); }
             if (!left.is_empty()) { this.next.push(RoundItems { place: place, within: within, items: left }); }
@@ -359,11 +373,21 @@ type struct Rounds {
     private is_held(&this, open: &OpenItem, kind: RoundKind) -> boolean {
         if (!open.is_resolved) { return true; }
         if (kind == RoundKind::Strict && this.names_any(&open.named.by_constants, &this.undeclared)) { return true; }
+        if (open.inserted.iterate_references().any((block: &NodeId) -> boolean { return this.unready.contains(&block.position()); })) { return true; }
         return this.names_any(&open.named.all, &this.ctx.names.waiting) || this.names_any(&open.named.by_runs, &this.undeclared)
             || this.names_any(&open.named.by_values, &this.made_by_run);
     }
 
-    private resolve_names(mut &this, unknown: UnknownName) -> void {
+    /// Resolve the names in the items that are next.  What becomes of those that
+    /// are missing in a block given to a call is `given` where it is resolved for
+    /// the first time.
+    private resolve_names(mut &this, unknown: UnknownName, given: GivenNames) -> void {
+        this.ctx.names.given_names = if (unknown == UnknownName::Waits) { GivenNames::MayLack } else { GivenNames::Judged };
+        for (mut m: i64 = 0; m < this.calls.length(); m++) { this.resolve_given_again(&this.calls[m], unknown); }
+        if (unknown == UnknownName::Waits) {
+            for (mut m: i64 = 0; m < this.next.length(); m++) { this.resolve_given_again(&this.next[m], unknown); }
+        }
+        this.ctx.names.given_names = given;
         for (mut m: i64 = 0; m < this.next.length(); m++) {
             this.ctx.options.yield_between_modules();
             NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
@@ -371,12 +395,63 @@ type struct Rounds {
         }
     }
 
+    /// Resolve again each block given to a call in the resolved items of `held` in
+    /// which a name was missing.  One with a declaration goes in no body, so what
+    /// is missing in it matters only once nothing can declare it.
+    private resolve_given_again(mut &this, held: mut &RoundItems, unknown: UnknownName) -> void {
+        // What was refused may have declared the name.
+        if (unknown == UnknownName::Unsaid && this.has_undecided) { return; }
+        for (mut i: i64 = 0; i < held.items.length(); i++) {
+            const open: mut OpenItem* = &held.items[i];
+            if (!open.is_resolved) { continue; }
+            for (given in open.given.iterate_references()) {
+                if (!this.ctx.resolutions.is_lacking(given.block.id) || (unknown == UnknownName::Waits && given.block.as_block().declares())) { continue; }
+                NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+                open.named.all.append(&NameResolutionPass::resolve_given(this.ctx.names, given, unknown).all);
+            }
+        }
+    }
+
+    /// Find the blocks inserted in the bodies of the resolved items that a form
+    /// left, which wait for the names in them.
+    private find_inserted(mut &this) -> void {
+        for (mut m: i64 = 0; m < this.next.length(); m++) {
+            if (this.next[m].within.is_empty()) { continue; }
+            for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
+                const open: mut OpenItem* = &this.next[m].items[i];
+                if (!open.is_resolved || open.is_searched) { continue; }
+                open.is_searched = true;
+                if (CompileTimeForm::in_place_of(open.item) != null) { continue; }
+                open.inserted = this.ctx.pasting.lowering.blocks_inserted_in(open.item, this.next[m].place.environment);
+                for (block in open.inserted.iter()) { this.ctx.resolutions.put_in_body(block); }
+            }
+        }
+    }
+
+    /// Note the blocks given to the calls in the items of `held` that a name is
+    /// missing in, in a round of `kind`, or that name what waits.
+    private find_unready(mut &this, held: &RoundItems, kind: RoundKind) -> void {
+        for (open in held.items.iterate_references()) {
+            const waits: boolean = this.is_held(open, kind);
+            for (given in open.given.iterate_references()) {
+                if (waits || this.ctx.resolutions.is_lacking(given.block.id)) { this.unready.insert(given.block.id.position()); }
+            }
+        }
+    }
+
     /// Resolve the items that are next, in a round of `kind`, and lower those that
     /// can be; the others are next again, for they name what is `unknown`.
     private resolve(mut &this, kind: RoundKind, unknown: UnknownName) -> void {
         mut stage_start: i64 = TimeTrace::now();
-        this.resolve_names(unknown);
-        if (unknown == UnknownName::Unsaid && !this.has_undecided && !this.ctx.diagnostics.has_errors()) { this.resolve_names(UnknownName::Circular); }
+        // A call that still waits in the last round is refused for what it waits
+        // for, and what it would have declared is missing in its blocks.
+        const given: GivenNames = match (kind) {
+            RoundKind::Strict | RoundKind::Lenient      => { GivenNames::Known }
+            RoundKind::GivenConstants | RoundKind::Last => { GivenNames::MayLack }
+        };
+        this.resolve_names(unknown, given);
+        this.find_inserted();
+        if (unknown == UnknownName::Unsaid && !this.has_undecided && !this.ctx.diagnostics.has_errors()) { this.resolve_names(UnknownName::Circular, given); }
         if (kind == RoundKind::Last) {
             for (module_index in this.ctx.module_graph.topo_order.iter()) {
                 NameResolutionPass::enter(this.ctx.names, module_index);
@@ -531,6 +606,7 @@ type struct Rounds {
                             }
                             const items: &[Node] = this.ctx.pasting.lowering.left_by(form, placed, found.form.span);
                             mut place: ItemPlace = this.place_of(placed, found);
+                            found.form.give_directives(items);
                             NameResolutionPass::declare_items(this.ctx.names, items, place.put);
                             this.ctx.pasting.lowering.keep_varying(found.form, placed.entries, items, found.place.names, found.place.environment, found.place.put, found.place.module_index);
                             const types: [NamedType] = this.ctx.pasting.lowering.types_named(form, placed);

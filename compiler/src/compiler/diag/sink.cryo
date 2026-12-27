@@ -14,16 +14,18 @@ import compiler::utils::{ DiagSink, Log, LogArea, OrderedJobs };
 import std::ffi::libc;
 import std::fmt;
 import std::fmt::display::{ Display };
+import std::core::mem;
 import std::core::pointer;
 import std::sys;
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
 
-/// Whether the check around another reports what it finds, and how many errors
-/// it dropped.
+/// Whether the check around another reports what it finds or keeps it, and how
+/// many errors it dropped.
 type struct CheckAround {
     is_quiet:       boolean;
+    is_keeping:     boolean;
     quiet_refusals: u32;
 }
 
@@ -66,6 +68,10 @@ type struct DiagnosticSink {
     /// dropped; and how many errors were since it is.
     is_quiet:          boolean;
     quiet_refusals:    u32;
+    /// Whether what is dropped is kept in `kept`, for the one who asked for the
+    /// check to say later.
+    is_keeping:        boolean;
+    kept:              [Diagnostic];
 
     static new() -> DiagnosticSink {
         return DiagnosticSink {
@@ -74,6 +80,8 @@ type struct DiagnosticSink {
             refusal_count:     0,
             is_quiet:          false,
             quiet_refusals:    0,
+            is_keeping:        false,
+            kept:              [],
             warning_count:     0,
             renderer:          null,
             config:            DiagConfig::default(),
@@ -169,8 +177,9 @@ type struct DiagnosticSink {
     /// and reported otherwise, whatever check asked for it: how things stood,
     /// for `end_check`.
     begin_check(mut &this, is_quiet: boolean) -> CheckAround {
-        const around: CheckAround = CheckAround { is_quiet: this.is_quiet, quiet_refusals: this.quiet_refusals };
+        const around: CheckAround = CheckAround { is_quiet: this.is_quiet, is_keeping: this.is_keeping, quiet_refusals: this.quiet_refusals };
         this.is_quiet = is_quiet;
+        this.is_keeping = false;
         this.quiet_refusals = 0;
         return around;
     }
@@ -180,7 +189,24 @@ type struct DiagnosticSink {
     end_check(mut &this, around: CheckAround) -> void {
         this.refusal_count -= this.quiet_refusals;
         this.is_quiet = around.is_quiet;
+        this.is_keeping = around.is_keeping;
         this.quiet_refusals = around.quiet_refusals;
+    }
+
+    /// Begin a check, inside none that is quiet, whose diagnostics
+    /// `end_keeping` gives.
+    begin_keeping(mut &this) -> CheckAround {
+        const around: CheckAround = this.begin_check(true);
+        this.is_keeping = true;
+        return around;
+    }
+
+    /// End the check that `begin_keeping` began: what it found.
+    end_keeping(mut &this, around: CheckAround) -> [Diagnostic] {
+        this.end_check(around);
+        mut found: [Diagnostic] = [];
+        mem::swap(&found, &this.kept);
+        return found;
     }
 
     /// Emit a diagnostic, applying filtering, dedup, and rendering.
@@ -191,6 +217,7 @@ type struct DiagnosticSink {
                 this.refusal_count += 1;
                 this.quiet_refusals += 1;
             }
+            if (this.is_keeping) { this.kept.push(diag); }
             return;
         }
         // 1. Max-errors cutoff: stop emitting after the limit

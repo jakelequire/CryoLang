@@ -24,23 +24,24 @@
 ///   * top-level declarations (functions, structs, enums,
 ///     traits, type aliases, impl/extern blocks, ...) via their attached
 ///     directives;
-///   * whole `![target(...)]`-gated METHODS inside struct/impl
-///     bodies (filtered out of the owning node's `methods` list);
+///   * whole `![target(...)]`-gated METHODS and CONSTANTS inside struct, union
+///     and impl bodies, and what stands there in place of members;
 ///   * `![dir] { stmt; ... }` blocks wherever a statement stands (see
 ///     `GatedBlocks`);
 ///   * `asm { ... }` blocks, at module scope and in a body, by the
 ///     directives written above them.
-/// Struct FIELDS and enum VARIANTS are intentionally NOT gated:
-/// gating a data member would diverge a type's layout per platform.  Gate
-/// the whole type instead (write two same-named decls, one per OS).
+/// Struct FIELDS and enum VARIANTS are intentionally NOT gated, and a gate
+/// on one is refused (`DirectiveRules`): gating a data member would diverge a
+/// type's layout per platform.  Gate the whole type instead (write two
+/// same-named decls, one per OS).
 
 namespace compiler::passes::config_gating;
 
 import compiler::ast::{
-    BlockStmt, CompileTimeForm, DeclarationNode, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ImplBlock, MethodDecl, Node, PieceOfCode, ProgramNode, Stmt, StmtKind,
-    StructDecl, UnionDecl, Walk,
+    BlockStmt, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries,
+    LiteralExpr, LiteralKind, Node, PieceOfCode, ProgramNode, Stmt, StmtKind, Walk,
 };
-import compiler::diag::{ ErrorCode, PassResult };
+import compiler::diag::{ ErrorCode, PassResult, SourceSpan };
 import compiler::modules::{ SourceContext };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 
@@ -319,42 +320,55 @@ type struct ConfigGatingPasses {
     }
 
 
-    /// True if any method in `methods` carries a platform gate that evaluates
-    /// Inactive for `os` - i.e. the list needs to be rebuilt.  Scans without
-    /// allocating so the overwhelmingly-common no-gate case stays cheap and
-    /// never rewrites the owning node's `methods` field (an array field
-    /// write is a heavier codegen path; mirrors `process_block`'s fast-path).
-    static methods_need_filter(methods: &[DeclarationNode*], env: CfgEnv) -> boolean {
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const m_decl: DeclarationNode* = methods[i];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null) { continue; }
-            if (!ConfigGatingPasses::directives_active(&m_decl.attached_directives, env)) { return true; }
+    /// Keep those of `members`, the methods, the constants or the functions of
+    /// an item, whose gates hold.  A form among them stays (`gate_forms`).
+    private static gate_members(members: mut &[DeclarationNode*], blocks: mut &GatedBlocks) -> void {
+        mut kept: [DeclarationNode*] = [];
+        for (member in members.iter()) {
+            const is_kept: boolean = member == null || CompileTimeForm::in_place_of(Node::Decl(member)) != null
+                || ConfigGatingPasses::directives_active(&member.attached_directives, blocks.env);
+            if (is_kept) { kept.push(member); } else { blocks.ctx.note_inactive(member.outer_span()); }
         }
-        return false;
+        if (kept.length() < members.length()) { *members = kept; }
     }
 
-    /// Build a fresh method list keeping only the methods active for `os`.
-    /// The caller assigns the result back onto the owning struct/impl
-    /// node; only invoked after `methods_need_filter` confirms a rebuild is
-    /// needed.  A method survives unless one of its attached gates evaluates
-    /// Inactive - the same predicate (`directives_active`) used for top-level
-    /// declarations, so `![target(windows)]` / `![target(unix)]` on a method
-    /// behaves exactly like it does on a free function.
-    static active_methods(methods: &[DeclarationNode*], env: CfgEnv,
-                            ctx: mut SourceContext*) -> [DeclarationNode*] {
-        mut kept: [DeclarationNode*] = [];
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const m_decl: DeclarationNode* = methods[i];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null) { continue; }
-            if (!ConfigGatingPasses::directives_active(&m_decl.attached_directives, env)) {
-                ctx.note_inactive(m_decl.outer_span());
+    /// Gate `forms`, which stand among the members of an item, and those they
+    /// hold.  One whose gates do not hold leaves nothing; it stays, for the item
+    /// is read again with what each form in it leaves.
+    private static gate_forms(forms: &[DeclarationNode*], blocks: mut &GatedBlocks) -> void {
+        for (written in forms.iter()) {
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
+            if (!ConfigGatingPasses::directives_active(&written.attached_directives, blocks.env)) {
+                blocks.ctx.note_inactive(written.outer_span());
+                ConfigGatingPasses::leave_nothing(Expansion::writable(written), form);
                 continue;
             }
-            kept.push(m_decl);
+            for (list in form.lists().iter()) { ConfigGatingPasses::gate_forms_in(list, blocks); }
         }
-        return kept;
+    }
+
+    /// Gate the forms among `members`.
+    private static gate_forms_in(members: FormEntries*, blocks: mut &GatedBlocks) -> void {
+        mut forms: [DeclarationNode*] = [];
+        for (entry in members.entries.iter()) { if (CompileTimeForm::in_place_of(entry) != null) { forms.push(entry.as_decl()); } }
+        ConfigGatingPasses::gate_forms(&forms, blocks);
+    }
+
+    /// Make `written`, which is `form`, an `#if` whose condition never holds: what
+    /// decides it may be there only where its gates hold.
+    private static leave_nothing(written: mut DeclarationNode*, form: CompileTimeForm*) -> void {
+        const decides: mut ExpressionNode* = Expansion::writable(match (*form) {
+            CompileTimeForm::If(choice)    => { choice.condition }
+            CompileTimeForm::For(repeated) => { repeated.collection }
+            CompileTimeForm::Code(code, _) => { code }
+            _                              => { return; }
+        });
+        decides.kind = ExprKind::Literal(new LiteralExpr { value: "false", literal_kind: LiteralKind::Boolean, suffix: "", byte_length: 5 });
+        const end: SourceSpan = written.span.end_point();
+        written.kind = DeclKind::Form(new CompileTimeForm::If(new CompileTimeIf {
+            condition: decides, has_otherwise: false,
+            chosen: FormEntries { entries: [], span: end, ends_in_value: false }, otherwise: FormEntries { entries: [], span: end, ends_in_value: false },
+        }));
     }
 
 
@@ -429,20 +443,24 @@ type struct ConfigGatingPasses {
                 continue;
             }
 
-            // Whole `![target(...)]`-gated methods inside struct, union and
-            // impl bodies, by the predicate declarations are kept by.
-            const sd: mut StructDecl* = Expansion::writable(DeclarationNode::struct_of(decl));
-            if (sd != null && ConfigGatingPasses::methods_need_filter(&sd.methods, env)) {
-                sd.methods = ConfigGatingPasses::active_methods(&sd.methods, env, ctx);
+            // The members of an item, by the predicate declarations are kept by.
+            match (decl.kind) {
+                DeclKind::Struct(written) => {
+                    ConfigGatingPasses::gate_members(&Expansion::writable(written).methods, blocks);
+                    ConfigGatingPasses::gate_members(&Expansion::writable(written).constants, blocks);
+                }
+                DeclKind::Union(written)  => {
+                    ConfigGatingPasses::gate_members(&Expansion::writable(written).methods, blocks);
+                    ConfigGatingPasses::gate_members(&Expansion::writable(written).constants, blocks);
+                }
+                DeclKind::Impl(written)   => {
+                    ConfigGatingPasses::gate_members(&Expansion::writable(written).methods, blocks);
+                    ConfigGatingPasses::gate_members(&Expansion::writable(written).constants, blocks);
+                }
+                DeclKind::Extern(written) => { ConfigGatingPasses::gate_members(&Expansion::writable(written).functions, blocks); }
+                _                         => { }
             }
-            const ud: mut UnionDecl* = Expansion::writable(DeclarationNode::union_of(decl));
-            if (ud != null && ConfigGatingPasses::methods_need_filter(&ud.methods, env)) {
-                ud.methods = ConfigGatingPasses::active_methods(&ud.methods, env, ctx);
-            }
-            const ib: mut ImplBlock* = Expansion::writable(DeclarationNode::impl_of(decl));
-            if (ib != null && ConfigGatingPasses::methods_need_filter(&ib.methods, env)) {
-                ib.methods = ConfigGatingPasses::active_methods(&ib.methods, env, ctx);
-            }
+            ConfigGatingPasses::gate_forms(&DeclarationNode::member_forms(decl), blocks);
             blocks.walk_node(item);
             const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
             if (form != null) {
@@ -458,6 +476,12 @@ type struct ConfigGatingPasses {
     static gate_items(items: &[Node], ctx: mut SourceContext*) -> [Node] {
         mut blocks: GatedBlocks = GatedBlocks { env: CfgEnv::from_ctx(ctx), ctx: ctx };
         return ConfigGatingPasses::active_items(items, &blocks);
+    }
+
+    /// Gate the forms among `members`, which some code puts in an item.
+    static gate_members_put(members: FormEntries*, ctx: mut SourceContext*) -> void {
+        mut blocks: GatedBlocks = GatedBlocks { env: CfgEnv::from_ctx(ctx), ctx: ctx };
+        ConfigGatingPasses::gate_forms_in(members, &blocks);
     }
 
     /// Drop from `code`, which no module's tree has, what `run` drops from one.
