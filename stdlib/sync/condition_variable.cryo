@@ -41,7 +41,8 @@ import std::alloc::allocator::{ AllocationError, AllocationErrorKind, GlobalAllo
 import std::core::option::{ Option };
 import std::ffi::libc::{
     ClockId, ETIMEDOUT, clock_gettime, pthread_cond_broadcast, pthread_cond_destroy, pthread_cond_init,
-    pthread_cond_signal, pthread_cond_timedwait, pthread_cond_wait, timespec
+    pthread_cond_signal, pthread_cond_timedwait, pthread_cond_wait, pthread_condattr_destroy, pthread_condattr_init,
+    pthread_condattr_setclock, timespec
 };
 import std::time::clock::{ Instant };
 import std::time::duration::{ Duration };
@@ -60,7 +61,18 @@ import std::sync::mutex::{ Mutex, MutexGuard };
 // Return convention follows pthread (0 == success).
 
 ![target(unix)]
-private function cond_init_raw(buf: mut u8*) -> i32 { return pthread_cond_init(buf, null); }
+private function cond_init_raw(buf: mut u8*) -> i32 {
+    // Timed waits are measured on the monotonic clock. The default is the wall
+    // clock, and setting that one during a wait would end it early or late.
+    mut attributes: u64 = 0;   // room for a `pthread_condattr_t`
+    const attributes_buffer: mut u8* = &attributes as mut u8*;
+    mut status: i32 = pthread_condattr_init(attributes_buffer);
+    if (status != 0) { return status; }
+    status = pthread_condattr_setclock(attributes_buffer, ClockId::CLOCK_MONOTONIC);
+    if (status == 0) { status = pthread_cond_init(buf, attributes_buffer); }
+    pthread_condattr_destroy(attributes_buffer);
+    return status;
+}
 ![target(windows)]
 private function cond_init_raw(buf: mut u8*) -> i32 { syscall::InitializeConditionVariable(buf); return 0; }
 
@@ -78,7 +90,7 @@ private function cond_wait_raw(cond: mut u8*, mtx: mut u8*) -> i32 {
 ![target(unix)]
 private function cond_wait_timeout_raw(cond: mut u8*, mtx: mut u8*, duration: &Duration) -> Option<boolean> {
     mut deadline: timespec = timespec { tv_sec: 0, tv_nsec: 0 };
-    clock_gettime(ClockId::CLOCK_REALTIME, &deadline);
+    clock_gettime(ClockId::CLOCK_MONOTONIC, &deadline);
     mut seconds: i64 = LONGEST_WAIT_SECONDS;
     match (i64::try_from(duration.as_seconds())) {
         Result::Ok(whole) => { if (whole < seconds) { seconds = whole; } }
@@ -155,7 +167,7 @@ private type struct ConditionVariableInner {
 public type struct ConditionVariable {
     private inner: mut ConditionVariableInner*;
 
-    /// Construct a fresh condition variable with default attributes.
+    /// Construct a fresh condition variable.
     /// Panics on allocation failure or pthread init failure.
     public static new() -> ConditionVariable {
         match (ConditionVariable::try_new()) {
