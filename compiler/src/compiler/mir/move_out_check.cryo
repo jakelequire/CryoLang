@@ -362,7 +362,39 @@ type struct MoveOutCheck {
             ThirExpressionKind::Field(owner, field)          => { this.field(place, owner, field, region, matched); }
             ThirExpressionKind::Index(_, _)                  => { this.element(place, "an element out of an array"); }
             ThirExpressionKind::Dereference(address, origin) => { this.dereference(place, address, origin, matched); }
+            ThirExpressionKind::Global(definition)           => {
+                if (!matched && this.is_constant(definition)) { this.constant(place, definition); }
+            }
             _ => { }
+        }
+    }
+
+    private is_constant(&this, definition: DefId) -> boolean { return !this.ctx.decl_index.global_entry_of_def(definition).mutable; }
+
+    /// E0453: the value at `place`, the constant `definition` or a part of
+    /// it, given away.
+    private constant(mut &this, place: ExpressionId, definition: DefId) -> void {
+        if (!this.owns(place)) { return; }
+        const span: SourceSpan = this.span_of(place);
+        const name: string = this.ctx.intern_table.resolve(this.ctx.decl_index.global_entry_of_def(definition).leaf);
+        const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move a value out of the constant `{name}`")
+            .at_with_label(span, "what takes this would release it, and a constant is there for as long as the program runs")
+            .help(if (this.is_owning_array(this.type_of(place))) {
+                "borrow it with `&`, or go through its elements with `iterate_references()`, which borrows each"
+            } else {
+                "borrow it with `&`, or call a method that borrows it"
+            });
+        this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+    }
+
+    /// The outermost value that `place` is, or is a field of.
+    private whole_of(&this, place: ExpressionId) -> ExpressionId {
+        mut at: ExpressionId = place;
+        loop {
+            match (&this.source.expression(at).kind) {
+                ThirExpressionKind::Field(owner, _) => { at = owner; }
+                _                                  => { return at; }
+            }
         }
     }
 
@@ -422,6 +454,13 @@ type struct MoveOutCheck {
                 return;
             }
             Option::None => { }
+        }
+        match (&this.source.expression(this.whole_of(part.subject)).kind) {
+            ThirExpressionKind::Global(definition) if (this.is_constant(definition)) => {
+                this.constant(place, definition);
+                return;
+            }
+            _ => { }
         }
         if (!part.yields) { return; }
         const taken: FieldOfLocal = match (this.field_of_local(part.subject)) {
@@ -506,7 +545,12 @@ type struct MoveOutCheck {
                     return;
                 }
             }
-            ThirExpressionKind::Global(_) => { }
+            ThirExpressionKind::Global(definition) => {
+                if (!matched && owned && this.is_constant(definition)) {
+                    this.constant(place, definition);
+                    return;
+                }
+            }
             _ if (owned && kept_whole)   => {
                 const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move field `{named}` out of a value that owns a destructor")
                     .at_with_label(span, "the destructor is run over the whole value when the statement ends, this field with it")
@@ -616,14 +660,7 @@ type struct MoveOutCheck {
     /// Whether the value at `place` is released when the destructor this
     /// body is returns: its receiver, or a part of that.
     private released_by_destructor(&this, place: ExpressionId) -> boolean {
-        mut at: ExpressionId = place;
-        loop {
-            match (&this.source.expression(at).kind) {
-                ThirExpressionKind::Field(owner, _) => { at = owner; }
-                _                                  => { break; }
-            }
-        }
-        if (!this.is_receiver(at)) { return false; }
+        if (!this.is_receiver(this.whole_of(place))) { return false; }
         const destroying: DefId = this.ctx.declared.wellknown(LangItem::Drop);
         return match (this.source.owner) {
             BodyOwner::Function(entry) => { destroying.is_valid() && this.ctx.decl_index.entry_trait(entry) == destroying }
