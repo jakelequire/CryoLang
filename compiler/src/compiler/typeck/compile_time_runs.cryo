@@ -9,7 +9,7 @@ import compiler::ast::{ ReportedAs, RunExpr };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan, Suggestion };
 import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirProgram, HirReport, HirRun, OwnerId };
 import compiler::names::{ DefId, LangItem, SymbolStr };
-import compiler::typeck::{ BodyChecker, CodeQuestions, CodeValue, CompilationContext, TypeckResults };
+import compiler::typeck::{ BodyChecker, CodeQuestions, CodeValue, CompilationContext, GivenText, TypeckResults };
 import compiler::types::{ CompileTimeItems, FoldedInteger, OverloadId, StaticData, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::core::mem;
@@ -38,11 +38,18 @@ type trait CompileTimeRunner {
     /// The text that `called` gives, run as by `run`: a `string`, a `Str`, or
     /// a value that holds its text as one.  None where nothing runs, or it
     /// gave none for a reason that is reported.
-    text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<String>;
+    text(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<GivenText>;
 
     /// How many elements the list that `called` gives has, run as by `run`: a
     /// slice or an array, or a reference to one.  None as by `text`.
     count(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan) -> Option<i64>;
+}
+
+/// Where a report is to be shown.
+type enum ReportedPlace {
+    At(SourceSpan);
+    /// By a text that is written nowhere.
+    MadeText;
 }
 
 /// What `$` inserts where a name stands.
@@ -199,9 +206,9 @@ implement struct BodyChecker {
     }
 
     /// As by `run_here`, for the text that `called` gives.
-    private text_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> Option<String> {
+    private text_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> Option<GivenText> {
         const around: AroundRun = this.begin_run(called, span);
-        const given: Option<String> = runner.text(&this.results, called, span);
+        const given: Option<GivenText> = runner.text(&this.results, called, span);
         this.end_run(around);
         return given;
     }
@@ -296,9 +303,9 @@ implement struct BodyChecker {
         }
         if (this.ctx.is_text(code.given)) {
             const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
-            const written: Option<String> = this.text_here(runner, called, span);
+            const written: Option<GivenText> = this.text_here(runner, called, span);
             if (written.is_none() && this.ctx.diagnostics.errors_since(said) == 0) { this.ctx.const_table.times_lacking += 1; }
-            return Option::Some(InsertedRun::Text(written?));
+            return Option::Some(InsertedRun::Text(written?.text));
         }
         if (this.is_called(run)) { this.refuse_no_type(code.given, shown, span); } else { this.refuse_inserted(code.given, shown, span); }
         return Option::None;
@@ -393,7 +400,7 @@ implement struct BodyChecker {
     report(mut &this, report: &HirReport, span: SourceSpan) -> TypeRef {
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const message: Option<String> = this.message_of(report, &report.message, "the message", "", span);
-        const place: Option<SourceSpan> = match (report.place) {
+        const place: Option<ReportedPlace> = match (report.place) {
             Option::Some(run) => { this.place_reported(&run) }
             Option::None      => { Option::None }
         };
@@ -418,34 +425,47 @@ implement struct BodyChecker {
     private message_of(mut &this, report: &HirReport, run: &HirRun, part: string, before: string, span: SourceSpan) -> Option<String> {
         const code: CheckedCode = this.check_code(run.called, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
-        if (this.ctx.is_text(code.given)) { return this.text_here(runner, run.called, span); }
+        if (this.ctx.is_text(code.given)) { return Option::Some(this.text_here(runner, run.called, span)?.text); }
         this.refuse_message(report, run, part, before, code.given);
         return Option::None;
     }
 
-    /// Where the piece of the program that `run` gives is written; none where it is refused, where nothing
-    /// runs in this build, and for a type that nothing declares.
-    private place_reported(mut &this, run: &HirRun) -> Option<SourceSpan> {
+    /// Where the piece of the program or the part of a text that `run` gives is
+    /// written; none where it is refused, where nothing runs in this build, and
+    /// for a type that nothing declares.
+    private place_reported(mut &this, run: &HirRun) -> Option<ReportedPlace> {
         const span: SourceSpan = this.owner.expression(run.called).span;
         const code: CheckedCode = this.check_code(run.called, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
+        if (this.ctx.is_text(code.given)) {
+            const given: GivenText = this.text_here(runner, run.called, span)?;
+            const length: i64 = given.text.length();
+            const place: Option<SourceSpan> = match (this.written_part(&given, span)) {
+                Option::Some(part) => { this.ctx.source.diag_renderer.place_of_part(&part, length) }
+                Option::None       => { Option::None }
+            };
+            return Option::Some(match (place) {
+                Option::Some(at) => { ReportedPlace::At(at) }
+                Option::None     => { ReportedPlace::MadeText }
+            });
+        }
         if (this.ctx.type_arena.lookup(code.given).code_kind().is_none()) {
             const is_list: boolean = this.ctx.type_arena.holds_code(code.given);
             const held: string = if (is_list) { "a list of them" } else { f"of type `{this.ctx.type_arena.resolve_display_name(code.given)}`".into_raw() };
-            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`{RunExpr::PLACE}` takes one piece of code or of the program, and this is {held}");
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`{RunExpr::PLACE}` takes one piece of code or of the program, or a part of a text, and this is {held}");
             refusal = refusal.at_with_label(span, if (is_list) { "several pieces" } else { "no piece of code" });
             this.ctx.emit_diagnostic(refusal.help(if (is_list) { f"give it one of them, such as the first: `{this.ctx.source_text(span)}[0]`".into_raw() } else {
-                "give it what the macro was given, by its name, or a field, a variant, a function or a type"
+                "give it what the macro was given, by its name, a part of a text that was given, or a field, a variant, a function or a type"
             }));
             return Option::None;
         }
         return match (this.run_here(runner, run.called, span)) {
-            CompileTimeAnswer::Given(StaticData::Integer(number)) => { CodeQuestions::asked_in(this.ctx).place_of(number.bits as u64) }
+            CompileTimeAnswer::Given(StaticData::Integer(number)) => { Option::Some(ReportedPlace::At(CodeQuestions::asked_in(this.ctx).place_of(number.bits as u64)?)) }
             _                                                     => { Option::None }
         };
     }
 
-    private say(&this, report: &HirReport, message: String, place: Option<SourceSpan>, help: Option<String>, span: SourceSpan) -> void {
+    private say(&this, report: &HirReport, message: String, place: Option<ReportedPlace>, help: Option<String>, span: SourceSpan) -> void {
         const word: string = report.reported.word();
         const text: String = if (message.trim().is_empty()) { f"`{word}` with an empty message" } else { message };
         mut said: Diagnostic = match (report.reported) {
@@ -453,8 +473,11 @@ implement struct BodyChecker {
             ReportedAs::Warning => { Diagnostic::warning(ErrorCode::W0024_REPORTED_BY_CODE, text) }
         };
         said = match (place) {
-            Option::Some(at) => { said.at(at).with_note_at(f"`{word}` reports it here", span).of_call() }
-            Option::None     => { said.at_with_label(span, "reported here").of_call() }
+            Option::Some(ReportedPlace::At(at))    => { said.at(at).with_note_at(f"`{word}` reports it here", span).with_calls_of(&span).of_call() }
+            Option::Some(ReportedPlace::MadeText)  => {
+                said.at_with_label(span, "reported here").with_note(f"the text after `{RunExpr::PLACE}` was made while compiling, and is no part of one that is written in the program").of_call()
+            }
+            Option::None                           => { said.at_with_label(span, "reported here").of_call() }
         };
         match (help) {
             Option::Some(written) => { said = said.help(written); }

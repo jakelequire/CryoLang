@@ -22,7 +22,7 @@ import std::fs::file;
 import std::fs::path::{ Path };
 import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
-import compiler::diag::{ Applicability, Diagnostic, Severity, SourceSpan, SpanLabel, Suggestion, SuggestionPart };
+import compiler::diag::{ Applicability, Diagnostic, Severity, SourceSpan, SourceText, SpanLabel, Suggestion, SuggestionPart, WrittenPart };
 import compiler::lex::{ Lexer };
 import std::core::option::{ Option };
 import std::core::slice::{ Slice };
@@ -122,6 +122,16 @@ type struct MadeText {
     file:    string;
     /// What made the text into code.
     made_at: SourceSpan;
+    /// What of the program's own text it is a part of, where it is.
+    part:    Option<WrittenPart>;
+
+    is_part(&this, other: &Option<WrittenPart>) -> boolean {
+        return match ((this.part, other)) {
+            (Option::Some(mine), Option::Some(theirs)) => { mine.offset == theirs.offset && mine.literal.is_at(&theirs.literal) }
+            (Option::None, Option::None)               => { true }
+            _                                          => { false }
+        };
+    }
 }
 
 // DiagRenderer
@@ -186,19 +196,20 @@ type struct DiagRenderer {
     }
 
     /// Hold `text`, made into code at `made_at`, in the file the program names
-    /// `written_in`, as the text of a file of its own: the name of that.  The same
-    /// text made there again is the same file.
-    hold_text(mut &this, text: string, made_at: SourceSpan, written_in: string) -> string {
+    /// `written_in`, as the text of a file of its own: the name of that.  `part`
+    /// is what of the program's own text it is a part of.  The same text made
+    /// there again is the same file.
+    hold_text(mut &this, text: string, part: Option<WrittenPart>, made_at: SourceSpan, written_in: string) -> string {
         const place: String = f"{written_in}:{made_at.start_line}:{made_at.start_col}";
         mut number: i64 = 1;
         loop {
             const name: string = if (number == 1) { f"<text made at {place}>".into_raw() } else { f"<text {number} made at {place}>".into_raw() };
             if (!this.has_source(name)) {
                 this.hold_source(name, text);
-                this.made_texts.push(MadeText { file: name, made_at: made_at });
+                this.made_texts.push(MadeText { file: name, made_at: made_at, part: part });
                 return name;
             }
-            if (this.get_content(name) == text) { return name; }
+            if (this.get_content(name) == text && this.made_text(name).unwrap().is_part(&part)) { return name; }
             number += 1;
         }
     }
@@ -213,8 +224,64 @@ type struct DiagRenderer {
 
     /// What made the text that `file` is into code; none for a file of the program.
     text_made_at(&this, file: string) -> Option<SourceSpan> {
-        for (made in this.made_texts.iterate_references()) { if (made.file == file) { return Option::Some(made.made_at); } }
+        return Option::Some(this.made_text(file)?.made_at);
+    }
+
+    private made_text(&this, file: string) -> Option<&MadeText> {
+        for (made in this.made_texts.iterate_references()) { if (made.file == file) { return Option::Some(made); } }
         return Option::None;
+    }
+
+    /// Where the program writes what stands at `span`, which is in a text made
+    /// into code that is a part of a literal; none for any other place.
+    written_at(mut &this, span: &SourceSpan) -> Option<SourceSpan> {
+        const part: WrittenPart = this.made_text(span.file)?.part?;
+        const made: SourceText = SourceText::of(String::from(this.get_content(span.file)));
+        const from: i64 = made.offset_of(span.start_line, span.start_col);
+        const to: i64 = made.offset_of(span.end_line, span.end_col);
+        if (from < 0) { return Option::None; }
+        return this.place_of_part(&WrittenPart { literal: part.literal, offset: part.offset + from }, if (to < from) { 0 } else { to - from });
+    }
+
+    /// Where `length` bytes from the start of `part` are written; none where its
+    /// file is not readable.
+    place_of_part(mut &this, part: &WrittenPart, length: i64) -> Option<SourceSpan> {
+        if (!this.load_source(part.literal.file)) { return Option::None; }
+        const at: SourceSpan = part.place(&SourceText::of(String::from(this.get_content(part.literal.file))), 0, length)?;
+        // The literal may be in a text that is a part of another.
+        return match (this.written_at(&at)) {
+            Option::Some(outer) => { Option::Some(outer) }
+            Option::None        => { Option::Some(at) }
+        };
+    }
+
+    /// `said` with each place in a text that is a part of a literal shown in the
+    /// literal.  Where that is not in the call that placed the code, notes say
+    /// where the code is placed.
+    as_written(mut &this, said: &Diagnostic) -> Diagnostic {
+        if (this.made_texts.is_empty()) { return said.clone(); }
+        const shown: Diagnostic = this.in_literals(said);
+        return if (shown.span.is_at(&said.span)) { shown } else { shown.with_calls_of(&said.span) };
+    }
+
+    private in_literals(mut &this, said: &Diagnostic) -> Diagnostic {
+        mut shown: Diagnostic = said.clone();
+        shown.span = this.written_at(&said.span).unwrap_or(said.span);
+        for (mut i: i64 = 0; i < shown.labels.length(); i++) { shown.labels[i].span = this.written_at(&shown.labels[i].span).unwrap_or(shown.labels[i].span); }
+        for (mut i: i64 = 0; i < shown.children.length(); i++) { shown.children[i] = this.in_literals(&shown.children[i]); }
+        for (mut i: i64 = 0; i < shown.suggestions.length(); i++) {
+            const parts: mut &[SuggestionPart] = &shown.suggestions[i].parts;
+            for (mut k: i64 = 0; k < parts.length(); k++) {
+                match (this.written_at(&parts[k].span)) {
+                    Option::Some(at) => {
+                        const edit: string = parts[k].replacement;
+                        parts[k] = SuggestionPart::new(at, Lexer::escaped(edit, edit.length() as i64).into_raw());
+                    }
+                    Option::None     => { }
+                }
+            }
+        }
+        return shown;
     }
 
     /// Check whether a file is already in the source cache.

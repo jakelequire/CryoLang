@@ -1470,7 +1470,7 @@ function main() -> i32 { return slot!(3) - 3; }   // slot!(12) would stop the bu
 
 Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Outside a function or a macro both are refused (`E0120`).
 
-After the message, `at:` names what the report is about, which is then underlined in the place of the line itself: the code a macro is given, or a piece of the program that is declared somewhere, such as a field. `help:` is a text that says what to do about it. Each is written at most once (`E0111`, `E0200`). Where `#error` reports what a macro is given, no other error is reported of what that call pastes.
+After the message, `at:` names what the report is about, which is then underlined in the place of the line itself: the code a macro is given, a piece of the program that is declared somewhere, such as a field, or a part of a text that the program writes. `help:` is a text that says what to do about it. Each is written at most once (`E0111`, `E0200`). Where `#error` reports what a macro is given, no other error is reported of what that call pastes.
 
 **Looking at the program.** Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
 
@@ -1699,7 +1699,53 @@ The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a pie
 
 A value or a function that nothing in the text declares is what its name means where the code is put, as `total` and `point` are here, never a variable of the function that makes the text. In a macro that is the macro's own code, which does not see its caller's names: code that holds what a macro was given is better written with `#expression` or `#block`, where `$value` keeps what the caller meant. A type, a macro and a path are what they mean where the program has the function run.
 
-A mistake in the text is an error where the code is put, with the line of the text that is wrong and the call that made it into code:
+**Reading a text that is given.** With this an ordinary function can read a language of its own. What it is given may be a text the program writes, and each part of that text knows where it is written, so a mistake is shown inside the string:
+
+```cryo
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+type struct User { id: i32; name: string; }
+
+type struct Database {
+    users: [User];
+
+    name_of(&this, id: i32) -> String {
+        for (user in this.users.iterate_references()) { if (user.id == id) { return String::from(user.name); } }
+        return String::from("nobody");
+    }
+}
+
+/// Reads `select name from users where id = {<value>}`.
+function sql(query: string) -> #expression {
+    const text: Str = Str::new(query);
+    const column: Str = text.byte_substring(7, text.find(Str::new(" from ")).unwrap());
+    if (column != Str::new("name")) { return #expression #error(f"a user has no `{column}`", at: column); }
+    const open: i64 = text.find(Str::new("{")).unwrap();
+    const value: #expression = #expression::parse(text.byte_substring(open + 1, text.length() - 1));
+    return #expression database.name_of($value);
+}
+
+function main() -> i32 {
+    const database: Database = Database { users: [User { id: 7, name: "bo" }] };
+    const user_id: i32 = 7;
+    const name: String = #sql("select name from users where id = {user_id}");   // database.name_of(user_id)
+    return name.length() as i32 - 2;
+}
+```
+
+The `{user_id}` in the text is the caller's variable, for a name in a text means what it does where the code is put. A name or a type that is wrong in it is underlined there, and so is what `at:` is given:
+
+```text
+error[E0652]: a user has no `nme`
+ --> src/main.cryo:28:39
+28 |     const name: String = #sql("select nme from users where id = {user_id}");
+   |                                       ^~~ a user has no `nme`
+```
+
+A part is what `byte_substring`, `trim`, `split` and the other methods of a `Str` give, or the text as a whole, and an empty part is the place between two characters. It is found whatever the string is written with: escapes, several lines, literals joined one after another, a `const` or a macro's argument. Where the string is not in the call itself, a note shows the call.
+
+A text that the function puts together, such as an f-string or a `String` that is added to, is no part of one that is written. What is wrong in it is an error where the code is put, with the line of the made text and the call that made it into code:
 
 ```text
 error[E0202]: cannot find function `shwo` where this code is put
@@ -1714,6 +1760,8 @@ error[E0202]: cannot find function `shwo` where this code is put
  note: the text is made into code here
  --> src/main.cryo:3:37
 ```
+
+An `at:` that is given such a text has no place to show, and says so in a note.
 
 **Any number of arguments.** The last parameter of a macro may take every argument that is left. Its type is what each of them is, with `...` after it:
 

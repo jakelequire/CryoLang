@@ -15,7 +15,7 @@ namespace compiler::interpret::machine;
 import compiler::diag::{ SourceSpan };
 import compiler::ast::{ CodeQuestion };
 import compiler::hir::{ CodeTemplate };
-import compiler::typeck::{ CodeAnswer, CodeQuestions, CompilationContext };
+import compiler::typeck::{ CodeAnswer, CodeQuestions, CompilationContext, GivenText, TextPart };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
 import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, HostProcess, KeptTypes, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
 import compiler::types::{ DeclarationIndex, FloatKind, GlobalEntry, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
@@ -125,6 +125,9 @@ type struct Machine {
     /// The read-only bytes made for each text of the program, by where the
     /// compiler keeps the text.
     literals:     HashMap<u64, Address>;
+    /// The text that the storage of each literal, and of each constant that is a
+    /// copy of one, is, by its number.
+    kept_texts:   HashMap<i64, string>;
     /// The `Location` made for each place of the program.
     locations:    HashMap<LocationKey, Address>;
     /// The storage of each module-level variable reached so far that the
@@ -154,7 +157,7 @@ type struct Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, error_stream: Address::null(),
             steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, receiver: Option::None, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
-            literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
+            literals: HashMap::<u64, Address>::new(), kept_texts: HashMap::<i64, string>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
             lists: [], c: Foreign::none(), signals: Signals::new(), process: HostProcess::new(),
         };
@@ -254,8 +257,8 @@ type struct Machine {
         }
         match (question) {
             CodeQuestion::Parse(kind) => {
-                const text: String = this.text_given(values, span)?;
-                return Result::Ok(Option::Some(this.answered(this.questions().parsed(kind, text.into_raw(), span), result, span)?));
+                const text: GivenText = this.text_given(values, span)?;
+                return Result::Ok(Option::Some(this.answered(this.questions().parsed(kind, text, span), result, span)?));
             }
             _                         => { }
         }
@@ -1151,8 +1154,22 @@ type struct Machine {
         return Result::Err(Machine::violation("a C string with no terminating zero byte", span));
     }
 
+    /// The text of the `string` that starts at `address`.
+    whole_text(&this, address: Address, span: SourceSpan) -> Result<GivenText, Stop> {
+        const text: String = this.c_string(address, span)?;
+        const part: Option<TextPart> = this.kept_part(address, text.length());
+        return Result::Ok(GivenText { text: text, part: part });
+    }
+
+    /// Of which text the compiler keeps the `length` bytes from `address` are a
+    /// part; none for bytes that the program made.
+    private kept_part(&this, address: Address, length: i64) -> Option<TextPart> {
+        const held: &Allocation = this.memory.allocation_at(address)?;
+        return Option::Some(TextPart { text: this.kept_texts.get(&held.number)?, offset: (address.at - held.start) as i64, length: length });
+    }
+
     /// The text that the first of `values` leads to.
-    private text_given(&this, values: &[MachineArgument], span: SourceSpan) -> Result<String, Stop> {
+    private text_given(&this, values: &[MachineArgument], span: SourceSpan) -> Result<GivenText, Stop> {
         const arena: TypeArena* = this.ctx.type_arena;
         mut place: Address = this.address_argument(values, 0, span)?;
         mut held: TypeRef = arena.pointee_of(values[0].argument_type);
@@ -1165,8 +1182,8 @@ type struct Machine {
 
     /// The text of the value of type `held` at `place`: a `string`, a `Str`, or a
     /// value that holds its text as one.
-    text_at(&this, place: Address, held: TypeRef, span: SourceSpan) -> Result<String, Stop> {
-        if (this.ctx.type_arena.kind_of(held) == TypeKind::String) { return this.c_string(this.load_address(place, span)?, span); }
+    text_at(&this, place: Address, held: TypeRef, span: SourceSpan) -> Result<GivenText, Stop> {
+        if (this.ctx.type_arena.kind_of(held) == TypeKind::String) { return this.whole_text(this.load_address(place, span)?, span); }
         const view: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.declared.wellknown(LangItem::Str));
         const parts: [Located] = this.parts(place, held, span)?;
         if (held != view) {
@@ -1176,7 +1193,7 @@ type struct Machine {
         const start: Scalar = this.load(parts[0].address, ScalarForm::Pointer, span)?;
         const length: Scalar = this.load(parts[1].address, this.layout.form(parts[1].held).unwrap(), span)?;
         return match ((start, length)) {
-            (Scalar::Pointer(address), Scalar::Integer(count, _)) => { this.byte_run(address, count as i64, span) }
+            (Scalar::Pointer(address), Scalar::Integer(count, _)) => { Result::Ok(GivenText { text: this.byte_run(address, count as i64, span)?, part: this.kept_part(address, count as i64) }) }
             _                                                     => { Result::Err(Stop::not_covered(String::from("a `Str` that is no address and length"), span)) }
         };
     }
@@ -1298,6 +1315,7 @@ type struct Machine {
         }
         const made: Address = this.text(Str::from_raw(bytes, length));
         this.literals.insert(key, made);
+        this.kept_texts.insert(made.allocation, text);
         return made;
     }
 
