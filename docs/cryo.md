@@ -2419,6 +2419,8 @@ const c: i32 = same("seven");    // the generic function: only it accepts a `str
 
 An overloaded name used as a value without a call is picked by its expected function type ([section 2.5](#25-function-types)).
 
+Overloads may differ in visibility. The one a call or an expected type selects is asked whether it is visible, once it is selected: a call that means a `private` overload of another module is refused (`E0353`), and never goes to a public one instead.
+
 ### 4.7 Macros
 
 A **macro** writes code where it is called. It is declared, exported and imported like a function, and a call has a `!` between its name and what it is given:
