@@ -1509,6 +1509,8 @@ function has<T>() -> boolean { return (#type T).implements(Named); }
 #if (true) { implement trait Named for struct Dog { name(&this) -> string { return "dog"; } } }
 ```
 
+A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, so code that runs the function waits for whatever may still be declared. A function that waits for that code itself is refused where the body names it (`E0650`).
+
 Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is a function that a call which already ran would have meant, a method of a type whose methods were gone through, and a name that code took from an `import ...::*`. One more function of a name that no such call would mean is declared.
 
 **Among members.** An `#if` in the braces of a type says which fields, variants, methods and constants the type has; in those of a trait, an `implement` block or an `extern` block, which functions and types stand there:

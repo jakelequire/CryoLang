@@ -175,6 +175,7 @@ type struct Rounds {
             };
             this.ctx.resolver.open_names.close();
             if (is_stuck) { this.leave_out_undecided(); } else { this.open_names(); }
+            if (kind == RoundKind::Last) { this.want_needed(is_stuck && !this.has_undecided); }
             // Every module's `export` lines, before any module's names are
             // resolved: an import finds what another module passes on.
             for (module_index in NameResolutionPass::export_order(this.ctx.names).iter()) {
@@ -276,31 +277,40 @@ type struct Rounds {
     }
 
     /// Keep what the forms not lowered yet declare as left out, for nothing
-    /// decides them any more, and mark what they need as wanted, unless a form
-    /// was refused, which says why itself.
+    /// decides them any more.
     private leave_out_undecided(mut &this) -> void {
+        for (held in this.next.iterate_references()) {
+            NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+            for (open in held.items.iterate_references()) {
+                const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
+                if (form == null) { continue; }
+                for (list in form.lists().iter()) { this.ctx.names.leave_out(list, held.place.pass, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
+            }
+        }
+    }
+
+    /// Mark as wanted what code that ran needed and was not declared, each form that
+    /// is left where `are_forms_wanted`, and what those need: what is missing in them
+    /// is said.
+    private want_needed(mut &this, are_forms_wanted: boolean) -> void {
         // Here the names that wait are those of what is wanted, for each item to
         // be asked whether it declares one.
         this.ctx.names.waiting.clear();
-        mut has_changed: boolean = true;
-        mut is_first: boolean = true;
+        for (needed in this.ctx.names.needed.iter()) { this.wait_for(needed); }
+        mut has_changed: boolean = are_forms_wanted || !this.ctx.names.needed.is_empty();
         while (has_changed) {
             has_changed = false;
             for (mut m: i64 = 0; m < this.next.length(); m++) {
                 NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
                 for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
                     const open: mut OpenItem* = &this.next[m].items[i];
-                    const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
-                    if (is_first && form != null) {
-                        for (list in form.lists().iter()) { this.ctx.names.leave_out(list, this.next[m].place.pass, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
-                    }
-                    if (this.has_undecided || open.is_wanted || (form == null && !this.is_named(open.item, &this.next[m].place))) { continue; }
+                    const is_form: boolean = CompileTimeForm::in_place_of(open.item) != null;
+                    if (open.is_wanted || !((is_form && are_forms_wanted) || this.is_named(open.item, &this.next[m].place))) { continue; }
                     open.is_wanted = true;
                     has_changed = true;
                     for (named in open.named.all.iter()) { this.wait_for(named); }
                 }
             }
-            is_first = false;
         }
         this.ctx.names.waiting.clear();
     }
@@ -695,12 +705,14 @@ type struct RoundWaits {
     /// those that may implement anything.
     given:     HashMap<u32, i64>;
     given_any: Option<i64>;
+    /// What stands for every item, once one waits that may name any of them.
+    every:     Option<i64>;
 
     static of(rounds: &Rounds) -> RoundWaits {
         mut waits: RoundWaits = RoundWaits {
             order: RoundOrder::new(), blocks: HashMap::<u64, i64>::new(), declare: HashMap::<DefKey, [i64]>::new(), extend: HashMap::<DefKey, [i64]>::new(),
             forms: HashMap::<u64, i64>::new(), coming: HashMap::<NameToCome, i64>::new(),
-            given: HashMap::<u32, i64>::new(), given_any: Option::None,
+            given: HashMap::<u32, i64>::new(), given_any: Option::None, every: Option::None,
         };
         for (held in rounds.next.iterate_references()) {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
@@ -803,6 +815,7 @@ type struct RoundWaits {
         // What a type's own constants run may be made of that type, so it can do
         // without.
         for (named in open.named.by_constants.iter()) { this.wait_for(rounds, at, named, &this.declare, false, true); }
+        if (RoundWaits::names_later(rounds, open)) { this.order.wait(at, RoundNeed { on: this.standing_for_every(rounds), is_must: false, is_before: false }); }
         for (block in open.inserted.iter()) {
             match (this.blocks.get(&block.position())) {
                 Option::Some(on) => { this.order.wait(at, RoundNeed { on: on, is_must: true, is_before: false }); }
@@ -830,6 +843,34 @@ type struct RoundWaits {
         for (name in asked.iterate_references()) {
             for (coming in name.waits_on.iter()) { this.order.wait(at, RoundNeed { on: this.standing_for(rounds, coming), is_must: false, is_before: true }); }
         }
+    }
+
+    /// Whether `open`, or a macro whose code comes to stand in it, holds a name that
+    /// is known only once it is checked.
+    private static names_later(rounds: &Rounds, open: &OpenItem) -> boolean {
+        return open.named.names_later || open.named.all.iterate_references().any((each: &DefId) -> boolean {
+            if (!each.is_valid() || rounds.ctx.defs.kind_of(*each) != DefKind::Macro) { return false; }
+            return rounds.ctx.declared.runs_in(rounds.ctx.declared.pass_of(*each).of(rounds.ctx.declared.declaration_of(*each).id)).names_later;
+        });
+    }
+
+    /// Where every item stands in the order, together.  What a form leaves is there
+    /// in a round after it.
+    private standing_for_every(mut &this, rounds: &Rounds) -> i64 {
+        match (this.every) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        const every: i64 = this.order.add_group();
+        this.every = Option::Some(every);
+        mut at: i64 = 0;
+        for (held in rounds.next.iterate_references()) {
+            for (open in held.items.iterate_references()) {
+                this.order.wait(every, RoundNeed { on: at, is_must: false, is_before: CompileTimeForm::in_place_of(open.item) != null });
+                at++;
+            }
+        }
+        return every;
     }
 
     /// Where the forms that may declare what `coming` says stand in the order,
