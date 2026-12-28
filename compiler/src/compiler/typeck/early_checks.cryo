@@ -10,9 +10,9 @@ namespace compiler::typeck::early_checks;
 
 import compiler::diag::{ CheckAround, Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirProgram, OwnerId };
-import compiler::names::{ DefId, SymbolStr };
+import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{ BodyChecker, CalledFunction, CheckedBodies, CodeQuestions, CompilationContext, PastedPiece, TypeckResults };
-import compiler::types::{ OverloadId, TypeChecker, TypeRef };
+import compiler::types::{ OverloadId, OwnershipQuery, ProgramNames, TraitImplHead, TypeChecker, TypeRef };
 import std::collections::hashset::{ HashSet };
 import std::collections::string::{ String };
 
@@ -21,6 +21,7 @@ implement struct BodyChecker {
     /// read as before it.
     static judge_early(ctx: mut CompilationContext*, program: &HirProgram) -> void {
         CodeQuestions { ctx: ctx }.judge_early();
+        BodyChecker::judge_releases(ctx);
         const bodies: mut &CheckedBodies = &ctx.checked_bodies;
         mut names: HashSet<u32> = HashSet::<u32>::new();
         mut named_after: i64 = -1;
@@ -30,6 +31,22 @@ implement struct BodyChecker {
                 names = ctx.decl_index.names_after(named_after);
             }
             if (!names.is_empty()) { BodyChecker::judge_calls(ctx, program, bodies.at(i), named_after, &names); }
+        }
+    }
+
+    /// Refuse each `Drop` of a type that code which ran had a value of, and left
+    /// there as one with nothing to release.
+    private static judge_releases(ctx: mut CompilationContext*) -> void {
+        mut refused: [TypeRef] = [];
+        for (asked in ctx.ownership.early.iterate_references()) {
+            match (OwnershipQuery::released_in(ctx.type_arena, ctx.generic_registry, ctx.intern_table, asked.held)) {
+                Option::Some(part) if (!refused.contains(&part)) => {
+                    refused.push(part);
+                    const heads: [const TraitImplHead*] = ctx.generic_registry.recorded_candidates(ctx.declared.wellknown(LangItem::Drop), part);
+                    if (!heads.is_empty()) { EarlyRefusals { ctx: ctx }.release(ProgramNames { ctx: ctx, is_short: true }.type_name(part), heads[heads.length() - 1].span, asked.span); }
+                }
+                _                                                => { }
+            }
         }
     }
 
@@ -132,6 +149,13 @@ type struct EarlyRefusals {
     implementation(&this, name: string, given: string, late: SourceSpan, asked: SourceSpan) -> void {
         this.refuse(f"`{name}` is given the trait `{given}` after code that ran was told it does not have it", late, f"here the answer was that `{name}` does not have `{given}`", asked,
             f"what decides whether `{given}` is implemented cannot ask for it: write the implementation outside the form, or ask about something else");
+    }
+
+    /// Of the `Drop` at `late` for the type `name`, a value of which the code at
+    /// `asked` had without it.
+    release(&this, name: string, late: SourceSpan, asked: SourceSpan) -> void {
+        this.refuse(f"`{name}` is given the trait `Drop` after code that ran has used a value of it", late, f"here code ran that did not call `drop` for a `{name}`", asked,
+            f"what decides whether `Drop` is implemented cannot use a value of the type: write the implementation outside the form");
     }
 
     private refuse(&this, message: String, late: SourceSpan, used: String, at: SourceSpan, help: String) -> void {
