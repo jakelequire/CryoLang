@@ -1307,6 +1307,23 @@ function main() -> i32 {
 
 ---
 
+**Code that runs or is chosen while compiling.** The rest of this section, [macros](#47-macros) and [attributes that a program declares](#164-attributes-a-program-declares) belong together. This is what each piece is for:
+
+| Written | What it does | Described in |
+|---|---|---|
+| `#f(x)` | calls the function `f` while the program is compiled, and stands for what it gave | [3.1](#31-running-code-while-compiling) |
+| `#const n = ...;` | names a value that is worked out while compiling | [3.2](#32-choosing-code) |
+| `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
+| `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
+| `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
+| `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
+| `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
+| `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
+| `macro name(...) { ... }`, `name!(...)` | declares a macro, and calls it: it writes code where it is called | [4.7](#47-macros) |
+| `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares), [16.5](#165-attributes-that-add-code) |
+
+What begins with `#` happens while the program is compiled, and `$` puts something into the code that is written there. The examples use functions, types, generics and traits, which have sections of their own further on, and some use a macro. If these are new to you, read [section 4](#4-functions), [section 8](#8-structs) and [section 10](#10-traits) first, and [section 4.7](#47-macros) before [section 3.3](#33-looking-at-the-program). A program needs none of this until it repeats itself in a way that a function cannot take away.
+
 ### 3.1 Running Code While Compiling
 
 `#f(x)` calls `f` while the program is compiled, and stands for what the call gave. The function is an ordinary one: nothing marks it, and the running program may call it too.
@@ -1452,7 +1469,7 @@ An `#if` stands among the declarations of a file, the members of a type, a trait
 
 A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function, and they run in their place among the other tests of the file. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
 
-`#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0120`). Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
+`#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0111`): a constant there is written `const NAME: i32 = #f();`. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
 
 **Among the declarations of a file.** An `#if` around declarations says which of them the file has:
 
@@ -1601,7 +1618,7 @@ function main() -> i32 {
 }
 ```
 
-`Slot<i32>` has a field `padding`, and `Slot<Point>` has none. A name that only another type's members have is refused with a note at the form (`E0204`, `E0358`), and a variant is refused so where it is written of the type that lacks it (`E0640`); where nothing says which type is meant, whether the enum has the variant cannot be told (`E0307`). What a `with` clause derives is derived of the members each type has. An `implement` block for a generic type may choose its methods so too, but neither a trait nor an implementation of one may: whoever uses a trait counts on the same methods for every type (`E0111`). A form that asks about no type parameter is decided once, for every type. What is wrong in a member that is there for some types is refused for the first of them that is used, which the error names.
+`Slot<i32>` has a field `padding`, and `Slot<Point>` has none. A name that only another type's members have is refused with a note at the form (`E0204`, `E0358`), and so is a variant where it is written of a type that lacks it (`E0640`, `E0233` with the values it would hold, `E0406` in a pattern); where nothing says which type is meant, whether the enum has the variant cannot be told (`E0307`). What a `with` clause derives is derived of the members each type has. An `implement` block for a generic type may choose its methods so too, but neither a trait nor an implementation of one may: whoever uses a trait counts on the same methods for every type (`E0111`). A form that asks about no type parameter is decided once, for every type. What is wrong in a member that is there for some types is refused for the first of them that is used, which the error names.
 
 **In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
 
@@ -1868,7 +1885,9 @@ function main() -> i32 {
 }
 ```
 
-The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a piece of code as any other: it is given back, put in place with `#` or `$`, added, replaced and asked about, and `cryo expand` prints it as the text spells it. A value goes into the text by its own text, `{count}` here, and code by its `text()`; a `$` in a text inserts nothing (`E0111`). A text declares no type and no function yet (`E0120`).
+The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a piece of code as any other: it is given back, put in place with `#` or `$`, added, replaced and asked about, and `cryo expand` prints it as the text spells it. A value goes into the text by its own text, `{count}` here, and code by its `text()`; a `$` in a text inserts nothing (`E0111`).
+
+A text may hold declarations too: `#block::parse("function one() -> i32 { return 1; }")` is a block of declarations, and is put where one that is written as `#block { ... }` may be, among the declarations of a file or the members of a type ([section 3.4](#34-repeating-code)).
 
 A value or a function that nothing in the text declares is what its name means where the code is put, as `total` and `point` are here, never a variable of the function that makes the text. In a macro that is the macro's own code, which does not see its caller's names: code that holds what a macro was given is better written with `#expression` or `#block`, where `$value` keeps what the caller meant. A type, a macro and a path are what they mean where the program has the function run.
 
@@ -2000,7 +2019,7 @@ Each time the code is written, called a pass, the name after `#for` is that item
 | `($fields[0])` | of that item of a list, or which that text is |
 | `($"LIMIT_" + which)` | which the parts of the sum are when put together |
 
-What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written, among what the module declares and imports, so a local is not found by it, and it is refused as any other name is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
+What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
 
 **Putting declarations in a file.** A `#` call of a function that gives a block, followed by `;`, stands among the declarations of a file, and puts there what the block declares:
 
@@ -2210,7 +2229,7 @@ Without the turbofish the type arguments are inferred from the arguments: each a
 
 Each call produces a fully specialised version of the function. See [section 11.6 Monomorphisation](#116-monomorphisation).
 
-In expression position `<` opens generic arguments **only immediately after `::`**; anywhere else it is the comparison operator. So `identity::<int>(42)`, `Array::<int>::new()`, `Pair::<int, int> { first: 1, second: 2 }`, `obj.method::<T>(x)` and `Scope::method::<T>(x)` name a specialization, while `g(LIMIT < x, MAXV > (y))` is two comparisons whatever `LIMIT` and `MAXV` are - the same text never means two things by where its names were declared. Every `::` after the arguments is an ordinary path step. Type position is unaffected: `Array<int>` in an annotation, a `where` bound or a `static match` arm, and `new Array<int>(..)`, are written as before, because a `<` after a type name is never a comparison.
+In expression position `<` opens generic arguments **only immediately after `::`**; anywhere else it is the comparison operator. So `identity::<int>(42)`, `Array::<int>::new()`, `Pair::<int, int> { first: 1, second: 2 }`, `obj.method::<T>(x)` and `Scope::method::<T>(x)` name a specialization, while `g(LIMIT < x, MAXV > (y))` is two comparisons whatever `LIMIT` and `MAXV` are - the same text never means two things by where its names were declared. Every `::` after the arguments is an ordinary path step. Type position is unaffected: `Array<int>` in an annotation, a `where` bound or a `static match` arm, and `new Array<int>(..)`, are written as before, because a `<` after a type name is never a comparison. A path begins with a name, so the functions of an array type are written after its own: `Array::<i32>::new()`, not `[i32]::new()` (`E0101`).
 
 To require capabilities of `T` (such as the ability to compare it with `<`), use a `where` clause:
 
@@ -5269,6 +5288,8 @@ it generates two independent types and two specialised function bodies, one for 
 Generic bodies are type-checked once, as templates, **before** monomorphisation: a body is checked against its parameters' bounds, never against the types it is later instantiated with, so an error in a generic body is reported whether or not anything instantiates it. That includes a path through a type parameter naming a member none of its bounds declares (`T::m()`, `T::m`, `(Tr for T)::m`): it is reported once, where the template is checked, for a body nothing instantiates as for one instantiated many times (section on calls through a bound). Monomorphisation then copies each instantiated body with its type arguments substituted and binds every call in the copy to its concrete callee; the copies are not type-checked again, so a call the template check accepts must be one every copy can bind. A method call on the body's own instantiation of a generic type (`xs.get(i)` with `xs: &Array<T>`) is therefore refused where it is written when its arguments bind to no method of the name, by the rule a call's arguments bind by - a `u64` passed for `get`'s `i64` index is refused (E0214), as is an overload set none of whose members takes the arguments. Which copies a build needs, and the types and callees of each, are worked out while the MIR is built, over the one MIR body the copies of a function share ([`compiler/src/compiler/mir/`](../compiler/src/compiler/mir/), `building.cryo` and `instances.cryo`), and code generation writes each copy from that body.
 
 Each copy is one level deeper than the copy whose body or fields asked for it, and a chain of copies may be at most 128 deep. A generic that asks for itself at type arguments built from its own has no last copy: `nest<T>` calling `nest(Wrap { inner: value })` asks for `nest<Wrap<T>>`, which asks for `nest<Wrap<Wrap<T>>>`, and so on, and a type `Grow<T>` with a field of type `Grow<Grow<T> >*` does the same through its fields. Such a chain is refused at the generic that started it, once per build (`E0323`: "`nest` asks for copies without end: instantiating `Wrap` from it reached the instantiation depth limit of 128"). A recursion that names the type arguments it was given (`nest::<T>` inside `nest<T>`) asks for the copy being made, which ends the chain.
+
+The type arguments of one copy are written with at most 16384 types, counting each as often as it stands there. A chain that gives its own type argument more than once, `nest::<(T, T)>` inside `nest<T>`, doubles it at each level, and is refused there (`E0323`: "the type arguments of `nest` grew past 16384 types"), whether or not it would end.
 
 Once monomorphisation has bound every call it will, each call is checked to have something to call: the function, method or implementation it was bound to, or the value it calls through (a local, a global or a field of function type, an enum variant, a trait object's table, a release). A call with neither is refused at the call with an internal compiler error (`E0910`), naming the callee as written and the function whose body holds it - for a copy, where its template is written - instead of being compiled into a call to nothing. Every such call is one analysis accepted that it should have refused where it is written: a gap in the compiler's checks, not an error in the program, so it is reported as a bug to report. A note names the forms that let a call name one callee, which may avoid it meanwhile: its type arguments, the impl-qualified path `(Trait for Type)::member(...)`, or the method form `value.member(...)`.
 
