@@ -30,7 +30,7 @@ implement struct BodyChecker {
                 named_after = bodies.declared_before(i);
                 names = ctx.decl_index.names_after(named_after);
             }
-            if (!names.is_empty()) { BodyChecker::judge_calls(ctx, program, bodies.at(i), named_after, &names); }
+            if (!names.is_empty()) { BodyChecker::judge_uses(ctx, program, bodies.at(i), named_after, &names); }
         }
     }
 
@@ -50,17 +50,25 @@ implement struct BodyChecker {
         }
     }
 
-    /// Hold each call in the body that `results` is the check of, by one of
-    /// `names`, to the function it would call now that more than the first
-    /// `declared` are.
-    private static judge_calls(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults, declared: i64, names: &HashSet<u32>) -> void {
+    /// Hold each use in the body that `results` is the check of, of a function named
+    /// by one of `names`, to the function it would be of now that more than the
+    /// first `declared` are.
+    private static judge_uses(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults, declared: i64, names: &HashSet<u32>) -> void {
         const owner: &HirOwner = program.owner(results.owner);
+        mut callees: HashSet<u32> = HashSet::<u32>::new();
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Call(callee, _) => { callees.insert(callee.index); }
+                _                                  => { }
+            }
+        }
         for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
             const id: HirExpressionId = HirExpressionId { index: i as u32 };
             // What names the function, which its answer is kept for.
             const naming: HirExpressionId = match (&owner.expressions[i].kind) {
                 HirExpressionKind::Call(callee, _) => { callee }
                 HirExpressionKind::MethodCall(_)   => { id }
+                HirExpressionKind::Path(_) | HirExpressionKind::QualifiedPath(_, _) if (!callees.contains(&id.index)) => { id }
                 _                                  => { continue; }
             };
             match (BodyChecker::function_named(&owner.expression(naming).kind)) {
@@ -68,8 +76,8 @@ implement struct BodyChecker {
                 _                                                => { continue; }
             }
             match (results.functions.get(&naming.index)) {
-                Option::Some(called) => { BodyChecker::judge_call(ctx, program, results, declared, id, naming, called); }
-                Option::None         => { }
+                Option::Some(used) => { BodyChecker::judge_use(ctx, program, results, declared, id, naming, used); }
+                Option::None       => { }
             }
         }
     }
@@ -79,10 +87,11 @@ implement struct BodyChecker {
         return this.calls().parameter_list(&this.signature_rules().function(this.ctx.decl_index.entry_signature(entry)).param_types);
     }
 
-    /// Check the call `id` again, without a word, and refuse what makes it one of
-    /// another function than `called`.
-    private static judge_call(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults, declared: i64, id: HirExpressionId,
-                              naming: HirExpressionId, called: CalledFunction) -> void {
+    /// Check `id`, a call or a function as a value, again without a word, and refuse
+    /// what makes it one of another function than `used`, or a value that may be of
+    /// either.
+    private static judge_use(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults, declared: i64, id: HirExpressionId,
+                             naming: HirExpressionId, used: CalledFunction) -> void {
         const owner: &HirOwner = program.owner(results.owner);
         const stood_in: i64 = BodyChecker::enter_module_of(ctx, owner);
         const around: CheckAround = ctx.diagnostics.begin_check(true);
@@ -103,16 +112,22 @@ implement struct BodyChecker {
         check.expression(id, results.type_of(id));
         const means: Option<CalledFunction> = check.results.functions.get(&naming.index);
         ctx.diagnostics.end_check(around);
-        const late: Option<OverloadId> = match (means) {
-            Option::Some(CalledFunction::Declared(entry)) if (ctx.decl_index.is_after(entry, declared)) => { Option::Some(entry) }
-            _                                                                                            => { Option::None }
-        };
-        match (late) {
-            Option::Some(entry) if (ctx.decl_index.entry_definition(entry) != called.definition(ctx)) => {
-                const before: OverloadId = ctx.decl_index.entry_of_def(called.definition(ctx));
-                EarlyRefusals { ctx: ctx }.function(called.definition(ctx), check.takes(before), check.takes(entry), ctx.decl_index.entry_span(entry), owner.expression(id).span);
+        const at: SourceSpan = owner.expression(id).span;
+        const before: OverloadId = ctx.decl_index.entry_of_def(used.definition(ctx));
+        const refusals: EarlyRefusals = EarlyRefusals { ctx: ctx };
+        match (means) {
+            Option::Some(CalledFunction::Declared(entry)) if (ctx.decl_index.is_after(entry, declared) && ctx.decl_index.entry_definition(entry) != used.definition(ctx)) => {
+                refusals.function(used.definition(ctx), check.takes(before), check.takes(entry), ctx.decl_index.entry_span(entry), at);
             }
-            _                                                                                          => { }
+            _ if (results.only_ones.contains(&naming.index)) => {
+                const signature: TypeRef = ctx.decl_index.entry_signature(before);
+                for (entry in ctx.decl_index.overloads_of(before).iter()) {
+                    if (!ctx.decl_index.is_after(entry, declared) || ctx.decl_index.entry_signature(entry) == signature) { continue; }
+                    refusals.undecided(used.definition(ctx), check.takes(before), check.takes(entry), ctx.decl_index.entry_span(entry), at);
+                    break;
+                }
+            }
+            _ => { }
         }
         BodyChecker::return_to_module(ctx, stood_in);
     }
@@ -127,14 +142,23 @@ type struct EarlyRefusals {
     function(&this, called: DefId, given: string, wanted: string, late: SourceSpan, call: SourceSpan) -> void {
         const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(called));
         if (given == wanted) {
-            this.refuse(f"this `{name}` is declared after code that ran has called another `{name}`, in whose place it comes", late,
-                f"here the other `{name}` was called, and with this declaration the call means this one", call,
-                f"what decides whether a method is declared cannot call the one that it hides: give one of the two another name");
+            this.refuse(f"this `{name}` is declared after code that ran has used another `{name}`, in whose place it comes", late,
+                f"here the other `{name}` was used, and with this declaration the code means this one", call,
+                f"what decides whether a method is declared cannot use the one that it hides: give one of the two another name");
             return;
         }
         this.refuse(f"`{name}{wanted}` is declared after code that ran has called `{name}{given}` where it fits better", late,
             f"here `{name}{given}` was called, and with this declaration the call means `{name}{wanted}`", call,
             f"what decides whether a function is declared cannot call another of its name that it replaces: give one of the two another name");
+    }
+
+    /// Of the function at `late`, which takes `wanted`, and with which nothing at
+    /// `use` says any more that `called`, which takes `given`, is meant.
+    undecided(&this, called: DefId, given: string, wanted: string, late: SourceSpan, use: SourceSpan) -> void {
+        const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(called));
+        this.refuse(f"`{name}{wanted}` is declared after code that ran has used `{name}` where it could mean either", late,
+            f"here `{name}{given}` was meant, and with this declaration nothing says which of the two is", use,
+            f"say there which `{name}` is meant, by the type of a variable it is put in or of an argument, or give one of the two another name");
     }
 
     /// Of the method at `late` of the type `name`, whose methods the code at `asked`
