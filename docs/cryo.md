@@ -3988,7 +3988,7 @@ A discriminant's names mean what they mean where the enum is declared, as a cons
 
 An enum value is not an integer, and an integer is not an enum value: one passed for the other's parameter is refused (E0214). `as` converts a variant to its discriminant (`Access::Read as u32`).
 
-Refused at the variant:
+A base that is no integer type is refused where it is written (E0066): `: string`, `: f64`, and `: boolean` and `: char` too. Refused at the variant:
 
 - a discriminant that is not a compile-time integer - a float literal, a call, two that name each other (E0065);
 - an operation in one that overflows its operands' type (E0465);
