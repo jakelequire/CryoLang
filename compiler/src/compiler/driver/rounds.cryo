@@ -23,7 +23,7 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, NamesToCome, Node, NodeInPass, ProgramNode };
+import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, MacroDecl, NamesToCome, Node, NodeInPass, ProgramNode };
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
@@ -147,6 +147,9 @@ type struct Rounds {
     /// What is declared and holds a name that is known only once it is checked, or
     /// names what does: code that runs it may come to name anything.
     names_later: HashSet<DefKey>;
+    /// Whether an attribute in the program may run code: one that does is declared, or
+    /// a form may leave one.
+    has_running_attribute: boolean;
     /// Whether a form is, or was, among the items, or code outside every body.
     has_code:      boolean;
     /// Whether a form was refused, or was not decided because the program was, or
@@ -166,7 +169,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], lines: [], calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), has_code: false, has_undecided: false, undecided: [],
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), has_running_attribute: false, has_code: false, has_undecided: false, undecided: [],
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), in_forms: 0,
         };
     }
@@ -230,13 +233,35 @@ type struct Rounds {
         const from: i64 = this.declared.length();
         const count: i64 = this.ctx.module_graph.module_count() as i64;
         this.declared.resize(count, 0);
-        for (mut i: i64 = from; i < count; i++) { this.program.open_module(i as u32, this.ctx.module_graph.get_module(i).def); }
+        for (mut i: i64 = from; i < count; i++) {
+            this.program.open_module(i as u32, this.ctx.module_graph.get_module(i).def);
+            const items: [Node] = this.ctx.module_graph.get_module_ast(i as u32).items();
+            this.has_running_attribute = this.has_running_attribute || items.iterate_references().any((item: &Node) -> boolean { return Rounds::may_run_attribute(*item); });
+        }
         for (module_index in this.ctx.module_graph.topo_order.iter()) {
             if ((module_index as i64) < from) { continue; }
             const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
             const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, pass: CodePass::as_written(), put: null };
-            this.next.push(RoundItems { place: place, within: [], items: OpenItem::each_of(&written.items()) });
+            this.open_items(&written.items(), place, []);
         }
+    }
+
+    /// Whether `item` declares an attribute that runs code, or may leave one that does.
+    private static may_run_attribute(item: Node) -> boolean {
+        const declared: MacroDecl* = DeclarationNode::macro_of(item.as_decl());
+        return CompileTimeForm::in_place_of(item) != null || (declared != null && declared.is_attribute && !declared.is_tag());
+    }
+
+    /// Add `items`, which stand at `place`, the first of them at `within`, to what is
+    /// resolved next, and beside each the code that its attributes run.
+    private open_items(mut &this, items: &[Node], place: ItemPlace, within: [i64]) -> void {
+        if (this.has_running_attribute) {
+            for (mut i: i64 = 0; i < items.length(); i++) {
+                const forms: [Node] = this.ctx.pasting.lowering.forms_beside((*items)[i].as_decl(), place.pass);
+                if (!forms.is_empty()) { this.next.push(RoundItems { place: place, within: Rounds::position_in(&within, i), items: OpenItem::each_of(&forms) }); }
+            }
+        }
+        this.next.push(RoundItems { place: place, within: within, items: OpenItem::each_of(items) });
     }
 
     /// Take the `import` and `export` lines out of what is next, from the one at `from`
@@ -766,7 +791,7 @@ type struct Rounds {
         if (beside.put != null) { own.put = beside.put; }
         const items: [Node] = [beside.item];
         NameResolutionPass::declare_items(this.ctx.names, &items, own.pass, own.put);
-        this.next.push(RoundItems { place: own, within: within, items: OpenItem::each_of(&items) });
+        this.open_items(&items, own, within);
     }
 
     /// Decide the form at `found`, which is the item `id`.
@@ -795,7 +820,7 @@ type struct Rounds {
                             place.environment = Option::Some(left.environment);
                             const within: [i64] = Rounds::position_in(&found.position, k);
                             for (mut b: i64 = 0; b < left.beside.length(); b++) { this.add_beside(&left.beside[b], place, Rounds::position_in(&within, left.items.length() + b)); }
-                            this.next.push(RoundItems { place: place, within: within, items: OpenItem::each_of(&left.items) });
+                            this.open_items(&left.items, place, within);
                         }
                     }
                     Option::None           => { }
@@ -942,7 +967,7 @@ type struct RoundWaits {
             for (open in held.items.iterate_references()) {
                 waits.add_item(rounds, at, open);
                 match (waits.given_any) {
-                    Option::Some(group) if (RoundWaits::asks(rounds, open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
+                    Option::Some(group) if (RoundWaits::asks(rounds, open) || RoundWaits::asks_of_types(open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
                     _                                                       => { }
                 }
                 at++;
@@ -988,6 +1013,10 @@ type struct RoundWaits {
             return each.is_valid() && match (rounds.ctx.defs.kind_of(*each)) { DefKind::Function | DefKind::Method => { true } _ => { false } };
         });
     }
+
+    /// Whether `open` is a form in which code is given a type: that may ask what the
+    /// type implements, or what methods it has.
+    private static asks_of_types(open: &OpenItem) -> boolean { return CompileTimeForm::in_place_of(open.item) != null && open.named.gives_type; }
 
     private add_blocks(mut &this, rounds: &Rounds) -> void {
         for (held in rounds.calls.iterate_references()) {

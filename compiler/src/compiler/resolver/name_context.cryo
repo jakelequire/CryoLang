@@ -5,12 +5,12 @@
 namespace compiler::resolver::name_context;
 
 import compiler::ast::{
-    CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, Directive, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, ImportDecl, ItemInPass, NodeInPass, Stmt, Visibility,
+    CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, Directive, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, ImportDecl, ItemInPass, MacroDecl, NodeInPass, Stmt, Visibility,
 };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, find_best_candidate, ForPass, SourceSpan, Suggestion, SuggestionPart };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
 import compiler::names::{ DeclVisibility, DefId, DefKey, DefKind, DefTable, InternTable, LangItem, SymbolID, SymbolKey, SymbolStr };
-import compiler::resolver::{ AskedName, Declared, DeclaredExtent, NamedDefinitions, Namespace, OpenNames, PlacedNames, PutCode, Resolutions, Resolver, ScopeID, SourcePlace, Symbol, SymbolKind };
+import compiler::resolver::{ AskedAs, AskedName, Declared, DeclaredExtent, NamedDefinitions, Namespace, OpenNames, PlacedNames, PutCode, Resolutions, Resolver, ScopeID, SourcePlace, Symbol, SymbolKind };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
@@ -369,6 +369,13 @@ type struct NameContext {
             const shown: string = this.intern_table.shown(declaring.decl_name());
             return refusal.with_note(f"`{shown}` declares an attribute of this name").help(f"write `import {shown}::{{ {written} }};` to use it here");
         }
+        const bound: SymbolID = this.bound_in(name, module_);
+        const called: DefId = if (bound.is_valid()) { this.resolver.get_symbol(this.resolver.value_target(bound)).def } else { DefId::invalid() };
+        const beside: MacroDecl* = if (called.is_valid()) { DeclarationNode::macro_of(this.declared.declaration_of(called)) } else { null };
+        if (beside != null) {
+            return refusal.with_note_at(f"`{written}` is a macro, which is called: `{written}!(...)`", this.declared.declaration_of(called).name_span)
+                .help_with_example("an attribute is declared with `![` and `]` around its name", f"macro ![{written}] on target: #struct {{ ... }}");
+        }
         mut known: [string] = Directive::built_in();
         for (seen in this.resolver.visible_bindings(this.scope_of(module_)).iter()) {
             const declared: Symbol = this.resolver.get_symbol(this.resolver.declaration_of(seen));
@@ -379,6 +386,19 @@ type struct NameContext {
             Option::Some(best) => { refusal.similar_name(known[best], "attribute", span, fits(known[best])) }
             Option::None       => { refusal }
         };
+    }
+
+    /// `refusal`, of a call of `name`, which nothing that is called has, with what is
+    /// meant where it is an attribute seen from where the resolver stands; none where
+    /// there is no such attribute.
+    with_attribute_called(mut &this, refusal: &Diagnostic, name: SymbolStr) -> Option<Diagnostic> {
+        const bound: SymbolID = this.resolver.attribute_binding(name, this.resolver.current_scope);
+        if (!bound.is_valid()) { return Option::None; }
+        const written: string = this.intern_table.resolve(name);
+        const declared: DeclarationNode* = this.declared.declaration_of(this.resolver.get_symbol(this.resolver.target_in(bound, Namespace::Attribute)).def);
+        const said: String = f"`{written}` is an attribute, which is not called";
+        const told: Diagnostic = if (declared == null) { refusal.with_note(said) } else { refusal.with_note_at(said, declared.name_span) };
+        return Option::Some(told.help(f"write `![{written}]` above the declaration it is for"));
     }
 
     /// What `name` is bound to in `module_` where that is a macro called on a
@@ -476,10 +496,33 @@ type struct NameContext {
         const (module_, scope): (ModulePath, u64) = (this.resolver.current_module_path(), this.resolver.get_current_scope_id());
         for (name in asked) {
             this.resolver.restore_scope(name.module_, name.start.id);
+            match (name.asked_as) {
+                AskedAs::AttributeOf(through) => {
+                    if (!this.refuse_module_too_late(&name, through)) { this.resolver.open_names.asked.push(name); }
+                    continue;
+                }
+                _                             => { }
+            }
             const means: [SymbolID] = this.resolver.meaning_of(&name);
             if (this.resolver.still_means(&name, &means)) { this.resolver.open_names.asked.push(name); } else { this.refuse_too_late(&name, &means); }
         }
         this.resolver.restore_scope(module_, scope);
+    }
+
+    /// Refuse what brings in the module written `through` where that has the attribute
+    /// `asked`; whether it was.
+    private refuse_module_too_late(mut &this, asked: &AskedName, through: string) -> boolean {
+        const seen: ModuleSpellingMatch = this.modules_written_as(Str::new(through), asked.offered_by, ModulePath::none());
+        if (seen.visible != 1) { return false; }
+        const found: SymbolID = this.resolver.attribute_offered(seen.found, asked.name);
+        if (!found.is_valid()) { return false; }
+        const name: string = this.intern_table.resolve(asked.name);
+        const module_: string = this.intern_table.shown(seen.found.decl_name());
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, f"`{module_}` is imported after code that ran has read `![{through}::{name}]`")
+            .at_with_label(asked.written, f"no `{through}` was imported when this was read");
+        this.diagnostics.emit(refusal.with_note_at(f"the attribute `![{name}]` is declared here", this.resolver.get_symbol(found).declaring_span)
+            .help(f"what decides whether a module is imported cannot ask about what names it: write `import {module_};` where nothing decides it"));
+        return true;
     }
 
     /// The refusal of what makes the name `asked` mean `means`.
@@ -499,8 +542,16 @@ type struct NameContext {
                 .help(f"what decides whether `{name}` is declared cannot use the name itself: give one of the two another name, or write in full which one the code means"));
             return;
         }
-        this.diagnostics.emit(Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, f"two modules give `{name}` a meaning, and code that ran has used one of them")
-            .at_with_label(asked.written, used).help(f"write in full which `{name}` the code means"));
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, f"two modules give `{name}` a meaning, and code that ran has used one of them")
+            .at_with_label(asked.written, used);
+        const (first, late): (SymbolID, SymbolID) = this.resolver.tied_with(asked);
+        if (!late.is_valid()) {
+            this.diagnostics.emit(refusal.help(f"write in full which `{name}` the code means"));
+            return;
+        }
+        const (known, other): (string, string) = (this.home_of(first), this.home_of(late));
+        this.diagnostics.emit(refusal.with_note_at(f"this brings in the `{name}` of `{other}` after that", this.resolver.get_symbol(late).declaring_span)
+            .help(f"write in full which one the code means, `{known}::{name}` or `{other}::{name}`"));
     }
 
     /// The module that declares `symbol`, for a message.

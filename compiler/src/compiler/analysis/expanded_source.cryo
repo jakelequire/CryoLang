@@ -479,6 +479,11 @@ type struct CodeFiller {
 
     private replace(mut &this, span: &SourceSpan, text: string) -> void { this.put(this.start(span), this.end(span), [TextPiece::Text(text)]); }
 
+    /// Leave out `directive`, with the space before what it is written on.
+    private leave_out(mut &this, directive: DirectiveNode*) -> void {
+        this.put(this.start(&directive.span), this.past_space(this.end(&directive.span)), []);
+    }
+
     /// Put `piece`, which says something about the text and is none of it, at
     /// `at`.
     private mark(mut &this, at: i64, piece: TextPiece) -> void { this.put(at, at, [piece]); }
@@ -1367,6 +1372,11 @@ type struct CodeFiller {
         return CodePlace::of_code(this.program.codes.length() - 1, nodes);
     }
 
+    /// Whether `form` is a variant of an enum, whose name `$` gives.
+    private names_a_variant(&this, form: CompileTimeForm*) -> boolean {
+        return match (*form) { CompileTimeForm::Code(given, _) => { this.name_inserted(given).is_some() } _ => { false } };
+    }
+
     /// What an f-string says for `e`, where that is known.
     private said_in_text(&this, e: ExpressionNode*) -> Option<string> { return this.program.texts.in_text(&this.known_here(e)?); }
 
@@ -1721,9 +1731,23 @@ type struct CodeFiller {
             this.walk_node(member);
             this.left_member = NodeId::none();
         }
-        // The forms are decided outside that pass.
+        // The forms are decided outside that pass, and what is above a variant is read in
+        // it.
+        const inside: CodePass = this.place.nodes;
+        for (entry in entries.entries.iter()) {
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
+            if (form == null) { continue; }
+            this.place.nodes = outside;
+            if (this.names_a_variant(form)) {
+                const variant: DeclarationNode* = entry.as_decl();
+                this.place.nodes = inside;
+                this.write_given_above(variant, variant.span);
+                for (directive in variant.attached_directives.iter()) { this.walk_directive(directive); }
+                this.place.nodes = outside;
+            }
+            this.walk_node(entry);
+        }
         this.place.nodes = outside;
-        for (entry in entries.entries.iter()) { if (CompileTimeForm::in_place_of(entry) != null) { this.walk_node(entry); } }
         this.write_names(this.start(&entries.span), this.end(&entries.span));
         this.program.named.pop();
         this.entries_at = around;
@@ -1755,6 +1779,17 @@ type struct CodeFiller {
         this.entries_at = around;
     }
 
+    /// Where what follows the item at `span` is written: after the item, and after a
+    /// comment that ends its line, which is about the item.  Code that is filled in
+    /// ends with its last item, and holds no comment after that.
+    private item_end(&this, span: &SourceSpan) -> i64 {
+        const end: i64 = this.statement_end(span);
+        const source: Str = this.text.source.text.as_str();
+        const rest: Str = source.byte_substring(end, source.length());
+        const line: Str = rest.byte_substring(0, rest.find("\n").unwrap_or(rest.length())).trim_end();
+        return if (!this.entries_at.has_location() && line.trim_start().starts_with("//")) { end + line.length() } else { end };
+    }
+
     /// Whether `directive` is written where the code being filled in is, and not
     /// given from above a form around it.
     private is_written_here(&this, directive: DirectiveNode*) -> boolean {
@@ -1763,14 +1798,47 @@ type struct CodeFiller {
             || (directive.span.file == around.file && this.start(&directive.span) >= this.start(around) && this.end(&directive.span) <= this.end(around));
     }
 
+    /// Write the code that the attribute `written`, which `carrier` has, added after
+    /// the item it is on; whether it added any.  What every attribute there added
+    /// keeps their order.
+    private write_added(mut &this, carrier: DeclarationNode*, written: DirectiveNode*) -> boolean {
+        const form: CompileTimeForm* = this.lowering().form_beside(this.place.nodes.of(carrier.id), this.place.nodes.of(written.id)).unwrap_or(null);
+        if (form == null || this.is_template) { return false; }
+        const placed: [HirPlacedEntries] = match (this.placed_by(form, this.place.pass)) {
+            Option::Some(placed) => { placed }
+            Option::None         => { return false; }
+        };
+        if (placed.is_empty()) { return false; }
+        const item: DeclarationNode* = match (*form) {
+            CompileTimeForm::Code(given, _) => { match (given.kind) { ExprKind::Applied(applied) => { applied.item } _ => { return false; } } }
+            _                               => { return false; }
+        };
+        const before: i64 = this.program.undecided;
+        const end: i64 = this.item_end(&item.span);
+        mut pieces: [TextPiece] = [TextPiece::LineEnd];
+        pieces.append(&this.one_by_one(&placed, end));
+        if (this.program.undecided != before) { return false; }
+        this.put(end, end, pieces);
+        return true;
+    }
+
     /// Write above `item`, which a form left out of its entries, the directives
     /// it has from above that form.  Another form gives them on.
     private write_given_directives(mut &this, item: Node) -> void {
         const declaration: DeclarationNode* = item.as_decl();
         if (declaration == null || CompileTimeForm::in_place_of(item) != null) { return; }
-        const at: SourceSpan = SourceSpan::covering(declaration.span, declaration.modifier_span);
+        this.write_given_above(declaration, SourceSpan::covering(declaration.span, declaration.modifier_span));
+    }
+
+    /// Write what `declaration` has from above a form around it, before `at`.
+    private write_given_above(mut &this, declaration: DeclarationNode*, at: SourceSpan) -> void {
         for (directive in declaration.directives_in(this.place.nodes).iter()) {
-            if (!this.is_written_here(directive)) { this.mark(this.start(&at), TextPiece::Text(f"![{directive.to_text()}] ".into_raw())); }
+            if (this.is_written_here(directive) || this.write_added(declaration, directive)) { continue; }
+            mut filler: CodeFiller = this.filler(directive.span.file, this.place);
+            filler.walk_directive(directive);
+            mut written: [TextPiece] = filler.edited(filler.start(&directive.span), filler.end(&directive.span));
+            written.push(TextPiece::Text(" "));
+            this.put(this.start(&at), this.start(&at), written);
         }
     }
 
@@ -1891,11 +1959,21 @@ implement trait Walk for CodeFiller {
     }
 
     /// What is above a form is written above each declaration it leaves, and not there.
+    /// An attribute whose code is written out is not written as well.
     walk_directive_on(mut &this, d: DeclarationNode*, n: DirectiveNode*) -> void {
+        if (this.write_added(d, n)) {
+            this.leave_out(n);
+            return;
+        }
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(d));
+        if (form != null && this.names_a_variant(form)) {
+            // One in a form has what is above it written with the members of the form.
+            if (!this.entries_at.has_location()) { this.walk_directive(n); }
+            return;
+        }
         if (form == null || this.is_template || this.placed_by(form, this.place.pass).is_none()) {
             this.walk_directive(n);
-        } else if (this.is_written_here(n)) { this.replace(&n.span, ""); }
+        } else if (this.is_written_here(n)) { this.leave_out(n); }
     }
 
     /// Code may import what the file has, or what the same code imported before, and

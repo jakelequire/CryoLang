@@ -236,10 +236,13 @@ type enum GivenAnswer {
     Runs(u64);
     InType(u64);
     ThisOf(u64);
-    /// `This` where a type stands, which means the definition.
+    /// `This` where a type stands, which means the definition, and what an attribute
+    /// is written on.
     Enclosing(DefId);
     /// A name is known only once what it is in is checked.
     NamedLater;
+    /// Code is given a type, which it may ask anything of.
+    GivenType;
 }
 
 /// A generic item whose members are being decided.
@@ -291,8 +294,10 @@ type struct NamedDefinitions {
     /// Whether it holds a name that is known only once it is checked, but for those
     /// in the macros it calls.
     names_later: boolean;
+    /// Whether code in it is given a type, and so may ask what that implements.
+    gives_type: boolean;
 
-    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], names_later: false }; }
+    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], names_later: false, gives_type: false }; }
 }
 
 type struct Resolutions {
@@ -326,6 +331,9 @@ private:
     readings:    HashMap<u64, Reading, GlobalAllocator, FnvHasher>;
     /// Each call of a macro that is refused nowhere, by node.
     macro_calls: HashMap<u64, MacroCall, GlobalAllocator, FnvHasher>;
+    /// What each attribute that is used names, its arguments included, for the second
+    /// of the two that wait for it: the item it is on, and what puts its code.
+    attribute_names: HashMap<u64, NamedDefinitions, GlobalAllocator, FnvHasher>;
     /// The declaration of the parameter each argument of a macro's call is
     /// for, by the argument's node, where the call may mean one macro only.
     given_to:    HashMap<u64, NodeInPass, GlobalAllocator, FnvHasher>;
@@ -409,7 +417,7 @@ private:
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
             GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
             GivenAnswer::Enclosing(_)   => { }
-            GivenAnswer::NamedLater     => { }
+            GivenAnswer::NamedLater | GivenAnswer::GivenType => { }
         }
     }
 
@@ -457,6 +465,7 @@ public:
             ungrantable: HashMap::<u64, [i64], GlobalAllocator, FnvHasher>::new(),
             readings: HashMap::<u64, Reading, GlobalAllocator, FnvHasher>::new(),
             macro_calls: HashMap::<u64, MacroCall, GlobalAllocator, FnvHasher>::new(),
+            attribute_names: HashMap::<u64, NamedDefinitions, GlobalAllocator, FnvHasher>::new(),
             given_to: HashMap::<u64, NodeInPass, GlobalAllocator, FnvHasher>::new(),
             sought: HashMap::<u64, SoughtName, GlobalAllocator, FnvHasher>::new(),
             placed: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
@@ -575,15 +584,21 @@ public:
     }
 
     /// The definitions the piece tried since `begin_trial` names.
-    named_in_trial(&this) -> NamedDefinitions {
+    named_in_trial(&this) -> NamedDefinitions { return this.named_since(0); }
+
+    /// Those that the answers of the trial after the first `count` name.
+    private named_since(&this, count: i64) -> NamedDefinitions {
         const trial: &AnswerTrial = match (this.trial.as_reference()) {
             Option::Some(found) => { found }
             Option::None        => { return NamedDefinitions::none(); }
         };
         mut named: NamedDefinitions = NamedDefinitions::none();
-        this.add_named(trial.given[0..trial.given.length()], &named.all);
-        named.names_later = trial.given.iterate_references().any((given: &GivenAnswer) -> boolean { return match (given) { GivenAnswer::NamedLater => { true } _ => { false } }; });
+        const answers: &Slice<GivenAnswer> = trial.given[count..trial.given.length()];
+        this.add_named(answers, &named.all);
+        named.names_later = answers.iter().any((given: GivenAnswer) -> boolean { return match (given) { GivenAnswer::NamedLater => { true } _ => { false } }; });
+        named.gives_type = answers.iter().any((given: GivenAnswer) -> boolean { return match (given) { GivenAnswer::GivenType => { true } _ => { false } }; });
         for (extent in trial.made_of.iterate_references()) {
+            if (extent.first < count) { continue; }
             this.add_named(trial.given[extent.first..extent.end], match (extent.part) {
                 MadeOf::Run      => { &named.by_runs }
                 MadeOf::Value    => { &named.by_values }
@@ -591,6 +606,24 @@ public:
             });
         }
         return named;
+    }
+
+    /// Keep what the attribute `node` names: what was answered after the first `count`.
+    keep_attribute_names(mut &this, node: NodeInPass, count: i64) -> void { this.attribute_names.insert(node.position(), this.named_since(count)); }
+
+    /// Say that what is resolved names all that the attribute `node` does, which was
+    /// answered before.
+    name_attribute_again(mut &this, node: NodeInPass) -> void {
+        const (all, by_constants, names_later, gives_type): ([DefId], [DefId], boolean, boolean) = match (this.attribute_names.get_reference(&node.position())) {
+            Option::Some(known) => { (known.all.clone(), known.by_constants.clone(), known.names_later, known.gives_type) }
+            Option::None        => { return; }
+        };
+        for (each in all.iter()) { this.note(GivenAnswer::Enclosing(each)); }
+        const count: i64 = this.given_in_trial();
+        for (each in by_constants.iter()) { this.note(GivenAnswer::Enclosing(each)); }
+        this.made_of(count, MadeOf::Constant);
+        if (names_later) { this.note(GivenAnswer::NamedLater); }
+        if (gives_type) { this.give_type(); }
     }
 
     /// Add the definitions that `answers` name to `named`.
@@ -1009,6 +1042,14 @@ public:
         this.use_attribute(node, call);
     }
 
+    /// Say that what is being resolved runs the code of `attribute` for `target`, which
+    /// it is written on: it is about that, whether or not the code names it.
+    apply_attribute(mut &this, attribute: DefId, target: DefId) -> void {
+        this.runs_here.macros.push(attribute);
+        this.note(GivenAnswer::Enclosing(attribute));
+        this.note(GivenAnswer::Enclosing(target));
+    }
+
     /// Record what `call` says is given to what `node` calls, or uses as an attribute,
     /// which runs nothing.
     use_attribute(mut &this, node: NodeInPass, call: MacroCall) -> void {
@@ -1047,6 +1088,9 @@ public:
         this.runs_here.names_later = true;
         this.note(GivenAnswer::NamedLater);
     }
+
+    /// Say that code whose names are being resolved is given a type.
+    give_type(mut &this) -> void { this.note(GivenAnswer::GivenType); }
 
     /// Say that the names resolved since `open_body` are those of the body of
     /// the function or the macro `declaration`, which is written in code that
