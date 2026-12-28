@@ -131,6 +131,10 @@ implement enum NameOwner {
             _                                                                                     => { InsertedAs::Name }
         };
     }
+
+    /// Whether it may be the name of any declaration: it is no part of one itself,
+    /// and no member of what the code before it says.
+    may_be_any(&this) -> boolean { return match (this) { NameOwner::AroundIt(_) | NameOwner::Module(_) => { true } _ => { false } }; }
 }
 
 /// A name that stands for that of a type, whatever else is called so.
@@ -188,10 +192,24 @@ type struct PutCode {
 type struct WrittenRuns {
     /// Whether it holds such code itself.
     holds_one: boolean;
+    /// Whether it holds a name that is known only once it is checked, which may be
+    /// that of any declaration: one `$` inserts, or one in code that a run gives.
+    names_later: boolean;
     /// The macros it calls, whose code stands in it.
     macros:    [DefId];
 
-    static none() -> WrittenRuns { return WrittenRuns { holds_one: false, macros: [] }; }
+    static none() -> WrittenRuns { return WrittenRuns { holds_one: false, names_later: false, macros: [] }; }
+
+    /// Add what `other` says, each macro once.
+    add(mut &this, other: Option<&WrittenRuns>) -> void {
+        const added: &WrittenRuns = match (other) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        this.holds_one = this.holds_one || added.holds_one;
+        this.names_later = this.names_later || added.names_later;
+        for (called in added.macros.iter()) { if (!this.macros.contains(&called)) { this.macros.push(called); } }
+    }
 }
 
 /// The definitions the brace entries of one import name: `definitions[k]`
@@ -220,6 +238,8 @@ type enum GivenAnswer {
     ThisOf(u64);
     /// `This` where a type stands, which means the definition.
     Enclosing(DefId);
+    /// A name is known only once what it is in is checked.
+    NamedLater;
 }
 
 /// A generic item whose members are being decided.
@@ -268,8 +288,11 @@ type struct NamedDefinitions {
     /// Those named by code that runs for the item's own constants, which its
     /// lengths may be made of.
     by_constants: [DefId];
+    /// Whether it holds a name that is known only once it is checked, but for those
+    /// in the macros it calls.
+    names_later: boolean;
 
-    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [] }; }
+    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], names_later: false }; }
 }
 
 type struct Resolutions {
@@ -386,6 +409,7 @@ private:
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
             GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
             GivenAnswer::Enclosing(_)   => { }
+            GivenAnswer::NamedLater     => { }
         }
     }
 
@@ -558,6 +582,7 @@ public:
         };
         mut named: NamedDefinitions = NamedDefinitions::none();
         this.add_named(trial.given[0..trial.given.length()], &named.all);
+        named.names_later = trial.given.iterate_references().any((given: &GivenAnswer) -> boolean { return match (given) { GivenAnswer::NamedLater => { true } _ => { false } }; });
         for (extent in trial.made_of.iterate_references()) {
             this.add_named(trial.given[extent.first..extent.end], match (extent.part) {
                 MadeOf::Run      => { &named.by_runs }
@@ -787,6 +812,7 @@ public:
     /// Record that what `$` inserts at `node` is a name, to be looked up as
     /// `sought` says.
     seek(mut &this, node: NodeInPass, sought: SoughtName) -> void {
+        if (sought.owner.may_be_any()) { this.name_later(); }
         this.sought.insert(Resolutions::slot(node, this.names.length(), "a name to look up") as u64, sought);
         this.note(GivenAnswer::Sought(node.position()));
     }
@@ -1009,13 +1035,20 @@ public:
     /// while compiling.
     note_run(mut &this) -> void { this.runs_here.holds_one = true; }
 
+    /// Say that the code whose names are being resolved holds one that is known only
+    /// once that code is checked.
+    name_later(mut &this) -> void {
+        this.runs_here.names_later = true;
+        this.note(GivenAnswer::NamedLater);
+    }
+
     /// Say that the names resolved since `open_body` are those of the body of
     /// the function or the macro `declaration`, which is written in code that
     /// runs what `around`, given by `open_body`, says.
     close_body(mut &this, declaration: NodeInPass, around: WrittenRuns) -> void {
         mut found: WrittenRuns = around;
         mem::swap(&found, &this.runs_here);
-        if (found.holds_one || !found.macros.is_empty()) {
+        if (found.holds_one || found.names_later || !found.macros.is_empty()) {
             this.runs.insert(declaration.position(), found);
             this.note(GivenAnswer::Runs(declaration.position()));
         }
