@@ -7,12 +7,12 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, BlockStmt, CodePass, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, MatchArmNode, MemberAccessExpr, NameOfPass,
+    annotation_span, BlockStmt, CodePass, cryo_ast_arena_alloc, DeclarationNode, DeclKind, ExpressionNode, ExprKind, ImplBlock, MatchArmNode, MemberAccessExpr, NamedAnnotation, NameOfPass,
     Node, NodeId, NodeRun, Pattern, PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Token, TokenType };
-import compiler::names::{ LangItem, };
+import compiler::names::{ LangItem, SymbolStr };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
@@ -688,8 +688,14 @@ implement enum DecidesCode {
 
 /// What may stand where `$` inserts something in items.
 type enum InsertedPart with [Eq] {
-    /// A name, and nothing else.
+    /// A name, which no word of the language is.
     Name;
+    /// The name of a member, or what a path goes through: any word may be one.
+    Member;
+    /// The name of a function or a macro that is declared.
+    Function;
+    /// The name of a value that is declared.
+    Value;
     /// A type, or a text that names one.
     Type;
     /// The type that methods are implemented for, or a text that names it.
@@ -725,6 +731,68 @@ type struct AwaitedImplementation {
     declared: DeclarationNode*;
     entry:    DerivedTrait;
     asked:    LangItem;
+}
+
+/// An implementation that a form may leave among a file's items, by the last name
+/// of its type and of its trait: empty for one that is not known, and for the trait
+/// of a block that gives methods alone.
+type struct ImplementationToCome {
+    target:      SymbolStr;
+    given_trait: SymbolStr;
+
+    static of(block: ImplBlock*, pass: CodePass) -> ImplementationToCome {
+        mut has_arguments: boolean = false;
+        const named: NamedAnnotation* = TypeAnnotation::spelled_name(block.trait_annotation, &has_arguments);
+        return ImplementationToCome {
+            target:      block.target_type.known(pass).unwrap_or(SymbolStr::empty()),
+            given_trait: if (named == null) { SymbolStr::empty() } else { named.path.segments[named.path.length() - 1].name.known(pass).unwrap_or(SymbolStr::empty()) },
+        };
+    }
+}
+
+/// What the items that a form may leave among a file's declare.
+type struct NamesToCome {
+    written:  [SymbolStr];
+    /// Whether one may have a name that is not written: code makes it, or gives the
+    /// item.
+    has_made: boolean;
+    /// The implementations among them.
+    given:    [ImplementationToCome];
+    /// Whether there may be one that is not written.
+    has_given: boolean;
+
+    static none() -> NamesToCome { return NamesToCome { written: [], has_made: false, given: [], has_given: false }; }
+
+    /// Add what `item` declares in `pass`.
+    add(mut &this, item: Node, pass: CodePass) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
+        if (form != null) {
+            const is_code: boolean = match (*form) { CompileTimeForm::Code(_, _) => { true } _ => { false } };
+            this.has_made = this.has_made || is_code;
+            this.has_given = this.has_given || is_code;
+            for (list in form.lists().iter()) { for (entry in list.entries.iter()) { this.add(entry, pass); } }
+            return;
+        }
+        const declaration: DeclarationNode* = item.as_decl();
+        if (declaration == null) { return; }
+        match (declaration.kind) {
+            DeclKind::Extern(block)    => { for (listed in block.functions.iterate_references()) { this.add(Node::Decl(listed.in_any()), pass); } }
+            DeclKind::Intrinsic(given) => { this.written.push(given.name); }
+            DeclKind::Destructure(_)   => { this.has_made = true; }
+            DeclKind::Impl(block)      => { this.given.push(ImplementationToCome::of(block, pass)); }
+            _                          => {
+                match (DeclarationNode::name_of(declaration)) {
+                    Option::Some(name) => {
+                        match (name.known(pass)) {
+                            Option::Some(known) => { this.written.push(known); }
+                            Option::None        => { this.has_made = true; }
+                        }
+                    }
+                    Option::None       => { }
+                }
+            }
+        }
+    }
 }
 
 /// What the braces of a form hold: entries of the list the form stands in.

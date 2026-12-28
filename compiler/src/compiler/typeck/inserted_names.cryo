@@ -12,6 +12,7 @@ import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirRun, HirSegment, HirStanding };
 import compiler::lex::{ Lexer, TokenType };
 import compiler::names::{ DefId, SymbolStr };
+import compiler::parser::{ Parser };
 import compiler::resolver::{ InsertedAs, NameOwner };
 import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedInPlace, InsertedRun };
 import compiler::types::{ CompileTimeValue, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
@@ -44,7 +45,11 @@ implement struct BodyChecker {
                 const may_be_code: boolean = stands_alone || (match (sought) { NameOwner::InItems(InsertedPart::Variant) => { true } _ => { false } });
                 match (this.piece_given(run)?) {
                     CodeValue::Code(code) if (may_be_code) => { return Option::Some(InsertedInPlace::Other(HirStanding::Code(this.placed(&code)))); }
-                    _                                       => { return Option::Some(InsertedInPlace::Name(this.name_of_piece(run, called, stands_alone, span)?)); }
+                    _                                       => {
+                        const name: SymbolStr = this.name_of_piece(run, called, stands_alone, span)?;
+                        if (!this.is_name(&String::from(this.ctx.resolve_str(name)), sought, span)) { return Option::None; }
+                        return Option::Some(InsertedInPlace::Name(name));
+                    }
                 }
             }
             InsertedRun::Text(written) => {
@@ -195,9 +200,15 @@ implement struct BodyChecker {
             CodeValue::Type(_) if (stands_alone)        => { f"to ask the type something, leave out the `$`: `{written}.text()`".into_raw() }
             CodeValue::Type(_) | CodeValue::Row(_)     => { "" }
             CodeValue::Code(_)                         => { f"the name that code is, is its text: `(${written}.text())`".into_raw() }
-            CodeValue::Field(_, _) if (stands_alone)    => { f"a field is read from a value: `value.{inserted}`".into_raw() }
-            CodeValue::Function(_, _) if (stands_alone) => { f"a method is called on a value: `value.{inserted}()`".into_raw() }
-            CodeValue::Variant(owner, _) if (stands_alone) => { f"a variant is written after its enum: `{this.short_name(owner)}::{inserted}`".into_raw() }
+            CodeValue::Field(_, _) if (stands_alone)    => {
+                f"a field is read from a value: `value.{inserted}`; to ask the field something, leave out the `$`: `{written}.name`".into_raw()
+            }
+            CodeValue::Function(_, _) if (stands_alone) => {
+                f"a method is called on a value: `value.{inserted}()`; to ask the method something, leave out the `$`: `{written}.name`".into_raw()
+            }
+            CodeValue::Variant(owner, _) if (stands_alone) => {
+                f"a variant is written after its enum: `{this.short_name(owner)}::{inserted}`; to ask the variant something, leave out the `$`: `{written}.name`".into_raw()
+            }
             _                                          => {
                 const name: string = this.named_by(CodeQuestions { ctx: this.ctx }, this.piece_number(run)?);
                 return if (name == "") { Option::None } else { Option::Some(this.ctx.intern_table.intern(name)) };
@@ -225,7 +236,7 @@ implement struct BodyChecker {
     /// The name of the piece `number` of the program `asked` is about; "" for one
     /// with none.
     private named_by(&this, asked: CodeQuestions, number: u64) -> string {
-        return match (asked.answer(CodeQuestion::Name, number, 0)) {
+        return match (asked.answer(CodeQuestion::Name, number, 0, SourceSpan::none())) {
             CodeAnswer::Text(name) => { name }
             _                      => { "" }
         };
@@ -274,25 +285,27 @@ implement struct BodyChecker {
 
     private short_name(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
 
-    /// Whether `written`, a text that `$` at `span` inserts, can be a name
-    /// that is looked up as `sought` says; refused where it cannot.
+    /// Whether `text`, which `$` at `span` inserts as a name, can be one that is
+    /// looked up as `sought` says; refused where it cannot.
     private is_name(&this, text: &String, sought: &NameOwner, span: SourceSpan) -> boolean {
         const written: string = text.as_c_string();
         mut fits: boolean = written.length() as i64 == text.length() as i64 && written.length() > 0 && Lexer::is_identifier_start(written[0]);
         for (mut i: i64 = 1; i < written.length() as i64; i++) { fits = fits && Lexer::is_identifier_continue(written[i]); }
-        // A member may be called by a word of the language, and a primitive type is.
+        // What a word of the language may name is what it may where it is written.
         const word: TokenType = if (fits) { TokenType::from_keyword(Keyword::new(written)) } else { TokenType::Unknown };
-        const is_word: boolean = word != TokenType::Unknown && match (sought.stands_as()) {
-            InsertedAs::Value => { true }
-            InsertedAs::Name  => { false }
-            InsertedAs::Type  => { !word.is_primitive_type() }
+        const is_word: boolean = word != TokenType::Unknown && match (sought) {
+            NameOwner::InItems(part)                  => { !Parser::names(word, part) }
+            NameOwner::AroundIt(_)                    => { !Parser::names(word, InsertedPart::Value) }
+            NameOwner::BeforeIt | NameOwner::Module(_) => { false }
         };
         if (fits && !is_word) { return true; }
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
             if (written.length() == 0) { String::from("`$` makes a name here, and the text is empty") }
             else { if (is_word) { f"`$` makes a name here, and `{written}` is a word of the language" } else { f"`$` makes a name here, and `{written}` is not one" } });
-        refusal = refusal.at_with_label(span, "the text is put together here");
-        this.ctx.emit_diagnostic(if (is_word) { refusal } else { refusal.help("a name is made of letters, digits and `_`, and does not start with a digit") });
+        refusal = refusal.at_with_label(span, "the name is made here");
+        this.ctx.emit_diagnostic(refusal.help(if (is_word) { f"make another name here, such as `{written}_`" } else {
+            String::from("a name is made of letters, digits and `_`, and does not start with a digit")
+        }));
         return false;
     }
 

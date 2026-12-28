@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasDeclRef, AliasPathRef, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
@@ -309,7 +309,7 @@ type struct NameResolver {
             } else if (defaulted != null) {
                 this.refuse_parameter_after_default(gp_decl, defaulted);
             }
-            const prior_id: SymbolID = this.resolver.type_binding(gp.name.spelling(this.pass), this.resolver.current_scope);
+            const prior_id: SymbolID = this.resolver.type_parameter(gp.name.spelling(this.pass), this.resolver.current_scope);
             if (prior_id.is_valid()) {
                 const prior: Symbol = this.resolver.get_symbol(prior_id);
                 if (prior.kind == SymbolKind::GenericParam) {
@@ -1776,11 +1776,15 @@ type struct NameResolver {
         return angle != null && this.type_and_no_value(angle.right).is_some();
     }
 
+    /// Say that the names looked up from here on are written at `span`.
+    asks_at(&this, span: SourceSpan) -> void { this.resolver.open_names.written = this.pass.at(span); }
+
     /// The type - a declared one, a primitive or a type parameter - `written`
     /// names in this scope; none when it is no name alone, or names a value.
     type_and_no_value(&this, written: ExpressionNode*) -> Option<Res> {
         const name: IdentifierExpr* = ExpressionNode::identifier_of(written);
         if (name == null) { return Option::None; }
+        this.asks_at(written.span);
         if (this.resolver.lookup_value(name.name, this.resolver.current_scope).is_valid()) { return Option::None; }
         const path: WrittenPath = WrittenPath::single(WrittenName::spelled(name.name), written.span);
         const answer: Res = match (this.type_spelling_res(&path, written.span)) {
@@ -3005,6 +3009,7 @@ type struct NameResolver {
         const name: SymbolStr = path.spelling(this.resolver.intern_table, this.pass);
         const written: string = this.resolver.intern_table.resolve(name);
         if (written.length() == 0) { return ResSlot::Pending; }
+        this.asks_at(span);
         const qualified: boolean = path.length() > 1;
 
         // A primitive names a builtin rather than a declaration, so the bare
@@ -3235,7 +3240,7 @@ type struct NameResolver {
                       label: string) -> void {
         if (ann == null) { return; }
         mut generic: boolean = false;
-        const named: NamedAnnotation* = NameResolver::spelled_name(ann, &generic);
+        const named: NamedAnnotation* = TypeAnnotation::spelled_name(ann, &generic);
         if (named == null || !this.trait_named(named).is_valid()) { return; }
         const at: SourceSpan = if (span.has_location()) { span } else { annotation_span(ann) };
         this.ctx.resolutions.restate(this.pass.of(named.id), Res::Err);
@@ -3255,25 +3260,6 @@ type struct NameResolver {
         d = d.help(fmt::format("to accept any type that implements `%s`, use a bounded type parameter: `function f<T>(p: %s) where T: %s`",
             name, param, shown));
         this.ctx.diagnostics.emit(d);
-    }
-
-    /// The name a type spelling is written with - `Shape`, or the base of
-    /// `Conv<i64>`, in which case `out_generic` is set - or null for any
-    /// other shape.
-    static spelled_name(ann: TypeAnnotation*, out_generic: mut boolean*) -> NamedAnnotation* {
-        *out_generic = false;
-        if (ann == null) { return null; }
-        return match (*ann) {
-            TypeAnnotation::Named(n)   => { n }
-            TypeAnnotation::Generic(g) => {
-                *out_generic = true;
-                match (*g.base) {
-                    TypeAnnotation::Named(bn) => { bn }
-                    _                         => { null }
-                }
-            }
-            _ => { null }
-        };
     }
 
     /// The trait `named` names, as the name layer answered it; invalid when
@@ -3366,7 +3352,7 @@ type struct NameResolver {
     /// again here.
     refuse_object_of_non_trait(&this, o: ObjectAnnotation*) -> void {
         mut generic: boolean = false;
-        const named: NamedAnnotation* = NameResolver::spelled_name(o.trait_annotation, &generic);
+        const named: NamedAnnotation* = TypeAnnotation::spelled_name(o.trait_annotation, &generic);
         if (named != null) {
             const def: DefId = this.trait_named(named);
             if (def.is_valid()) {
@@ -3525,6 +3511,7 @@ type struct NameResolver {
     /// Answer the struct literal `e` with the type its path names where it is
     /// written.
     answer_struct_literal(mut &this, e: ExpressionNode*, node: StructExpr*) -> void {
+        this.asks_at(e.span);
         // Resolve struct type name
         const type_sym: SymbolID = this.resolver.type_binding(
             node.type_path.spelling(this.resolver.intern_table, this.pass), this.resolver.current_scope);
@@ -3720,11 +3707,8 @@ type struct NameResolver {
     /// a second one that the arm's body could never name.
     declare_pattern_binding(mut &this, name: SymbolStr, span: SourceSpan) -> SymbolID {
         if (this.in_alternative) {
-            const held: SymbolID = this.resolver.lookup_value(name, this.resolver.current_scope);
-            if (held.is_valid()
-                    && this.resolver.get_symbol(held).scope_id.id == this.resolver.current_scope.id) {
-                return held;
-            }
+            const held: SymbolID = this.resolver.rib_binding(this.resolver.get_scope(this.resolver.current_scope), name, Namespace::Value);
+            if (held.is_valid()) { return held; }
         }
         return this.resolver.declare_variable(name, span, false, SymbolVisibility::Private);
     }
@@ -3897,6 +3881,7 @@ type struct NameResolver {
         inside.in_macro = this.in_macro;
         inside.typed_in_macro.append(&this.typed_in_macro);
         const before: DeclaredSoFar = this.ctx.declared_so_far();
+        const asked: i64 = this.resolver.open_names.asked.length();
         const said: Option<CheckAround> = if (code.is_open()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None };
         const deferred: boolean = this.ctx.resolutions.defer(true);
         this.resolver.enter_scope(ScopeKind::Block, "<code>", code.list.span);
@@ -3911,7 +3896,10 @@ type struct NameResolver {
         this.resolver.exit_scope();
         this.ctx.resolutions.defer(deferred);
         match (said) {
-            Option::Some(around) => { this.ctx.diagnostics.end_check(around); }
+            Option::Some(around) => {
+                this.ctx.diagnostics.end_check(around);
+                this.resolver.open_names.take_since(asked);
+            }
             Option::None         => { }
         }
         this.ctx.take_back_to(&before);
@@ -3943,6 +3931,15 @@ type struct NameResolver {
         return names;
     }
 
+    /// Leave the name `e` to be looked up where the code it is in is put.  It is
+    /// asked here again then, so what was asked after the first `asked` questions
+    /// decides nothing.
+    private read_where_put(mut &this, e: ExpressionNode*, node: IdentifierExpr*, asked: i64) -> void {
+        this.resolver.open_names.take_since(asked);
+        this.ctx.resolutions.read_as(this.pass.of(e.id), Reading::WherePut(this.callee == e));
+        this.stamp_type_argument_list(&node.generic_args);
+    }
+
     /// What a bare name written in a pattern compares against, or `Pending`
     /// when it is a fresh binding.  The name is asked in the value namespace
     /// where the pattern is written - the question an identifier in an
@@ -3953,13 +3950,12 @@ type struct NameResolver {
     /// value and every arm after it would be dead.  A local of the same name
     /// is found first and shadows the constant, so the pattern binds.
     pattern_constant(mut &this, name: SymbolStr, span: SourceSpan) -> ResSlot {
-        const bound: SymbolID = this.resolver.lookup_value(name, this.resolver.current_scope);
+        this.asks_at(span);
+        const bound: SymbolID = this.resolver.constant_binding(name, this.resolver.current_scope);
         if (!bound.is_valid()) { return ResSlot::Pending; }
-        const target: SymbolID = this.resolver.value_target(bound);
-        if (this.resolver.get_symbol(target).kind != SymbolKind::Constant) { return ResSlot::Pending; }
         this.resolver.note_use(bound);
         if (this.refuse_ambiguous_import(bound, name, span)) { return ResSlot::Answered(Res::Err); }
-        return this.bare_name_res(target);
+        return this.bare_name_res(this.resolver.value_target(bound));
     }
 
     /// Refuse a value name two imports from different modules bind, and say
@@ -4337,6 +4333,26 @@ type struct NameResolver {
         this.ctx.open_imports.get_or_insert(this.pass.of(decl.id).position(), []).push(BoundImport { entry: entry, offered: offered });
     }
 
+    /// Say that the line `node` brings in what forms may still declare in `imported`,
+    /// and in the modules it passes on.
+    private show_names_to_come(mut &this, node: ImportDecl*, imported: ModulePath) -> void {
+        if (this.resolver.open_names.is_empty()) { return; }
+        mut offering: [ModulePath] = [imported];
+        offering.append(&this.ctx.module_graph.reexport_closure(imported));
+        const here: ScopeID = this.resolver.current_scope;
+        for (module_ in offering.iter()) {
+            const from: ScopeID = this.ctx.scope_of(module_);
+            if (node.style == ImportStyle::Wildcard) {
+                this.resolver.open_names.show(here, ShownNames { from: from, named: SymbolStr::empty(), shown_as: SymbolStr::empty(), is_passed_on: node.is_export });
+            }
+            for (mut i: i64 = 0; i < node.specific_imports.length(); i++) {
+                const alias: SymbolStr = node.specific_aliases[i];
+                const named: SymbolStr = node.specific_imports[i];
+                this.resolver.open_names.show(here, ShownNames { from: from, named: named, shown_as: if (alias.is_empty()) { named } else { alias }, is_passed_on: node.is_export });
+            }
+        }
+    }
+
     /// Bind what the line `decl` brings in.  While an entry `Waits` the line is
     /// read again in each round, and binds then what its module offers since.
     process_import(mut &this, decl: DeclarationNode*, node: ImportDecl*) -> void {
@@ -4390,6 +4406,7 @@ type struct NameResolver {
                 this.resolver.current_module_path(), imported, node.alias);
         }
 
+        if (imported_idx >= 0) { this.show_names_to_come(node, imported); }
         const exports: [SymbolID] = this.resolver.get_exports(imported);
         const is_read_again: boolean = this.ctx.open_imports.contains_key(&this.pass.of(decl.id).position());
         if (this.unknown == UnknownName::Waits) { this.ctx.open_imports.get_or_insert(this.pass.of(decl.id).position(), []); }
@@ -5085,14 +5102,15 @@ implement trait Walk for struct NameResolver {
         // an answer, and when a module holds both a type and a function under
         // the leaf the function is what `Color(5)` names, whichever was
         // declared first.
+        this.asks_at(e.span);
+        const asked: i64 = this.resolver.open_names.asked.length();
         mut sym_id: SymbolID = this.resolver.lookup_value(
             node.name, this.resolver.current_scope);
         // A macro is known where its call is written.
         if (sym_id.is_valid() && this.macro_callee != e && this.resolver.is_around_text(node.name, sym_id, this.resolver.current_scope)
                 && !this.names_macro(this.resolver.get_symbol(this.resolver.value_target(sym_id)).def)) {
             if (this.in_placed || this.put == null) {
-                this.ctx.resolutions.read_as(this.pass.of(e.id), Reading::WherePut(this.callee == e));
-                this.stamp_type_argument_list(&node.generic_args);
+                this.read_where_put(e, node, asked);
                 return;
             }
             sym_id = SymbolID::invalid();
@@ -5110,8 +5128,7 @@ implement trait Walk for struct NameResolver {
             }
             // What code that is put somewhere later names may be there.
             if (this.in_placed && this.macro_callee != e) {
-                this.ctx.resolutions.read_as(this.pass.of(e.id), Reading::WherePut(this.callee == e));
-                this.stamp_type_argument_list(&node.generic_args);
+                this.read_where_put(e, node, asked);
                 return;
             }
             if (is_put) {
@@ -5167,6 +5184,7 @@ implement trait Walk for struct NameResolver {
             this.stamp_annotation_tree(node.impl_trait);
             return;
         }
+        this.asks_at(e.span);
         const outside: boolean = this.defer_for(&DecidesCode::written_in(e));
         if (!this.stamp_this_scope(e, node)) {
             // The scope's segments, spelled as one: the type door's question
@@ -5973,8 +5991,16 @@ type struct OpenItem {
     position:    i64;
     /// Whether each name in it is answered.
     is_resolved: boolean;
-    /// What it names, once it is resolved while others wait.
+    /// What it names, once each name in it is known.
     named:       NamedDefinitions;
+    /// The names in it that a form may still give another meaning: they are known,
+    /// and answered only once none may, or it cannot wait for that.  Empty where
+    /// one is not known.
+    asked:       [AskedName] = [];
+    /// Whether it cannot.
+    cannot_wait: boolean = false;
+    /// Whether it is lowered in this round.
+    goes_ahead:  boolean = false;
     /// Whether a form cannot be decided without it.
     is_wanted:   boolean;
     /// The blocks that the calls among declarations in it are given.
@@ -6314,10 +6340,11 @@ type struct NameResolutionPass {
     /// Resolve the names of those of `items`, of the module stood in, that are
     /// not, in order; one that names what is not declared is `unknown`, and is
     /// left as though it had not been met unless that is refused.  An import is
-    /// read again as long as anything waits.  The items see the names at `place`,
+    /// read again as long as anything waits.  Where `only_let_go`, those that cannot
+    /// wait are.  The items see the names at `place`,
     /// and those of the module where that is none; `pass` is the one over the code
     /// that holds them, and `put` the code they are in.
-    static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName) -> void {
+    static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName, only_let_go: boolean) -> void {
         const around: CodePass = ctx.read(pass);
         mut resolver: NameResolver = NameResolver::new(ctx);
         resolver.unknown = unknown;
@@ -6330,7 +6357,7 @@ type struct NameResolutionPass {
         }
         for (mut i: i64 = 0; i < items.length(); i++) {
             const open: mut OpenItem* = &(*items)[i];
-            if (open.is_resolved) { continue; }
+            if (open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
             if (DeclarationNode::import_of(open.item.as_decl()) != null) {
                 const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
                 resolver.resolve_item(open.item);
@@ -6354,23 +6381,23 @@ type struct NameResolutionPass {
             resolver.resolve_item(open.item);
             resolver.check_param_projections();
             const only_follows: boolean = ctx.only_follows(&trial);
-            match (ctx.end_trial(trial)) {
-                Option::Some(named) => {
-                    open.is_resolved = true;
-                    open.given = [];
-                    open.given.append(&ctx.blocks_given);
-                    open.named = named;
-                    // What it declares itself is known with it.
-                    if (!open.named.by_values.is_empty()) {
-                        const own: [DefId] = NameResolutionPass::declared_by(ctx, open.item, pass);
-                        open.named.by_values.retain((each: &DefId) -> boolean { return !own.contains(each) && !own.contains(&ctx.defs.parent_of(*each)); });
-                    }
+            const { named: named, is_known: is_known, is_kept: is_kept, asked: asked }: TrialEnd = ctx.end_trial(trial, open.cannot_wait);
+            open.asked = [];
+            if (is_known) {
+                open.is_resolved = is_kept;
+                open.asked = asked;
+                open.given = [];
+                open.given.append(&ctx.blocks_given);
+                open.named = named;
+                // What it declares itself is known with it.
+                if (!open.named.by_values.is_empty()) {
+                    const own: [DefId] = NameResolutionPass::declared_by(ctx, open.item, pass);
+                    open.named.by_values.retain((each: &DefId) -> boolean { return !own.contains(each) && !own.contains(&ctx.defs.parent_of(*each)); });
                 }
-                Option::None if (unknown == UnknownName::Unsaid && open.is_wanted && !only_follows) => {
-                    resolver.resolve_item(open.item);
-                    open.is_resolved = true;
-                }
-                Option::None        => { }
+            }
+            if (!is_known && unknown == UnknownName::Unsaid && open.is_wanted && !only_follows) {
+                resolver.resolve_item(open.item);
+                open.is_resolved = true;
             }
         }
         resolver.check_param_projections();
@@ -6379,8 +6406,10 @@ type struct NameResolutionPass {
     }
 
     /// Resolve again the names in `given`, one of which was missing, and is
-    /// `unknown`: what they name.
-    static resolve_given(ctx: mut NameContext*, given: &GivenBlock, unknown: UnknownName) -> NamedDefinitions {
+    /// `unknown`, or may have meant something else.  It is left so where one still
+    /// may and it can wait for that.
+    static resolve_given(ctx: mut NameContext*, given: &GivenBlock, unknown: UnknownName, cannot_wait: boolean) -> TrialEnd {
+        const seen: Option<NamesOfBlock> = ctx.resolutions.names_of_block(given.pass.of(given.block.id));
         const around: CodePass = ctx.read(given.pass);
         mut resolver: NameResolver = NameResolver::new(ctx);
         const outside: SourcePlace = resolver.place();
@@ -6393,25 +6422,21 @@ type struct NameResolutionPass {
         resolver.this_means = given.place.this_means;
         ctx.resolver.restore_scope(given.place.module, given.place.scope);
         const deferred: boolean = ctx.resolutions.defer(true);
-        mut named: NamedDefinitions = NamedDefinitions::none();
+        mut end: TrialEnd = TrialEnd { named: NamedDefinitions::none(), is_known: false, is_kept: false, asked: [] };
         mut is_said: boolean = unknown == UnknownName::Refused || unknown == UnknownName::Circular;
         if (!is_said) {
             const trial: NameTrial = ctx.begin_trial();
             resolver.walk_given_block(given);
             const only_follows: boolean = ctx.only_follows(&trial);
-            match (ctx.end_trial(trial)) {
-                Option::Some(found) => { named = found; }
-                Option::None        => {
-                    ctx.resolutions.lack_names(given.pass.of(given.block.id));
-                    is_said = unknown == UnknownName::Unsaid && !only_follows;
-                }
-            }
+            end = ctx.end_trial(trial, cannot_wait);
+            is_said = !end.is_known && unknown == UnknownName::Unsaid && !only_follows;
+            if (!end.is_kept) { ctx.resolutions.leave_unresolved(given.pass.of(given.block.id), &seen); }
         }
         if (is_said) { resolver.walk_given_block(given); }
         ctx.resolutions.defer(deferred);
         ctx.resolver.restore_scope(outside.module, outside.scope);
         ctx.read(around);
-        return named;
+        return end;
     }
 
     /// The definitions `item`, of the module stood in, declares in `pass`.

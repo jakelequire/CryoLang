@@ -350,6 +350,7 @@ implement struct NameResolver {
         const made: Option<CodeKind> = ExpressionNode::code_of_text(e);
         if (made.is_some()) { return Option::Some(CodeQuestion::Parse(made.unwrap())); }
         const name: IdentifierExpr* = ExpressionNode::identifier_of(node.callee);
+        this.asks_at(node.callee.span);
         if (name == null || this.names_own(name.name)) { return Option::None; }
         return CodeFunction::named(this.resolver.intern_table.resolve(name.name));
     }
@@ -466,6 +467,7 @@ implement struct NameResolver {
 
     /// Whether `e` is a name that has a value here.
     private names_value(&this, e: ExpressionNode*) -> boolean {
+        this.asks_at(e.span);
         return match (e.kind) {
             ExprKind::Identifier(name) => { this.resolver.lookup_value(name.name, this.resolver.current_scope).is_valid() }
             _                          => { false }
@@ -1176,10 +1178,21 @@ implement struct NameResolver {
                     block: block, value: value, code: code, call: this.put_here, place: this.place(), put: this.put, items_of: this.items_of,
                     item: this.members_decided,
                 };
+                const answered: i64 = this.ctx.resolutions.given_in_trial();
+                const asked: i64 = this.resolver.open_names.asked.length();
                 this.walk_given_block(&written);
+                // The call need not wait for what a name in the block may come to mean.
+                if (this.is_put_here(&written) && !this.resolver.open_names.take_since(asked).is_empty()) { this.ctx.resolutions.leave_given(block, answered, this.pass); }
             }
         }
         this.in_code = around;
+    }
+
+    /// Whether the call that is given `given` may put it among declarations, so that
+    /// its names are resolved apart from the call's.
+    private is_put_here(&this, given: &GivenBlock) -> boolean {
+        const block: BlockStmt* = given.block.as_block();
+        return given.call != null && !this.ctx.diagnostics.is_keeping && (block.declares() || block.may_stand_anywhere());
     }
 
     /// Resolve the names in `given`.  One that declares something for a file may
@@ -1190,10 +1203,14 @@ implement struct NameResolver {
         const outside: boolean = this.in_loop;
         this.in_loop = outside || given.code.kind == CodeKind::Loop;
         const block: BlockStmt* = given.block.as_block();
-        const is_put_here: boolean = given.call != null && !this.ctx.diagnostics.is_keeping && (block.declares() || block.may_stand_anywhere());
-        if (is_put_here) { this.ctx.blocks_given.push(*given); }
+        const is_put_here: boolean = this.is_put_here(given);
+        if (is_put_here) {
+            this.ctx.blocks_given.push(*given);
+            this.ctx.resolutions.settle_given(given.block, this.pass);
+        }
         const is_kept: boolean = is_put_here && (block.declares() || this.ctx.given_names != GivenNames::Known);
         const answered: i64 = this.ctx.resolutions.given_in_trial();
+        const asked: i64 = this.resolver.open_names.asked.length();
         const said: Option<CheckAround> = if (is_kept) { Option::Some(this.ctx.diagnostics.begin_keeping()) } else {
             if (block.declares()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None }
         };
@@ -1206,6 +1223,9 @@ implement struct NameResolver {
             Option::Some(around)              => { this.ctx.diagnostics.end_check(around); }
             Option::None                      => { }
         }
+        // Declarations are resolved again where they are put, and what lacks a name
+        // once it is there.
+        if (block.declares() || this.ctx.resolutions.is_lacking(this.pass.of(given.block.id))) { this.resolver.open_names.take_since(asked); }
         this.in_loop = outside;
     }
 
@@ -1214,7 +1234,6 @@ implement struct NameResolver {
     /// declarations.  `answered` is how many answers there were before it.
     private judge_given(mut &this, given: &GivenBlock, found: [Diagnostic], answered: i64) -> void {
         const block: Stmt* = given.block;
-        this.ctx.resolutions.settle_given(block, this.pass);
         if (found.is_empty()) { return; }
         if (this.ctx.given_names != GivenNames::Judged || this.ctx.resolutions.is_put_among_items(this.pass.of(block.id))) {
             this.ctx.resolutions.leave_given(block, answered, this.pass);
@@ -1363,7 +1382,7 @@ implement struct NameResolver {
                 f"`{handed_on}` is declared to take {inserted.what()}: to hand it on here, declare it `{handed_on}: #{taken_as.kind.word()}`".into_raw()
             }
             Option::None                       => { "write a value, alone or as the last line of a block" }
-            Option::Some(CodeKind::Type)       => { "write a type alone, or in braces" }
+            Option::Some(CodeKind::Type)       => { this.type_as_given(value) }
             Option::Some(CodeKind::Expression) => { "write an expression, alone or as the last line of a block, without `;`" }
             Option::Some(_)                    => { NameResolver::block_as_taken(taken_as) }
         };
@@ -1374,6 +1393,19 @@ implement struct NameResolver {
             Option::Some(fix) => { d.suggest(fix) }
             Option::None      => { d.help(help) }
         });
+    }
+
+    /// How to give a type where `value` is written.
+    private type_as_given(&this, value: ExpressionNode*) -> string {
+        const held: ExpressionNode* = match (NameResolver::read_as_expression(value)) {
+            Option::Some(PieceOfCode::Expression(held)) => { held }
+            _                                           => { value }
+        };
+        if (ExpressionNode::member_access_of(held) == null) { return "write a type alone, or in braces"; }
+        const spelled: string = ExpressionNode::spell(held, this.resolver.intern_table);
+        const asked: Str = Str::new(spelled);
+        const inserted: Str = if (asked.starts_with(Str::new("$"))) { asked.byte_substring(1, asked.length()) } else { asked };
+        return f"write a type alone, or insert the one that a value is: `(${inserted})`".into_raw();
     }
 
     /// The edit that makes `value` what a parameter that takes `code`, null
@@ -1663,8 +1695,10 @@ implement struct NameResolver {
                 Option::None       => { }
             }
             const inserted: Str = Str::new(this.ctx.source.diag_renderer.source_text(span));
-            if (!is_called && inserted.starts_with(Str::new("$")) && !inserted.starts_with(Str::new("$("))) {
-                d = d.help(f"`{inserted}` is what the text names; for the text itself, write `{inserted.byte_substring(1, inserted.length())}`");
+            const is_name: boolean = inserted.starts_with(Str::new("$")) && !inserted.starts_with(Str::new("$("));
+            if (!is_called && (is_name || inserted.starts_with(Str::new("($")))) {
+                const text: Str = if (is_name) { inserted.byte_substring(1, inserted.length()) } else { inserted.byte_substring(2, inserted.length() - 1) };
+                d = d.help(f"`{inserted}` is what the text names; for the text itself, write `{text}`");
             }
             this.ctx.diagnostics.emit(d);
             return Res::Err;

@@ -14,11 +14,12 @@ import compiler::declarations::{ InstanceTypes, ItemScope };
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{ HirCapturedId, HirField, HirGivenCode, HirItemKind, HirLocal, HirLocalKind, HirOwner, HirSignature, HirTemplateId, HirVariant, OwnerId };
 import compiler::names::{ DefId, SymbolStr };
-import compiler::typeck::{ CompilationContext, InstanceParts, MethodHeads, StructShape };
-import compiler::types::{ CompileTimeConstant, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticData, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
+import compiler::typeck::{ CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
+import compiler::types::{ CompileTimeConstant, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticData, TraitImplHead, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::intrinsics;
+import std::core::mem;
 
 /// A piece of the program.
 type enum CodeValue {
@@ -76,12 +77,27 @@ type enum CodeAnswer {
     Refused;
 }
 
+/// A question about a type that a later declaration may give another answer.
+type struct EarlyQuestion {
+    question: CodeQuestion;
+    held:     TypeRef;
+    about:    TypeRef;
+    /// How many pieces the answer had, or 1 for `true` and 0 for `false`.
+    answered: i64;
+    /// The code that asked first.
+    span:     SourceSpan;
+}
+
 type struct CodeValues {
     private values: [CodeValue];
     /// By `HirCapturedId`.
     captured: [CapturedValue];
+    /// What was asked of a type while not all of the program was declared, each
+    /// question once, and whether such questions are kept now.
+    early:    [EarlyQuestion];
+    is_early: boolean;
 
-    static new() -> CodeValues { return CodeValues { values: [], captured: [] }; }
+    static new() -> CodeValues { return CodeValues { values: [], captured: [], early: [], is_early: false }; }
 
     /// What the next value is that is captured.
     next_captured(&this) -> HirCapturedId { return HirCapturedId { index: this.captured.length() as u32 }; }
@@ -157,10 +173,15 @@ type struct CodeQuestions {
 
     /// What `question` comes to of the piece `subject`; `about` is the number
     /// of the type or the trait it names, or the position it asks for, and
-    /// zero for one that names nothing.
-    answer(&this, question: CodeQuestion, subject: u64, about: u64) -> CodeAnswer {
+    /// zero for one that names nothing.  The code at `span` asks.
+    answer(&this, question: CodeQuestion, subject: u64, about: u64, span: SourceSpan) -> CodeAnswer {
         return match (this.ctx.code_values.at(subject)) {
-            Option::Some(CodeValue::Type(held))                       => { this.of_type(question, held, this.ctx.code_values.type_at(about)) }
+            Option::Some(CodeValue::Type(held))                       => {
+                const named: TypeRef = this.ctx.code_values.type_at(about);
+                const known: CodeAnswer = this.of_type(question, held, named);
+                if (this.ctx.code_values.is_early && question.is_of_implementations()) { this.keep_early(EarlyQuestion { question: question, held: held, about: named, answered: CodeQuestions::extent_of(&known), span: span }); }
+                known
+            }
             Option::Some(CodeValue::Field(owner, position))           => { this.of_field(question, owner, position) }
             Option::Some(CodeValue::Variant(owner, position))         => { this.of_variant(question, owner, position) }
             Option::Some(CodeValue::Function(owner, entry))           => { this.of_function(question, owner, entry) }
@@ -173,6 +194,44 @@ type struct CodeQuestions {
 
     /// What is said of storage that nothing put a piece in.
     static never_given() -> CodeAnswer { return CodeAnswer::None(String::from("this names no part of the program: it was never given one"), String::new()); }
+
+    private keep_early(&this, asked: EarlyQuestion) -> void {
+        const is_known: boolean = this.ctx.code_values.early.iterate_references().any((each: &EarlyQuestion) -> boolean {
+            return each.question == asked.question && each.held == asked.held && each.about == asked.about;
+        });
+        if (!is_known) { this.values().early.push(asked); }
+    }
+
+    /// How many pieces `answer` has; 1 for `true`, and 0 for anything else.
+    private static extent_of(answer: &CodeAnswer) -> i64 {
+        return match (answer) {
+            CodeAnswer::Several(pieces) => { pieces.length() }
+            CodeAnswer::Truth(holds)    => { if (holds) { 1 } else { 0 } }
+            _                           => { 0 }
+        };
+    }
+
+    /// Refuse each declaration that gives a question asked before it another answer.
+    judge_early(&this) -> void {
+        mut early: [EarlyQuestion] = [];
+        mem::swap(&early, &this.values().early);
+        for (asked in early.iterate_references()) {
+            const answer: CodeAnswer = this.of_type(asked.question, asked.held, asked.about);
+            if (CodeQuestions::extent_of(&answer) == asked.answered) { continue; }
+            const name: string = this.written(asked.held);
+            const refusals: EarlyRefusals = EarlyRefusals { ctx: this.ctx };
+            match (answer) {
+                CodeAnswer::Several(methods) => {
+                    refusals.method(name, this.place_of(methods[methods.length() - 1]).unwrap_or(asked.span), asked.span);
+                }
+                _                            => {
+                    const given: DefId = this.ctx.type_arena.lookup(asked.about).as_object().trait_def;
+                    const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(given, this.ctx.type_arena.follow_alias(asked.held));
+                    refusals.implementation(name, this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given)), if (heads.is_empty()) { asked.span } else { heads[heads.length() - 1].span }, asked.span);
+                }
+            }
+        }
+    }
 
     values(&this) -> mut &CodeValues { return &this.ctx.code_values; }
 
