@@ -198,10 +198,12 @@ type struct WrittenRuns {
     /// Whether it holds a name that is known only once it is checked, which may be
     /// that of any declaration: one `$` inserts, or one in code that a run gives.
     names_later: boolean;
+    /// Whether it asks what of the whole program has an attribute on it.
+    asks_program: boolean;
     /// The macros it calls, whose code stands in it.
     macros:    [DefId];
 
-    static none() -> WrittenRuns { return WrittenRuns { holds_one: false, names_later: false, macros: [] }; }
+    static none() -> WrittenRuns { return WrittenRuns { holds_one: false, names_later: false, asks_program: false, macros: [] }; }
 
     /// Add what `other` says, each macro once.
     add(mut &this, other: Option<&WrittenRuns>) -> void {
@@ -211,6 +213,7 @@ type struct WrittenRuns {
         };
         this.holds_one = this.holds_one || added.holds_one;
         this.names_later = this.names_later || added.names_later;
+        this.asks_program = this.asks_program || added.asks_program;
         for (called in added.macros.iter()) { if (!this.macros.contains(&called)) { this.macros.push(called); } }
     }
 }
@@ -247,6 +250,8 @@ type enum GivenAnswer {
     NamedLater;
     /// Code is given a type, which it may ask anything of.
     GivenType;
+    /// Code asks what of the whole program has an attribute on it.
+    AskedProgram;
 }
 
 /// A generic item whose members are being decided.
@@ -304,10 +309,13 @@ type struct NamedDefinitions {
     names_later: boolean;
     /// Whether code in it is given a type, and so may ask what that implements.
     gives_type: boolean;
+    /// Whether code in it asks what of the whole program has an attribute on it, but for
+    /// that in the macros it calls.
+    asks_program: boolean;
     /// What an attribute whose code runs is written on, which that code is told of.
     told_of:    [DefId];
 
-    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], by_sizes: [], names_later: false, gives_type: false, told_of: [] }; }
+    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], by_sizes: [], names_later: false, gives_type: false, asks_program: false, told_of: [] }; }
 }
 
 type struct Resolutions {
@@ -390,6 +398,7 @@ private:
     deciding:    Option<DecidedItem>;
     /// That of the body whose names are being resolved.
     runs_here:   WrittenRuns;
+    has_program_question: boolean;
     /// How many answers were recorded, for the stamping's own check: one
     /// for each node given a definition, a binding, a name, a member or a
     /// refusal, and one for each import with entries, each reading and each
@@ -431,7 +440,7 @@ private:
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
             GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
             GivenAnswer::Enclosing(_) | GivenAnswer::ToldOf(_) => { }
-            GivenAnswer::NamedLater | GivenAnswer::GivenType => { }
+            GivenAnswer::NamedLater | GivenAnswer::GivenType | GivenAnswer::AskedProgram => { }
         }
     }
 
@@ -489,7 +498,7 @@ public:
             block_names: HashMap::<u64, NamesOfBlock, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
             in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), this_of: HashMap::<u64, ItemInPass, GlobalAllocator, FnvHasher>::new(),
-            runs_here: WrittenRuns::none(),
+            runs_here: WrittenRuns::none(), has_program_question: false,
             asked_about: HashMap::<u64, [SymbolID], GlobalAllocator, FnvHasher>::new(), asked_first: HashMap::<u64, SymbolID, GlobalAllocator, FnvHasher>::new(),
             deciding: Option::None,
             recorded: 0, deferred: false, trial: Option::None,
@@ -613,8 +622,9 @@ public:
         named.gives_type = answers.iter().any((given: GivenAnswer) -> boolean { return match (given) { GivenAnswer::GivenType => { true } _ => { false } }; });
         for (given in answers.iter()) {
             match (given) {
-                GivenAnswer::ToldOf(d) => { named.told_of.push(d); }
-                _                      => { }
+                GivenAnswer::ToldOf(d)    => { named.told_of.push(d); }
+                GivenAnswer::AskedProgram => { named.asks_program = true; }
+                _                         => { }
             }
         }
         for (extent in trial.made_of.iterate_references()) {
@@ -635,8 +645,8 @@ public:
     /// Say that what is resolved names all that the attribute `node` does, which was
     /// answered before.
     name_attribute_again(mut &this, node: NodeInPass) -> void {
-        const (all, by_constants, names_later, gives_type): ([DefId], [DefId], boolean, boolean) = match (this.attribute_names.get_reference(&node.position())) {
-            Option::Some(known) => { (known.all.clone(), known.by_constants.clone(), known.names_later, known.gives_type) }
+        const (all, by_constants, names_later, gives_type, asks_program): ([DefId], [DefId], boolean, boolean, boolean) = match (this.attribute_names.get_reference(&node.position())) {
+            Option::Some(known) => { (known.all.clone(), known.by_constants.clone(), known.names_later, known.gives_type, known.asks_program) }
             Option::None        => { return; }
         };
         for (each in all.iter()) { this.note(GivenAnswer::Enclosing(each)); }
@@ -645,6 +655,7 @@ public:
         this.made_of(count, MadeOf::Constant);
         if (names_later) { this.note(GivenAnswer::NamedLater); }
         if (gives_type) { this.give_type(); }
+        if (asks_program) { this.note(GivenAnswer::AskedProgram); }
     }
 
     /// Add the definitions that `answers` name to `named`.
@@ -1129,13 +1140,24 @@ public:
     /// Say that code whose names are being resolved is given a type.
     give_type(mut &this) -> void { this.note(GivenAnswer::GivenType); }
 
+    /// Say that code whose names are being resolved asks what of the whole program has an
+    /// attribute on it.
+    ask_program(mut &this) -> void {
+        this.runs_here.asks_program = true;
+        this.has_program_question = true;
+        this.note(GivenAnswer::AskedProgram);
+    }
+
+    /// Whether any code so far does.
+    asks_program(&this) -> boolean { return this.has_program_question; }
+
     /// Say that the names resolved since `open_body` are those of the body of
     /// the function or the macro `declaration`, which is written in code that
     /// runs what `around`, given by `open_body`, says.
     close_body(mut &this, declaration: NodeInPass, around: WrittenRuns) -> void {
         mut found: WrittenRuns = around;
         mem::swap(&found, &this.runs_here);
-        if (found.holds_one || found.names_later || !found.macros.is_empty()) {
+        if (found.holds_one || found.names_later || found.asks_program || !found.macros.is_empty()) {
             this.runs.insert(declaration.position(), found);
             this.note(GivenAnswer::Runs(declaration.position()));
         }

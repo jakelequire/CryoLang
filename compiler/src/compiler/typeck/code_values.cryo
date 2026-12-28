@@ -9,15 +9,16 @@
 
 namespace compiler::typeck::code_values;
 
-import compiler::ast::{ CodeKind, CodeQuestion, DeclarationNode, Directive, Visibility };
+import compiler::ast::{ CodeFunction, CodeKind, CodeQuestion, DeclarationNode, Directive, DirectiveNode, Visibility };
 import compiler::declarations::{ InstanceTypes, ItemScope };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
+import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirModule, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::typeck::{ CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
 import compiler::types::{ CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData, TemplateEntry, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::cmp::{ Ordering };
 import std::core::intrinsics;
 import std::core::mem;
 
@@ -111,6 +112,25 @@ type struct CarriedAttributes {
     }
 }
 
+/// The attribute that a question about the whole program names.
+type enum AttributeAsked {
+    /// One that a program declares, by the struct that holds its values.
+    Declared(TypeRef);
+    /// One of the compiler's, by its name.
+    BuiltIn(string);
+}
+
+implement enum AttributeAsked {
+    /// Whether `other` is the same attribute, and not only one of its name.
+    is(&this, other: &AttributeAsked) -> boolean {
+        return match ((this, other)) {
+            (AttributeAsked::Declared(a), AttributeAsked::Declared(b)) => { a == b }
+            (AttributeAsked::BuiltIn(a), AttributeAsked::BuiltIn(b))   => { Str::new(a) == Str::new(b) }
+            _                                                          => { false }
+        };
+    }
+}
+
 /// A question about a type that a later declaration may give another answer.
 type struct EarlyQuestion {
     question: CodeQuestion;
@@ -118,6 +138,16 @@ type struct EarlyQuestion {
     about:    TypeRef;
     /// How many pieces the answer had, or 1 for `true` and 0 for `false`.
     answered: i64;
+    /// The code that asked first.
+    span:     SourceSpan;
+}
+
+/// A question about the whole program that code asked before all of it was declared.
+type struct EarlyList {
+    question: CodeQuestion;
+    asked:    AttributeAsked;
+    /// What was found.
+    found:    [OwnerId];
     /// The code that asked first.
     span:     SourceSpan;
 }
@@ -130,8 +160,10 @@ type struct CodeValues {
     /// question once, and whether such questions are kept now.
     early:    [EarlyQuestion];
     is_early: boolean;
+    /// What was asked of the whole program then.
+    early_lists: [EarlyList];
 
-    static new() -> CodeValues { return CodeValues { values: [], captured: [], early: [], is_early: false }; }
+    static new() -> CodeValues { return CodeValues { values: [], captured: [], early: [], is_early: false, early_lists: [] }; }
 
     /// What the next value is that is captured.
     next_captured(&this) -> HirCapturedId { return HirCapturedId { index: this.captured.length() as u32 }; }
@@ -215,7 +247,9 @@ type struct CodeQuestions {
     answer(&this, question: CodeQuestion, subject: u64, about: u64, span: SourceSpan) -> CodeAnswer {
         if (span.has_location()) { this.ctx.generic_registry.contents.asking = span; }
         match (question) {
+            CodeQuestion::FunctionsWithBuiltIn | CodeQuestion::TypesWithBuiltIn => { return this.of_program(question, AttributeAsked::BuiltIn(Directive::built_in()[subject as i64]), span); }
             _ if (this.ctx.code_values.at(subject).is_none()) => { return CodeQuestions::never_given(); }
+            CodeQuestion::FunctionsWith | CodeQuestion::TypesWith => { return this.of_program(question, AttributeAsked::Declared(this.ctx.code_values.type_at(subject)), span); }
             CodeQuestion::Has        => { return CodeAnswer::Truth(this.value_carried(subject, about).is_some()); }
             CodeQuestion::HasBuiltIn => {
                 return CodeAnswer::Truth(match (this.carried_by(subject)) {
@@ -285,6 +319,21 @@ type struct CodeQuestions {
                     };
                     refusals.implementation(name, this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given)), late, asked.span);
                 }
+            }
+        }
+        this.judge_lists();
+    }
+
+    /// Refuse the first declaration that each list which code was given lacks.
+    private judge_lists(&this) -> void {
+        mut lists: [EarlyList] = [];
+        mem::swap(&lists, &this.values().early_lists);
+        for (list in lists.iterate_references()) {
+            for (id in this.those_with(list.question, &list.asked).iter()) {
+                if (list.found.contains(&id)) { continue; }
+                const item: &HirItem = &this.ctx.program.owner(id).item;
+                EarlyRefusals { ctx: this.ctx }.listed(this.ctx.intern_table.resolve(item.name), this.name_of(&list.asked), list.question.name(), item.name_span, list.span);
+                break;
             }
         }
     }
@@ -373,11 +422,102 @@ type struct CodeQuestions {
     /// `subject`, whose struct is the type `about` holds; none where it is not
     /// on it.
     private value_carried(&this, subject: u64, about: u64) -> Option<DefId> {
-        const asked: TypeRef = this.ctx.code_values.type_at(about);
-        for (attribute in this.carried_by(subject)?.attributes.iterate_references()) {
+        return this.held_among(this.carried_by(subject)?.attributes, this.ctx.code_values.type_at(about));
+    }
+
+    /// The constant that holds what the one of `attributes` is given whose struct is
+    /// `asked`; none where it is not among them.
+    private held_among(&this, attributes: &[HirAttribute], asked: TypeRef) -> Option<DefId> {
+        for (attribute in attributes.iterate_references()) {
             if (this.ctx.decl_index.type_of_def(attribute.attribute) == asked) { return Option::Some(attribute.value); }
         }
         return Option::None;
+    }
+
+    // ---- Of the whole program ----
+
+    /// Each function, or each type, as `question` asks for, that has the attribute `asked`
+    /// on it: module after module by their paths, and as they are written in each.
+    private of_program(&this, question: CodeQuestion, asked: AttributeAsked, span: SourceSpan) -> CodeAnswer {
+        // What is to run begins only once this is known; what it says here is taken back.
+        if (this.ctx.generic_registry.contents.lacks_program(this.name_of(&asked))) { return CodeQuestions::never_given(); }
+        const found: [OwnerId] = this.those_with(question, &asked);
+        mut pieces: [u64] = [];
+        for (id in found.iter()) {
+            const definition: DefId = this.ctx.program.owner(id).item.definition;
+            pieces.push(this.values().held(match (CodeFunction::gives(question)) {
+                CodeKind::Function => { CodeValue::Function(this.piece_of(definition)) }
+                _                  => { CodeValue::Type(this.ctx.decl_index.type_of_def(definition)) }
+            }));
+        }
+        if (this.ctx.code_values.is_early) { this.keep_list(EarlyList { question: question, asked: asked, found: found, span: span }); }
+        return CodeAnswer::Several(pieces);
+    }
+
+    private keep_list(&this, list: EarlyList) -> void {
+        const is_known: boolean = this.ctx.code_values.early_lists.iterate_references().any((each: &EarlyList) -> boolean {
+            return each.question == list.question && each.asked.is(&list.asked) && each.found.length() == list.found.length();
+        });
+        if (!is_known) { this.values().early_lists.push(list); }
+    }
+
+    /// The attribute `asked` as it is written, without what is before its name.
+    private name_of(&this, asked: &AttributeAsked) -> string {
+        return match (asked) {
+            AttributeAsked::Declared(attribute) => { this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.ctx.decl_index.def_of(attribute, this.ctx.type_arena))) }
+            AttributeAsked::BuiltIn(name)       => { DirectiveNode::marked(name) }
+        };
+    }
+
+    /// What `question` finds with `asked` on it.
+    private those_with(&this, question: CodeQuestion, asked: &AttributeAsked) -> [OwnerId] {
+        const kind: CodeKind = CodeFunction::gives(question);
+        mut found: [OwnerId] = [];
+        for (module_ in this.modules_by_path().iter()) {
+            for (id in this.ctx.program.modules()[module_].items.iter()) {
+                if (this.is_one_with(kind, id, asked)) { found.push(id); }
+                const members: &Slice<OwnerId> = this.ctx.program.owner(id).item.members();
+                for (mut i: i64 = 0; i < members.length(); i++) { if (this.is_one_with(kind, members[i], asked)) { found.push(members[i]); } }
+            }
+        }
+        return found;
+    }
+
+    /// The positions of the program's modules, in the order of their paths.
+    private modules_by_path(&this) -> [i64] {
+        const modules: &[HirModule] = this.ctx.program.modules();
+        mut order: [i64] = [];
+        for (mut i: i64 = 0; i < modules.length(); i++) { order.push(i); }
+        order.sort_by((a: &i64, b: &i64) -> Ordering {
+            return Str::new(this.path_of_module(&modules[*a])).compare(Str::new(this.path_of_module(&modules[*b])));
+        });
+        return order;
+    }
+
+    private path_of_module(&this, module_: &HirModule) -> string { return this.ctx.intern_table.shown(this.ctx.module_graph.get_module(module_.index as i64).path().decl_name()); }
+
+    /// Whether the item or the member `id` is of `kind` and has `asked` on it.  What it was
+    /// before an attribute replaced it is none of the program's.
+    private is_one_with(&this, kind: CodeKind, id: OwnerId, asked: &AttributeAsked) -> boolean {
+        const item: &HirItem = &this.ctx.program.owner(id).item;
+        const is_of_kind: boolean = match (&item.kind) {
+            HirItemKind::Function(_)                                              => { kind == CodeKind::Function }
+            HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_) => { kind == CodeKind::Type }
+            _                                                                     => { false }
+        };
+        if (!is_of_kind || item.original_of.is_some()) { return false; }
+        return match (asked) {
+            AttributeAsked::Declared(attribute) => { this.held_among(&item.attributes, attribute).is_some() }
+            AttributeAsked::BuiltIn(name)       => { item.has_directive(name) }
+        };
+    }
+
+    /// The function `definition` as a piece of the program: one that no type has is told of
+    /// without one.
+    private piece_of(&this, definition: DefId) -> FunctionPiece {
+        return FunctionPiece {
+            owner: this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(definition)), definition: definition, entry: this.ctx.decl_index.entry_of_def(definition),
+        };
     }
 
     /// What the attribute `about` on the piece `subject` holds, worked out now
@@ -603,12 +743,7 @@ type struct CodeQuestions {
                     _                                                            => { panic("an attribute on a part of what has none", intrinsics::location()) }
                 };
             }
-            HirAttributeTarget::Function(definition)   => {
-                // A function that no type has is told of without one.
-                const owner: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(definition));
-                const piece: FunctionPiece = FunctionPiece { owner: owner, definition: definition, entry: this.ctx.decl_index.entry_of_def(definition) };
-                return (CodeKind::Function, CodeValue::Function(piece));
-            }
+            HirAttributeTarget::Function(definition)   => { return (CodeKind::Function, CodeValue::Function(this.piece_of(definition))); }
         }
     }
 

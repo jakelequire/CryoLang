@@ -11,10 +11,10 @@ import compiler::ast::{ CodeKind, CodeQuestion, InsertedPart, ListKind };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirRun, HirSegment, HirStanding };
 import compiler::lex::{ Lexer, TokenType };
-import compiler::names::{ DefId, SymbolID, SymbolStr };
+import compiler::names::{ DefId, Res, ResBase, SymbolID, SymbolStr };
 import compiler::parser::{ Parser };
-import compiler::resolver::{ InsertedAs, NameOwner };
-import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedInPlace, InsertedRun };
+import compiler::resolver::{ InsertedAs, NamedPiece, NameOwner };
+import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, FunctionPiece, InsertedInPlace, InsertedRun, MethodHeads };
 import compiler::types::{ CompileTimeValue, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ Keyword };
 import std::collections::string::{ String };
@@ -57,8 +57,9 @@ implement struct BodyChecker {
                         const name: SymbolStr = this.name_of_piece(run, called, stands_alone, span)?;
                         match (given) {
                             CodeValue::Parameter(function_, position) if (stands_alone) => {
-                                return Option::Some(InsertedInPlace::Parameter(this.ctx.pasting.lowering.parameter_at(choice, function_.definition, position), name));
+                                return Option::Some(InsertedInPlace::Piece(NamedPiece::Parameter(this.ctx.pasting.lowering.parameter_at(choice, function_.definition, position)), name));
                             }
+                            CodeValue::Function(function_) if (stands_alone) => { return Option::Some(InsertedInPlace::Piece(NamedPiece::Function(this.path_alone(&function_).unwrap()), name)); }
                             _                                                           => { }
                         }
                         if (!this.is_name(&String::from(this.ctx.resolve_str(name)), sought, span)) { return Option::None; }
@@ -241,6 +242,20 @@ implement struct BodyChecker {
         };
     }
 
+    /// What `function_` is where it is named by itself: the function, or the method of a
+    /// type that is called on no value.  None for a method that is called on one, and for
+    /// one of a type with arguments, which are written.
+    private path_alone(&this, function_: &FunctionPiece) -> Option<Res> {
+        if (!function_.entry.is_valid()) { return Option::None; }
+        if (!function_.owner.is_valid()) { return Option::Some(Res::Def(function_.definition)); }
+        if (!MethodHeads::new(this.ctx, this.program).owner_defining(function_.definition)?.item.signature()?.is_static) { return Option::None; }
+        const primitive: SymbolStr = this.ctx.type_arena.primitive_key_of(function_.owner, this.ctx.intern_table);
+        if (primitive.is_valid()) { return Option::Some(Res::TypeRelative(ResBase::PrimTy(primitive), 1)); }
+        const declared: DefId = this.ctx.decl_index.registered_def(function_.owner);
+        if (!declared.is_valid() || this.ctx.type_arena.inst_generic_base(function_.owner).is_valid()) { return Option::None; }
+        return Option::Some(Res::TypeRelative(ResBase::Def(declared), 1));
+    }
+
     /// The name of the piece of the program that `called` is, which `run`
     /// gives.
     private name_of_piece(mut &this, run: HirExpressionId, called: HirExpressionId, stands_alone: boolean, span: SourceSpan) -> Option<SymbolStr> {
@@ -259,8 +274,10 @@ implement struct BodyChecker {
             CodeValue::Field(_, _) if (stands_alone)    => {
                 f"a field is read from a value: `value.{inserted}`; to ask the field something, leave out the `$`: `{written}.name`".into_raw()
             }
-            CodeValue::Function(function_) if (stands_alone && function_.owner.is_valid()) => {
-                f"a method is called on a value: `value.{inserted}()`; to ask the method something, leave out the `$`: `{written}.name`".into_raw()
+            CodeValue::Function(function_) if (stands_alone && this.path_alone(&function_).is_none()) => {
+                const is_of_instance: boolean = function_.owner.is_valid() && this.ctx.type_arena.inst_generic_base(function_.owner).is_valid();
+                const by_path: string = if (is_of_instance) { f", or named after its type: `{this.short_name(function_.owner)}::{inserted}`".into_raw() } else { "" };
+                f"a method is called on a value: `value.{inserted}()`{by_path}; to ask the method something, leave out the `$`: `{written}.name`".into_raw()
             }
             CodeValue::Variant(owner, _) if (stands_alone) => {
                 f"a variant is written after its enum: `{this.short_name(owner)}::{inserted}`; to ask the variant something, leave out the `$`: `{written}.name`".into_raw()
@@ -389,8 +406,11 @@ implement struct BodyChecker {
 
     /// The method that `name` names by itself; none where the methods of the
     /// name are all meant.
-    method_named(&this, name: &HirSegment) -> Option<OverloadId> {
-        return match (this.piece_named(name)?) {
+    method_named(&this, name: &HirSegment) -> Option<OverloadId> { return this.function_given(name.inserted?); }
+
+    /// The function or the method that `run` gives; none where it gives anything else.
+    function_given(&this, run: HirExpressionId) -> Option<OverloadId> {
+        return match (this.piece_given(run)?) {
             CodeValue::Function(function_) => { Option::Some(function_.entry) }
             _                              => { Option::None }
         };
