@@ -303,6 +303,8 @@ type struct NameContext {
     never_decided: OpenNames;
     /// Whether it is one of those whose names are resolved.
     is_in_form:    boolean;
+    /// What each form that was never decided names, by the form's node.
+    named_by_forms: HashMap<u64, [DefId]>;
     /// The names written in the code of those attributes.
     of_refused:    OpenNames;
     /// Whether a form was never decided: it may declare anything, and import any module.
@@ -340,7 +342,7 @@ type struct NameContext {
             resolutions: resolutions, declared: new Declared::new(source.defs, resolutions),
             resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph), pass: CodePass::as_written(),
             entry_fn: DefId::invalid(), written_main: DefId::invalid(), test_starts: HashMap::<DefKey, DefId>::new(), lang_claims: [], alias_decls: [], alias_paths: [],
-            open_imports: HashMap::<u64, [BoundImport]>::new(), left_lines: [], left_out: [], never_decided: OpenNames::new(), is_in_form: false, of_refused: OpenNames::new(), has_undecided: false, given_later: GivenLater::none(), unjudged: HashSet::<DefKey>::new(), follow_ups: 0, undeclared_attributes: [], code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
+            open_imports: HashMap::<u64, [BoundImport]>::new(), left_lines: [], left_out: [], never_decided: OpenNames::new(), is_in_form: false, named_by_forms: HashMap::<u64, [DefId]>::new(), of_refused: OpenNames::new(), has_undecided: false, given_later: GivenLater::none(), unjudged: HashSet::<DefKey>::new(), follow_ups: 0, undeclared_attributes: [], code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
             given_names: GivenNames::Known, blocks_given: [], leaves_bodies: false, bodies_left: [], waiting: HashSet::<DefKey>::new(), needed: [],
         };
     }
@@ -726,8 +728,10 @@ type struct NameContext {
     }
 
     /// `refusal`, of `name`, written at `span`, which `module_` does not declare,
-    /// with where it would; none where nothing is left out by that name.
-    with_left_out(mut &this, refusal: &Diagnostic, name: SymbolStr, module_: ModulePath, span: SourceSpan) -> Option<Diagnostic> {
+    /// with where it would; none where nothing is left out by that name.  `code_of` is
+    /// the macro whose code it is written in, null for none: a form waits for that code,
+    /// and says nothing of what the code lacks.
+    with_left_out(mut &this, refusal: &Diagnostic, name: SymbolStr, module_: ModulePath, span: SourceSpan, code_of: MacroDecl*) -> Option<Diagnostic> {
         mut noted: Option<Diagnostic> = Option::None;
         mut is_follow_up: boolean = false;
         const shown: string = this.intern_table.resolve(name);
@@ -743,14 +747,28 @@ type struct NameContext {
             });
         }
         if (noted.is_none() && !this.is_in_form) {
-            const forms: [SourceSpan] = this.never_decided.forms_left_for(this.scope_of(module_), name);
-            for (form in forms.iter().take(3)) {
+            const forms: [NodeInPass] = this.never_decided.nodes_left_for(this.scope_of(module_), name);
+            mut told: i64 = 0;
+            for (node in forms.iter()) {
+                if (told == 3) { break; }
+                if (code_of != null && this.names_macro(node, code_of)) { continue; }
+                told += 1;
+                const form: SourceSpan = this.never_decided.place_of(node);
                 const so_far: Diagnostic = match (&noted) { Option::Some(known) => { known.clone() } Option::None => { refusal.clone() } };
                 noted = Option::Some(so_far.with_note_at(f"this may declare `{shown}`, and what it declares was never found out", form));
             }
         }
         if (is_follow_up) { this.follow_ups += 1; }
         return noted;
+    }
+
+    /// Whether the form `form`, which was never decided, names `macro_`, whose code it
+    /// may put in its place.
+    private names_macro(&this, form: NodeInPass, macro_: MacroDecl*) -> boolean {
+        return match (this.named_by_forms.get_reference(&form.position())) {
+            Option::Some(named) => { named.iterate_references().any((d: &DefId) -> boolean { return DeclarationNode::macro_of(this.declared.declaration_of(*d)) == macro_; }) }
+            Option::None        => { false }
+        };
     }
 
     /// Note that the attribute `attribute` at `written`, which is `used` on what declares
@@ -903,6 +921,14 @@ type struct NameContext {
         const d: DefId = this.defs.register(owner, declared_in, leaf, DefKind::Method, span);
         this.declared.keep_declaration(d, decl, this.pass);
         this.claim_language_item(d, decl);
+        return d;
+    }
+
+    /// Register what the function `named` was before it was given another body, under
+    /// `leaf`, as declared by the same declaration.
+    register_beside(mut &this, named: DefId, leaf: SymbolStr, span: SourceSpan) -> DefId {
+        const d: DefId = this.defs.register_replaced(named, leaf, span);
+        this.declared.keep_declaration(d, this.declared.declaration_of(named), this.declared.pass_of(named));
         return d;
     }
 

@@ -6,10 +6,10 @@
 namespace compiler::parser::compile_time;
 
 import compiler::lex::{ Token, TokenType };
-import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
+import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction,
-    CompileTimeIf, DeclarationNode, DeclKind, DestructureDecl, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems,
+    CompileTimeIf, DeclarationNode, DeclKind, DestructureDecl, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, FunctionDecl, IdentifierExpr, InsertedInItems,
     InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, NameOfPass, NamesSpelled, Node, NodeNumbering, NodeRun, PastedAnnotation,
     Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl,
     TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
@@ -225,8 +225,10 @@ implement struct Parser {
         const enclosing: DeclarationNode* = this.attribute_target;
         const enclosed: boolean = this.in_macro;
         this.attribute_target = declared.target;
+        this.has_replacement = false;
         this.in_macro = true;
         this.parse_macro_body(declared, start);
+        declared.replaces = this.has_replacement;
         this.in_macro = enclosed;
         this.attribute_target = enclosing;
         return head;
@@ -933,6 +935,7 @@ implement struct Parser {
     /// `#name(...);`, `name!(...);`, or a form.
     parse_declaration_form(mut &this, list: ListKind, directives: &[DirectiveNode*], doc: string) -> DeclarationNode* {
         const start: Token = this.current();
+        if (list.is_items() && this.at_form() && this.peek_at(1).lexeme == "replace") { return this.parse_function_replacement(directives); }
         const marked: boolean = Parser::marks_a_declaration(start.kind);
         while (Parser::marks_a_declaration(this.current().kind)) { this.advance(); }
         const modifier: SourceSpan = if (marked) { this.span_from(start) } else { SourceSpan::none() };
@@ -2028,6 +2031,7 @@ implement struct Parser {
             this.pass_statement();
             return this.nothing_run(start);
         }
+        if (this.current().lexeme == "original" && this.peek_at(1).kind != TokenType::ColonColon) { return this.parse_original(start); }
         const made: Option<CodeKind> = if (this.peek_at(1).kind == TokenType::ColonColon) { CodeKind::named(this.current().lexeme) } else { Option::None };
         match (made) {
             Option::Some(kind) => {
@@ -2072,6 +2076,42 @@ implement struct Parser {
         const running: mut ExpressionNode* = ExpressionNode::of(ExprKind::Run(run), span);
         this.note_code_outside_bodies(running, first, code);
         return running;
+    }
+
+    /// Parse the `original()` of the `#` at `start`, and refuse it where it is given
+    /// anything, or is in no new body of a function.
+    private parse_original(mut &this, start: Token) -> mut ExpressionNode* {
+        const word: SourceSpan = this.span_from_token(this.advance());
+        const head: SourceSpan = SourceSpan::covering(this.span_from_token(start), word);
+        if (this.check(TokenType::LParen)) {
+            const called: ExpressionNode* = this.parse_call_args(ExpressionNode::of(ExprKind::Original, head));
+            const call: CallExpr* = ExpressionNode::call_of(called);
+            if (call != null && !this.panic_mode) { this.check_original(call, head); }
+        } else if (!this.panic_mode) {
+            this.error_count += 1;
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#original` is not called").at_with_label(head, "`()` goes after this");
+            this.ctx.diagnostics.emit(refusal.suggest(Suggestion::machine_applicable(head.end_point(), "()", "call it")));
+        }
+        return ExpressionNode::of(ExprKind::Original, this.span_from(start));
+    }
+
+    /// Refuse the call `call` of `#original`, which is at `head`, where it is given
+    /// anything, or is in no new body of a function.
+    private check_original(mut &this, call: CallExpr*, head: SourceSpan) -> void {
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#original()` stands only in the code that replaces a function");
+        if (!this.in_replacement) {
+            refusal = refusal.at_with_label(head, "nothing is replaced here");
+            refusal = refusal.help_with_example("an attribute on a function gives it a new body, and calls the function as it was written from there",
+                "macro ![name] on target: #function {\n    #replace target { return #original(); }\n}");
+        } else if (!call.arguments.is_empty()) {
+            const given: SourceSpan = SourceSpan::covering(call.arguments[0].span, call.arguments[call.arguments.length() - 1].span);
+            refusal = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS, "`#original()` is given nothing").at_with_label(given, "nothing takes this");
+            refusal = refusal.help("it passes on what the function was called with; the function's own parameters are its arguments");
+        } else {
+            return;
+        }
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(refusal);
     }
 
     /// Refuse what is at the cursor, where a `#` that runs code needs a function's
@@ -2361,15 +2401,14 @@ implement struct Parser {
         this.ctx.diagnostics.emit(refusal);
     }
 
-    /// Parse the word of the language that names what `#` runs: `error`,
-    /// `warning` or `original`.  Null when another name is there.
+    /// Parse the word of the language that names what `#` runs: `error` or
+    /// `warning`.  Null when another name is there.
     private parse_compile_time_function(mut &this) -> mut ExpressionNode* {
         const word: Token = this.current();
         if (this.peek_at(1).kind == TokenType::ColonColon) { return null; }
         const named: CompileTimeFunction = match (word.lexeme) {
             "error"    => { CompileTimeFunction::Error }
             "warning"  => { CompileTimeFunction::Warning }
-            "original" => { CompileTimeFunction::Original }
             _          => { return null; }
         };
         this.advance();
@@ -2470,7 +2509,8 @@ implement struct Parser {
             TokenType::KwIf | TokenType::KwElse | TokenType::KwFor => { list.takes_choices() }
             TokenType::KwConst                  => { match (list) { ListKind::Statements(_) => { true } _ => { false } } }
             TokenType::KwReturn                 => { true }
-            _                                   => { false }
+            // A `#replace` says itself where nothing expands it.
+            _                                   => { word.lexeme == "replace" }
         };
         if (!is_expanded && word.kind == TokenType::KwConst) {
             this.refuse_constant_outside(SourceSpan::covering(this.span_from_token(start), head), list);
@@ -2647,10 +2687,97 @@ implement struct Parser {
     /// is at its `replace`.
     private parse_replacement(mut &this, list: ListKind, start: Token) -> CompileTimeForm* {
         this.advance(); // consume 'replace'
-        this.require_statements(list, start);
-        const target: ExpressionNode* = this.parse_expr_no_struct_lit();
-        const body: FormEntries = this.parse_form_entries(Parser::list_of(this.replaced_kind(target)), start);
-        return new CompileTimeForm::Replace(new Replacement { target: target, body: body });
+        const target: ExpressionNode* = if (this.attribute_target != null && this.check(TokenType::LBrace)) { this.say_what_is_replaced(start) } else { this.parse_expr_no_struct_lit() };
+        const kind: CodeKind = this.replaced_kind(target);
+        const is_of_function: boolean = this.replaces_function(target);
+        const around: boolean = this.in_replacement;
+        // `#original()` in what is refused is no mistake of its own.
+        this.in_replacement = kind == CodeKind::Function;
+        const body: FormEntries = this.parse_form_entries(Parser::list_of(kind), start);
+        this.in_replacement = around;
+        this.has_replacement = this.has_replacement || is_of_function;
+        const is_in_code: boolean = match (list) { ListKind::Statements(is_code) => { is_code } _ => { list.is_items() } };
+        if (this.attribute_target == null || !is_in_code || around) {
+            this.refuse_replacement(start, target, if (this.attribute_target == null) { "" } else { "write it outside every function that the attribute declares" });
+        } else if (!is_of_function && kind == CodeKind::Function) {
+            this.refuse_replaced(target);
+        } else if (!is_of_function) {
+            this.note_unavailable("`#replace`", this.span_from(start), this.span_from_token(start));
+        }
+        return new CompileTimeForm::Replace(new Replacement { target: target, body: body, is_of_function: is_of_function });
+    }
+
+    /// Refuse the `#replace` begun at `start` that names nothing, and read it as the one
+    /// of what the attribute is written on.
+    private say_what_is_replaced(mut &this, start: Token) -> ExpressionNode* {
+        const name: WrittenName = DeclarationNode::var_of(this.attribute_target).name;
+        const target: string = name.text(this.ctx.intern_table, CodePass::as_written());
+        const marked: SourceSpan = this.span_from(start);
+        if (!this.panic_mode) {
+            this.error_count += 1;
+            this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#replace` does not say what it replaces")
+                .at_with_label(marked, "what is replaced is named after this").also_at(this.attribute_target.span, "what the attribute is written on is said here")
+                .suggest(Suggestion::machine_applicable(marked.end_point(), f" {target}".into_raw(), f"name `{target}`".into_raw())));
+        }
+        return ExpressionNode::named(name, marked);
+    }
+
+    /// Whether `written` names the function that the attribute being read is on.
+    private replaces_function(&this, written: ExpressionNode*) -> boolean {
+        const target: VarDecl* = DeclarationNode::var_of(this.attribute_target);
+        const named: IdentifierExpr* = ExpressionNode::identifier_of(written);
+        return target != null && target.code_kind() == Option::Some(CodeKind::Function) && named != null
+            && named.name == target.name.spelling(CodePass::as_written());
+    }
+
+    /// Parse `#replace target { ... }` at the cursor, among the declarations that an
+    /// attribute adds: the body it gives, as a function that nothing names.
+    private parse_function_replacement(mut &this, directives: &[DirectiveNode*]) -> DeclarationNode* {
+        const start: Token = this.current();
+        const form: CompileTimeForm* = this.parse_form(ListKind::Items);
+        const span: SourceSpan = this.span_from(start);
+        const replacement: Replacement* = match (*form) { CompileTimeForm::Replace(held) => { held } _ => { null } };
+        for (directive in directives.iter()) {
+            this.error_count += 1;
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"`![{directive.directive_kind.as_string()}]` is above a `#replace`, which declares nothing");
+            this.ctx.diagnostics.emit(refusal.at_with_label(directive.span, "on no declaration").help("write it above the function, where the attribute is"));
+        }
+        if (replacement == null || !replacement.is_of_function) { return DeclarationNode::of(DeclKind::Form(form), span); }
+        const body: mut Stmt* = Stmt::block(replacement.body.span);
+        for (entry in replacement.body.entries.iter()) { Expansion::writable(body.as_block()).add_statement(entry.as_stmt()); }
+        const given: mut FunctionDecl* = FunctionDecl::new(WrittenName::spelled(this.ctx.intern_table.intern("#replace")));
+        given.set_body(body);
+        given.replaced = replacement.target;
+        const declaration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Function(given), span);
+        declaration.set_name_span(replacement.target.span);
+        return declaration;
+    }
+
+    /// Refuse the `#replace` begun at `start`, of `target`, where it does not stand
+    /// among what an attribute adds; `help` says where to write it.
+    private refuse_replacement(mut &this, start: Token, target: ExpressionNode*, help: string) -> void {
+        if (this.panic_mode || target == null) { return; }
+        this.error_count += 1;
+        const written: SourceSpan = SourceSpan::covering(this.span_from_token(start), target.span);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#replace` stands only among what an attribute adds")
+            .at_with_label(written, if (help == "") { "in no attribute's code" } else { "in the body of a function" });
+        this.ctx.diagnostics.emit(if (help != "") { refusal.help(help) } else {
+            refusal.help_with_example("an attribute gives the function it is written on a new body", "macro ![name] on target: #function {\n    #replace target { return #original(); }\n}")
+        });
+    }
+
+    /// Refuse `written` after `#replace`, which is not what the attribute is on.
+    private refuse_replaced(mut &this, written: ExpressionNode*) -> void {
+        if (this.panic_mode || written == null) { return; }
+        this.error_count += 1;
+        const target: string = DeclarationNode::var_of(this.attribute_target).name.text(this.ctx.intern_table, CodePass::as_written());
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "an attribute replaces only what it is written on")
+            .at_with_label(written.span, "something else").also_at(this.attribute_target.span, "what it is written on is said here");
+        const name: IdentifierExpr* = ExpressionNode::identifier_of(written);
+        const is_near: boolean = name != null && find_best_candidate(this.ctx.intern_table.resolve(name.name), &[Str::new(target)]).is_some();
+        this.ctx.diagnostics.emit(if (is_near) { refusal.suggest(Suggestion::machine_applicable(written.span, target, f"did you mean `{target}`?".into_raw())) } else {
+            refusal.help(f"write `#replace {target} {{ ... }}`, and write the attribute above each function it is to replace")
+        });
     }
 
     /// The kind of thing `replaced` is: the one the enclosing attribute is

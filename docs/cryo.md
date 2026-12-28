@@ -1321,6 +1321,7 @@ function main() -> i32 {
 | `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
 | `macro name(...) { ... }`, `name!(...)` | declares a macro, and calls it: it writes code where it is called | [4.7](#47-macros) |
 | `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares), [16.5](#165-attributes-that-add-code) |
+| `#replace target { }`, `#original()` | gives the function an attribute is on another body, and calls it as it was | [16.6](#166-attributes-that-replace-a-body) |
 
 What begins with `#` happens while the program is compiled, and `$` puts something into the code that is written there. The examples use functions, types, generics and traits, which have sections of their own further on, and some use a macro. If these are new to you, read [section 4](#4-functions), [section 8](#8-structs) and [section 10](#10-traits) first, and [section 4.7](#47-macros) before [section 3.3](#33-looking-at-the-program). A program needs none of this until it repeats itself in a way that a function cannot take away.
 
@@ -7193,7 +7194,7 @@ function timespec_matches_c() -> Result<(), TestError> {
 
 ### 16.4 Attributes a Program Declares
 
-A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on ([section 16.5](#165-attributes-that-add-code) has those that do). It holds what it is given, and code that runs while compiling asks for that:
+A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on ([sections 16.5](#165-attributes-that-add-code) and [16.6](#166-attributes-that-replace-a-body) have those that do). It holds what it is given, and code that runs while compiling asks for that:
 
 ```cryo
 import std::fmt;
@@ -7270,7 +7271,7 @@ function main() -> i32 {
 
 **What it is written on.** `#struct`, `#enum`, `#function` or `#field`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
 
-**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
 
 What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything.
 
@@ -7311,6 +7312,105 @@ function main() -> i32 {
 **Several of them.** Each attribute above a declaration adds its own code, the first one first. What one adds may carry attributes in turn. One whose code writes the attribute again without end is refused (`E0323`), and an `#if` in the body ends it.
 
 **Errors.** An error in the code an attribute adds is reported where the attribute is written, with a note that shows the line in its body. An attribute refuses what it cannot use with a message of its own, `#error`. `cryo expand` prints a file with what its attributes added.
+
+### 16.6 Attributes That Replace a Body
+
+`#replace target { ... }` gives the function an attribute is on another body, and `#original()` in it calls the function as it was:
+
+```cryo
+import std::fmt;
+
+mut depth: i32 = 0;
+
+/// Prints when a function begins and what it gives.
+macro ![traced] on target: #function {
+    #replace target {
+        depth += 1;
+        fmt::println(f"{target.name} at depth {depth}");
+        const result = #original();
+        depth -= 1;
+        return result;
+    }
+}
+
+![traced]
+function sum_to(n: i32) -> i32 {
+    if (n == 0) { return 0; }
+    return n + sum_to(n - 1);
+}
+
+function main() -> i32 { return sum_to(3) - 6; }
+```
+
+Whoever calls the function runs the new body, the function itself where it calls itself too, so this prints four lines. Its name, its parameters, its result and its documentation stay. The attribute may stand on any function that has a body: a method, a static one, one that implements a trait or is a trait's default, `drop`, a generic or an `async` function, a test, `main`. A method that a trait only asks for has none (`E0151`).
+
+**The body as it was.** `#original()` is given nothing (`E0215`): it passes on the function's own parameters, with the values they have at that moment, and `this` in a method. It gives what the function gives, and in an `async` function that is the finished result, with nothing to await. It may be called on some ways through the body and not on others, or never. Each call runs the function once. A parameter that owns what it holds is moved by the call as by any other, so a second call, one in a loop, or a use of the parameter afterwards is refused (`E0452`), as is a call in a closure (`E0453`), and a parameter that no call took is released when the new body ends. A function that takes any number of values with `...` cannot have them passed on (`E0151`).
+
+**The names in it.** The new body is written without knowing the function, so it does not see the names of the parameters: a name in it means what it does where the attribute is declared. `$` puts a parameter there, one of `target.parameters` or one named by a text, and `this` is the receiver of a method:
+
+```cryo
+import std::fmt;
+
+/// Refuses a call that is given a number below zero.
+macro ![no_negatives] on target: #function {
+    #replace target {
+        #for (parameter in target.parameters) {
+            #if (parameter.type.is(i32)) {
+                if ($parameter < 0) { return -1; }
+            }
+        }
+        return #original();
+    }
+}
+
+/// Counts the calls of a method in the field `calls` of what it is called on.
+macro ![counted] on target: #function {
+    #replace target { this.calls += 1; return #original(); }
+}
+
+![no_negatives]
+function area(width: i32, height: i32) -> i32 { return width * height; }
+
+type struct Meter {
+    calls: i32;
+    ![counted]
+    read(mut &this) -> i32 { return this.calls * 10; }
+}
+
+function main() -> i32 {
+    mut meter: Meter = Meter { calls: 0 };
+    meter.read();
+    return area(-2, 4) + area(2, 4) + meter.read() - 27;
+}
+```
+
+A parameter is known in the function's own body only: one that `$` puts in another function has no value there (`E0201`).
+
+**What it gives back.** `return` leaves the function, with a value of its result's type. A body that calls `#original()` and gives nothing back is told to return what it gave (`E0403`). Where the result is `implement Trait`, the type behind it stays the one that the function had before the attribute: the new body gives back what `#original()` gives, or another value of that type, and one of another type is refused (`E0200`) even if that type implements the trait.
+
+**Deciding.** `#if` in the attribute decides whether it replaces. One that does not leaves the function as it is. An attribute gives one body (`E0151`), and may add declarations beside it.
+
+```cryo
+macro ![doubled] on target: #function {
+    #if (target.name != "exact") {
+        #replace target { return #original() * 2; }
+    }
+}
+macro ![one_more] on target: #function { #replace target { return #original() + 1; } }
+
+![doubled]
+function exact() -> i32 { return 4; }
+
+![doubled]
+![one_more]
+function both() -> i32 { return 5; }
+
+function main() -> i32 { return exact() + both() - 15; }
+```
+
+**Several of them.** They replace in the order they are written, so `#original()` of a lower one calls what the one above it left, and the lowest runs first: `both` gives `5 * 2 + 1`.
+
+A stack trace and a debugger show both functions, the one that was as `f$original`. `cryo expand` prints the new body in the function's place and the old one after it, by a name that nothing in the file has.
 
 ---
 

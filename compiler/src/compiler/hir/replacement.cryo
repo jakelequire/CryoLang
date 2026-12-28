@@ -1,0 +1,417 @@
+/// Lowering a function whose body an attribute gives.
+///
+/// `#replace target { ... }` in the code of an attribute gives the function it is
+/// written on another body, and `#original()` in there calls the function as it was.
+/// So such a function is lowered as several: one with the body that is written, which
+/// has a name no program can write, and beside it one for each attribute that gives a
+/// body, whose `#original()` calls the one before.  The last of them is the function
+/// that the program declares, and all that anything else names.  Each is there before
+/// its body is, which is lowered once the attribute has said what it is; one that an
+/// attribute decides to leave as it is calls the one before it, and nothing more.
+
+namespace compiler::hir::replacement;
+
+import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, FunctionDecl, ItemInPass, Node, NodeInPass, ReceiverForm };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{
+    HirCarriedAttribute, HirChoiceId, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirItem, HirLocalId, HirLowering, HirMethodCall, HirNodes, HirOrigin, HirOriginal, HirOwner, HirPath, HirPlace, HirSegment,
+    HirSignature, HirTypeId, HirTypeKind, LoweredFunction, LoweredPiece, OwnerId,
+};
+import compiler::names::{ DefId, Res, ResBase, ResSlot, SymbolID, SymbolStr };
+import compiler::resolver::{ NamedParameter };
+import std::collections::hashset::{ HashSet };
+import std::core::mem;
+
+/// The attribute that code is of, and the function it is on, where it is on one.
+type struct HirAttributeCode {
+    carried:   HirCarriedAttribute;
+    function_: Option<ItemInPass>;
+}
+
+/// A function that waits for the body an attribute gives it.
+type struct HirAwaitedBody {
+    carried: HirCarriedAttribute;
+    owner:   OwnerId;
+}
+
+/// Where the body is written that an attribute gave a function.
+type struct HirGivenBody {
+    /// The attribute.
+    carried:     HirCarriedAttribute;
+    /// The `#replace`; null where it left the function as it was.
+    replacement: DeclarationNode*;
+    place:       HirPlace;
+}
+
+/// An attribute that gave a function a body, and what `#original()` in there calls.
+type struct HirReplacement {
+    carried:  HirCarriedAttribute;
+    original: DefId;
+}
+
+implement struct HirLowering {
+    /// Lower the function `d`, with what it is lowered as beside it, into `owners`;
+    /// `holder` is the item it is a member of, if it is one.
+    lower_function_into(mut &this, d: DeclarationNode*, holder: Option<ItemInPass>, owners: mut &[OwnerId]) -> void {
+        const replacing: [HirCarriedAttribute] = if (DeclarationNode::fn_of(DeclarationNode::callable_of(d)).has_body()) { this.replacing(d) } else { [] };
+        mut original: Option<HirOriginal> = Option::None;
+        for (mut i: i64 = 0; i < replacing.length(); i++) {
+            mut before: LoweredFunction = this.lower_declared_function(d, i > 0);
+            const named: DefId = before.item.definition;
+            before.item.definition = this.define_original(named, before.item.name, before.item.span);
+            before.item.name = this.defs.leaf_of(before.item.definition).spelling();
+            before.item.original_of = Option::Some(named);
+            before.item.directives.retain((each: &Directive) -> boolean { return each.is_of_body(); });
+            before.item.original = original;
+            original = Option::Some(HirOriginal { definition: before.item.definition, holder: holder });
+            const owner: OwnerId = this.finish(before.item, before.origin, before.body);
+            owners.push(owner);
+            if (i > 0) { this.await_body(replacing[i - 1], owner); }
+        }
+        mut lowered: LoweredFunction = this.lower_declared_function(d, original.is_some());
+        lowered.item.attributes = this.attributes_on(d);
+        lowered.item.original = original;
+        const owner: OwnerId = this.finish(lowered.item, lowered.origin, lowered.body);
+        owners.push(owner);
+        if (original.is_some()) { this.await_body(replacing[replacing.length() - 1], owner); }
+    }
+
+    /// The attributes on `d` that give it a body, in order.
+    private replacing(&this, d: DeclarationNode*) -> [HirCarriedAttribute] {
+        mut found: [HirCarriedAttribute] = [];
+        for (directive in d.directives_in(this.pass()).iter()) {
+            match (this.answers.table().macro_call(this.node(directive.id))) {
+                Option::Some(used) if (DeclarationNode::macro_of(this.declared.declaration_of(used.macros[0].definition)).replaces) => {
+                    found.push(HirCarriedAttribute { carrier: this.node(d.id), written: this.node(directive.id) });
+                }
+                _ => { }
+            }
+        }
+        return found;
+    }
+
+    private await_body(mut &this, carried: HirCarriedAttribute, owner: OwnerId) -> void {
+        this.program.leave_body(owner);
+        this.awaited.push(HirAwaitedBody { carried: carried, owner: owner });
+    }
+
+    /// Declare the function `named`, of the name `name`, as it was before an attribute
+    /// gave it another body.
+    private define_original(mut &this, named: DefId, name: SymbolStr, span: SourceSpan) -> DefId {
+        const holder: i64 = this.defs.slot(this.defs.parent_of(named));
+        const word: string = this.intern.resolve(name);
+        mut leaf: string = f"{word}$original".into_raw();
+        // A type may have a method of one name for each trait it implements.
+        mut count: i64 = 1;
+        while (!this.originals.insert(f"{holder}:{leaf}".into_raw())) {
+            count += 1;
+            leaf = f"{word}$original{count}".into_raw();
+        }
+        return this.ctx.register_beside(named, this.intern.intern(leaf), span);
+    }
+
+    // ---- The bodies ----
+
+    /// Lower the body that `d`, a `#replace` in the code of an attribute, gives.
+    lower_replacement(mut &this, d: DeclarationNode*) -> void {
+        const code: HirAttributeCode = match (this.code_of_attribute(this.place.environment)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.fail("a `#replace` in the code of no attribute", d.span);
+                return;
+            }
+        };
+        const carried: HirCarriedAttribute = code.carried;
+        const at: i64 = match (this.awaited.iterate_references().position((each: &HirAwaitedBody) -> boolean { return each.carried == carried; })) {
+            Option::Some(position) => { position }
+            Option::None           => {
+                this.has_refused = true;
+                const function_: DeclarationNode* = code.function_.unwrap().declared;
+                if (DeclarationNode::fn_of(function_).has_body()) { this.refuse_second_body(d, &carried); } else { this.refuse_no_body(d, function_); }
+                return;
+            }
+        };
+        // What is replaced is what the attribute is on, whatever it is called.
+        this.answers.name(this.node(DeclarationNode::fn_of(d).replaced.id));
+        const awaited: HirAwaitedBody = this.awaited.remove(at);
+        this.given.insert(carried, this.here(d.name_span));
+        const place: HirPlace = this.place;
+        this.follow(this.program.owner(awaited.owner), &place);
+        // The names in it are counted as those of any item are.
+        this.answers.defer(false);
+        this.bodies_from.insert(awaited.owner.index, HirGivenBody { carried: carried, replacement: d, place: place });
+        const { nodes: nodes, root: root }: LoweredPiece = this.piece(this.lower_given_body(d));
+        this.close_body(awaited.owner, nodes, root);
+    }
+
+    /// Lower the body that the `#replace` `d` gives, where lowering stands.
+    private lower_given_body(mut &this, d: DeclarationNode*) -> HirExpressionId {
+        const receiver: SymbolID = this.answers.binding(this.node(d.id));
+        // The parameters are the first of a function's locals.
+        if (receiver.is_valid()) { this.environments.bind(this.place.environment, receiver, HirLocalId { index: 0 }, this.place.runs); }
+        const function_: ItemInPass = this.code_of_attribute(this.place.environment).unwrap().function_.unwrap();
+        const parameters: &[DeclarationNode*] = &DeclarationNode::fn_of(function_.declared).parameters;
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            this.environments.bind(this.place.environment, this.answers.table().binding(function_.pass.of(parameters[i].id)), HirLocalId { index: i as u32 }, this.place.runs);
+        }
+        return this.lower_body(DeclarationNode::fn_of(d).body, this.node(d.id));
+    }
+
+    /// Give the function that waits for the attribute `carried`, whose code put no body
+    /// there, one that does what the function did.
+    leave_as_it_was(mut &this, carried: &HirCarriedAttribute) -> void {
+        const at: i64 = match (this.awaited.iterate_references().position((each: &HirAwaitedBody) -> boolean { return each.carried == *carried; })) {
+            Option::Some(position) => { position }
+            Option::None           => { return; }
+        };
+        const awaited: HirAwaitedBody = this.awaited.remove(at);
+        const owner: &HirOwner = this.program.owner(awaited.owner);
+        const span: SourceSpan = owner.item.span;
+        const place: HirPlace = HirPlace::outside(this.environments.open(this.declared_in.get(&awaited.owner.index)));
+        this.follow(owner, &place);
+        this.bodies_from.insert(awaited.owner.index, HirGivenBody { carried: *carried, replacement: null, place: place });
+        const { nodes: nodes, root: root }: LoweredPiece = this.piece(this.call_original_only(span));
+        this.close_body(awaited.owner, nodes, root);
+    }
+
+    /// The parameter of `function_` at `position` as the choice `id` sees it, which it does
+    /// in a body that the function was given.
+    parameter_at(&this, id: HirChoiceId, function_: DefId, position: i64) -> NamedParameter {
+        const declared: DeclarationNode* = DeclarationNode::callable_of(this.declared.declaration_of(function_));
+        if (declared == null) { return NamedParameter { symbol: SymbolID::invalid(), function_: function_ }; }
+        const symbol: SymbolID = this.answers.table().binding(this.declared.pass_of(function_).of(DeclarationNode::fn_of(declared).parameters[position].id));
+        const is_here: boolean = symbol.is_valid() && this.environments.meaning_of(this.undecided_at(id).unwrap().environment, symbol).is_some();
+        return NamedParameter { symbol: if (is_here) { symbol } else { SymbolID::invalid() }, function_: function_ };
+    }
+
+    /// The body `function_` was given by an attribute, lowered once more for a version
+    /// of it, at `span`; none for a function that has its own.
+    lower_given_again(mut &this, function_: OwnerId, span: SourceSpan) -> Option<HirExpressionId> {
+        const from: HirGivenBody = this.bodies_from.get(&function_.index)?;
+        if (from.replacement == null) { return Option::Some(this.call_original_only(span)); }
+        const outside: HirPlace = this.place;
+        this.place = from.place;
+        this.place.environment = this.environments.open(Option::Some(from.place.environment));
+        this.place.pasted = outside.pasted;
+        const root: HirExpressionId = this.lower_given_body(from.replacement);
+        this.place = outside;
+        return Option::Some(root);
+    }
+
+    /// The body of a function that does what it did before an attribute, and no more.
+    private call_original_only(mut &this, span: SourceSpan) -> HirExpressionId {
+        const called: HirExpressionId = this.lower_original(span, HirOrigin::Generated);
+        const result: HirExpressionId = this.add_expression(HirExpressionKind::Return(Option::Some(called)), span, HirOrigin::Generated);
+        return this.block_of([this.statement_of(result, span, HirOrigin::Generated)], span, HirOrigin::Generated);
+    }
+
+    private close_body(mut &this, owner: OwnerId, nodes: HirNodes, root: HirExpressionId) -> void {
+        this.program.give_body(owner, nodes, root);
+        this.bodies_given.push(owner);
+        // The next item has an environment of its own.
+        this.sites_before = this.sites.length();
+        this.choices_before = this.choices.length();
+        this.templates_before = this.templates.length();
+        this.place = HirPlace::outside(this.environments.open(this.around));
+    }
+
+    /// Have each function that still waits for an attribute, none of whose code is among
+    /// those `at_work`, do what it did before.
+    leave_unreplaced(mut &this, at_work: &HashSet<HirCarriedAttribute>) -> void {
+        mut left: [HirCarriedAttribute] = [];
+        for (awaited in this.awaited.iterate_references()) { if (!at_work.contains(&awaited.carried)) { left.push(awaited.carried); } }
+        for (carried in left.iter()) { this.leave_as_it_was(&carried); }
+    }
+
+    /// What gave `function_`, as the program declares it, a body, the one it has first.
+    /// An attribute that left it as it was is none of them.
+    replacements_of(&this, function_: DefId) -> [HirReplacement] {
+        mut found: [HirReplacement] = [];
+        mut at: DefId = function_;
+        loop {
+            const owner: OwnerId = match (this.program.owner_of(this.defs.table_key(at))) {
+                Option::Some(known) => { known }
+                Option::None        => { return found; }
+            };
+            const original: DefId = match (this.program.owner(owner).item.original) {
+                Option::Some(before) => { before.definition }
+                Option::None         => { return found; }
+            };
+            match (this.bodies_from.get(&owner.index)) {
+                Option::Some(given) if (given.replacement != null) => { found.push(HirReplacement { carried: given.carried, original: original }); }
+                _ => { if (!found.is_empty()) { found[found.length() - 1].original = original; } }
+            }
+            at = original;
+        }
+    }
+
+    /// Those that wait for a body.
+    awaiting(&this) -> &[HirAwaitedBody] { return &this.awaited; }
+
+    /// The function, as the program declares it, that waits for the attribute `carried`
+    /// to give it a body; invalid where none does.
+    awaited_from(&this, carried: &HirCarriedAttribute) -> DefId {
+        for (awaited in this.awaited.iterate_references()) { if (awaited.carried == *carried) { return this.declared_as(awaited.owner); } }
+        return DefId::invalid();
+    }
+
+    /// What the program declares the function `owner` as, which may be what that was
+    /// before an attribute.
+    declared_as(&this, owner: OwnerId) -> DefId {
+        const item: &HirItem = &this.program.owner(owner).item;
+        return item.original_of.unwrap_or(item.definition);
+    }
+
+    /// The functions that `item` declares in `pass`, itself or among its members, which
+    /// an attribute gives a body, or may as far as is known.
+    replaced_in(&this, item: DeclarationNode*, pass: CodePass) -> [DefId] {
+        mut found: [DefId] = [];
+        if (item == null) { return found; }
+        for (listed in DeclarationNode::may_carry(item).iterate_references()) {
+            const (declared, within): (DeclarationNode*, CodePass) = listed.at(pass);
+            const function_: DeclarationNode* = DeclarationNode::callable_of(declared);
+            if (function_ == null || !DeclarationNode::fn_of(function_).has_body()) { continue; }
+            const is_replaced: boolean = declared.directives_in(within).iterate_references().any((directive: &DirectiveNode*) -> boolean {
+                return directive.used != null && match (this.answers.table().macro_call(within.of(directive.id))) {
+                    Option::Some(used) => { DeclarationNode::macro_of(this.declared.declaration_of(used.macros[0].definition)).replaces }
+                    Option::None       => { true }
+                };
+            });
+            if (is_replaced) { found.push(this.answers.table().definition(within.of(function_.id))); }
+        }
+        return found;
+    }
+
+    /// The attribute whose code `item` is, which stands in the environment `id`: the form
+    /// that puts it there, or what that has left.
+    attribute_of(&this, item: Node, pass: CodePass, id: Option<HirEnvironmentId>) -> Option<HirCarriedAttribute> {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
+        const applied: AppliedAttribute* = if (form == null) { null } else { form.applied() };
+        return if (applied != null) { Option::Some(HirLowering::carried_by(applied, pass)) } else { Option::Some(this.code_of_attribute(id?)?.carried) };
+    }
+
+    /// Those given a body since this was asked.
+    take_bodies_given(mut &this) -> [OwnerId] {
+        mut taken: [OwnerId] = [];
+        mem::swap(&taken, &this.bodies_given);
+        return taken;
+    }
+
+    private refuse_second_body(mut &this, d: DeclarationNode*, carried: &HirCarriedAttribute) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, "an attribute gives a function one body, and this is a second").at_with_label(this.here(d.name_span), "replaced again");
+        this.ctx.diagnostics.emit(match (this.given.get(carried)) {
+            Option::Some(first) => { refusal.also_at(first, "the body it has is given here") }
+            Option::None        => { refusal }
+        }.help("keep one of them; `#if` chooses between two"));
+    }
+
+    /// Refuse the `#replace` `d` above `function_`, which is declared without a body.
+    private refuse_no_body(&this, d: DeclarationNode*, function_: DeclarationNode*) -> void {
+        const name: string = this.intern.shown(this.defs.leaf_of(this.answers.table().definition(this.node(function_.id))));
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"`{name}` has no body that `#replace` could replace")
+            .at_with_label(this.here(d.name_span), "gives the function another body")
+            .also_at(function_.name_span, f"`{name}` is declared without one")
+            .help(f"write the attribute above each `{name}` that has a body, in the implementations of the trait"));
+    }
+
+    // ---- The attribute around code ----
+
+    /// The attribute whose code the environment `id` is in; none for any other code.
+    code_of_attribute(&this, id: HirEnvironmentId) -> Option<HirAttributeCode> {
+        mut at: Option<HirEnvironmentId> = Option::Some(id);
+        loop {
+            const environment: HirEnvironmentId = at?;
+            const found: Option<HirAttributeCode> = this.codes_of_attributes.get(&environment.index);
+            if (found.is_some()) { return found; }
+            at = this.environments.around(environment);
+        }
+    }
+
+    /// Keep that the code lowering stands in is that of the attribute `applied`, which is
+    /// put in `pass`.
+    note_code_of(mut &this, applied: AppliedAttribute*, pass: CodePass) -> void {
+        const (target, within): (DeclarationNode*, CodePass) = applied.target.at(pass);
+        const declared: DeclarationNode* = DeclarationNode::callable_of(target);
+        const function_: Option<ItemInPass> = if (declared == null) { Option::None } else { Option::Some(ItemInPass { declared: declared, pass: within }) };
+        this.codes_of_attributes.insert(this.place.environment.index, HirAttributeCode { carried: HirLowering::carried_by(applied, pass), function_: function_ });
+    }
+
+    static carried_by(applied: AppliedAttribute*, pass: CodePass) -> HirCarriedAttribute {
+        const (target, within): (DeclarationNode*, CodePass) = applied.target.at(pass);
+        return HirCarriedAttribute { carrier: within.of(target.id), written: within.of(applied.written.id) };
+    }
+
+    // ---- What the function was ----
+
+    /// `#original()` at `span`: a call of what the function was, with its own parameters
+    /// as they are here.
+    lower_original(mut &this, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        const original: HirOriginal = match (this.nodes.original) {
+            Option::Some(known) => { known }
+            Option::None        => {
+                this.fail("`#original()` in a function no attribute replaces", span);
+                return this.error_of([], span, origin);
+            }
+        };
+        const callee: &HirOwner = this.program.owner(this.program.owner_of(this.defs.table_key(original.definition)).unwrap());
+        const signature: &HirSignature = callee.item.signature().unwrap();
+        const name: SymbolStr = callee.item.name;
+        if (signature.is_variadic) { this.refuse_rest_lost(callee, span); }
+        // Both have the same type parameters, for they are one declaration.
+        mut types: [HirTypeId] = [];
+        for (parameter in signature.generics.iterate_references()) {
+            mut path: HirPath = HirPath::unwritten(ResBase::GenericParam(parameter.symbol), [], [], this.here(span));
+            path.name = parameter.name;
+            types.push(this.add_type(HirTypeKind::Path(path), span, origin));
+        }
+        mut arguments: [HirExpressionId] = [];
+        for (parameter in signature.parameters.iterate_references()) { arguments.push(this.add_expression(HirExpressionKind::Local(parameter.local), span, origin)); }
+        const call: HirExpressionKind = if (signature.receiver != ReceiverForm::NotReceiver) {
+            const receiver: HirExpressionId = arguments.remove(0);
+            const method: HirSegment = HirSegment::written(name, types, this.here(span));
+            HirExpressionKind::MethodCall(HirMethodCall { receiver: receiver, method: method, arguments: arguments, required_trait: DefId::invalid() })
+        } else {
+            const path: HirPath = this.path_of_original(&original, name, types, span);
+            HirExpressionKind::Call(this.add_expression(HirExpressionKind::Path(path), span, origin), arguments)
+        };
+        const called: HirExpressionId = this.add_expression(call, span, origin);
+        const given: HirExpressionId = if (signature.is_async) { this.add_expression(HirExpressionKind::Await(called), span, origin) } else { called };
+        return this.add_expression(HirExpressionKind::Original(given), span, origin);
+    }
+
+    /// Refuse the `#original()` at `span` of `callee`, which takes `...`: the parameters
+    /// alone can be passed on.
+    private refuse_rest_lost(&this, callee: &HirOwner, span: SourceSpan) -> void {
+        const name: string = this.intern.shown(this.defs.leaf_of(callee.item.original_of.unwrap()));
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"`#original()` cannot pass on what `{name}` is given for its `...`")
+            .at_with_label(this.here(span), "gives it the parameters that have a name")
+            .also_at(callee.item.span, f"`{name}` takes any number of values after those")
+            .help(f"write the attribute above a function that `{name}` calls, or have `{name}` take a list"));
+    }
+
+    /// The path of `original`, of the name `name`, which takes no receiver, with the type
+    /// arguments `types`.
+    private path_of_original(mut &this, original: &HirOriginal, name: SymbolStr, types: [HirTypeId], span: SourceSpan) -> HirPath {
+        return match (original.holder) {
+            Option::None         => { HirPath::unwritten(ResBase::Def(original.definition), types, [], this.here(span)) }
+            Option::Some(holder) => {
+                HirPath::unwritten(this.base_of(&holder), this.arguments_of_this(&holder, span), [HirSegment::written(name, types, this.here(span))], this.here(span))
+            }
+        };
+    }
+
+    /// What `This` is in `holder`.
+    private base_of(&this, holder: &ItemInPass) -> ResBase {
+        const node: NodeInPass = holder.pass.of(holder.declared.id);
+        if (DeclarationNode::impl_of(holder.declared) == null) {
+            const definition: DefId = this.answers.table().definition(node);
+            return match (holder.declared.kind) { DeclKind::Trait(_) => { ResBase::TraitThis(definition) } _ => { ResBase::Def(definition) } };
+        }
+        return match (this.answers.table().name(node)) {
+            ResSlot::Answered(Res::PrimTy(name))         => { ResBase::PrimTy(name) }
+            ResSlot::Answered(Res::GenericParam(symbol)) => { ResBase::GenericParam(symbol) }
+            ResSlot::Answered(found)                     => { ResBase::Def(found.def_id()) }
+            _                                            => { ResBase::Def(DefId::invalid()) }
+        };
+    }
+}

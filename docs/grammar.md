@@ -643,9 +643,11 @@ Form               ::= FormIf | FormFor
                      | "#" "return" Expr? ";"            (* leaves the function the
                                                             macro is called in *)
                      | "#" "replace" Expr "{" Entries "}"
-                       (* `#return` and `#replace` stand among statements only
-                          (E0111).  The braces of `#replace` hold what those of
-                          the thing replaced do. *)
+                       (* `#return` stands among statements only (E0111), and
+                          `#replace` among what an attribute adds (E0111).  Its
+                          Expr is the name after `on`, and its braces hold what
+                          those of the thing replaced do: a function's hold
+                          statements. *)
 FormIf             ::= "#" "if" Cond "{" Entries "}"
                        ("#" "else" (FormIf | "{" Entries "}"))?
                        (* the second `#` of `#else #if` is required (E0100) *)
@@ -657,7 +659,9 @@ FormFor            ::= "#" "for" "("? (BindingName | TuplePattern) "in" Expr ")"
    `original` right after the `#` are the language's own, and so is a kind of
    code before `::`; a function that has one of those names is called by a path
    (`#checks::error()`).                                                   *)
-Run                ::= "#" ("error" | "warning" | "original") "(" MacroArgs? ")"
+Run                ::= "#" ("error" | "warning") "(" MacroArgs? ")"
+                     | "#" "original" "(" ")"            (* in the braces of a function's
+                                                            `#replace` alone (E0111) *)
                      | "#" QualName TurbofishArgs? "(" MacroArgs? ")"
 
 (* A piece of code as a value: an expression.                               *)

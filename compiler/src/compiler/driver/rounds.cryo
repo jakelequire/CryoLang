@@ -30,11 +30,11 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, ExprKind, MacroDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt };
+import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, FunctionDecl, ItemsOfCode, MacroDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt };
 import compiler::declarations::{ FutureDeclarations };
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
 import compiler::driver::{ CircularWaits, CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
-import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
+import compiler::hir::{ HirCarriedAttribute, HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirLowering, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
 import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingBody };
@@ -255,6 +255,7 @@ type struct Rounds {
             if (kind == RoundKind::Last) { break; }
             const decided_from: i64 = this.next.length();
             this.decide(&added);
+            this.leave_unreplaced();
             if (!this.bring_in(this.take_lines(decided_from))) { return false; }
             kind = if (!added.is_empty() || has_taken) { RoundKind::Strict } else {
                 match (kind) {
@@ -355,7 +356,7 @@ type struct Rounds {
         for (mut m: i64 = 0; m < this.lines.length(); m++) {
             const held: mut RoundItems* = &this.lines[m];
             NameResolutionPass::enter(this.ctx.names, held.place.module_index);
-            NameResolutionPass::resolve_items(this.ctx.names, &held.items, held.place.names, held.place.pass, held.place.put, unknown, false, false);
+            NameResolutionPass::bind_imports(this.ctx.names, &held.items, held.place.names, held.place.pass, held.place.put, unknown);
         }
         if (kind != RoundKind::Last) { return; }
         mut bound: [RoundItems] = [];
@@ -536,18 +537,36 @@ type struct Rounds {
     /// Note which forms may have declared a name that code makes, and were never decided.
     private note_never_decided(mut &this) -> void {
         for (held in this.next.iterate_references()) {
-            for (open in held.items.iterate_references()) { if (CompileTimeForm::in_place_of(open.item) != null) { this.note_one_never_decided(open.item.as_decl(), &held.place); } }
+            for (open in held.items.iterate_references()) { if (CompileTimeForm::in_place_of(open.item) != null) { this.note_one_never_decided(open.item.as_decl(), &held.place, &open.named.all); } }
         }
-        for (left in this.undecided.iterate_references()) { this.note_one_never_decided(left.form, &left.place); }
+        for (left in this.undecided.iterate_references()) { this.note_one_never_decided(left.form, &left.place, &[]); }
     }
 
-    private note_one_never_decided(mut &this, form: DeclarationNode*, place: &ItemPlace) -> void {
+    private note_one_never_decided(mut &this, form: DeclarationNode*, place: &ItemPlace, named: &[DefId]) -> void {
+        if (this.only_replaces(form, named)) { return; }
         mut coming: NamesToCome = NamesToCome::none();
         coming.add(Node::Decl(form), place.pass);
         // What is written in one is known to be left out.
         coming.written = [];
         const module_: ScopeID = this.ctx.names.scope_of(this.ctx.module_graph.get_module(place.module_index as i64).path());
         this.ctx.names.never_decided.open(module_, &coming, place.pass.of(form.id), place.pass.at(form.span));
+        this.ctx.names.named_by_forms.insert(place.pass.of(form.id).position(), named.clone());
+    }
+
+    /// Whether `form`, which names `named`, puts the code of an attribute that gives a
+    /// function another body and has nothing else in it.
+    private only_replaces(&this, form: DeclarationNode*, named: &[DefId]) -> boolean {
+        if (CompileTimeForm::in_place_of(Node::Decl(form)).applied() == null) { return false; }
+        for (each in named.iter()) {
+            const attribute: MacroDecl* = DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(each));
+            if (attribute == null || !attribute.is_attribute || !attribute.replaces) { continue; }
+            const items: ItemsOfCode* = attribute.body.as_block().items;
+            return items != null && items.list.entries.iterate_references().all((entry: &Node) -> boolean {
+                const given: FunctionDecl* = DeclarationNode::fn_of(entry.as_decl());
+                return given != null && given.replaced != null;
+            });
+        }
+        return false;
     }
 
     /// Keep what the forms not lowered yet declare as left out, for nothing
@@ -577,6 +596,7 @@ type struct Rounds {
                 const at: i64 = wanted.add(open.named.all.clone());
                 if (open.is_wanted) { continue; }
                 for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, held.place.pass).iter()) { wanted.link(at, declared); }
+                wanted.link(at, this.replaced_by(open, &held.place));
                 wanted.link(at, NameResolutionPass::implements_for(this.ctx.names, open.item, held.place.names, held.place.pass));
                 if (are_forms_wanted && CompileTimeForm::in_place_of(open.item) != null) { wanted.find(at); }
             }
@@ -672,8 +692,9 @@ type struct Rounds {
                 mut open: OpenItem = each;
                 taken.push(open.item);
                 if (has_body_left) {
+                    const replaced: DefId = this.replaced_by(&open, &place);
                     this.lowered.push(LoweredItem {
-                        declares: NameResolutionPass::declared_by(this.ctx.names, open.item, place.pass),
+                        declares: if (replaced.is_valid()) { [replaced] } else { NameResolutionPass::declared_by(this.ctx.names, open.item, place.pass) },
                         extends: NameResolutionPass::implements_for(this.ctx.names, open.item, place.names, place.pass), named: open.named.all.clone(),
                     });
                 }
@@ -695,11 +716,50 @@ type struct Rounds {
 
     /// Whether a body is left, of an item that is next or of one lowered before.
     private has_body_left(&this) -> boolean {
-        if (!this.bodies.is_empty()) { return true; }
+        if (!this.bodies.is_empty() || !this.ctx.pasting.lowering.awaiting().is_empty()) { return true; }
         for (held in this.next.iterate_references()) {
-            for (open in held.items.iterate_references()) { if (open.lacks_bodies || !open.bodies.is_empty()) { return true; } }
+            for (open in held.items.iterate_references()) {
+                if (open.lacks_bodies || !open.bodies.is_empty()) { return true; }
+                if (this.has_running_attribute && !this.ctx.pasting.lowering.replaced_in(open.item.as_decl(), held.place.pass).is_empty()) { return true; }
+            }
         }
         return false;
+    }
+
+    /// Have each function whose attribute has said all it says, and gave it no body, do
+    /// what it did before.
+    private leave_unreplaced(mut &this) -> void {
+        if (this.ctx.pasting.lowering.awaiting().is_empty()) { return; }
+        mut at_work: HashSet<HirCarriedAttribute> = HashSet::<HirCarriedAttribute>::new();
+        for (held in this.next.iterate_references()) {
+            for (open in held.items.iterate_references()) {
+                match (this.ctx.pasting.lowering.attribute_of(open.item, held.place.pass, held.place.environment)) {
+                    Option::Some(carried) => { at_work.insert(carried); }
+                    Option::None          => { }
+                }
+            }
+        }
+        this.ctx.pasting.lowering.leave_unreplaced(&at_work);
+        this.read_bodies_given();
+    }
+
+    /// Read the bodies that attributes gave since this was asked; whether one did.
+    private read_bodies_given(mut &this) -> boolean {
+        const given: [OwnerId] = this.ctx.pasting.lowering.take_bodies_given();
+        for (owner in given.iter()) { FutureDeclarations::read_body(this.ctx, this.program, owner); }
+        // What code that ran had built has no such body.
+        if (!given.is_empty()) { this.ctx.declared_times += 1; }
+        return !given.is_empty();
+    }
+
+    /// The function that `open`, which stands at `place`, gives a body; invalid for none.
+    private replaced_by(&this, open: &OpenItem, place: &ItemPlace) -> DefId {
+        const declared: FunctionDecl* = DeclarationNode::fn_of(open.item.as_decl());
+        if (declared == null || declared.replaced == null) { return DefId::invalid(); }
+        return match (this.ctx.pasting.lowering.attribute_of(open.item, place.pass, place.environment)) {
+            Option::Some(carried) => { this.ctx.pasting.lowering.awaited_from(&carried) }
+            Option::None          => { DefId::invalid() }
+        };
     }
 
     /// Say that the body `left` is lowered in this round.
@@ -856,6 +916,11 @@ type struct Rounds {
         }
         this.ctx.names.given_names = given;
         for (mut m: i64 = 0; m < this.next.length(); m++) {
+            const held: mut RoundItems* = &this.next[m];
+            NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+            NameResolutionPass::bind_imports(this.ctx.names, &held.items, held.place.names, held.place.pass, held.place.put, unknown);
+        }
+        for (mut m: i64 = 0; m < this.next.length(); m++) {
             this.ctx.options.yield_between_modules();
             NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
             NameResolutionPass::resolve_items(this.ctx.names, &this.next[m].items, this.next[m].place.names, this.next[m].place.pass, this.next[m].place.put, unknown, false, leaves_bodies);
@@ -983,8 +1048,10 @@ type struct Rounds {
         }
         // What code that ran had built has no such body.
         if (!bodies.is_empty()) { this.ctx.declared_times += 1; }
+        const has_given: boolean = this.read_bodies_given();
         this.ctx.pasting.lowering.start_async_functions(lowered);
         if (kind == RoundKind::Last) {
+            this.leave_unreplaced();
             this.ctx.pasting.lowering.end_program(!this.next.is_empty());
             CompilerInstance::write_hir(this.ctx, this.program);
         }
@@ -992,7 +1059,7 @@ type struct Rounds {
         if (Log::enabled(LogArea::Driver, LogLevel::Debug)) {
             Log::debug(LogArea::Driver, f"{this.program.written_owners().length() - lowered} items lowered; items of {this.next.length()} files wait for a declaration, and {this.bodies.length()} bodies");
         }
-        return !bodies.is_empty();
+        return has_given || !bodies.is_empty();
     }
 
     private static written_body(left: &WaitingBody) -> Stmt* { return DeclarationNode::fn_of(left.body.declaration).body; }
@@ -1449,12 +1516,9 @@ type struct RoundWaits {
     /// type it is for may be declared before it.
     private wait_for_implementation(mut &this, at: i64, open: &OpenItem, pass: CodePass) -> void {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
-        if (form == null) { return; }
-        const item: DeclarationNode* = match (form) {
-            CompileTimeForm::Code(code, _) => { match (code.kind) { ExprKind::Applied(applied) => { applied.item } _ => { return; } } }
-            _                              => { return; }
-        };
-        match (this.implementing.get(&pass.of(item.id).position())) {
+        const applied: AppliedAttribute* = if (form == null) { null } else { form.applied() };
+        if (applied == null) { return; }
+        match (this.implementing.get(&pass.of(applied.item.id).position())) {
             Option::Some(on) => { this.order.wait(at, RoundNeed { on: on, kind: NeedKind::Must, is_before: false }); }
             Option::None     => { }
         }
@@ -1491,6 +1555,46 @@ type struct RoundWaits {
                 }
             }
         }
+        if (rounds.has_running_attribute) { this.add_replaced(rounds); }
+    }
+
+    /// Have what runs a function wait for the body that an attribute gives it: until that
+    /// is there, for one that nothing gives in this round.
+    private add_replaced(mut &this, rounds: &Rounds) -> void {
+        const lowering: &HirLowering = &rounds.ctx.pasting.lowering;
+        mut given: HashSet<HirCarriedAttribute> = HashSet::<HirCarriedAttribute>::new();
+        mut at: i64 = 0;
+        for (held in rounds.next.iterate_references()) {
+            for (open in held.items.iterate_references()) {
+                const replaced: DefId = rounds.replaced_by(open, &held.place);
+                if (replaced.is_valid()) {
+                    given.insert(lowering.attribute_of(open.item, held.place.pass, held.place.environment).unwrap());
+                    this.run_after(rounds, replaced, at);
+                    this.lead(rounds, &[replaced], DefId::invalid(), &open.named.all);
+                }
+                for (function_ in lowering.replaced_in(open.item.as_decl(), held.place.pass).iter()) { this.run_later(rounds, function_); }
+                at++;
+            }
+        }
+        for (awaited in lowering.awaiting().iterate_references()) { if (!given.contains(&awaited.carried)) { this.run_later(rounds, lowering.declared_as(awaited.owner)); } }
+    }
+
+    /// Have what runs `function_`, or a type it is a method of, wait for a later round.
+    private run_later(mut &this, rounds: &Rounds, function_: DefId) -> void {
+        if (!function_.is_valid()) { return; }
+        const body: i64 = this.order.add(true, false);
+        this.lacking.push(body);
+        this.run_after(rounds, function_, body);
+    }
+
+    /// Have what runs `function_` wait for its body, which is the one at `body`, and what
+    /// runs a type, which may come to any method of it.
+    private run_after(mut &this, rounds: &Rounds, function_: DefId, body: i64) -> void {
+        this.order.wait(this.running(rounds, function_), RoundNeed { on: body, kind: NeedKind::Must, is_before: false });
+        const holder: DefId = rounds.ctx.defs.parent_of(function_);
+        if (rounds.ctx.defs.kind_of(function_) == DefKind::Method && holder.is_valid()) {
+            this.order.wait(this.running(rounds, holder), RoundNeed { on: body, kind: NeedKind::Lacks, is_before: false });
+        }
     }
 
     private add_body(mut &this, rounds: &Rounds, left: &WaitingBody, inserted: &[NodeInPass]) -> void {
@@ -1501,12 +1605,7 @@ type struct RoundWaits {
         this.wait_for(rounds, at, left.function_, &this.declare, NeedKind::Must, false);
         for (named in left.named.all.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false); }
         if (!left.function_.is_valid()) { return; }
-        this.order.wait(this.running(rounds, left.function_), RoundNeed { on: at, kind: NeedKind::Must, is_before: false });
-        // What runs a type may come to any method of it.
-        const holder: DefId = rounds.ctx.defs.parent_of(left.function_);
-        if (rounds.ctx.defs.kind_of(left.function_) == DefKind::Method && holder.is_valid()) {
-            this.order.wait(this.running(rounds, holder), RoundNeed { on: at, kind: NeedKind::Lacks, is_before: false });
-        }
+        this.run_after(rounds, left.function_, at);
         this.lead(rounds, &[left.function_], DefId::invalid(), &left.named.all);
     }
 
