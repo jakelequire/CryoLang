@@ -7,17 +7,18 @@
 
 namespace compiler::typeck::sites;
 
+import compiler::ast::{ CodeKind };
 import compiler::declarations::{ DeclarationChecks, ItemScope };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::expansion::{ ChoiceStep, PastedSite };
 import compiler::hir::{
-    HirBlock, HirCalledMacro, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirExtent, HirGenericParameter, HirGivenCode, HirHeldValues, HirItemKind, HirLocal, HirLocalId,
+    HirAttributeTarget, HirBlock, HirCalledMacro, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirExtent, HirGenericParameter, HirGivenCode, HirHeldValues, HirItemKind, HirLocal, HirLocalId,
     HirOwner, HirParameter, HirSignature, HirSite, HirStanding, HirStatementKind,
 };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::resolver::{ NameContext };
-import compiler::typeck::{ ArgumentPlace, BodyChecker, CapturedValue, GenericFunction, InsertedInPlace, KnownPasses, MethodRefusals, MissingMethod, PastedPiece, Selection, TypeArguments };
-import compiler::types::{ CompileTimeConstant, CompileTimeValue, ConstantValue, DeclaredConstant, HeadUnifier, ResolutionContext, TypeKind, TypeRef };
+import compiler::typeck::{ ArgumentPlace, BodyChecker, CapturedValue, CodeQuestions, CodeValue, GenericFunction, InsertedInPlace, KnownPasses, MethodRefusals, MissingMethod, PastedPiece, Selection, TypeArguments };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, ConstantValue, DeclaredConstant, FoldedInteger, HeadUnifier, ResolutionContext, StaticData, TypeKind, TypeRef };
 
 /// What a macro's call gives it: which it is, by its position among those the
 /// call may mean, the type of each of its type parameters, and the one each
@@ -218,7 +219,7 @@ implement struct BodyChecker {
     /// What the macro's `call` among a module's items gives each parameter of the
     /// macro that takes a value, captured; none where one gave no constant.
     private captured_for(mut &this, call: HirExpressionId, given: &GivenToMacro) -> Option<[HirCapturedId]> {
-        const signature: &HirSignature = BodyChecker::macro_signature(this.heads().owner_defining(this.site_at(call)?.macros[given.called].definition)?)?;
+        const signature: &HirSignature = BodyChecker::macro_signature(this.heads().code_defining(this.site_at(call)?.macros[given.called].definition)?)?;
         mut captured: [HirCapturedId] = [];
         for (mut position: i64 = 0; position < signature.parameters.length(); position++) {
             if (signature.parameters[position].parameter_type.is_none()) { continue; }
@@ -238,6 +239,10 @@ implement struct BodyChecker {
             this.expression(run, held);
             captured.push(this.capture(run, held)?);
         }
+        match (this.site_at(call)?.target) {
+            Option::Some(target) => { captured.push(this.capture_target(&target)); }
+            Option::None         => { }
+        }
         return Option::Some(captured);
     }
 
@@ -249,6 +254,17 @@ implement struct BodyChecker {
         const captured: HirCapturedId = this.ctx.code_values.next_captured();
         this.ctx.code_values.captured.push(CapturedValue { held: held, constant: constant });
         return Option::Some(captured);
+    }
+
+    /// Capture `target`, which an attribute is written on, as the piece of the program
+    /// that the attribute's code sees.
+    private capture_target(&this, target: &HirAttributeTarget) -> HirCapturedId {
+        const (kind, piece): (CodeKind, CodeValue) = CodeQuestions { ctx: this.ctx }.written_on(target);
+        const captured: HirCapturedId = this.ctx.code_values.next_captured();
+        const held: TypeRef = this.ctx.type_arena.get_code(kind, false);
+        const number: u64 = this.ctx.code_values.held(piece);
+        this.ctx.code_values.captured.push(CapturedValue { held: held, constant: this.ctx.constant_of(StaticData::Integer(FoldedInteger::unsigned(number as u128)), held) });
+        return captured;
     }
 
     /// Whether what is checked is a form among a module's items.
@@ -424,7 +440,7 @@ implement struct BodyChecker {
     /// call at `site` may mean, holds each value as with the type arguments
     /// `bound`, where it takes any number of values; none where it does not.
     private each_of_several(&this, site: &HirSite, position: i64, called: &GenericFunction, bound: &[TypeRef]) -> Option<TypeRef> {
-        const head: &HirOwner = this.heads().owner_defining(site.macros[position].definition)?;
+        const head: &HirOwner = this.heads().code_defining(site.macros[position].definition)?;
         const signature: &HirSignature = BodyChecker::macro_signature(head)?;
         if (signature.parameters.is_empty()) { return Option::None; }
         const last: &HirParameter = &signature.parameters[signature.parameters.length() - 1];
@@ -445,7 +461,7 @@ implement struct BodyChecker {
     /// them.  What its code gives says itself of what type it is.
     private macro_as_called(&this, site: &HirSite, position: i64, is_on_value: boolean) -> Option<GenericFunction> {
         const taken: &HirCalledMacro = &site.macros[position];
-        const head: &HirOwner = this.heads().owner_defining(taken.definition)?;
+        const head: &HirOwner = this.heads().code_defining(taken.definition)?;
         const signature: &HirSignature = BodyChecker::macro_signature(head)?;
         const read_in: ResolutionContext = ItemScope::of(this.ctx, this.program, head.id);
         mut parameters: [TypeRef] = [];

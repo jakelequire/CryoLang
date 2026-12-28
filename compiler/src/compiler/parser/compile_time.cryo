@@ -17,6 +17,7 @@ import compiler::ast::{
 import compiler::parser::{ BlockUse, CodeOutsideBodies, ForInHeader, GenericParameterList, ItemOpened, MembersOfCode, Parser, ReadName };
 import std::core::intrinsics;
 import std::core::mem;
+import std::fmt::display::{ Display };
 
 
 /// A form that was read and that nothing expands.
@@ -90,7 +91,7 @@ implement struct Parser {
             this.refuse_built_in_attribute(declaration);
             const head: SourceSpan = this.parse_attribute_head(declared, start);
             declaration.span = this.span_from(start);
-            if (declared.is_tag()) { this.refuse_code_held(declared); } else { this.note_unavailable("an attribute that runs code", declaration.span, head); }
+            this.refuse_code_held(declared);
             if (this.scope_depth > 0) { this.note_unavailable("declaring an attribute in a function", declaration.span, head); }
             return declaration;
         }
@@ -117,8 +118,8 @@ implement struct Parser {
         return declaration;
     }
 
-    /// Refuse each parameter of `declared`, an attribute that only holds what it is
-    /// given, that takes code: nothing would run it, or paste it.
+    /// Refuse each parameter of `declared`, an attribute, that takes code: what an
+    /// attribute is given is held as a value, for whoever asks for it.
     private refuse_code_held(mut &this, declared: MacroDecl*) -> void {
         for (written in declared.parameters.iter()) {
             const parameter: VarDecl* = DeclarationNode::var_of(written);
@@ -127,8 +128,8 @@ implement struct Parser {
                 Option::Some(kind)                          => {
                     this.error_count += 1;
                     const name: string = parameter.name.text(this.ctx.intern_table, CodePass::as_written());
-                    const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{name}` takes code, and this attribute only holds what it is given")
-                        .at_with_label(written.span, f"{kind.named_as_one()}, which nothing here would use");
+                    const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{name}` takes code, and an attribute is given values")
+                        .at_with_label(written.span, f"{kind.named_as_one()}, which is no value");
                     this.ctx.diagnostics.emit(diag.help(f"take a value, as `{name}: string`, or a type, as `{name}: #type`"));
                 }
             }
@@ -194,17 +195,60 @@ implement struct Parser {
         const head: SourceSpan = this.span_from(start);
         if (this.match_tok(TokenType::Semicolon)) { return head; }
         const names_target: boolean = this.check(TokenType::Identifier) && this.current().lexeme == "on";
-        if (!names_target && !this.panic_mode) { this.error_expected("`;`, or `on` and what the attribute is written on"); }
+        if (!names_target && !this.panic_mode) { this.refuse_no_target(declared, head); }
         // After a mistake before it, a target that is written is still read.
         if (this.peek_at(2).kind != TokenType::Colon && !names_target) { return head; }
         this.panic_mode = false;
-        this.advance(); // consume 'on'
+        const names: SourceSpan = this.span_from_token(this.advance()); // consume 'on'
         declared.target = this.parse_attribute_target();
+        if (!this.panic_mode && this.check(TokenType::Semicolon)) {
+            this.refuse_no_body(declared, names);
+            return head;
+        }
         const enclosing: DeclarationNode* = this.attribute_target;
+        const enclosed: boolean = this.in_macro;
         this.attribute_target = declared.target;
+        this.in_macro = true;
         this.parse_macro_body(declared, start);
+        this.in_macro = enclosed;
         this.attribute_target = enclosing;
         return head;
+    }
+
+    /// `declared`, an attribute, as it is written on a declaration, without what it
+    /// is given.
+    private attribute_shown(&this, declared: MacroDecl*) -> String { return f"![{declared.name.text(this.ctx.intern_table, CodePass::as_written())}]"; }
+
+    /// Refuse what is at the cursor, after `head`, that of the attribute `declared`:
+    /// neither the `;` of one that holds values nor the `on` of one that has code.
+    private refuse_no_target(mut &this, declared: MacroDecl*, head: SourceSpan) -> void {
+        const is_told: boolean = this.is_told_here();
+        this.give_up_here();
+        this.error_count += 1;
+        if (is_told) { return; }
+        const shown: String = this.attribute_shown(declared);
+        if (this.check(TokenType::LBrace)) {
+            const no_target: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"the attribute `{shown}` does not say what it is written on")
+                .at_with_label(head.end_point(), "`on` and a name for the declaration go here");
+            this.ctx.diagnostics.emit(no_target.help_with_example("its code reads the declaration by that name; `#enum`, `#function` and `#field` are the other kinds",
+                f"macro {shown} on target: #struct {{ ... }}"));
+            return;
+        }
+        const no_end: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN,
+            f"expected `;` or `on` after the attribute `{shown}`, found {this.found(this.current())}").at(this.current_span());
+        this.ctx.diagnostics.emit(no_end.help("end it with `;` where it only holds values, or write `on target: #struct { ... }` where it adds code"));
+    }
+
+    /// Refuse the `;` at the cursor, after the `on` at `names` and the target of the
+    /// attribute `declared`.
+    private refuse_no_body(mut &this, declared: MacroDecl*, names: SourceSpan) -> void {
+        const end: SourceSpan = this.span_from_token(this.advance());
+        const shown: String = this.attribute_shown(declared);
+        const target: SourceSpan = names.part(names.start_line, names.start_col, end.start_line, end.start_col);
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0108_EXPECTED_BRACE, f"the attribute `{shown}` says what it is written on and has no code")
+            .at_with_label(end, "its code goes here, in `{ }`").also_at(target, "only code reads what it is written on");
+        this.ctx.diagnostics.emit(refusal.help("write its code, or leave out the `on` and what follows it where the attribute only holds values"));
     }
 
     /// Refuse the type parameters at the cursor, written after an attribute's name.
@@ -217,12 +261,31 @@ implement struct Parser {
         this.ctx.diagnostics.emit(diag.help("write the type of each parameter, or take a type itself, as `kind: #type`"));
     }
 
+    /// Refuse the target of an attribute, of which `message` says what is missing at
+    /// `span`; `why` is what the missing part is for.
+    private refuse_unsaid_target<T>(mut &this, span: SourceSpan, message: T, label: string, why: string) -> void where T: Display {
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message).at_with_label(span, label);
+        this.ctx.diagnostics.emit(refusal.help_with_example(why, "on target: #struct { ... }"));
+    }
+
     /// Parse `target: #struct` after `on`; null after a mistake in it.
     private parse_attribute_target(mut &this) -> DeclarationNode* {
+        if (this.check(TokenType::Hash)) {
+            const kind: SourceSpan = this.current_span();
+            this.refuse_unsaid_target(kind, "what the attribute is written on has no name", "a name goes before this", "its code reads the declaration by that name");
+            this.parse_type_annotation();
+            return null;
+        }
         this.refuse_value_name(this.current(), "a name for what the attribute is written on");
         const name: ReadName = this.read_member_name("a name for what the attribute is written on", InsertedPart::Value);
-        if (!this.panic_mode) { this.consume(TokenType::Colon, "`:`"); }
         if (this.panic_mode) { return null; }
+        if (!this.match_tok(TokenType::Colon)) {
+            const written: string = name.name.text(this.ctx.intern_table, CodePass::as_written());
+            this.refuse_unsaid_target(name.span, f"`{written}` does not say what the attribute is written on", "the kind of declaration goes after this",
+                "the kinds are `#struct`, `#enum`, `#function` and `#field`");
+            return null;
+        }
         const annotation: TypeAnnotation* = this.parse_type_annotation();
         if (annotation == null) { return null; }
         const accepted: boolean = match (*annotation) {
@@ -1685,8 +1748,7 @@ implement struct Parser {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX,
                 f"`#{kind.word()}` is given no values where it is pasted, so it lists no types", span);
         }
-        const is_available: boolean = if (is_parameter) { kind.is_written() } else { kind.is_type_of_values() };
-        if (!is_available) { this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span); }
+        if (is_parameter && !kind.is_written()) { this.note_unavailable(f"`#{kind.word()}`".into_raw(), span, span); }
         return new TypeAnnotation::Code(new CodeAnnotation {
             kind: kind, parameters: parameters, lists_parameters: lists_parameters, span: span,
         });

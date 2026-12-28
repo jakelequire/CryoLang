@@ -7101,7 +7101,7 @@ function timespec_matches_c() -> Result<(), TestError> {
 
 ### 16.4 Attributes a Program Declares
 
-A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on. It holds what it is given, and code that runs while compiling asks for that:
+A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on ([section 16.5](#165-attributes-that-add-code) has those that do). It holds what it is given, and code that runs while compiling asks for that:
 
 ```cryo
 import std::fmt;
@@ -7146,6 +7146,62 @@ The attribute is asked for by its name alone (`E0150`), and a name that nothing 
 **Where it is written.** On a type, a function, a method, a field, a variant, a trait, a constant or a macro, once on each (`E0151`). On a local (`E0102`), an import, an `implement` block, an `extern` block or another name for a type (`E0151`) it is refused, since nothing could ask for it there.
 
 **Its name.** Attributes have a name space of their own: a program may have a type, a function and an attribute named `range`. Visibility and imports are those of any declaration, so `import game::rules::{ range };` brings in an attribute as it does a function, and `![rules::range(0, 9)]` names one by its module. The name of an attribute of the compiler cannot be declared again (`E0205`). A name that no import brings in is an unknown attribute, which is only warned about where it is written (`E0153`).
+
+### 16.5 Attributes That Add Code
+
+An attribute with a body puts the declarations in it beside what it is written on. `on` names that, and says which kind of declaration it is:
+
+```cryo
+import std::fmt;
+
+/// Gives a type a method for each of its fields, which reads the field.
+macro ![getters] on target: #struct {
+    implement struct $target {
+        #for (field in target.fields) {
+            ($f"get_{field.name}")(&this) -> &($field.type) { return &this.$field; }
+        }
+    }
+}
+
+![getters]
+type struct User { id: i32; age: i32; }
+
+![getters]
+type struct Pair<A, B> { first: A; second: B; }
+
+function main() -> i32 {
+    const user: User = User { id: 4, age: 30 };
+    const pair: Pair<i32, i64> = Pair::<i32, i64> { first: 6, second: 7 };
+    return *user.get_id() + *pair.get_first() - 10;
+}
+```
+
+**What it is written on.** `#struct`, `#enum`, `#function` or `#field`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
+
+**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+
+**What it is given.** An attribute with a body has parameters as one without has, and the body reads each by its name. What it is given is held as well: `has` and `get` ask for it as for any other.
+
+```cryo
+macro ![limit(low: i32, high: i32)] on target: #struct {
+    implement struct $target {
+        fits(&this, value: i32) -> boolean { return value >= low && value <= high; }
+    }
+}
+
+![limit(1, 10)]
+type struct Dial { value: i32; }
+
+function main() -> i32 {
+    #const limit = fields_of(Dial)[0].name;
+    const dial: Dial = Dial { value: 3 };
+    return if (dial.fits(7) && !dial.fits(11) && limit == "value") { 0 } else { 1 };
+}
+```
+
+**Several of them.** Each attribute above a declaration adds its own code, the first one first. What one adds may carry attributes in turn. One whose code writes the attribute again without end is refused (`E0323`), and an `#if` in the body ends it.
+
+**Errors.** An error in the code an attribute adds is reported where the attribute is written, with a note that shows the line in its body. An attribute refuses what it cannot use with a message of its own, `#error`. `cryo expand` prints a file with what its attributes added.
 
 ---
 

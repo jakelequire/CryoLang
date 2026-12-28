@@ -20,7 +20,7 @@ import std::collections::string::{ String };
 import std::core::option::{ Option };
 import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
-    AlignofExpr, annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
+    AlignofExpr, annotation_span, AppliedAttribute, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
     CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
@@ -83,6 +83,13 @@ type struct AroundMember {
     put:      PutCode*;
     pass:     CodePass;
     /// Whether a scope was opened for the member.
+    is_scoped: boolean;
+}
+
+/// What was around the scope that the attributes on a member see.
+type struct SeenByAttribute {
+    inside:    ScopeID;
+    /// Whether a scope was opened for them.
     is_scoped: boolean;
 }
 
@@ -1098,7 +1105,7 @@ type struct NameResolver {
     /// `span`, one of an item that stands in the scope `around`.  Where a form left the member there, a
     /// scope is opened for it: with the names of the pass that did, or those of the
     /// code that was put there.  What was around it, for `close_member`.
-    private open_member(mut &this, member: NodeId, within: CodePass, span: SourceSpan, around: ScopeID) -> AroundMember {
+    open_member(mut &this, member: NodeId, within: CodePass, span: SourceSpan, around: ScopeID) -> AroundMember {
         mut outside: AroundMember = AroundMember { place: this.place(), put: this.put, pass: this.read(within), is_scoped: false };
         const seen: PlacedNames = match (this.ctx.resolutions.placed_at(within.of(member))) {
             Option::Some(names) => { names }
@@ -1119,7 +1126,7 @@ type struct NameResolver {
     private item_here(&this, declared: DeclarationNode*) -> ItemInPass { return ItemInPass { declared: declared, pass: this.pass }; }
 
     /// Go back out of the member that `open_member` opened, to what was around it.
-    private close_member(mut &this, outside: &AroundMember) -> void {
+    close_member(mut &this, outside: &AroundMember) -> void {
         if (outside.is_scoped) {
             this.resolver.exit_scope();
             this.resolver.restore_scope(outside.place.module, outside.place.scope);
@@ -1143,6 +1150,13 @@ type struct NameResolver {
     /// names around the item, and those of the form that left the member there, and
     /// none of the item's: each is one value, whatever the item's parameters are.
     private walk_member_attributes(mut &this, member: DeclarationNode*, outside: &AroundMember, around: ScopeID) -> void {
+        const seen: SeenByAttribute = this.open_attributes(member, outside, around);
+        this.walk_attributes(member);
+        this.close_attributes(&seen);
+    }
+
+    /// Stand where the attributes on `member` do, as `walk_member_attributes` says.
+    open_attributes(mut &this, member: DeclarationNode*, outside: &AroundMember, around: ScopeID) -> SeenByAttribute {
         const inside: ScopeID = this.resolver.current_scope;
         const is_of_item: boolean = outside.is_scoped && this.put == outside.put;
         if (!outside.is_scoped || is_of_item) { this.resolver.current_scope = around; }
@@ -1150,9 +1164,13 @@ type struct NameResolver {
             this.resolver.enter_scope(ScopeKind::Block, "<attributes>", member.span);
             this.resolver.show_names(ScopeID { id: this.ctx.resolutions.placed_at(this.pass.of(member.id)).unwrap().scope }, around);
         }
-        this.walk_attributes(member);
-        if (is_of_item) { this.resolver.exit_scope(); }
-        this.resolver.current_scope = inside;
+        return SeenByAttribute { inside: inside, is_scoped: is_of_item };
+    }
+
+    /// Stand in the member again, after `open_attributes`.
+    close_attributes(mut &this, seen: &SeenByAttribute) -> void {
+        if (seen.is_scoped) { this.resolver.exit_scope(); }
+        this.resolver.current_scope = seen.inside;
     }
 
     /// Declare each of `fields` in the scope of its type.
@@ -1641,8 +1659,11 @@ type struct NameResolver {
         d = d.at_with_label(e.span, "not found in this scope");
         const left_out: Option<Diagnostic> = this.ctx.with_left_out(&d, node.name, this.resolver.current_module, e.span);
         const meant: Option<ReportedAs> = if (as_callee) { ReportedAs::meant_by(Str::new(name), this.run_callee == e) } else { Option::None };
+        const attribute: Option<Diagnostic> = if (as_callee) { this.ctx.with_attribute_called(&d, node.name) } else { Option::None };
         if (left_out.is_some()) {
             d = left_out.unwrap();
+        } else if (attribute.is_some()) {
+            d = attribute.unwrap();
         } else if (meant.is_some()) {
             const word: string = meant.unwrap().word();
             d = d.help(f"`{word}(\"...\")` reports a message while the program is compiled");
@@ -5395,6 +5416,7 @@ implement trait Walk for struct NameResolver {
             PieceOfCode::Expression(value) => { this.walk_expr(value); }
             PieceOfCode::Type(annotation)  => {
                 this.ctx.resolutions.note_run();
+                this.ctx.resolutions.give_type();
                 const before: u64 = this.ctx.resolutions.answers_recorded();
                 this.stamp_annotation(annotation);
                 this.ctx.resolutions.hold_type(this.pass.of(e.id), before);
@@ -5416,16 +5438,16 @@ implement trait Walk for struct NameResolver {
     /// Resolve the names of a macro where it is declared, like a function's:
     /// whoever calls it, and whether anyone does, they mean the same.
     walk_macro(mut &this, d: DeclarationNode*, node: MacroDecl*) -> void {
-        if (node.is_attribute) {
+        if (node.is_tag()) {
             this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
             this.declare_parameters(&node.parameters, "attribute");
             this.resolver.exit_scope();
             return;
         }
-        this.refuse_unlike_macro(d);
+        if (!node.is_attribute) { this.refuse_unlike_macro(d); }
         this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
         this.declare_generics(node.generic_params);
-        this.declare_parameters(&node.parameters, "macro");
+        this.declare_parameters(&node.parameters_and_target(), if (node.is_attribute) { "attribute" } else { "macro" });
         for (mut i: i64 = 0; i < node.parameters.length(); i++) {
             const parameter: VarDecl* = DeclarationNode::var_of(node.parameters[i]);
             const taken: CodeAnnotation* = parameter.code_taken();
@@ -5838,6 +5860,7 @@ implement trait Walk for struct NameResolver {
 
     /// Written as an expression, an attribute is what a question asks for.
     walk_attribute(mut &this, e: ExpressionNode*, node: DirectiveNode*) -> void { this.walk_attribute_asked(node); }
+    walk_applied(mut &this, e: ExpressionNode*, node: AppliedAttribute*) -> void { this.walk_attribute_applied(node); }
     /// `walk_attributes` resolves it, in the scope around the declaration.
     walk_directive_on(mut &this, d: DeclarationNode*, node: DirectiveNode*) -> void { }
 

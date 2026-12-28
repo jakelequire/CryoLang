@@ -1,22 +1,27 @@
 /// Lowering the attributes that a program declares and writes on its declarations.
 ///
-/// A tag, `macro ![range(min: i32, max: i32)];`, is a struct whose fields are its
+/// One, `macro ![range(min: i32, max: i32)];`, is a struct whose fields are its
 /// parameters.  Where it is written on something, what it is given is a constant of
 /// that struct, an owner of its own beside the item it is on, whose value is worked out
 /// while compiling, and the item says which constant it is.  Nothing in the program
-/// names it, so it is not in what is compiled.
+/// names it, so it is not in what is compiled.  The code of one that has a body is a
+/// macro beside the struct, which the same definition is.
 
 namespace compiler::hir::attributes;
 
-import compiler::ast::{ DeclarationNode, Directive, DirectiveNode, ExpressionNode, MacroDecl, NodeInPass, PieceOfCode, VarDecl, Visibility };
+import compiler::ast::{
+    AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, ExpressionNode, ExprKind, ListKind, MacroDecl, Node, NodeInPass,
+    NodeNumbering, PieceOfCode, VarDecl, Visibility,
+};
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirArray, HirAttribute, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirGlobal, HirItem, HirItemKind, HirLowering, HirOrigin, HirPath,
-    HirNamedAttribute, HirPlace, HirRun, HirStruct, HirTypeId, HirTypeKind, HirTypeValue, Mutability, OutsideMember, OwnerId,
+    HirArray, HirAttribute, HirAttributeTarget, HirCalledMacro, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirGlobal, HirItem, HirItemKind, HirLowering, HirOrigin, HirPath,
+    HirNamedAttribute, HirPlace, HirRun, HirSite, HirStruct, HirTypeId, HirTypeKind, HirTypeValue, Mutability, OutsideMember, OwnerId,
 };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolStr };
 import compiler::resolver::{ MacroCall };
 import std::collections::str::{ Str };
+import std::core::hash::{ Hash };
 
 /// An attribute on a declaration, whose values are lowered once the item is that the
 /// declaration is, or is a member of.
@@ -25,6 +30,13 @@ type struct HirWrittenAttribute {
     /// What it is on, in the pass that declares it.
     carrier: NodeInPass;
     given:   HirAttribute;
+}
+
+/// An attribute and what has it: one above a form is on each declaration that the form
+/// leaves.
+type struct HirCarriedAttribute with [Eq, Hash] {
+    carrier: NodeInPass;
+    written: NodeInPass;
 }
 
 implement struct HirLowering {
@@ -85,6 +97,78 @@ implement struct HirLowering {
         return match (this.attribute_named(written.used.name)) {
             ResSlot::Answered(Res::Def(attribute)) => { this.add_expression(HirExpressionKind::Attribute(HirNamedAttribute::Declared(attribute)), span, origin) }
             _                                      => { this.error_of([], span, origin) }
+        };
+    }
+
+    /// The forms that put the code of each attribute on `item`, or on a member of it,
+    /// beside the item, in `pass`: the ones that a program declares, or that nothing
+    /// does yet.
+    forms_beside(mut &this, item: DeclarationNode*, pass: CodePass) -> [Node] {
+        mut forms: [Node] = [];
+        if (item == null) { return forms; }
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        for (listed in DeclarationNode::may_carry(item).iterate_references()) {
+            const (target, within): (DeclarationNode*, CodePass) = listed.at(pass);
+            if (target.kind_as_code().is_none()) { continue; }
+            for (directive in target.directives_in(within).iter()) {
+                if (directive.used == null) { continue; }
+                const applied: AppliedAttribute* = new AppliedAttribute { written: directive, item: item, target: *listed };
+                const code: ExpressionNode* = ExpressionNode::of(ExprKind::Applied(applied), directive.span);
+                const form: CompileTimeForm* = new CompileTimeForm::Code(code, ListKind::Items);
+                this.beside.insert(HirCarriedAttribute { carrier: within.of(target.id), written: within.of(directive.id) }, form);
+                forms.push(Node::Decl(DeclarationNode::of(DeclKind::Form(form), directive.span)));
+            }
+        }
+        this.end_tree();
+        return forms;
+    }
+
+    /// The form that puts the code of the attribute `written`, which `carrier` has,
+    /// beside its item; none where it has no code.
+    form_beside(&this, carrier: NodeInPass, written: NodeInPass) -> Option<CompileTimeForm*> {
+        return this.beside.get(&HirCarriedAttribute { carrier: carrier, written: written });
+    }
+
+    /// Whether `applied` runs code for what it is written on.
+    runs_code(&this, applied: AppliedAttribute*) -> boolean {
+        return match (this.answers.table().macro_call(applied.target.pass_in(this.pass()).of(applied.written.id))) {
+            Option::Some(used) => { !DeclarationNode::macro_of(this.declared.declaration_of(used.macros[0].definition)).is_tag() }
+            Option::None       => { false }
+        };
+    }
+
+    /// The site of `applied`, whose code runs for what it is written on.
+    applied_site(mut &this, applied: AppliedAttribute*) -> HirSite {
+        const (target, within): (DeclarationNode*, CodePass) = applied.target.at(this.pass());
+        const outside: Option<OutsideMember> = if (target == applied.item) { Option::None } else { this.enter_member(within.of(target.id)) };
+        const used: &MacroCall = this.answers.table().macro_call(within.of(applied.written.id)).unwrap();
+        mut values: [HirExpressionId] = [];
+        for (argument in used.arguments.iterate_references()) {
+            const first_expression: u32 = this.nodes.expressions.next();
+            const around: HirPlace = this.enter_run();
+            const value: HirExpressionId = this.lower_given(argument.given);
+            this.place = around;
+            values.push(this.worked_out(value, first_expression, argument.given.span()));
+        }
+        const site: HirSite = HirSite {
+            id: this.site_of(applied.written.id, applied.written.span),
+            macros: [HirCalledMacro { definition: used.macros[0].definition, parameters: used.macros[0].parameters.clone() }],
+            on_value: Option::None, callee: this.here(applied.written.used.name.span), mark: SourceSpan::none(), type_arguments: [], values: values,
+            target: Option::Some(this.written_on(applied.item, target, within)),
+        };
+        this.leave_member(outside);
+        return site;
+    }
+
+    /// `target` in the pass `within`, which is `item` or a member of it, as what an
+    /// attribute is written on.
+    private written_on(&this, item: DeclarationNode*, target: DeclarationNode*, within: CodePass) -> HirAttributeTarget {
+        return match (target.kind) {
+            DeclKind::Field(field)     => { HirAttributeTarget::Part(this.answers.table().definition(this.node(item.id)), field.name.spelling(within)) }
+            DeclKind::Variant(variant) => { HirAttributeTarget::Part(this.answers.table().definition(this.node(item.id)), variant.name.spelling(within)) }
+            DeclKind::Method(method)   => { HirAttributeTarget::Function(this.answers.table().definition(within.of(method.func.id))) }
+            DeclKind::Function(_)      => { HirAttributeTarget::Function(this.answers.table().definition(within.of(target.id))) }
+            _                          => { HirAttributeTarget::Type(this.answers.table().definition(within.of(target.id))) }
         };
     }
 
@@ -164,8 +248,10 @@ implement struct HirLowering {
         return this.add_run(HirExpressionKind::Run(HirRun { called: called, pass: Option::None, first_expression: first_expression }), span, HirOrigin::Generated);
     }
 
-    /// The struct that the tag `m`, which `d` declares, holds its values in.
-    lower_tag(mut &this, d: DeclarationNode*, m: MacroDecl*) -> OwnerId {
+    /// The struct that the attribute `m`, which `d` declares, holds its values in.
+    lower_attribute(mut &this, d: DeclarationNode*, m: MacroDecl*) -> OwnerId {
+        // Its code is lowered beside it, and reads what the two have in common.
+        const outside: boolean = this.answers.defer(!m.is_tag());
         const definition: DefId = this.answers.definition(this.node(d.id));
         mut fields: [HirField] = [];
         for (declared in m.parameters.iter()) {
@@ -179,7 +265,9 @@ implement struct HirLowering {
             });
         }
         const held: HirStruct = HirStruct { generics: [], fields: fields, bounds: [], members: [], visibility: m.visibility };
-        return this.finish(this.item_of(d, definition, m.name.spelling(this.pass()), HirItemKind::Struct(held)), HirLowering::origin_of(d), Option::None);
+        const owner: OwnerId = this.finish(this.item_of(d, definition, m.name.spelling(this.pass()), HirItemKind::Struct(held)), HirLowering::origin_of(d), Option::None);
+        this.answers.defer(outside);
+        return owner;
     }
 
     /// The type of the field that holds any number of values, each of the type
