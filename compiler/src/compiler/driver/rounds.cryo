@@ -27,8 +27,9 @@ import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNod
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
+import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
-import compiler::resolver::{ AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
+import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
 import std::core::cmp::{ Ordering };
@@ -147,6 +148,10 @@ type struct Rounds {
     /// What is declared and holds a name that is known only once it is checked, or
     /// names what does: code that runs it may come to name anything.
     names_later: HashSet<DefKey>;
+    /// The constants whose value code says that calls a function, or that name one of
+    /// them, and the types that have such a constant: what reads one asks whatever
+    /// that code asks, in whichever round it does.
+    asking: HashSet<DefKey>;
     /// Whether an attribute in the program may run code: one that does is declared, or
     /// a form may leave one.
     has_running_attribute: boolean;
@@ -169,7 +174,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], lines: [], calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), has_running_attribute: false, has_code: false, has_undecided: false, undecided: [],
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), has_running_attribute: false, has_code: false, has_undecided: false, undecided: [],
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), in_forms: 0,
         };
     }
@@ -177,6 +182,12 @@ type struct Rounds {
     /// Resolve, lower and declare every item of the program, the names of whose
     /// files are declared; whether what they declare can be judged.
     run(mut &this) -> boolean {
+        const is_declared: boolean = this.declare_all();
+        this.ctx.names.warn_still_undeclared(is_declared && !this.has_undecided && this.next.is_empty());
+        return is_declared;
+    }
+
+    private declare_all(mut &this) -> boolean {
         this.open_modules();
         mut kind: RoundKind = RoundKind::Strict;
         loop {
@@ -357,10 +368,14 @@ type struct Rounds {
     /// Whether code runs outside every body in one of the items not lowered yet.
     private has_run(&this) -> boolean {
         for (held in this.next.iterate_references()) {
-            for (open in held.items.iterate_references()) { if (Rounds::runs_code(open)) { return true; } }
+            for (open in held.items.iterate_references()) { if (this.runs(open)) { return true; } }
         }
         return false;
     }
+
+    /// Whether code runs to say what `open` declares: its own, or that of a constant
+    /// whose value it is made of.
+    runs(&this, open: &OpenItem) -> boolean { return Rounds::runs_code(open) || this.names_any(&open.named.by_values, &this.asking); }
 
     private static runs_code(open: &OpenItem) -> boolean {
         const declaration: DeclarationNode* = open.item.as_decl();
@@ -392,6 +407,55 @@ type struct Rounds {
         }
         made.find_all();
         this.made_by_run = made.followed;
+    }
+
+    /// Find which of the items that are next are `asking`.
+    private find_asking(mut &this) -> void {
+        if (!this.has_run()) { return; }
+        mut has_changed: boolean = true;
+        while (has_changed) {
+            const before: i64 = this.asking.length();
+            for (held in this.next.iterate_references()) {
+                NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+                for (open in held.items.iterate_references()) {
+                    if (CompileTimeForm::in_place_of(open.item) != null) { continue; }
+                    for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, held.place.pass).iter()) {
+                        if (!declared.is_valid()) { continue; }
+                        const asks: boolean = if (this.ctx.defs.kind_of(declared) == DefKind::Value) {
+                            (Rounds::runs_code(open) && this.names_function(&open.named.all)) || this.names_any(&open.named.all, &this.asking)
+                        } else {
+                            this.names_function(&open.named.by_constants) || this.names_any(&open.named.by_constants, &this.asking)
+                        };
+                        if (asks) { this.asking.insert(this.ctx.defs.table_key(declared)); }
+                    }
+                }
+            }
+            has_changed = this.asking.length() > before;
+        }
+    }
+
+    /// Whether one of `named` is a function.
+    names_function(&this, named: &[DefId]) -> boolean {
+        return named.iterate_references().any((each: &DefId) -> boolean {
+            return each.is_valid() && match (this.ctx.defs.kind_of(*each)) { DefKind::Function | DefKind::Method => { true } _ => { false } };
+        });
+    }
+
+    /// Whether `asked` spells a module that its file has in view, or starts with one:
+    /// no declaration of that name is missing where it is written, and what is missing
+    /// in the module is asked of the module.
+    starts_with_module(&this, asked: &AskedName) -> boolean {
+        if (asked.asked_as != AskedAs::Type) { return false; }
+        const written_in: ModulePath = this.ctx.names.module_of_file(asked.written.file);
+        if (!written_in.is_valid()) { return false; }
+        mut spelling: Str = Str::new(this.ctx.intern_table.resolve(asked.name));
+        loop {
+            if (this.ctx.names.modules_written_as(spelling, written_in, ModulePath::none()).visible == 1) { return true; }
+            match (spelling.split_once_from_end("::")) {
+                Option::Some(parts) => { spelling = parts.first; }
+                Option::None        => { return false; }
+            }
+        }
     }
 
     /// Whether one of `named`, or what it is declared in, is among `items`.
@@ -472,6 +536,7 @@ type struct Rounds {
         this.ctx.names.waiting.clear();
         if (kind != RoundKind::Last) {
             this.find_undeclared();
+            this.find_asking();
             this.let_go();
             this.note_names_later();
         }
@@ -953,7 +1018,7 @@ type struct RoundWaits {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
             for (open in held.items.iterate_references()) {
                 // One that lacks a name is blocked: whatever may declare it is not there.
-                const at: i64 = waits.order.add(!open.is_resolved && open.asked.is_empty(), CompileTimeForm::in_place_of(open.item) != null || Rounds::runs_code(open));
+                const at: i64 = waits.order.add(!open.is_resolved && open.asked.is_empty(), CompileTimeForm::in_place_of(open.item) != null || rounds.runs(open));
                 for (declared in NameResolutionPass::declared_by(rounds.ctx.names, open.item, held.place.pass).iter()) { waits.declare.get_or_insert(rounds.ctx.defs.table_key(declared), []).push(at); }
                 const extended: DefId = NameResolutionPass::implements_for(rounds.ctx.names, open.item, held.place.names, held.place.pass);
                 if (extended.is_valid()) { waits.extend.get_or_insert(rounds.ctx.defs.table_key(extended), []).push(at); }
@@ -1006,12 +1071,10 @@ type struct RoundWaits {
     }
 
     /// Whether code that runs to say what `open` declares, or leaves, calls a
-    /// function: that may ask anything of a type.
+    /// function, itself or for a constant it reads: that may ask anything of a type.
     private static asks(rounds: &Rounds, open: &OpenItem) -> boolean {
-        const named: &[DefId] = if (CompileTimeForm::in_place_of(open.item) == null) { &open.named.by_runs } else { &open.named.all };
-        return named.iterate_references().any((each: &DefId) -> boolean {
-            return each.is_valid() && match (rounds.ctx.defs.kind_of(*each)) { DefKind::Function | DefKind::Method => { true } _ => { false } };
-        });
+        if (CompileTimeForm::in_place_of(open.item) != null) { return rounds.names_function(&open.named.all) || rounds.names_any(&open.named.all, &rounds.asking); }
+        return rounds.names_function(&open.named.by_runs) || rounds.names_any(&open.named.by_runs, &rounds.asking) || rounds.names_any(&open.named.by_values, &rounds.asking);
     }
 
     /// Whether `open` is a form in which code is given a type: that may ask what the
@@ -1086,7 +1149,7 @@ type struct RoundWaits {
     /// another meaning, or a first one where it `lacks` names.
     private wait_for_names(mut &this, rounds: &Rounds, at: i64, asked: &[AskedName], lacks: boolean) -> void {
         for (name in asked.iterate_references()) {
-            const kind: NeedKind = if (lacks && name.meant.is_empty()) { NeedKind::Lacks } else { NeedKind::Meaning };
+            const kind: NeedKind = if (lacks && name.meant.is_empty() && !rounds.starts_with_module(name)) { NeedKind::Lacks } else { NeedKind::Meaning };
             for (coming in name.waits_on.iter()) { this.order.wait(at, RoundNeed { on: this.standing_for(rounds, coming), kind: kind, is_before: true }); }
         }
     }

@@ -16,6 +16,7 @@ import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::mem;
 import std::core::option::{ Option };
 import std::fmt;
 
@@ -38,6 +39,15 @@ type struct AliasPathRef {
     pass: CodePass;
     /// Whether it is in code that is lowered later (`Resolutions::defer`).
     deferred: boolean;
+}
+
+/// A warning that nothing declares an attribute, while a form may still declare it.
+type struct UndeclaredAttribute {
+    /// Where its name is written.
+    name:      SourceSpan;
+    warning:   Diagnostic;
+    /// Whether a form is likely to.
+    is_likely: boolean;
 }
 
 /// How much was declared before some code was resolved that may be left out
@@ -279,6 +289,7 @@ type struct NameContext {
     given_later:   GivenLater;
     /// How many names were refused that a form which is not decided would declare.
     follow_ups: i64;
+    undeclared_attributes: [UndeclaredAttribute];
     /// What code each parameter of a macro takes that takes one piece of it, by the
     /// parameter's symbol: code of the macro is read again where it is put.
     code_parameters: HashMap<SymbolKey, CodeAnnotation*>;
@@ -299,7 +310,7 @@ type struct NameContext {
             resolutions: resolutions, declared: new Declared::new(source.defs, resolutions),
             resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph), pass: CodePass::as_written(),
             entry_fn: DefId::invalid(), written_main: DefId::invalid(), test_starts: HashMap::<DefKey, DefId>::new(), lang_claims: [], alias_decls: [], alias_paths: [],
-            open_imports: HashMap::<u64, [BoundImport]>::new(), left_lines: [], left_out: [], has_undecided: false, given_later: GivenLater::none(), follow_ups: 0, code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
+            open_imports: HashMap::<u64, [BoundImport]>::new(), left_lines: [], left_out: [], has_undecided: false, given_later: GivenLater::none(), follow_ups: 0, undeclared_attributes: [], code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
             given_names: GivenNames::Known, blocks_given: [], waiting: HashSet::<DefKey>::new(), needed: [],
         };
     }
@@ -509,6 +520,31 @@ type struct NameContext {
         this.resolver.restore_scope(module_, scope);
     }
 
+    /// Warn with `warning` that nothing declares the attribute named at `name`: where a
+    /// form may still declare it, once none does.
+    warn_undeclared(mut &this, name: SourceSpan, warning: Diagnostic) -> void {
+        if (this.resolver.open_names.is_asked_at(&name)) {
+            this.undeclared_attributes.push(UndeclaredAttribute { name: name, warning: warning, is_likely: this.resolver.open_names.is_likely_answered(&name) });
+        } else { this.diagnostics.emit(warning); }
+    }
+
+    /// Say of each attribute that no form declared that nothing does; where some form
+    /// was not decided, `are_decided` is false, and of one that it is likely to declare
+    /// nothing is known.
+    warn_still_undeclared(mut &this, are_decided: boolean) -> void {
+        mut held: [UndeclaredAttribute] = [];
+        mem::swap(&held, &this.undeclared_attributes);
+        for (each in held) {
+            const { name: _, warning: warning, is_likely: is_likely }: UndeclaredAttribute = each;
+            if (are_decided || !is_likely) { this.diagnostics.emit(warning); }
+        }
+    }
+
+    /// The name at `written` is declared, too late.
+    private is_declared_late(mut &this, written: SourceSpan) -> void {
+        this.undeclared_attributes.retain((held: &UndeclaredAttribute) -> boolean { return !held.name.is_at(&written); });
+    }
+
     /// Refuse what brings in the module written `through` where that has the attribute
     /// `asked`; whether it was.
     private refuse_module_too_late(mut &this, asked: &AskedName, through: string) -> boolean {
@@ -516,6 +552,7 @@ type struct NameContext {
         if (seen.visible != 1) { return false; }
         const found: SymbolID = this.resolver.attribute_offered(seen.found, asked.name);
         if (!found.is_valid()) { return false; }
+        this.is_declared_late(asked.written);
         const name: string = this.intern_table.resolve(asked.name);
         const module_: string = this.intern_table.shown(seen.found.decl_name());
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, f"`{module_}` is imported after code that ran has read `![{through}::{name}]`")
@@ -527,6 +564,7 @@ type struct NameContext {
 
     /// The refusal of what makes the name `asked` mean `means`.
     private refuse_too_late(mut &this, asked: &AskedName, means: &[SymbolID]) -> void {
+        this.is_declared_late(asked.written);
         const name: string = this.intern_table.resolve(asked.name);
         const used: string = match (asked.meant.length()) {
             0 => { f"here `{name}` was read while nothing declared it".into_raw() }
