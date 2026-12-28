@@ -28,7 +28,7 @@ import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
 import compiler::driver::{ CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
-import compiler::resolver::{ AskedName, GivenBlock, GivenNames, LeftLine, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
+import compiler::resolver::{ AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
 import std::core::cmp::{ Ordering };
@@ -77,6 +77,12 @@ type struct FormPlace {
     place:    ItemPlace;
     /// Where it is written, as `WrittenItem` says it.
     position: [i64];
+}
+
+/// A form that is never decided, and where it stands.
+type struct UndecidedForm {
+    form:  DeclarationNode*;
+    place: ItemPlace;
 }
 
 /// An item of a module, and where it is written.
@@ -146,6 +152,8 @@ type struct Rounds {
     /// Whether a form was refused, or was not decided because the program was, or
     /// because no code runs in this build.
     has_undecided: boolean;
+    /// The forms that were never decided, those that still wait at the end among them.
+    undecided:     [UndecidedForm];
     /// Whether the program was refused before its items were resolved, how things
     /// stood then, and how many errors since are those of a form that was decided:
     /// what the others need is as sound as it was without it.
@@ -158,7 +166,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], lines: [], calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), has_code: false, has_undecided: false, undecided: [],
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), in_forms: 0,
         };
     }
@@ -205,6 +213,7 @@ type struct Rounds {
             };
         }
         this.put_in_order();
+        this.note_given_later();
         if (this.has_code && !this.ctx.diagnostics.has_errors()) {
             BodyChecker::judge_early(this.ctx, this.program);
             if (this.ctx.diagnostics.has_errors()) { return false; }
@@ -349,6 +358,7 @@ type struct Rounds {
             for (open in held.items.iterate_references()) {
                 const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
                 if (form == null) { continue; }
+                this.undecided.push(UndecidedForm { form: open.item.as_decl(), place: held.place });
                 for (list in form.lists().iter()) { this.ctx.names.leave_out(list, held.place.pass, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
             }
         }
@@ -771,7 +781,33 @@ type struct Rounds {
             }
             Option::None          => { }
         }
-        this.has_undecided = this.has_undecided || !is_decided;
+        if (!is_decided) {
+            this.has_undecided = true;
+            this.undecided.push(UndecidedForm { form: found.form, place: found.place });
+        }
+    }
+
+    /// Note the types that the forms which were never decided may implement something
+    /// for, once every type is declared.
+    private note_given_later(mut &this) -> void {
+        const later: mut GivenLater* = &this.ctx.names.given_later;
+        for (left in this.undecided.iterate_references()) {
+            mut coming: NamesToCome = NamesToCome::none();
+            coming.add(Node::Decl(left.form), left.place.pass);
+            later.is_any = later.is_any || coming.has_given;
+            NameResolutionPass::enter(this.ctx.names, left.place.module_index);
+            for (implementation in coming.given.iter()) {
+                const target: DefId = NameResolutionPass::type_named(this.ctx.names, implementation.target, left.place.names);
+                if (implementation.is_for_any || implementation.target.is_empty() || NameResolutionPass::alias_decl(this.ctx.names, target) != null) {
+                    // An alias may be of any type.
+                    later.is_any = true;
+                } else if (target.is_valid()) {
+                    later.types.insert(this.ctx.defs.table_key(target));
+                } else {
+                    later.names.insert(implementation.target.id);
+                }
+            }
+        }
     }
 }
 
