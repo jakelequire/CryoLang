@@ -617,6 +617,36 @@ type struct Rounds {
         for (key in later.followed.iter()) { this.names_later.insert(key); }
     }
 
+    /// Find which of the resolved items name what is not judged: nothing is said of what
+    /// is wrong in them either.
+    private find_unjudged(mut &this) -> void {
+        if (this.ctx.names.unjudged.is_empty()) { return; }
+        mut found: FoundItems = FoundItems::none(this.ctx);
+        for (held in this.next.iterate_references()) {
+            NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+            for (open in held.items.iterate_references()) {
+                mut leads: [DefId] = [];
+                if (open.is_resolved && CompileTimeForm::in_place_of(open.item) == null) {
+                    leads.append(&NameResolutionPass::declared_by(this.ctx.names, open.item, held.place.pass));
+                    leads.push(NameResolutionPass::implements_for(this.ctx.names, open.item, held.place.names, held.place.pass));
+                }
+                const at: i64 = found.add(leads);
+                if (!open.is_resolved) { continue; }
+                for (named in open.named.all.iter()) { found.link(at, named); }
+                if (this.names_any(&open.named.all, &this.ctx.names.unjudged)) { found.find(at); }
+            }
+        }
+        found.find_all();
+        for (key in found.followed.iter()) { this.ctx.names.unjudged.insert(key); }
+        mut at: i64 = 0;
+        for (held in this.next.iterate_references()) {
+            for (open in held.items.iterate_references()) {
+                if (found.is_found[at]) { this.ctx.diagnostics.leave_unjudged(open.item.span()); }
+                at++;
+            }
+        }
+    }
+
     /// The position `at` in the list that stands at `within`.
     private static position_in(within: &[i64], at: i64) -> [i64] {
         mut position: [i64] = within.clone();
@@ -637,6 +667,23 @@ type struct Rounds {
             this.ctx.options.yield_between_modules();
             NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
             NameResolutionPass::resolve_items(this.ctx.names, &this.next[m].items, this.next[m].place.names, this.next[m].place.pass, this.next[m].place.put, unknown, false);
+        }
+    }
+
+    /// Have each item that is known, but for what a form that is not decided may make of
+    /// a name in it, take the names as they are.
+    private wait_no_longer(mut &this) -> void {
+        for (mut m: i64 = 0; m < this.next.length(); m++) {
+            NameResolutionPass::enter(this.ctx.names, this.next[m].place.module_index);
+            for (mut i: i64 = 0; i < this.next[m].items.length(); i++) {
+                const open: mut OpenItem* = &this.next[m].items[i];
+                if (open.is_resolved || open.asked.is_empty()) { continue; }
+                open.cannot_wait = true;
+                for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, this.next[m].place.pass).iter()) {
+                    if (declared.is_valid()) { this.ctx.names.unjudged.insert(this.ctx.defs.table_key(declared)); }
+                }
+                this.ctx.diagnostics.leave_unjudged(open.item.span());
+            }
         }
     }
 
@@ -695,6 +742,7 @@ type struct Rounds {
             RoundKind::Strict                           => { GivenNames::Known }
             RoundKind::GivenConstants | RoundKind::Last => { GivenNames::MayLack }
         };
+        if (kind == RoundKind::Last && this.has_undecided && !this.ctx.options.mode.decides_declarations()) { this.wait_no_longer(); }
         this.resolve_names(unknown, given);
         this.ctx.names.judge_asked();
         this.find_inserted();
@@ -705,6 +753,7 @@ type struct Rounds {
                 NameResolutionPass::judge_module(this.ctx.names);
             }
         }
+        this.find_unjudged();
         const known: [KnownItems] = this.take_known(kind);
         NameResolutionPass::settle_alias_paths(this.ctx.names);
         TimeTrace::span("stage", Str::new("resolve names of items"), Str::new(""), stage_start);
@@ -874,18 +923,7 @@ type struct Rounds {
                             for (list in form.lists().iter()) {
                                 if (list != placed.entries) { this.ctx.names.leave_out(list, found.place.pass, SymbolStr::empty(), found.form.span, LeftOutBy::NotChosen("")); }
                             }
-                            const directives: [DirectiveNode*] = found.form.directives_in(found.place.pass);
-                            const left: &HirLeftItems = this.ctx.pasting.lowering.left_by(found.form, &directives, placed);
-                            mut place: ItemPlace = this.place_of(placed, found);
-                            place.pass = this.ctx.pasting.lowering.environments.pass_over(left.environment);
-                            NameResolutionPass::declare_items(this.ctx.names, &left.items, place.pass, place.put);
-                            this.ctx.pasting.lowering.keep_varying(found.form, placed.entries, left, found.place.names, found.place.environment, found.place.put, found.place.module_index);
-                            const types: [NamedType] = this.ctx.pasting.lowering.types_named(form, placed);
-                            place.names = NameResolutionPass::with_types(this.ctx.names, place.names, &types);
-                            place.environment = Option::Some(left.environment);
-                            const within: [i64] = Rounds::position_in(&found.position, k);
-                            for (mut b: i64 = 0; b < left.beside.length(); b++) { this.add_beside(&left.beside[b], place, Rounds::position_in(&within, left.items.length() + b)); }
-                            this.open_items(&left.items, place, within);
+                            this.open_left(found, placed, k);
                         }
                     }
                     Option::None           => { }
@@ -896,7 +934,43 @@ type struct Rounds {
         if (!is_decided) {
             this.has_undecided = true;
             this.undecided.push(UndecidedForm { form: found.form, place: found.place });
+            this.open_known(found);
         }
+    }
+
+    /// Open the item at `found` with what is known of it, where a form among its members
+    /// is not decided, for one who asks what the program has.
+    private open_known(mut &this, found: &FormPlace) -> void {
+        if (this.ctx.options.mode.decides_declarations()) { return; }
+        match (this.ctx.pasting.lowering.known_beside_forms(found.form, found.place.pass)) {
+            Option::Some(known) => {
+                NameResolutionPass::enter(this.ctx.names, found.place.module_index);
+                for (declared in this.open_left(found, &known, 0).iter()) { if (declared.is_valid()) { this.ctx.names.unjudged.insert(this.ctx.defs.table_key(declared)); } }
+                this.ctx.diagnostics.leave_unjudged(known.entries.span);
+            }
+            Option::None        => { }
+        }
+    }
+
+    /// Declare the names of what `placed`, the entries at `position` that the form at
+    /// `found` leaves, declares, whose items are resolved next; what they declare.
+    private open_left(mut &this, found: &FormPlace, placed: &HirPlacedEntries, position: i64) -> [DefId] {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(found.form));
+        const directives: [DirectiveNode*] = found.form.directives_in(found.place.pass);
+        const left: &HirLeftItems = this.ctx.pasting.lowering.left_by(found.form, &directives, placed);
+        mut place: ItemPlace = this.place_of(placed, found);
+        place.pass = this.ctx.pasting.lowering.environments.pass_over(left.environment);
+        NameResolutionPass::declare_items(this.ctx.names, &left.items, place.pass, place.put);
+        this.ctx.pasting.lowering.keep_varying(found.form, placed.entries, left, found.place.names, found.place.environment, found.place.put, found.place.module_index);
+        const types: [NamedType] = this.ctx.pasting.lowering.types_named(form, placed);
+        place.names = NameResolutionPass::with_types(this.ctx.names, place.names, &types);
+        place.environment = Option::Some(left.environment);
+        const within: [i64] = Rounds::position_in(&found.position, position);
+        for (mut b: i64 = 0; b < left.beside.length(); b++) { this.add_beside(&left.beside[b], place, Rounds::position_in(&within, left.items.length() + b)); }
+        this.open_items(&left.items, place, within);
+        mut declared: [DefId] = [];
+        for (item in left.items.iter()) { declared.append(&NameResolutionPass::declared_by(this.ctx.names, item, place.pass)); }
+        return declared;
     }
 
     /// Note the types that the forms which were never decided may implement something
