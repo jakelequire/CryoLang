@@ -447,7 +447,7 @@ type struct CodeQuestions {
             const definition: DefId = this.ctx.program.owner(id).item.definition;
             pieces.push(this.values().held(match (CodeFunction::gives(question)) {
                 CodeKind::Function => { CodeValue::Function(this.piece_of(definition)) }
-                _                  => { CodeValue::Type(this.ctx.decl_index.type_of_def(definition)) }
+                _                  => { CodeValue::Type(this.ctx.type_resolver.written_bare_template(&this.ctx.program, this.ctx.decl_index.type_of_def(definition))) }
             }));
         }
         if (this.ctx.code_values.is_early) { this.keep_list(EarlyList { question: question, asked: asked, found: found, span: span }); }
@@ -574,9 +574,7 @@ type struct CodeQuestions {
             CodeQuestion::VariantsOf => { this.variants_of(ty) }
             CodeQuestion::MethodsOf  => { this.methods_of(ty) }
             CodeQuestion::Text       => { CodeAnswer::Text(this.written(held)) }
-            CodeQuestion::IsType     => {
-                CodeAnswer::Truth(TypeChecker::new(arena, this.ctx.decl_index, this.ctx.type_resolver).is_same_type(ty, arena.follow_alias(about)))
-            }
+            CodeQuestion::IsType     => { CodeAnswer::Truth(this.is_type(ty, arena.follow_alias(about))) }
             CodeQuestion::Implements => { CodeAnswer::Truth(this.implements(ty, about)) }
             CodeQuestion::IsStruct   => { CodeAnswer::Truth(this.is_union(ty) == Option::Some(false)) }
             CodeQuestion::IsUnion    => { CodeAnswer::Truth(this.is_union(ty) == Option::Some(true)) }
@@ -699,8 +697,18 @@ type struct CodeQuestions {
 
     private function_written(&this, definition: DefId) -> Option<&HirOwner> { return MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(definition); }
 
-    /// Whether `ty` has the trait that `object`, a trait object's type, is of.
+    /// Whether `ty` is `about`, or where that is a generic type itself, one of its
+    /// instances.  A generic type is no instance of itself.
+    private is_type(&this, ty: TypeRef, about: TypeRef) -> boolean {
+        if (this.ctx.generic_registry.is_template(ty)) { return ty == about; }
+        return TypeChecker::new(this.ctx.type_arena, this.ctx.decl_index, this.ctx.type_resolver).is_same_type(ty, about);
+    }
+
+    /// Whether `ty` has the trait that `object`, a trait object's type, is of: a generic
+    /// type itself, whatever it is given.
     private implements(&this, ty: TypeRef, object: TypeRef) -> boolean {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
+        if (template != null) { return this.implements(this.ctx.type_arena.create_instantiation(ty, &template.param_types), object); }
         const asked: Type* = this.ctx.type_arena.lookup(object);
         const required: DefId = asked.as_object().trait_def;
         const count: i64 = this.ctx.type_resolver.trait_parameter_count(required);
@@ -715,9 +723,31 @@ type struct CodeQuestions {
     }
 
     private size_of(&this, ty: TypeRef) -> CodeAnswer {
-        const stored: Type* = InstanceTypes { ctx: this.ctx }.stored(ty);
-        if (stored == null) { return CodeAnswer::None(f"the size of `{this.written(ty)}` is not known yet", String::new()); }
-        return CodeAnswer::Number(stored.size_bytes() as i64);
+        return match (this.laid_out_as(ty, f"the size of `{this.written(ty)}`")) {
+            Result::Ok(stored) => { CodeAnswer::Number(stored.size_bytes() as i64) }
+            Result::Err(none)  => { none }
+        };
+    }
+
+    /// `ty` as its values are laid out; where it has no layout, the answer to a question
+    /// about `what`, which the layout would say.
+    private laid_out_as(&this, ty: TypeRef, what: String) -> Result<Type*, CodeAnswer> {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
+        // A generic type is laid out at each type it is given, and never by itself.
+        mut open: [TypeRef] = [];
+        if (template != null) { open.append(&template.param_types); } else { this.ctx.type_arena.generic_params_in(ty, &open); }
+        if (open.is_empty()) {
+            const stored: Type* = InstanceTypes { ctx: this.ctx }.stored(ty);
+            return if (stored == null) { Result::Err(CodeAnswer::None(f"{what} is not known yet", String::new())) } else { Result::Ok(stored) };
+        }
+        mut names: Array<String> = [];
+        for (parameter in open) {
+            const name: String = f"`{this.written(parameter)}`";
+            if (!names.contains(&name)) { names.push(name); }
+        }
+        const given: string = if (names.length() == 1) { "is given" } else { "are given" };
+        return Result::Err(CodeAnswer::None(f"{what} is not known before {names.join(" and ")} {given}",
+            if (template == null) { String::new() } else { f"ask it of the type with that given: `#type {this.written(ty)}<...>`" }));
     }
 
     // ---- Of what an attribute is written on ----
@@ -809,9 +839,10 @@ type struct CodeQuestions {
                 }
             }
             CodeQuestion::Offset        => {
-                const stored: Type* = InstanceTypes { ctx: this.ctx }.stored(owner);
-                if (stored == null) { return CodeAnswer::None(f"where `{shape.fields[position].display_name(this.ctx.intern_table)}` lies in a `{this.written(owner)}` is not known yet", String::new()); }
-                CodeAnswer::Number(stored.as_struct().fields[position].offset as i64)
+                match (this.laid_out_as(owner, f"where `{shape.fields[position].display_name(this.ctx.intern_table)}` lies in a `{this.written(owner)}`")) {
+                    Result::Ok(stored) => { CodeAnswer::Number(stored.as_struct().fields[position].offset as i64) }
+                    Result::Err(none)  => { none }
+                }
             }
             _                           => { CodeQuestions::unasked() }
         };
