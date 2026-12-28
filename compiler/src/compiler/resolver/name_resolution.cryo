@@ -10,10 +10,11 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftLine, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftBody, LeftLine, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
+import std::core::mem;
 import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -4006,6 +4007,32 @@ type struct NameResolver {
         this.this_means = outside.this_means;
     }
 
+    /// Whether what `function_` declares is said by its body: the type its result
+    /// hides, or that it is `asm` alone.
+    private static is_declared_by_body(function_: FunctionDecl*) -> boolean {
+        if (function_.return_type_annotation != null) {
+            match (*function_.return_type_annotation) {
+                TypeAnnotation::ImplTrait(_) => { return true; }
+                _                            => { }
+            }
+        }
+        return function_.body.as_block().statements.iterate_references().all((held: &Stmt*) -> boolean {
+            return match ((*held).kind) { StmtKind::Asm(_) => { true } _ => { false } };
+        });
+    }
+
+    /// Resolve the names of the body `left`, where it is written.
+    walk_left_body(mut &this, left: &LeftBody) -> void {
+        const around: WrittenRuns = this.ctx.resolutions.open_body();
+        // It may be resolved more than once, and declares its locals each time.
+        this.resolver.restore_scope(left.place.module, left.place.scope);
+        this.resolver.enter_again(this.resolver.current_scope);
+        const place: SourcePlace = SourcePlace { module: left.place.module, scope: this.resolver.get_current_scope_id(), this_means: left.place.this_means };
+        this.resolve_body(&place, DeclarationNode::fn_of(left.declaration).body);
+        this.ctx.resolutions.close_body(left.node(), around);
+        this.check_param_projections();
+    }
+
     /// Visit block contents without creating a new scope (caller manages scope).
     visit_block_contents(mut &this, block: Stmt*) -> void {
         if (block == null) { return; }
@@ -4878,6 +4905,10 @@ implement trait Walk for struct NameResolver {
     walk_function(mut &this, node_decl: DeclarationNode*, node: FunctionDecl*) -> void {
         const inside: SourcePlace = this.resolve_signature(node_decl, node);
         if (!node.has_body()) { return; }
+        if (this.ctx.leaves_bodies && !this.is_in_body() && !NameResolver::is_declared_by_body(node)) {
+            this.ctx.bodies_left.push(LeftBody { declaration: node_decl, pass: this.pass, place: inside, put: this.put, items_of: this.items_of, in_code: this.in_code });
+            return;
+        }
         const around: WrittenRuns = this.ctx.resolutions.open_body();
         this.resolve_body(&inside, node.body);
         this.ctx.resolutions.close_body(this.pass.of(node_decl.id), around);
@@ -6160,6 +6191,20 @@ type struct NameDeclarationPass {
 
 }
 
+/// The body of a function that is resolved apart from it, until it is lowered.
+type struct WaitingBody {
+    body:        LeftBody;
+    function_:   DefId;
+    /// Whether each name in it is answered; what it names, and what of that a form
+    /// may still give another meaning, as in `OpenItem`.
+    is_resolved: boolean = false;
+    named:       NamedDefinitions;
+    asked:       [AskedName] = [];
+    cannot_wait: boolean = false;
+    goes_ahead:  boolean = false;
+    is_wanted:   boolean = false;
+}
+
 /// One of a file's items from when its names are first looked up until it is
 /// lowered.
 type struct OpenItem {
@@ -6186,6 +6231,10 @@ type struct OpenItem {
     inserted:    [NodeInPass] = [];
     /// Whether these were looked for.
     is_searched: boolean = false;
+    /// The bodies of its functions that may be known later than what it declares, and
+    /// whether it is known without them alone and still waits.
+    bodies:       [WaitingBody] = [];
+    lacks_bodies: boolean = false;
 
     static each_of(items: &[Node]) -> [OpenItem] {
         mut opened: [OpenItem] = [];
@@ -6520,7 +6569,7 @@ type struct NameResolutionPass {
     /// wait are.  The items see the names at `place`,
     /// and those of the module where that is none; `pass` is the one over the code
     /// that holds them, and `put` the code they are in.
-    static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName, only_let_go: boolean) -> void {
+    static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName, only_let_go: boolean, leaves_bodies: boolean) -> void {
         const around: CodePass = ctx.read(pass);
         mut resolver: NameResolver = NameResolver::new(ctx);
         resolver.unknown = unknown;
@@ -6568,26 +6617,97 @@ type struct NameResolutionPass {
             resolver.resolve_item(open.item);
             resolver.check_param_projections();
             const only_follows: boolean = ctx.only_follows(&trial);
-            const { named: named, is_known: is_known, is_kept: is_kept, asked: asked }: TrialEnd = ctx.end_trial(trial, open.cannot_wait);
+            const end: TrialEnd = ctx.end_trial(trial, open.cannot_wait);
+            const is_known: boolean = end.is_known;
             open.asked = [];
-            if (is_known) {
-                open.is_resolved = is_kept;
-                open.asked = asked;
-                open.given = [];
-                open.given.append(&ctx.blocks_given);
-                open.named = named;
-                // What it declares itself is known with it.
-                if (!open.named.by_values.is_empty()) {
-                    const own: [DefId] = NameResolutionPass::declared_by(ctx, open.item, pass);
-                    open.named.by_values.retain((each: &DefId) -> boolean { return !own.contains(each) && !own.contains(&ctx.defs.parent_of(*each)); });
-                }
-            }
+            if (is_known) { NameResolutionPass::keep_named(ctx, open, end, pass); }
+            const is_left: boolean = is_known || leaves_bodies || (only_let_go && open.lacks_bodies);
+            open.lacks_bodies = false;
+            if (!open.is_resolved && unknown == UnknownName::Waits && is_left) { NameResolutionPass::leave_bodies(ctx, &resolver, open, is_known, pass); }
             if (!is_known && unknown == UnknownName::Unsaid && open.is_wanted && !only_follows) {
                 resolver.resolve_item(open.item);
                 open.is_resolved = true;
             }
         }
         resolver.check_param_projections();
+        ctx.resolver.restore_scope(outside.module, outside.scope);
+        ctx.read(around);
+    }
+
+    /// Keep what the trial that ended with `end` found of `open`, which is known.
+    private static keep_named(ctx: mut NameContext*, open: mut &OpenItem, end: TrialEnd, pass: CodePass) -> void {
+        const { named: named, is_known: _, is_kept: is_kept, asked: asked }: TrialEnd = end;
+        open.is_resolved = is_kept;
+        open.asked = asked;
+        open.given = [];
+        open.given.append(&ctx.blocks_given);
+        open.named = named;
+        // What it declares itself is known with it.
+        if (open.named.by_values.is_empty()) { return; }
+        const own: [DefId] = NameResolutionPass::declared_by(ctx, open.item, pass);
+        open.named.by_values.retain((each: &DefId) -> boolean { return !own.contains(each) && !own.contains(&ctx.defs.parent_of(*each)); });
+    }
+
+    /// Resolve `open` without the bodies of its functions, where only they hold what
+    /// it waits for: the rest of it is resolved for good, and each body when it can be.
+    /// Where a form may give a name in the rest another meaning, one that `is_known`
+    /// whole waits as it is, and any other without its bodies.
+    private static leave_bodies(ctx: mut NameContext*, resolver: mut &NameResolver, open: mut &OpenItem, is_known: boolean, pass: CodePass) -> void {
+        if (CompileTimeForm::in_place_of(open.item) != null) { return; }
+        const trial: NameTrial = ctx.begin_trial();
+        ctx.blocks_given.clear();
+        ctx.bodies_left.clear();
+        ctx.leaves_bodies = true;
+        resolver.resolve_item(open.item);
+        resolver.check_param_projections();
+        ctx.leaves_bodies = false;
+        const end: TrialEnd = ctx.end_trial(trial, open.cannot_wait);
+        if (!end.is_known || ctx.bodies_left.is_empty() || (is_known && !end.is_kept)) { return; }
+        open.lacks_bodies = !end.is_kept;
+        NameResolutionPass::keep_named(ctx, open, end, pass);
+        if (open.lacks_bodies) { return; }
+        mut left: [LeftBody] = [];
+        mem::swap(&left, &ctx.bodies_left);
+        for (body in left) {
+            ctx.resolutions.leave_body(body.node());
+            mut waiting: WaitingBody = WaitingBody { body: body, function_: ctx.resolutions.definition(body.node()), named: NamedDefinitions::none() };
+            NameResolutionPass::resolve_left(ctx, &waiting, UnknownName::Waits);
+            open.bodies.push(waiting);
+        }
+    }
+
+    /// Resolve the names in the body `waiting`, unless they are.  What is missing in it
+    /// is `unknown`.
+    static resolve_left(ctx: mut NameContext*, waiting: mut &WaitingBody, unknown: UnknownName) -> void {
+        if (waiting.is_resolved) { return; }
+        const left: LeftBody = waiting.body;
+        const around: CodePass = ctx.read(left.pass);
+        mut resolver: NameResolver = NameResolver::new(ctx);
+        const outside: SourcePlace = resolver.place();
+        resolver.unknown = unknown;
+        resolver.put = left.put;
+        resolver.items_of = left.items_of;
+        resolver.in_code = left.in_code;
+        const deferred: boolean = ctx.resolutions.defer(true);
+        mut is_said: boolean = unknown == UnknownName::Refused || (unknown == UnknownName::Circular && waiting.is_wanted);
+        if (!is_said) {
+            const trial: NameTrial = ctx.begin_trial();
+            resolver.walk_left_body(&left);
+            const only_follows: boolean = ctx.only_follows(&trial);
+            const { named: named, is_known: is_known, is_kept: is_kept, asked: asked }: TrialEnd = ctx.end_trial(trial, waiting.cannot_wait);
+            waiting.asked = [];
+            if (is_known) {
+                waiting.is_resolved = is_kept;
+                waiting.asked = asked;
+                waiting.named = named;
+            }
+            is_said = !is_known && unknown == UnknownName::Unsaid && waiting.is_wanted && !only_follows;
+        }
+        if (is_said) {
+            resolver.walk_left_body(&left);
+            waiting.is_resolved = true;
+        }
+        ctx.resolutions.defer(deferred);
         ctx.resolver.restore_scope(outside.module, outside.scope);
         ctx.read(around);
     }
