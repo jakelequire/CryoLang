@@ -9,7 +9,7 @@ namespace compiler::resolver::resolver;
 
 import std::fmt;
 import compiler::modules::{ ModuleGraph, ModuleKey, ModulePath };
-import compiler::resolver::{ Namespace, PlacedNames, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility };
+import compiler::resolver::{ AskedAs, AskedName, Namespace, NameToCome, OpenNames, PlacedNames, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility };
 import compiler::names::{ DeclName, DefId, DefKey, DefKind, DefTable, InternTable, Res, SymbolID, SymbolIds, SymbolKey, SymbolStr };
 import compiler::diag::{ RepeatedCode, SourceSpan };
 import std::core::option::{ Option };
@@ -425,6 +425,9 @@ type struct Resolver {
     /// import of a name is refused against an explicit one only.
     explicit_imports: HashMap<SymbolKey, boolean, GlobalAllocator, FnvHasher>;
 
+    /// The names that a form may still declare, and what was asked of them.
+    open_names: mut OpenNames*;
+
     /// Add `sym` to the arena, declared where the code read now has it.
     private hold(mut &this, sym: Symbol) -> void {
         mut held: Symbol = sym;
@@ -463,6 +466,7 @@ type struct Resolver {
             module_scopes:        HashMap::<ModuleKey, u64, GlobalAllocator, FnvHasher>::new(),            param_bounds:         [],
             import_targets:       HashMap::<SymbolKey, SymbolID, GlobalAllocator, FnvHasher>::new(),
             explicit_imports:     HashMap::<SymbolKey, boolean, GlobalAllocator, FnvHasher>::new(),
+            open_names:           new OpenNames::new(),
         };
     }
 
@@ -1050,6 +1054,18 @@ type struct Resolver {
     /// alias - then the prelude's one answer.  What the binding is decides
     /// what the path means, so the caller reads its kind.
     type_binding(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.type_bound(name, start);
+        this.note_open(name, AskedAs::Type, start, bound);
+        return bound;
+    }
+
+    /// The type parameter that `name` is from `start` outwards, or an invalid id.
+    type_parameter(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.type_bound(name, start);
+        return if (bound.is_valid() && this.get_symbol(bound).kind == SymbolKind::GenericParam) { bound } else { SymbolID::invalid() };
+    }
+
+    private type_bound(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
         mut scope_id: ScopeID = start;
         while (scope_id.is_valid()) {
             const scope: const Scope* = this.get_scope(scope_id);
@@ -1107,6 +1123,21 @@ type struct Resolver {
     /// a local declared after it is not seen.  Every one is where `end` is
     /// invalid.
     value_before(&this, name: SymbolStr, start: ScopeID, end: SymbolID) -> SymbolID {
+        const bound: SymbolID = this.value_bound(name, start, end);
+        this.note_open(name, AskedAs::Value, start, bound);
+        return bound;
+    }
+
+    /// `lookup_value`, asked for a constant: what else `name` may be is no answer.
+    constant_binding(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.value_bound(name, start, SymbolID::invalid());
+        this.note_open(name, AskedAs::Constant, start, bound);
+        return if (this.is_constant(bound)) { bound } else { SymbolID::invalid() };
+    }
+
+    private is_constant(&this, bound: SymbolID) -> boolean { return bound.is_valid() && this.get_symbol(this.value_target(bound)).kind == SymbolKind::Constant; }
+
+    private value_bound(&this, name: SymbolStr, start: ScopeID, end: SymbolID) -> SymbolID {
         mut scope_id: ScopeID = start;
         while (scope_id.is_valid()) {
             const scope: const Scope* = this.get_scope(scope_id);
@@ -1123,6 +1154,69 @@ type struct Resolver {
             scope_id = scope.parent_id;
         }
         return this.lookup_prelude(name, Option::Some(Namespace::Value));
+    }
+
+    /// Keep the question what `name` is, asked from `start` and answered with
+    /// `bound`, where a form may still declare it nearer, or beside that.
+    private note_open(&this, name: SymbolStr, asked_as: AskedAs, start: ScopeID, bound: SymbolID) -> void {
+        if (!this.open_names.is_tried || this.open_names.is_empty()) { return; }
+        mut waits_on: [NameToCome] = [];
+        mut innermost: ScopeID = start;
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            const is_here: boolean = bound.is_valid() && scope.get_overloads(name).contains(&bound);
+            const is_import: boolean = is_here && this.get_symbol(bound).kind == SymbolKind::Import;
+            // One that has the name alone is refused beside another.
+            if (!is_here || (is_import && !this.is_explicit_import(bound)) || this.has_others(bound)) { waits_on.append(&this.open_names.may_declare(from, name)); }
+            if (!is_here || is_import) { waits_on.append(&this.open_names.may_show(from, name)); }
+            if (is_here) { break; }
+            from = scope.parent_id;
+            if (waits_on.is_empty()) { innermost = from; }
+        }
+        this.keep_question(name, asked_as, innermost, ModulePath::none(), waits_on);
+    }
+
+    /// Whether `bound` may be one of several of its name.
+    private has_others(&this, bound: SymbolID) -> boolean {
+        const kind: SymbolKind = this.get_symbol(bound).kind;
+        return kind.overloads_with(kind);
+    }
+
+    private keep_question(&this, name: SymbolStr, asked_as: AskedAs, start: ScopeID, offered_by: ModulePath, waits_on: [NameToCome]) -> void {
+        if (waits_on.is_empty()) { return; }
+        mut asked: AskedName = AskedName {
+            name: name, asked_as: asked_as, written: this.open_names.written, module_: this.current_module, start: start, offered_by: offered_by, meant: [], waits_on: waits_on,
+        };
+        asked.meant = this.meaning_of(&asked);
+        this.open_names.asked.push(asked);
+    }
+
+    /// What the name `asked` means now: each declaration it may be, and an invalid
+    /// one beside them where two modules give it.  Asked in the module it was.
+    meaning_of(&this, asked: &AskedName) -> [SymbolID] {
+        if (asked.asked_as == AskedAs::Exported) { return this.offered_under(asked.offered_by, asked.name); }
+        const ns: Namespace = if (asked.asked_as == AskedAs::Type) { Namespace::Type } else { Namespace::Value };
+        const bound: SymbolID = if (ns == Namespace::Type) { this.type_bound(asked.name, asked.start) } else { this.value_bound(asked.name, asked.start, SymbolID::invalid()) };
+        if (!bound.is_valid() || (asked.asked_as == AskedAs::Constant && !this.is_constant(bound))) { return []; }
+        const scope: ScopeID = this.get_symbol(bound).scope_id;
+        mut meant: [SymbolID] = [this.declaration_of(bound)];
+        if (!scope.is_valid()) { return meant; }
+        if (this.has_others(meant[0])) {
+            for (each in this.get_scope(scope).get_overloads(asked.name).iter()) {
+                const declared: SymbolID = this.declaration_of(each);
+                if (ns.accepts(this.get_symbol(declared).kind) && !meant.contains(&declared)) { meant.push(declared); }
+            }
+        }
+        if (this.get_scope(scope).is_ambiguous(asked.name, ns)) { meant.push(SymbolID::invalid()); }
+        return meant;
+    }
+
+    /// Whether what `asked` meant still stands beside whatever else it means now: one
+    /// more function of its name is no other meaning, since the call says which it is.
+    still_means(&this, asked: &AskedName, now: &[SymbolID]) -> boolean {
+        if (asked.meant.is_empty() || now.is_empty()) { return asked.meant.is_empty() && now.is_empty(); }
+        return asked.meant.iterate_references().all((each: &SymbolID) -> boolean { return now.contains(each); }) && now.contains(&SymbolID::invalid()) == asked.meant.contains(&SymbolID::invalid());
     }
 
     /// Whether `start` is in code made from a text, and `bound`, which `name` is
@@ -1302,6 +1396,15 @@ type struct Resolver {
     /// declaration order: a type and a function may share a leaf, and a
     /// reader that wants one of them chooses by kind.
     exports_named(&this, m: ModulePath, name: SymbolStr) -> [SymbolID] {
+        const offered: [SymbolID] = this.offered_under(m, name);
+        if (this.open_names.is_tried && !this.open_names.is_empty() && (offered.is_empty() || offered.iterate_references().any((each: &SymbolID) -> boolean { return this.has_others(*each); }))) {
+            const home: ScopeID = ScopeID { id: this.find_module_scope(m) };
+            this.keep_question(name, AskedAs::Exported, this.current_scope, m, this.open_names.may_declare(home, name));
+        }
+        return offered;
+    }
+
+    private offered_under(&this, m: ModulePath, name: SymbolStr) -> [SymbolID] {
         mut out: [SymbolID] = [];
         mut i: i64 = match (this.export_first.get(&name.id)) {
             Option::Some(first) => { first }

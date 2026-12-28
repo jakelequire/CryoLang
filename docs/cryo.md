@@ -1497,6 +1497,20 @@ What is chosen is declared as though it were written there without the braces: t
 
 The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
 
+Code that runs while compiling means by a name what the finished program means by it. So it waits for every `#if`, `#for`, macro's call and `#` call among declarations that may declare that name, implement a trait for the type it asks about, or give that type a method: `has::<Dog>()` below finds the implementation, though it is written after it.
+
+```cryo
+type trait Named { name(&this) -> string; }
+type struct Dog { age: i32; }
+
+function has<T>() -> boolean { return (#type T).implements(Named); }
+
+#if (has::<Dog>()) { const NAMED: boolean = true; }
+#if (true) { implement trait Named for struct Dog { name(&this) -> string { return "dog"; } } }
+```
+
+Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is a function that a call which already ran would have meant, a method of a type whose methods were gone through, and a name that code took from an `import ...::*`. One more function of a name that no such call would mean is declared.
+
 **Among members.** An `#if` in the braces of a type says which fields, variants, methods and constants the type has; in those of a trait, an `implement` block or an `extern` block, which functions and types stand there:
 
 ```cryo
@@ -2068,7 +2082,7 @@ function main() -> i32 {
 }
 ```
 
-A name that is put together stands wherever a declaration writes one: as the name of a function, a constant, a global, a type, a trait or a macro, of a parameter's or a field's type, of what an `implement` block is for, and of a trait. In a declaration a type may be named by a text too, as `($name + "_left")` is one. `$T` is the type itself, and an `implement` block for it is written as one for that type is, with `struct`, `enum` or `union` before one that is declared so.
+A name that is put together stands wherever a declaration writes one: as the name of a function, a constant, a global, a type, a trait or a macro, of a parameter's or a field's type, of what an `implement` block is for, and of a trait. A word of the language is such a name only where a written one may be: a member may be called `type`, and a constant may not (`E0111`). In a declaration a type may be named by a text too, as `($name + "_left")` is one. `$T` is the type itself, and an `implement` block for it is written as one for that type is, with `struct`, `enum` or `union` before one that is declared so.
 
 All that a pass declares may be used by the whole file, above and below, by the other passes and by every file that imports it, and what is written in the declaration, the bodies of its functions included, reads the item of its pass. A name that is the same in two passes is declared twice, and is refused as two such declarations are (`E0205`, `E0206`, `E0207`, `E0308`). The items may be other `#for`s and `#if`s, decided in each pass; `import` among them is refused (`E0120`). What a `#for` goes through may call the program's own functions and read its constants, as the condition of an `#if` there may, and not what the `#for` itself declares. An error in what a pass declares says which pass it is.
 

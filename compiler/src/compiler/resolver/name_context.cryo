@@ -10,7 +10,7 @@ import compiler::ast::{
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, ForPass, SourceSpan, Suggestion, SuggestionPart };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
 import compiler::names::{ DeclVisibility, DefId, DefKey, DefKind, DefTable, InternTable, LangItem, SymbolID, SymbolKey, SymbolStr };
-import compiler::resolver::{ Declared, DeclaredExtent, NamedDefinitions, PlacedNames, PutCode, Resolutions, Resolver, ScopeID, SourcePlace, Symbol, SymbolKind };
+import compiler::resolver::{ AskedName, Declared, DeclaredExtent, NamedDefinitions, OpenNames, PlacedNames, PutCode, Resolutions, Resolver, ScopeID, SourcePlace, Symbol, SymbolKind };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
@@ -55,6 +55,20 @@ type struct NameTrial {
     before:     DiagnosticSnapshot;
     declared:   DeclaredSoFar;
     follow_ups: i64;
+    /// How many names were asked for by then that a form may declare.
+    asked:      i64;
+}
+
+/// What a trial found.
+type struct TrialEnd {
+    /// What the piece names.
+    named:    NamedDefinitions;
+    /// Whether each name in it is known.
+    is_known: boolean;
+    /// Whether it is resolved for good.
+    is_kept:  boolean;
+    /// Each name that a form may still give another meaning, where it is not.
+    asked:    [AskedName];
 }
 
 /// What becomes of a name in a block given to a call among declarations that
@@ -388,10 +402,49 @@ type struct NameContext {
     /// since it binds names in the scope of its module.
     begin_trial(mut &this) -> NameTrial {
         this.resolutions.begin_trial();
+        this.resolver.open_names.is_tried = true;
         return NameTrial {
             around: this.diagnostics.begin_check(true), before: this.diagnostics.snapshot(), declared: this.declared_so_far(), follow_ups: this.follow_ups,
+            asked: this.resolver.open_names.asked.length(),
         };
     }
+
+    /// Refuse each declaration that gives a name another meaning than it had for
+    /// what could not wait for it.
+    judge_asked(mut &this) -> void {
+        const asked: [AskedName] = this.resolver.open_names.take_since(0);
+        const (module_, scope): (ModulePath, u64) = (this.resolver.current_module_path(), this.resolver.get_current_scope_id());
+        for (name in asked) {
+            this.resolver.restore_scope(name.module_, name.start.id);
+            const means: [SymbolID] = this.resolver.meaning_of(&name);
+            if (this.resolver.still_means(&name, &means)) { this.resolver.open_names.asked.push(name); } else { this.refuse_too_late(&name, &means); }
+        }
+        this.resolver.restore_scope(module_, scope);
+    }
+
+    /// The refusal of what makes the name `asked` mean `means`.
+    private refuse_too_late(mut &this, asked: &AskedName, means: &[SymbolID]) -> void {
+        const name: string = this.intern_table.resolve(asked.name);
+        const used: string = match (asked.meant.length()) {
+            0 => { f"here `{name}` was read while nothing declared it".into_raw() }
+            1 => { f"here `{name}` was read as the one of `{this.home_of(asked.meant[0])}`".into_raw() }
+            _ => { f"here `{name}` was read while this one was not among those of its name".into_raw() }
+        };
+        for (each in means.iter()) {
+            if (!each.is_valid() || asked.meant.contains(&each)) { continue; }
+            const declared: Symbol = this.resolver.get_symbol(each);
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, f"`{name}` is declared after code that ran has used the name")
+                .at_with_label(declared.declaring_span, "declared too late for that code");
+            this.diagnostics.emit(refusal.with_note_at(used, asked.written)
+                .help(f"what decides whether `{name}` is declared cannot use the name itself: give one of the two another name, or write in full which one the code means"));
+            return;
+        }
+        this.diagnostics.emit(Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, f"two modules give `{name}` a meaning, and code that ran has used one of them")
+            .at_with_label(asked.written, used).help(f"write in full which `{name}` the code means"));
+    }
+
+    /// The module that declares `symbol`, for a message.
+    private home_of(&this, symbol: SymbolID) -> string { return this.intern_table.shown(this.resolver.get_symbol(symbol).source_module.decl_name()); }
 
     /// How much is declared now, for `take_back_to`.
     declared_so_far(&this) -> DeclaredSoFar {
@@ -414,16 +467,21 @@ type struct NameContext {
         return this.diagnostics.errors_since(trial.before) as i64 == this.follow_ups - trial.follow_ups;
     }
 
-    /// End `trial`: what the piece names, where it was refused nowhere, and is
-    /// resolved for good.  None where it was: it is as though it had not been
-    /// met.  What was made for it is left, and nothing names it.
-    end_trial(mut &this, trial: NameTrial) -> Option<NamedDefinitions> {
+    /// End `trial`.  Where the piece was refused nowhere, and no form may give a
+    /// name in it another meaning or it `cannot_wait` for that, it is resolved for
+    /// good; else it is as though it had not been met.  What was made for it is
+    /// left, and nothing names it.
+    end_trial(mut &this, trial: NameTrial, cannot_wait: boolean) -> TrialEnd {
         const is_known: boolean = this.diagnostics.errors_since(trial.before) == 0;
         this.diagnostics.end_check(trial.around);
         const named: NamedDefinitions = this.resolutions.named_in_trial();
-        this.resolutions.end_trial(is_known);
-        if (!is_known) { this.take_back_to(&trial.declared); }
-        return if (is_known) { Option::Some(named) } else { Option::None };
+        const open: mut OpenNames* = this.resolver.open_names;
+        open.is_tried = false;
+        const is_kept: boolean = is_known && (cannot_wait || open.asked.length() == trial.asked);
+        this.resolutions.end_trial(is_kept);
+        if (is_kept) { return TrialEnd { named: named, is_known: true, is_kept: true, asked: [] }; }
+        this.take_back_to(&trial.declared);
+        return TrialEnd { named: named, is_known: is_known, is_kept: false, asked: open.take_since(trial.asked) };
     }
 
     /// Whether `definition`, or what it is declared in, is that of an item that
