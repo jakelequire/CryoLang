@@ -406,6 +406,11 @@ in each place's related information, `diag-<ten hex digits>`, hashed from its
 code, headline, file name and first place, so the places of one report read
 as one; the compiler's output prints no name.
 
+A `//~|` line below an annotation goes on with it: `//~| <text>` is a text the
+same diagnostic says below its headline, in a label, a note or its help, and
+`//~| ERROR[<CODE>] <message>` is one more diagnostic of the same line. An
+annotation written any other way fails the file, since it would check nothing.
+
 A warning is pinned with `//~ WARN[<CODE>]` (`WARNING` reads the same). The
 declared code must appear at the severity the compiler reports it at, and that
 severity is chosen where the code is emitted, not by its letter: E0153 (an
