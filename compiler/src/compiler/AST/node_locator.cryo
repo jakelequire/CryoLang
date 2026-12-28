@@ -19,7 +19,7 @@
 namespace compiler::ast::node_locator;
 
 import compiler::ast::{
-    CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, ExpressionNode, ExprKind, FieldInit, FormatStringExpr,
+    CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, ExpressionNode, ExprKind, FieldInit, FormatStringExpr,
     FunctionDecl, Listed, MatchArmNode, MatchExpr, MethodDecl, NamedAnnotation, Node, OptionalAnnotation, Pattern, PatternElement, PatternKind, PieceOfCode,
     StaticMatchArmNode, Stmt, StmtKind, TypeAnnotation, Walk, WrittenName,
 };
@@ -199,6 +199,29 @@ type struct NodeLocator {
         return d.name_span;
     }
 
+    /// Whether `node` is written at the position: in it, or in an attribute above it
+    /// that a program declares.
+    static covers(node: Node, line: u32, character: u32) -> boolean {
+        return span_contains(node.span(), line, character) || NodeLocator::pick_attribute(NodeLocator::unwrap_decl_stmt(node).as_decl(), line, character).is_some();
+    }
+
+    /// The attribute above `d` at the position, of those that a program declares:
+    /// one of the compiler's names nothing.
+    static pick_attribute(d: DeclarationNode*, line: u32, character: u32) -> Node? {
+        if (d == null) { return Option::None; }
+        for (directive in d.attached_directives.iter()) {
+            if (directive.used != null && span_contains(directive.span, line, character)) { return Option::Some(Node::Directive(directive)); }
+        }
+        return Option::None;
+    }
+
+    /// The name of the attribute `d` under the position, or what it is given there.
+    static pick_in_attribute(d: DirectiveNode*, line: u32, character: u32) -> Node? {
+        if (d.used == null) { return Option::None; }
+        const named: Node? = NodeLocator::pick_one(Node::Expr(d.used.name), line, character);
+        return if (named.is_some()) { named } else { NodeLocator::pick_array_expr(&d.used.arguments, line, character) };
+    }
+
     /// The callee if it covers the position, else the argument that does.
     static pick_call(e: CallExpr*, line: u32, character: u32) -> Node? {
         const callee_match: Node? = NodeLocator::pick_one(Node::Expr(e.callee), line, character);
@@ -311,7 +334,8 @@ type struct NodeLocator {
                     }
                     ExprKind::Form(form) => { NodeLocator::pick_form(form, line, character) }
                     ExprKind::Run(e)     => { NodeLocator::pick_one(Node::Expr(e.call), line, character) }
-                    ExprKind::Attribute(_) | ExprKind::CompileTimeFunction(_) => { Option::None }
+                    ExprKind::Attribute(asked) => { NodeLocator::pick_in_attribute(asked, line, character) }
+                    ExprKind::CompileTimeFunction(_) => { Option::None }
                     ExprKind::Sizeof(_)  => { Option::None }
                     ExprKind::Alignof(_) => { Option::None }
                     ExprKind::Literal(_) => { Option::None }
@@ -337,7 +361,11 @@ type struct NodeLocator {
                 return NodeLocator::pick_one(Node::Stmt(a.body), line, character);
             }
 
+            Node::Directive(d) => { return NodeLocator::pick_in_attribute(d, line, character); }
+
             Node::Decl(decl) => {
+                const attribute: Node? = NodeLocator::pick_attribute(decl, line, character);
+                if (attribute.is_some()) { return attribute; }
                 match (decl.kind) {
                     DeclKind::Method(d) => {
                         if (d.func == null) { return Option::None; }
@@ -511,7 +539,7 @@ type struct NodeLocator {
     /// node under it holding the position, if any: a hole of an f-string
     /// is found under the lowering's calls, not as one of them.
     static pick_one(a: Node, line: u32, character: u32) -> Node? {
-        if (a.is_null() || !span_contains(a.span(), line, character)) { return Option::None; }
+        if (a.is_null() || !NodeLocator::covers(a, line, character)) { return Option::None; }
         if (a.generated()) { return NodeLocator::first_covering_child(a, line, character); }
         return Option::Some(a);
     }
@@ -567,7 +595,7 @@ type struct NodeLocator {
         for (mut i: i64 = 0; i < arr.length(); i++) {
             const elem_decl: DeclarationNode* = arr[i].in_any();
             const elem: MethodDecl* = DeclarationNode::method_of(elem_decl);
-            if (elem != null && !elem_decl.generated && span_contains(elem_decl.span, line, character)) {
+            if (elem != null && !elem_decl.generated && NodeLocator::covers(Node::Decl(elem_decl), line, character)) {
                 return Option::Some(Node::Decl(elem_decl));
             }
         }
@@ -640,7 +668,7 @@ type struct NodeLocator {
     static pick_listed(members: &[Listed<DeclarationNode>], line: u32, character: u32) -> Node? {
         for (member in members.iterate_references()) {
             const declared: DeclarationNode* = member.in_any();
-            if (span_contains(declared.span, line, character)) { return Option::Some(Node::Decl(declared)); }
+            if (NodeLocator::covers(Node::Decl(declared), line, character)) { return Option::Some(Node::Decl(declared)); }
         }
         return Option::None;
     }

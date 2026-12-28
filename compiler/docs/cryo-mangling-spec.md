@@ -169,6 +169,10 @@ bytes (`<length><bytes>`). Lengths count bytes, not code points, so Unicode iden
 require no escaping: `café` (5 bytes) -> `5café`. Length-prefixing also makes embedded
 `_` unambiguous, so identifiers need no escape rules of their own.
 
+An attribute that a program declares has a name space of its own, so the type of what it
+holds is named as it is written, marks included: `![range]` in `Game::Rules` ->
+`4Game.5Rules.8![range]`. A type `range` beside it is `5range`.
+
 ---
 
 ## 6. Generic Argument Lists

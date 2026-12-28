@@ -9,7 +9,7 @@ import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction,
-    CompileTimeIf, DeclarationNode, DeclKind, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems,
+    CompileTimeIf, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems,
     InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, NameOfPass, Node, NodeNumbering, NodeRun, PastedAnnotation,
     Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl,
     TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
@@ -87,9 +87,11 @@ implement struct Parser {
         declaration.set_name_span(name.span);
 
         if (is_attribute) {
+            this.refuse_built_in_attribute(declaration);
             const head: SourceSpan = this.parse_attribute_head(declared, start);
             declaration.span = this.span_from(start);
-            this.note_unavailable("declaring an attribute", declaration.span, head);
+            if (declared.is_tag()) { this.refuse_code_held(declared); } else { this.note_unavailable("an attribute that runs code", declaration.span, head); }
+            if (this.scope_depth > 0) { this.note_unavailable("declaring an attribute in a function", declaration.span, head); }
             return declaration;
         }
 
@@ -113,6 +115,34 @@ implement struct Parser {
         declaration.span = this.span_from(start);
         if (this.scope_depth > 0) { this.note_unavailable("declaring a macro in a function", declaration.span, head); }
         return declaration;
+    }
+
+    /// Refuse each parameter of `declared`, an attribute that only holds what it is
+    /// given, that takes code: nothing would run it, or paste it.
+    private refuse_code_held(mut &this, declared: MacroDecl*) -> void {
+        for (written in declared.parameters.iter()) {
+            const parameter: VarDecl* = DeclarationNode::var_of(written);
+            match (parameter.code_kind()) {
+                Option::None | Option::Some(CodeKind::Type) => { }
+                Option::Some(kind)                          => {
+                    this.error_count += 1;
+                    const name: string = parameter.name.text(this.ctx.intern_table, CodePass::as_written());
+                    const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{name}` takes code, and this attribute only holds what it is given")
+                        .at_with_label(written.span, f"{kind.named_as_one()}, which nothing here would use");
+                    this.ctx.diagnostics.emit(diag.help(f"take a value, as `{name}: string`, or a type, as `{name}: #type`"));
+                }
+            }
+        }
+    }
+
+    /// Refuse the attribute `declaration` where the compiler has one of its name.
+    private refuse_built_in_attribute(mut &this, declaration: DeclarationNode*) -> void {
+        const name: string = DeclarationNode::macro_of(declaration).name.text(this.ctx.intern_table, CodePass::as_written());
+        if (!Directive::is_built_in(name)) { return; }
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0205_REDEFINED_SYMBOL, f"the attribute `![{name}]` is the compiler's own")
+            .at_with_label(declaration.name_span, "this name is taken in every program");
+        this.ctx.diagnostics.emit(diag.help("give the attribute another name"));
     }
 
     /// Refuse the `...` after the type of `parameter`, which a function takes: only
@@ -158,6 +188,7 @@ implement struct Parser {
     /// `(parameters)] on target: #struct { body }`.  Gives the part through
     /// the `]`.
     private parse_attribute_head(mut &this, declared: mut MacroDecl*, start: Token) -> SourceSpan {
+        if (this.check(TokenType::LAngle)) { this.refuse_attribute_generics(); }
         if (this.check(TokenType::LParen)) { this.parse_macro_parameters(declared); }
         if (!this.panic_mode) { this.consume(TokenType::RSquare, "`]`"); }
         const head: SourceSpan = this.span_from(start);
@@ -174,6 +205,16 @@ implement struct Parser {
         this.parse_macro_body(declared, start);
         this.attribute_target = enclosing;
         return head;
+    }
+
+    /// Refuse the type parameters at the cursor, written after an attribute's name.
+    private refuse_attribute_generics(mut &this) -> void {
+        const start: Token = this.current();
+        this.parse_generic_params();
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "an attribute takes no type parameters")
+            .at_with_label(this.span_from(start), "nothing says what these are where it is written");
+        this.ctx.diagnostics.emit(diag.help("write the type of each parameter, or take a type itself, as `kind: #type`"));
     }
 
     /// Parse `target: #struct` after `on`; null after a mistake in it.
@@ -208,7 +249,7 @@ implement struct Parser {
         this.consume(TokenType::LParen, "`(`");
         while (!this.panic_mode && !this.check(TokenType::RParen) && !this.is_at_end()) {
             const start: Token = this.current();
-            const parameter: DeclarationNode* = this.parse_macro_parameter();
+            const parameter: DeclarationNode* = this.parse_macro_parameter(declared.is_attribute);
             if (parameter != null) {
                 this.check_macro_receiver(start, parameter, declared);
                 this.check_after_several(parameter, declared);
@@ -220,9 +261,9 @@ implement struct Parser {
         if (this.check(TokenType::LBrace)) { this.panic_mode = false; }
     }
 
-    /// Parse one parameter of a macro: a function's, whose type may be a
-    /// kind of code, and may be followed by `...`.
-    private parse_macro_parameter(mut &this) -> DeclarationNode* {
+    /// Parse one parameter of a macro, or of an attribute: a function's, whose
+    /// type may be a kind of code, and may be followed by `...`.
+    private parse_macro_parameter(mut &this, of_attribute: boolean) -> DeclarationNode* {
         const start: Token = this.current();
         const opens_name: boolean = this.member_name_length(0) > 0 || start.kind == TokenType::Amp;
         if (!opens_name) {
@@ -251,7 +292,9 @@ implement struct Parser {
             parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
             declaration.span = this.span_from(start);
         }
-        this.refuse_default_value(parameter, "write a second macro of this name without the parameter, which calls this one with the value");
+        this.refuse_default_value(parameter, if (of_attribute) { "give the value where the attribute is written, or declare a second attribute without the parameter" } else {
+            "write a second macro of this name without the parameter, which calls this one with the value"
+        });
         if (parameter.is_mutable && parameter.code_kind().is_some()) {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
         }

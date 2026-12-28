@@ -19,7 +19,7 @@ import std::encoding::value;
 
 import compiler::analysis::{ Analysis };
 import compiler::typeck::{ CompilationContext, MacroReceiver };
-import compiler::ast::{ CodePass, DeclarationNode, DeclKind, EnumDecl, EnumVariant, FieldDecl, ProgramNode };
+import compiler::ast::{ CodePass, DeclarationNode, DeclKind, Directive, EnumDecl, EnumVariant, FieldDecl, ProgramNode };
 import compiler::modules::{ ModulePath };
 import compiler::lex::{ Lexer };
 import compiler::names::{ DefId, QualifiedName, SymbolID, SymbolStr };
@@ -110,6 +110,10 @@ type struct Completer {
     /// What is written after a macro's name: the `!` of its call, or nothing
     /// where the name alone is meant or the line has the `!` already.
     mark:   string;
+    /// Whether the cursor is at the name of an attribute, `![na`, where nothing but
+    /// attributes is offered; anywhere else they are offered in an import alone.
+    in_attribute: boolean;
+    in_import:    boolean;
 
     static new(ctx: mut CompilationContext*, module_idx: i64) -> Completer {
         mut m: ModulePath = ModulePath::none();
@@ -118,7 +122,7 @@ type struct Completer {
                            pos: docs::CompilerPos { line: 0, col: 0 },
                            items: Array::<value::Value>::with_capacity(64),
                            labels: HashMap::<String, i64>::new(),
-                           names: Names::at(ctx, m, 0, 0), mark: "!" };
+                           names: Names::at(ctx, m, 0, 0), mark: "!", in_attribute: false, in_import: false };
     }
 
     /// Complete at byte `end` of `line`, the cursor's line in the buffer;
@@ -135,6 +139,7 @@ type struct Completer {
         }
         if (p >= 2 && b[p - 1] == ':' as u8 && b[p - 2] == ':' as u8) {
             const start: i64 = Completer::path_start(line, p - 2);
+            this.in_attribute = Completer::after_attribute_mark(line, start);
             if (Completer::after_import(line, start)) {
                 this.import_path(line.byte_substring(start, p - 2));
             } else {
@@ -147,6 +152,12 @@ type struct Completer {
         // list here would be replaced by the path's list, or by none, one
         // keystroke later.
         if (p == end && p >= 2 && b[p - 1] == ':' as u8 && Lexer::is_identifier_continue(b[p - 2] as char)) {
+            return;
+        }
+        if (Completer::after_attribute_mark(line, p)) {
+            this.in_attribute = true;
+            for (name in Directive::built_in().iter()) { this.push(name, str::Str::from(""), CK_KEYWORD); }
+            this.bare();
             return;
         }
         if (Completer::after_import(line, p)) {
@@ -185,6 +196,12 @@ type struct Completer {
         while (e < line.length() && Lexer::is_identifier_continue(b[e] as char)) { e = e + 1; }
         if (e >= line.length() || b[e] != '!' as u8) { return false; }
         return e + 1 >= line.length() || b[e + 1] != '=' as u8;
+    }
+
+    /// Whether `![` is right before byte `at`: the name of an attribute starts there.
+    static after_attribute_mark(line: str::Str, at: i64) -> boolean {
+        const b: u8* = line.as_pointer();
+        return at >= 2 && b[at - 1] == '[' as u8 && b[at - 2] == '!' as u8;
     }
 
     /// Where the path ending at byte `end` (`A::B` before a `::`) starts.
@@ -486,6 +503,7 @@ type struct Completer {
             this.intern(written), str::Str::new(file), &this.ctx.module_graph.package_roots, this.ctx.intern_table);
         if (!m.is_valid()) { return; }
         this.mark = "";
+        this.in_import = true;
         const syms: [SymbolID] = Members::exports_of(this.ctx, m, this.module);
         for (mut i: i64 = 0; i < syms.length(); i++) { this.symbol_item(syms[i]); }
         this.modules_under(m);
@@ -549,6 +567,7 @@ type struct Completer {
             if (target == id) { return; }
             s = this.ctx.resolver.get_symbol(target);
         }
+        if (if (s.kind == SymbolKind::Attribute) { !this.in_attribute && !this.in_import } else { this.in_attribute && s.kind != SymbolKind::Namespace }) { return; }
         mut shown: Shown = Shown::new(null, this.names);
         mut kind: i64 = CK_VARIABLE;
         match (s.kind) {
@@ -560,6 +579,7 @@ type struct Completer {
             SymbolKind::Function  => { kind = CK_FUNCTION; shown.def(s.def); }
             SymbolKind::Intrinsic => { kind = CK_FUNCTION; shown.def(s.def); }
             SymbolKind::Macro     => { kind = CK_FUNCTION; label.append(this.mark); shown.def(s.def); }
+            SymbolKind::Attribute => { kind = CK_FUNCTION; shown.def(s.def); }
             SymbolKind::Type      => { kind = this.type_kind(s.def); shown.def(s.def); }
             SymbolKind::TypeAlias => { kind = CK_CLASS; shown.def(s.def); }
             SymbolKind::EnumVariant => { kind = CK_ENUM_MEMBER; }

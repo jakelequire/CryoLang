@@ -1350,7 +1350,7 @@ Such code runs before the declaration is there, once all that it uses is: `Heade
 
 **What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, what `#const` names, and each `const` local and parameter of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
 
-**What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
+**What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. A borrow that only reads it, `&#table()`, is of the value that lies in the program, and may be returned; a writable one, where a `mut &T` is taken, is of a copy of its own. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
 
 **What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, `Rc`, `Arc` and their `Weak`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program, and it stays there: like any `const` global that owns something it is borrowed, and never moved out (`E0453`, [section 15.3](#153-move-checking)). Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do. A use that only borrows it to read, as a `&this` method, `[]`, a borrow written `&` and an interpolation do, reads the one in the program and copies nothing.
 
@@ -1681,15 +1681,15 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 
 | Of a | Questions |
 |---|---|
-| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression` |
-| `#variant` | `name`, `value`, `types` of what it holds, `documentation` |
-| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()` |
+| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `has(![name])`, `get(![name])` |
+| `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `has(![name])`, `get(![name])` |
+| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
-| `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()` |
+| `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
 
-A method's receiver is its first parameter, named `this`. `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
+A method's receiver is its first parameter, named `this`. `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
 
 None of it is there when the program runs. A function that asks about the program or holds a piece of it is no part of the program built, so code that runs in the program can only call it with `#`, and a global that asks is refused as well (`E0653`); so is a trait's method that asks, unless its parameters or result are pieces of the program, since a program may call it through the trait. A `const` that names a piece already known while compiling, such as `const kind = field.type;` in a `#for`, holds none: the program has no variable for it, and what is asked of it is answered in its place. In a build for another machine the answers are those of the program being built: its fields, their offsets and its sizes.
 
@@ -6094,6 +6094,8 @@ function main() -> i32 {
 
 Two candidates are ambiguous only within one tier: two wildcards offering one name (E0154), two brace entries binding it (E0243).
 
+What a type is called and what a function, a macro, a constant or a variable is called are two sets of names, and each is looked up on its own: a file that declares a function `Shape` still sees the type `Shape` it imports, and one that declares a type sees an imported function of that name.
+
 Nothing outside the tiers is reachable. A name declared exactly once in the whole program still does not resolve where nothing brings it into scope, and a path whose first segment no tier binds is not found, however fully it is spelled: `std::math::power(2.0, 3.0)` in a file that imports no `std::math` is E0203.
 
 A path resolves one segment at a time. Its first segment is a bare name, looked up as above in the type namespace, since it names what owns the rest of the path - a type or a module, never a function or a variable; each later segment is looked up in what the segment before it named. A first segment spelled like a primitive type (`u16`, `boolean`, `string`) names that type before any tier is asked, as it does in a type annotation, so a function named `u16` neither hides `u16::MAX` nor is reached by it, and a plain call `u16()` still names the function:
@@ -6986,7 +6988,7 @@ A converter is one call, not a chain: a value is never converted twice to reach 
 
 The test-mode directives (`![config(testing)]`, `![test]`, `![ignore]`, `![should_panic]`, `![test_child]`) are documented in the next subsection.
 
-Other names that appear with `![...]` syntax are accepted by the parser and recorded so user tooling can observe them, but the compiler emits a warning for any non-builtin name and applies no semantics. A list of reserved-but-unimplemented directive names is in [section 21](#21-reserved-syntax).
+A program may declare attributes of its own ([section 16.4](#164-attributes-a-program-declares)). A name that neither the compiler nor the program declares is warned about (`E0153`) and means nothing. A list of reserved-but-unimplemented directive names is in [section 21](#21-reserved-syntax).
 
 ### 16.2 Test Directives
 
@@ -7133,6 +7135,54 @@ function timespec_matches_c() -> Result<(), TestError> {
     return expect_equal(alignof(timespec), 8 as u64);
 }
 ```
+
+### 16.4 Attributes a Program Declares
+
+A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on. It holds what it is given, and code that runs while compiling asks for that:
+
+```cryo
+import std::fmt;
+
+/// The least and the most a number may be.
+macro ![range(min: i32, max: i32)];
+
+type struct Player {
+    ![range(0, 100)] health: i32;
+    ![range(min: 1, max: 60)] level: i32;
+    name: string;
+}
+
+function is_valid(player: &Player) -> boolean {
+    #for (field in fields_of(Player)) {
+        #if (field.has(![range])) {
+            #const range = field.get(![range]);
+            if (player.$field < range.min || player.$field > range.max) { return false; }
+        }
+    }
+    return true;
+}
+
+function main() -> i32 {
+    const good: Player = Player { health: 80, level: 3, name: "ada" };
+    const bad: Player = Player { health: 80, level: 61, name: "bob" };
+    return if (is_valid(&good) && !is_valid(&bad)) { 0 } else { 1 };
+}
+```
+
+**What it is given.** An attribute's parameters are a macro's ([section 4.7](#47-macros)): arguments are matched in order or by name, and the last parameter may take any number with `...`. Each is a value of a type, or a type where the parameter is a `#type`; the other kinds of code are refused (`E0111`). The values are worked out while compiling, by the rules of a `#` call's arguments, and see the names of the file and none of the declaration they are written on. An attribute without parameters is declared and written without parentheses, `macro ![saved];` and `![saved]`.
+
+**Asking for it.** A `#field`, a `#variant`, a `#function` and a `#type` answer two questions about what is written above their declaration:
+
+| Question | Gives |
+|---|---|
+| `has(![name])` | whether the attribute is written there |
+| `get(![name])` | what it holds, each value under its parameter's name; one with `...` is a list |
+
+The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
+
+**Where it is written.** On a type, a function, a method, a field, a variant, a trait, a constant or a macro, once on each (`E0151`). On a local (`E0102`), an import, an `implement` block, an `extern` block or another name for a type (`E0151`) it is refused, since nothing could ask for it there.
+
+**Its name.** Attributes have a name space of their own: a program may have a type, a function and an attribute named `range`. Visibility and imports are those of any declaration, so `import game::rules::{ range };` brings in an attribute as it does a function, and `![rules::range(0, 9)]` names one by its module. The name of an attribute of the compiler cannot be declared again (`E0205`). A name that no import brings in is an unknown attribute, which is only warned about where it is written (`E0153`).
 
 ---
 
@@ -8104,7 +8154,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling). An attribute a macro declares, an attribute as a value, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
+| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling). An attribute that runs code, `macro ![name] on target: ... { ... }`, an attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
@@ -8113,7 +8163,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 
 When any of these moves out of "reserved" and into "implemented," it will be added to the relevant section of this document and removed from this table.
 
-An unknown directive is a warning (E0153) that names the nearest built-in, if one is spelled close enough, as help. The rename is also offered as a machine-applicable fix only when it is certain to be accepted where it lands: the directive was written without arguments, and the built-in takes none, may be written on that declaration, and asks nothing more of it (`inline`, `noinline`, `caller_location`, `no_mangle`, `weak`, `must_use`, `thread_local`, `functions_only` and the bare OS gates).
+An unknown directive is a warning (E0153) that names the nearest one of the compiler's or the program's, if one is spelled close enough, as help. A rename to a built-in is also offered as a machine-applicable fix only when it is certain to be accepted where it lands: the directive was written without arguments, and the built-in takes none, may be written on that declaration, and asks nothing more of it (`inline`, `noinline`, `caller_location`, `no_mangle`, `weak`, `must_use`, `thread_local`, `functions_only` and the bare OS gates).
 
 ---
 

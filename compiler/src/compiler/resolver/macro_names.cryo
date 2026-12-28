@@ -7,7 +7,7 @@
 namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{
-    CalledMacro, CodeReturns, DeclaredInForm, GivenBlock, GivenNames, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
+    CalledMacro, CodeReturns, DeclaredInForm, GivenBlock, GivenNames, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, Namespace, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, InternTable, Res, ResBase, ResSlot, SymbolID, SymbolStr, QualifiedName };
@@ -15,7 +15,7 @@ import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find
 import std::core::option::{ Option };
 import compiler::ast::{
     AskedOfCode, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode,
-    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, PieceOfCode,
+    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, PieceOfCode,
     ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenPath,
 };
 import compiler::lex::{ TokenType };
@@ -45,6 +45,12 @@ type struct DeclaredMacro {
     pass:        CodePass;
 
     name(&this, intern: InternTable*) -> string { return this.declaration.name.text(intern, this.pass); }
+
+    /// Its name as it is written where it is used.
+    shown(&this, intern: InternTable*) -> string { return if (this.declaration.is_attribute) { f"![{this.name(intern)}]".into_raw() } else { this.name(intern) }; }
+
+    /// What a message calls it.
+    what(&this, intern: InternTable*) -> string { return f"{if (this.declaration.is_attribute) { "attribute" } else { "macro" }} `{this.shown(intern)}`".into_raw(); }
 
     /// The parameter at the position `parameter`.
     parameter(&this, parameter: i64) -> VarDecl* { return DeclarationNode::var_of(this.declaration.parameters[parameter]); }
@@ -582,7 +588,10 @@ implement struct NameResolver {
     walk_entries(mut &this, held: &FormEntries, word: string) -> void {
         if (!held.are_statements()) {
             this.walk_names_in(held);
-            for (mut i: i64 = 0; i < held.entries.length(); i++) { this.walk_node(held.entries[i]); }
+            for (entry in held.entries.iter()) {
+                this.walk_node(entry);
+                if (entry.as_decl() != null) { this.walk_attributes(entry.as_decl()); }
+            }
             return;
         }
         this.resolver.enter_scope(ScopeKind::Block, "<block>", held.entries[0].span());
@@ -658,13 +667,42 @@ implement struct NameResolver {
         this.made_by_code(count);
     }
 
+    /// Resolve the names in `call`, what the attribute `called` is given where `node`
+    /// uses it, and record which parameter each argument is for; whether it is
+    /// given what it takes.
+    walk_attribute_given(mut &this, node: NodeInPass, call: &WrittenMacroCall, called: DefId) -> boolean {
+        const read: ReadMacroCall = this.read_macro_call(call, called, &[called]);
+        // What a refused one is given is never read.
+        const outside: boolean = this.ctx.resolutions.defer(read.is_refused || this.ctx.resolutions.is_deferred());
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            match (read.arguments[i]) {
+                Option::Some(_) => { this.walk_macro_argument(call, &read, i); }
+                Option::None    => { this.walk_unplaced_argument(ExpressionNode::argument_value(call.arguments[i])); }
+            }
+        }
+        this.ctx.resolutions.defer(outside);
+        return match (this.macro_call_read(&read)) {
+            Option::Some(recorded) => {
+                this.ctx.resolutions.use_attribute(node, recorded);
+                true
+            }
+            Option::None           => {
+                this.ctx.resolutions.refuse(node);
+                false
+            }
+        };
+    }
+
     /// What the arguments of `call` are read as, where it names `called`,
     /// one of `offered`, the macros of the name it may mean.
     private read_macro_call(mut &this, call: &WrittenMacroCall, called: DefId, offered: &[DefId]) -> ReadMacroCall {
         const written: &[ExpressionNode*] = call.arguments;
         // How many arguments there are is not known where a form decides it.
-        const meant: [CalledMacro] = if (this.refuse_choices_given(written)) { [] } else { this.macros_meant(call, offered) };
-        for (mut i: i64 = 0; i < meant.length(); i++) { this.macros_called.push(this.macro_declared(meant[i].definition)); }
+        const meant: [CalledMacro] = if (this.refuse_choices_given(written, this.macro_declared(called).declaration.is_attribute)) { [] } else { this.macros_meant(call, offered) };
+        for (mut i: i64 = 0; i < meant.length(); i++) {
+            const one: DeclaredMacro = this.macro_declared(meant[i].definition);
+            if (!one.declaration.is_attribute) { this.macros_called.push(one); }
+        }
         // Which of several is called, and so whether that one is visible, is
         // for the types of the values to say.
         mut is_refused: boolean = meant.is_empty() || (meant.length() == 1 && this.refuse_hidden_macro(meant[0].definition, call.callee));
@@ -698,7 +736,7 @@ implement struct NameResolver {
 
     /// Refuse each `#if` and `#for` among `written`, what a macro is given; whether there
     /// was one.
-    private refuse_choices_given(&this, written: &[ExpressionNode*]) -> boolean {
+    private refuse_choices_given(&this, written: &[ExpressionNode*], is_attribute: boolean) -> boolean {
         mut is_refused: boolean = false;
         for (mut i: i64 = 0; i < written.length(); i++) {
             const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Expr(written[i]));
@@ -707,9 +745,9 @@ implement struct NameResolver {
                 CompileTimeForm::For(_) => { "#for" }
                 _                       => { "#if" }
             };
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"`{word}` among what a macro is given is not available yet");
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"`{word}` among what {if (is_attribute) { "an attribute" } else { "a macro" }} is given is not available yet");
             d = d.at_with_label(written[i].span, "written correctly, but nothing expands it");
-            this.ctx.diagnostics.emit(d.help(f"write `{word}` around the call, or in the code the macro is given"));
+            this.ctx.diagnostics.emit(d.help(if (is_attribute) { f"write `{word}` around what the attribute is written on" } else { f"write `{word}` around the call, or in the code the macro is given" }));
             is_refused = true;
         }
         return is_refused;
@@ -722,9 +760,10 @@ implement struct NameResolver {
     }
 
     /// Resolve the names in argument `i` of `call`, read as `read` says: where
-    /// the call is for a value, and where it is pasted for code.
+    /// the call is for a value, and where it is pasted for code.  An attribute
+    /// pastes nothing.
     private walk_macro_argument(mut &this, call: &WrittenMacroCall, read: &ReadMacroCall, i: i64) -> void {
-        const code: CodeAnnotation* = NameResolver::code_for(read, i);
+        const code: CodeAnnotation* = if (read.taken.declaration.is_attribute) { null } else { NameResolver::code_for(read, i) };
         const outside: boolean = this.ctx.resolutions.defer(code != null || this.ctx.resolutions.is_deferred());
         this.walk_given(ExpressionNode::argument_value(call.arguments[i]), read.arguments[i].unwrap().given, code);
         this.ctx.resolutions.defer(outside);
@@ -762,7 +801,7 @@ implement struct NameResolver {
     private walk_call_on_value(mut &this, e: ExpressionNode*, node: CallExpr*, member: MemberAccessExpr*, arguments: &[ExpressionNode*]) -> void {
         const bound: SymbolID = this.macro_on_value(member);
         if (bound.is_valid()) { this.resolver.note_use(bound); }
-        const is_ambiguous: boolean = bound.is_valid() && this.refuse_ambiguous_import(bound, member.member.spelling(this.pass), member.member_span);
+        const is_ambiguous: boolean = bound.is_valid() && this.refuse_ambiguous_import(bound, member.member.spelling(this.pass), member.member_span, Namespace::Value);
         if (bound.is_valid() && !is_ambiguous) {
             mut written: [ExpressionNode*] = [member.object];
             written.append(arguments);
@@ -977,7 +1016,7 @@ implement struct NameResolver {
         const written: &[ExpressionNode*] = call.arguments;
         const taken: DeclaredMacro = this.macro_declared(called);
         const count: i64 = taken.declaration.parameters.length();
-        const callee: String = f"macro `{taken.name(this.resolver.intern_table)}`";
+        const callee: string = taken.what(this.resolver.intern_table);
         match (written[i].kind) {
             ExprKind::NamedArgument(named) => {
                 const name: string = named.name.text(this.resolver.intern_table, this.pass);
@@ -1062,7 +1101,7 @@ implement struct NameResolver {
     /// What the macro `taken` takes in the parentheses of `call`, for a
     /// message.
     private parameters_of(&this, call: &WrittenMacroCall, taken: &DeclaredMacro) -> string {
-        const name: string = taken.name(this.resolver.intern_table);
+        const name: string = taken.shown(this.resolver.intern_table);
         mut listed: [string] = [];
         for (mut i: i64 = call.count_before(); i < taken.declaration.parameters.length(); i++) {
             const called: string = taken.parameter_name(i, this.resolver.intern_table);
@@ -1082,7 +1121,7 @@ implement struct NameResolver {
         }
         if (missing.is_empty()) { return false; }
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0216_TOO_FEW_ARGS,
-            f"macro `{taken.name(this.resolver.intern_table)}` takes {if (taken.declaration.takes_any_number()) { "at least " } else { "" }}{fewest - call.count_before()} argument(s) but {call.count_given()} were supplied");
+            f"{taken.what(this.resolver.intern_table)} takes {if (taken.declaration.takes_any_number()) { "at least " } else { "" }}{fewest - call.count_before()} argument(s) but {call.count_given()} were supplied");
         d = d.at_with_label(call.span, f"missing {missing.join(", ")}");
         for (mut p: i64 = 0; p < giving.length(); p++) {
             if (giving[p] < 0 && p < fewest) { d = d.also_at(taken.parameter_span(p), "for this parameter"); }
@@ -1387,7 +1426,7 @@ implement struct NameResolver {
             Option::Some(_)                    => { NameResolver::block_as_taken(taken_as) }
         };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
-            f"`{taken.parameter_name(parameter, this.resolver.intern_table)}` of macro `{taken.name(this.resolver.intern_table)}` takes {wanted}, found {found}");
+            f"`{taken.parameter_name(parameter, this.resolver.intern_table)}` of {taken.what(this.resolver.intern_table)} takes {wanted}, found {found}");
         d = d.at_with_label(value.span, f"not {wanted}").also_at(taken.parameter_span(parameter), "for this parameter");
         this.ctx.diagnostics.emit(match (NameResolver::given_right(value, taken_as)) {
             Option::Some(fix) => { d.suggest(fix) }
@@ -1592,7 +1631,7 @@ implement struct NameResolver {
         const outside: SourcePlace = this.place();
         this.resolver.restore_scope(at.module, at.scope);
         this.resolver.note_use(bound);
-        const is_ambiguous: boolean = this.refuse_ambiguous_import(bound, name, span);
+        const is_ambiguous: boolean = this.refuse_ambiguous_import(bound, name, span, Namespace::Value);
         const answer: ResSlot = this.bare_name_res(this.resolver.value_target(bound));
         this.resolver.restore_scope(outside.module, outside.scope);
         const meant: Res = match (answer) {
@@ -1665,11 +1704,7 @@ implement struct NameResolver {
         mut out: [string] = [];
         const bound: [SymbolID] = this.resolver.visible_bindings(ScopeID::new(at.scope));
         for (mut i: i64 = 0; i < bound.length(); i++) {
-            mut s: Symbol = this.resolver.get_symbol(bound[i]);
-            if (s.kind == SymbolKind::Import && callable) {
-                const target: SymbolID = this.resolver.value_target(bound[i]);
-                s = this.resolver.get_symbol(target);
-            }
+            const s: Symbol = this.resolver.get_symbol(this.resolver.declaration_of(bound[i]));
             const is_local: boolean = s.kind == SymbolKind::Variable || s.kind == SymbolKind::Parameter;
             const is_function: boolean = s.kind == SymbolKind::Function || s.kind == SymbolKind::Intrinsic;
             if (if (callable) { is_function } else { is_local }) { out.push(this.resolver.intern_table.resolve(s.name)); }
@@ -1705,7 +1740,7 @@ implement struct NameResolver {
             return Res::Err;
         }
         this.resolver.note_use(bound);
-        if (this.refuse_ambiguous_import(bound, name, span)) { return Res::Err; }
+        if (this.refuse_ambiguous_import(bound, name, span, Namespace::Value)) { return Res::Err; }
         const answer: Res = match (this.bare_name_res(this.resolver.value_target(bound))) {
             ResSlot::Answered(found) => { found }
             _                        => { return Res::Err; }

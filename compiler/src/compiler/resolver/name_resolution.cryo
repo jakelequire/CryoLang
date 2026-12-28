@@ -21,7 +21,7 @@ import std::core::option::{ Option };
 import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
     AlignofExpr, annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
-    CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl,
+    CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
@@ -866,8 +866,8 @@ type struct NameResolver {
             | DeclKind::GenericParam(_)
             | DeclKind::Destructure(_) | DeclKind::Method(_) => {}
             DeclKind::Macro(macro_node) => {
-                const sym_id: SymbolID = this.resolver.declare_macro(
-                    macro_node.name.spelling(this.pass), decl.span, this.symbol_visibility(macro_node.visibility));
+                const (name, visibility): (SymbolStr, SymbolVisibility) = (macro_node.name.spelling(this.pass), this.symbol_visibility(macro_node.visibility));
+                const sym_id: SymbolID = if (macro_node.is_attribute) { this.resolver.declare_attribute(name, decl.span, visibility) } else { this.resolver.declare_macro(name, decl.span, visibility) };
                 const def: DefId = this.resolver.get_symbol(sym_id).def;
                 this.ctx.resolutions.define(this.pass.of(decl.id), def);
                 this.ctx.defs.record_visibility(def, NameContext::recorded_visibility(macro_node.visibility));
@@ -911,7 +911,12 @@ type struct NameResolver {
         const constant: VarDecl* = DeclarationNode::var_of(item.as_decl());
         if (constant != null && constant.owner != null) { return; }
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
-        if (form != null) { this.resolve_decider(item.as_decl().id, form, false); } else { this.walk_node(item); }
+        if (form != null) {
+            this.resolve_decider(item.as_decl().id, form, false);
+            return;
+        }
+        this.walk_node(item);
+        if (item.as_decl() != null) { this.walk_attributes(item.as_decl()); }
     }
 
     /// Resolve the names in what decides `form`, one among a file's items that
@@ -1129,7 +1134,25 @@ type struct NameResolver {
         const (member, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
         const outside: AroundMember = this.open_member(member.id, within, member.span, around);
         this.walk_decl(member);
+        this.walk_member_attributes(member, &outside, around);
         this.close_member(&outside);
+    }
+
+    /// Resolve the attributes on `member`, which `open_member` opened with `outside`,
+    /// one of an item that stands in the scope `around`.  What they are given sees the
+    /// names around the item, and those of the form that left the member there, and
+    /// none of the item's: each is one value, whatever the item's parameters are.
+    private walk_member_attributes(mut &this, member: DeclarationNode*, outside: &AroundMember, around: ScopeID) -> void {
+        const inside: ScopeID = this.resolver.current_scope;
+        const is_of_item: boolean = outside.is_scoped && this.put == outside.put;
+        if (!outside.is_scoped || is_of_item) { this.resolver.current_scope = around; }
+        if (is_of_item) {
+            this.resolver.enter_scope(ScopeKind::Block, "<attributes>", member.span);
+            this.resolver.show_names(ScopeID { id: this.ctx.resolutions.placed_at(this.pass.of(member.id)).unwrap().scope }, around);
+        }
+        this.walk_attributes(member);
+        if (is_of_item) { this.resolver.exit_scope(); }
+        this.resolver.current_scope = inside;
     }
 
     /// Declare each of `fields` in the scope of its type.
@@ -1171,9 +1194,8 @@ type struct NameResolver {
             const alias: boolean = target == imp;
             if (!alias && !this.resolver.is_explicit_import(imp)) { continue; }
             const ds: Symbol = this.resolver.get_symbol(meets[i].second);
-            const decl_is_type: boolean = Namespace::Type.accepts(ds.kind);
-            const imp_is_type: boolean = alias || Namespace::Type.accepts(this.resolver.get_symbol(target).kind);
-            if (decl_is_type != imp_is_type) { continue; }
+            const imported_in: Namespace = if (alias) { Namespace::Type } else { Namespace::of(this.resolver.get_symbol(target).kind) };
+            if (Namespace::of(ds.kind) != imported_in) { continue; }
             const is: Symbol = this.resolver.get_symbol(imp);
             const name_str: string = this.resolver.intern_table.resolve(ds.name);
             mut d: Diagnostic = Diagnostic::error(
@@ -1191,14 +1213,14 @@ type struct NameResolver {
     }
 
     /// Two values this module declares under one name, which are neither both
-    /// functions nor both macros, are a redeclaration (E0205): a use could only
-    /// ever mean one of the two.
+    /// functions nor both macros, are a redeclaration (E0205), and so are two
+    /// attributes: a use could only ever mean one of the two.
     refuse_value_redeclarations(&this) -> void {
         const meets: [Pair<SymbolID, SymbolID>] = this.resolver.value_meetings_in(this.resolver.get_current_scope_id());
         for (mut i: i64 = 0; i < meets.length(); i++) {
             const again: Symbol = this.resolver.get_symbol(meets[i].second);
             this.ctx.diagnostics.emit(this.ctx.declared_again(ErrorCode::E0205_REDEFINED_SYMBOL,
-                f"the name `{this.resolver.intern_table.resolve(again.name)}` is already declared in this scope", again.name,
+                f"the {if (again.kind == SymbolKind::Attribute) { "attribute" } else { "name" }} `{this.name_shown(again.def)}` is already declared in this scope", again.name,
                 this.name_declared(&again), this.name_declared(&this.resolver.get_symbol(meets[i].first))));
         }
     }
@@ -1296,11 +1318,8 @@ type struct NameResolver {
     }
 
     symbol_names_type(&this, s: &Symbol) -> boolean {
-        if (s.kind == SymbolKind::Type || s.kind == SymbolKind::TypeAlias) { return true; }
-        const tgt: SymbolID = this.resolver.import_target(s, Namespace::Type);
-        if (!tgt.is_valid()) { return false; }
-        const ts: Symbol = this.resolver.get_symbol(tgt);
-        return ts.kind == SymbolKind::Type || ts.kind == SymbolKind::TypeAlias;
+        const named: SymbolKind = this.resolver.get_symbol(this.resolver.declaration_of(s.id)).kind;
+        return named == SymbolKind::Type || named == SymbolKind::TypeAlias;
     }
 
     /// Modules and types share ONE namespace in a file's scope.  A type
@@ -1563,11 +1582,7 @@ type struct NameResolver {
         mut out: [Symbol] = [];
         const seen: [SymbolID] = this.resolver.visible_bindings(this.resolver.current_scope);
         for (mut i: i64 = 0; i < seen.length(); i++) {
-            mut s: Symbol = this.resolver.get_symbol(seen[i]);
-            if (s.kind == SymbolKind::Import) {
-                const decl: SymbolID = this.resolver.import_target(&s, Namespace::Value);
-                if (decl.is_valid()) { s = this.resolver.get_symbol(decl); }
-            }
+            const s: Symbol = this.resolver.get_symbol(this.resolver.declaration_of(seen[i]));
             if (wanted(s.kind)) { out.push(s); }
         }
         return out;
@@ -1697,6 +1712,9 @@ type struct NameResolver {
                     const form: DeclaredInForm = ended.unwrap();
                     d = d.with_note_at(f"`{name}` is declared here, in the braces of `{form.word}`, and ends where they close", form.written);
                     d = d.help(f"declare `{name}` before the `{form.word}`, and assign to it in the braces");
+                }
+                _ if (this.resolver.attribute_binding(node.name, this.resolver.current_scope).is_valid()) => {
+                    d = d.help(f"an attribute is named between `![` and `]`: `![{name}]`");
                 }
                 Option::Some(best)                        => { d = d.similar_name(seen[best], if (best < local_count) { "local" } else { "constant" }, e.span, true); }
                 Option::None if (this.walked_macro != null) => { d = d.help(this.name_of_a_caller(e, name)); }
@@ -2160,7 +2178,7 @@ type struct NameResolver {
     /// This is not a second attempt at the scope lookup.  A segment either
     /// binds in the writer's scope or spells a module path, never both, and
     /// which of the two it is has already been decided when this runs.
-    walk_module_rooted_type(&this, path: &WrittenPath,
+    walk_module_rooted(&this, path: &WrittenPath, ns: Namespace,
                             use_module: ModulePath, span: SourceSpan,
                             out_module: mut ModuleSpellingMatch*) -> ResSlot {
         if (path.length() < 2) { return ResSlot::Pending; }
@@ -2184,7 +2202,7 @@ type struct NameResolver {
                 const hb: Symbol = this.resolver.get_symbol(head_bound);
                 const alias_ns: ModulePath = this.alias_module_of(&hb);
                 if (alias_ns.is_valid()) {
-                    const decl: SymbolID = this.resolver.export_in(alias_ns, leaf_sym, Namespace::Type);
+                    const decl: SymbolID = this.resolver.export_in(alias_ns, leaf_sym, ns);
                     if (!decl.is_valid()) { return ResSlot::Pending; }
                     return ResSlot::Answered(Res::Def(this.resolver.get_symbol(decl).def));
                 }
@@ -2210,7 +2228,7 @@ type struct NameResolver {
         // refusal applies as anywhere else, so a name two of the facade's
         // children declare is ambiguous here and resolves to neither: saying
         // "cannot find" of it would be false, it is found twice.
-        const offered: [SymbolID] = this.module_offerings(head.found, leaf_sym, Namespace::Type);
+        const offered: [SymbolID] = this.module_offerings(head.found, leaf_sym, ns);
         if (offered.length() == 1) {
             return ResSlot::Answered(Res::Def(this.resolver.get_symbol(offered[0]).def));
         }
@@ -2238,7 +2256,7 @@ type struct NameResolver {
         // appears not to exist - or, worse, re-derived by a later stage from
         // the spelling, which is registered under exactly this name and
         // would answer it.
-        const hidden: SymbolID = this.hidden_in(head.found, leaf_sym, Namespace::Type);
+        const hidden: SymbolID = this.hidden_in(head.found, leaf_sym, ns);
         if (!hidden.is_valid()) { return ResSlot::Pending; }
         const hs: Symbol = this.resolver.get_symbol(hidden);
         const owner: string = this.resolver.intern_table.shown(head.found.decl_name());
@@ -2378,7 +2396,7 @@ type struct NameResolver {
             base = ResBase::PrimTy(scope_name);
             have_base = true;
         } else {
-            match (this.walk_module_rooted_type(&node.scope, use_module, scope_span, &through_alias)) {
+            match (this.walk_module_rooted(&node.scope, Namespace::Type, use_module, scope_span, &through_alias)) {
                 ResSlot::Answered(Res::Def(d)) => {
                     base = ResBase::Def(d);
                     have_base = true;
@@ -3097,12 +3115,12 @@ type struct NameResolver {
                 // graph does not hold and the module lane below cannot see -
                 // so the path is module-rooted and the walk answers it.
                 if (this.alias_module_of(&hs).is_valid()) {
-                    return this.walk_module_rooted_type(path, ModulePath::none(), span, null);
+                    return this.walk_module_rooted(path, Namespace::Type, ModulePath::none(), span, null);
                 }
                 // The head names an import alias of a module: the path is
                 // rooted in that module.
                 if (this.module_alias_match(head_sym).visible == 1) {
-                    return this.walk_module_rooted_type(path, q_module, span, null);
+                    return this.walk_module_rooted(path, Namespace::Type, q_module, span, null);
                 }
             }
             // The head names neither a type nor a generic parameter, so the
@@ -3126,7 +3144,7 @@ type struct NameResolver {
                     // the writer cannot reach - recording a name the source may
                     // not legally spell as though it were fine.
                     const q_rooted: ResSlot =
-                        this.walk_module_rooted_type(path, q_module, span, null);
+                        this.walk_module_rooted(path, Namespace::Type, q_module, span, null);
                     if (!q_rooted.is_pending()) { return q_rooted; }
                 } else {
                     // No module in the program spells the prefix, so the head
@@ -3908,7 +3926,9 @@ type struct NameResolver {
         for (item in code.list.entries.iter()) {
             const constant: VarDecl* = DeclarationNode::var_of(item.as_decl());
             // A type's constant is walked with its type.
-            if (constant == null || constant.owner == null) { inside.walk_node(item); }
+            if (constant != null && constant.owner != null) { continue; }
+            inside.walk_node(item);
+            if (item.as_decl() != null) { inside.walk_attributes(item.as_decl()); }
         }
         inside.check_param_projections();
         this.resolver.exit_scope();
@@ -3972,23 +3992,23 @@ type struct NameResolver {
         const bound: SymbolID = this.resolver.constant_binding(name, this.resolver.current_scope);
         if (!bound.is_valid()) { return ResSlot::Pending; }
         this.resolver.note_use(bound);
-        if (this.refuse_ambiguous_import(bound, name, span)) { return ResSlot::Answered(Res::Err); }
+        if (this.refuse_ambiguous_import(bound, name, span, Namespace::Value)) { return ResSlot::Answered(Res::Err); }
         return this.bare_name_res(this.resolver.value_target(bound));
     }
 
-    /// Refuse a value name two imports from different modules bind, and say
+    /// Refuse a name in `ns` that two imports from different modules bind, and say
     /// so.  The scope keeps the first so a lookup lands somewhere, and the
     /// record of the second is what says the first was never the answer.
     /// Refused where the name is used, because an import brings a name into
     /// scope and it is naming the item that needs it to name one.  A
     /// declaration of the leaf in this module shadows every import of it and
     /// clears the record, so this answers only the import-vs-import tie.
-    refuse_ambiguous_import(mut &this, bound: SymbolID, name: SymbolStr, span: SourceSpan) -> boolean {
+    refuse_ambiguous_import(mut &this, bound: SymbolID, name: SymbolStr, span: SourceSpan, ns: Namespace) -> boolean {
         if (this.resolver.get_symbol(bound).kind != SymbolKind::Import
-                || !this.resolver.is_ambiguous(name, Namespace::Value)) {
+                || !this.resolver.is_ambiguous(name, ns)) {
             return false;
         }
-        const mods: [ModulePath] = this.resolver.get_ambiguous_modules(name, Namespace::Value);
+        const mods: [ModulePath] = this.resolver.get_ambiguous_modules(name, ns);
         const leaf: string = this.resolver.intern_table.resolve(name);
         const a: string = if (mods.length() > 0) { this.resolver.intern_table.shown(mods[0].decl_name()) } else { "" };
         const b: string = if (mods.length() > 1) { this.resolver.intern_table.shown(mods[1].decl_name()) } else { "" };
@@ -4562,19 +4582,18 @@ type struct NameResolver {
                         this.ctx.resolutions.import_entry(this.pass.of(decl.id), i, this.resolver.get_symbol(offered[k]).def);
                     }
                     mut refused_twice: boolean = false;
-                    // Per namespace, what this entry has done there: 0 nothing
-                    // yet, 1 bound, 2 refused.  The first declaration it binds
+                    // The namespaces this entry has bound something in, and
+                    // those it was refused in.  The first declaration it binds
                     // in a namespace is checked against earlier imports; the
                     // rest there (a function's overloads) join that binding,
                     // and none is bound where the first was refused.
-                    mut in_type: i32 = 0;
-                    mut in_value: i32 = 0;
+                    mut bound_in: [Namespace] = [];
+                    mut refused_in: [Namespace] = [];
                     for (mut k: i64 = 0; k < offered.length(); k++) {
                         const ns: Namespace = this.resolver.namespace_of(offered[k]);
-                        const done: i32 = if (ns == Namespace::Type) { in_type } else { in_value };
-                        if (done == 2) { continue; }
+                        if (refused_in.contains(&ns)) { continue; }
                         if (this.ctx.has_bound(this.pass.of(decl.id), i, offered[k])) {
-                            if (ns == Namespace::Type) { in_type = 1; } else { in_value = 1; }
+                            bound_in.push(ns);
                             continue;
                         }
                         this.note_bound(decl, i, offered[k]);
@@ -4607,18 +4626,18 @@ type struct NameResolver {
                         // A name an earlier explicit import already brought in,
                         // in this declaration's namespace, binds nothing and is
                         // refused here: the first import stays the name's.
-                        const first: SymbolID = this.bind_import(import_sym, offered[k], true, done == 0);
+                        const first: SymbolID = this.bind_import(import_sym, offered[k], true, !bound_in.contains(&ns));
                         if (offers_alias && !first.is_valid()) { this.resolver.export_symbol(id); }
-                        mut now: i32 = 1;
-                        if (first.is_valid() && !this.may_import_again(first, offered[k])) {
-                            now = 2;
+                        if (!first.is_valid() || this.may_import_again(first, offered[k])) {
+                            bound_in.push(ns);
+                        } else {
+                            refused_in.push(ns);
                             if (!refused_twice) {
                                 this.refuse_repeated_import(bind_as, decl.span, first,
                                     node.specific_imports.length() <= 1);
                                 refused_twice = true;
                             }
                         }
-                        if (ns == Namespace::Type) { in_type = now; } else { in_value = now; }
                     }
                 } else if (!node.is_export
                            && this.resolver.hidden_declarations(imported, name).length() > 0) {
@@ -4851,6 +4870,7 @@ implement trait Walk for struct NameResolver {
             // a type exactly as a field declaration does.
             const outside: AroundMember = this.open_member(declared.id, within, declared.span, around);
             this.stamp_annotation_list(&variant.associated_types);
+            this.walk_member_attributes(declared, &outside, around);
             this.close_member(&outside);
         }
 
@@ -5108,6 +5128,7 @@ implement trait Walk for struct NameResolver {
             const (declared, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
             const outside: AroundMember = this.open_member(declared.id, within, declared.span, around);
             this.walk_decl(declared);
+            this.walk_member_attributes(declared, &outside, around);
             this.refuse_object_in_extern(DeclarationNode::fn_of(declared));
             this.close_member(&outside);
         }
@@ -5197,7 +5218,7 @@ implement trait Walk for struct NameResolver {
             return;
         }
         this.resolver.note_use(sym_id);
-        if (this.refuse_ambiguous_import(sym_id, node.name, e.span)) {
+        if (this.refuse_ambiguous_import(sym_id, node.name, e.span, Namespace::Value)) {
             this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
             this.stamp_type_argument_list(&node.generic_args);
             return;
@@ -5395,6 +5416,12 @@ implement trait Walk for struct NameResolver {
     /// Resolve the names of a macro where it is declared, like a function's:
     /// whoever calls it, and whether anyone does, they mean the same.
     walk_macro(mut &this, d: DeclarationNode*, node: MacroDecl*) -> void {
+        if (node.is_attribute) {
+            this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
+            this.declare_parameters(&node.parameters, "attribute");
+            this.resolver.exit_scope();
+            return;
+        }
         this.refuse_unlike_macro(d);
         this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
         this.declare_generics(node.generic_params);
@@ -5680,7 +5707,9 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_decl_stmt(mut &this, s: Stmt*, node: DeclStmt*) -> void {
-        if (node.may_be_local()) { DeclStmt::walk_children(node, this); }
+        if (!node.may_be_local()) { return; }
+        DeclStmt::walk_children(node, this);
+        this.refuse_attributes_on(&node.declaration.attached_directives, "a local variable");
     }
 
     walk_loop(mut &this, s: Stmt*, node: LoopStmt*) -> void { this.walk_repeated(node.body); }
@@ -5807,7 +5836,13 @@ implement trait Walk for struct NameResolver {
     }
 
 
+    /// Written as an expression, an attribute is what a question asks for.
+    walk_attribute(mut &this, e: ExpressionNode*, node: DirectiveNode*) -> void { this.walk_attribute_asked(node); }
+    /// `walk_attributes` resolves it, in the scope around the declaration.
+    walk_directive_on(mut &this, d: DeclarationNode*, node: DirectiveNode*) -> void { }
+
     walk_block(mut &this, s: Stmt*, node: BlockStmt*) -> void {
+        this.refuse_attributes_on(&node.attached_directives, "a block");
         this.resolver.enter_scope(ScopeKind::Block, "<block>", s.span);
         this.visit_block_contents(s);
         this.resolver.exit_scope();
@@ -6402,6 +6437,7 @@ type struct NameResolutionPass {
             Option::Some(seen) => { ctx.resolver.restore_scope(seen.module, seen.scope); }
             Option::None       => { }
         }
+        mut bound: [DeclarationNode*] = [];
         for (mut i: i64 = 0; i < items.length(); i++) {
             const open: mut OpenItem* = &(*items)[i];
             if (DeclarationNode::import_of(open.item.as_decl()) == null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
@@ -6414,7 +6450,10 @@ type struct NameResolutionPass {
                 ctx.resolver.restore_scope(inside.module, inside.scope);
             }
             open.is_resolved = unknown == UnknownName::Refused || unknown == UnknownName::Circular || ctx.diagnostics.errors_since(before) > 0;
+            if (open.is_resolved) { bound.push(open.item.as_decl()); }
         }
+        // An attribute above one of them may be what another brings in.
+        for (line in bound.iter()) { resolver.walk_attributes(line); }
         for (mut i: i64 = 0; i < items.length(); i++) {
             const open: mut OpenItem* = &(*items)[i];
             if (DeclarationNode::import_of(open.item.as_decl()) != null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
