@@ -2388,7 +2388,7 @@ function main() -> i32 {
 }
 ```
 
-`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.
+`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.  Code that is handed to a macro is the caller's: its place is its own line, wherever the macro puts it.
 
 ### 4.6 Overloading
 
