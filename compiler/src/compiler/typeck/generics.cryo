@@ -64,6 +64,8 @@ type struct GenericFunction {
     callable:    [CallableBound];
     is_method:   boolean;
     is_implicit: boolean;
+    /// Whether a call may give it values past `parameters`.
+    is_variadic: boolean;
     /// Whether what it gives is a body's to say.
     waits:       boolean;
 
@@ -187,7 +189,7 @@ implement struct BodyChecker {
             called: called, definition: item.item.definition, name: this.ctx.resolve_str(item.item.name), declared: item.item.name_span,
             variables: variables, names: names, declared_count: declared_count, lent: [], required: required, parameters: parameters, places: [], result: result, bounds: bounds, owned: owned, projected: projected,
             callable: this.ctx.type_resolver.written_callable_bounds(this.program, item, scope, seen), is_method: signature.receiver.is_receiver(), is_implicit: item.item.has_directive("implicit"),
-            waits: signature.is_variadic || !result.is_valid(),
+            is_variadic: signature.is_variadic, waits: !result.is_valid(),
         };
     }
 
@@ -278,7 +280,7 @@ implement struct BodyChecker {
             parameters.push(this.ctx.type_resolver.reduce_projections(known.resolved(function_.parameters[i]), false));
         }
         return this.ctx.type_arena.get_function(
-            this.ctx.type_resolver.reduce_projections(known.resolved(function_.result), false), parameters, false);
+            this.ctx.type_resolver.reduce_projections(known.resolved(function_.result), false), parameters, function_.is_variadic);
     }
 
     // ---- Type arguments written ----
@@ -335,7 +337,10 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < written.length(); i++) { if (written[i].is_valid()) { bound.bind_slot(i, written[i]); } }
         mut found: CallInference = CallInference::new();
         mut is_waiting: boolean = false;
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
+        // What is given past the parameters says nothing of them.
+        const declared: i64 = function_.parameters.length();
+        const count: i64 = if (declared < arguments.length()) { declared } else { arguments.length() };
+        for (mut i: i64 = 0; i < count; i++) {
             if (!given[i].is_valid()) {
                 // A `[]` has the type its parameter is given, and says none.
                 if (!this.is_empty_array(arguments[i])) { is_waiting = true; }
@@ -369,7 +374,7 @@ implement struct BodyChecker {
             if (expected.is_valid() && (this.is_open || !arena.contains_generic_param(expected)) && bound.bindings.contains(&TypeRef::invalid())) {
                 bound.unify(function_.result, expected);
             }
-            for (mut i: i64 = 0; i < arguments.length(); i++) {
+            for (mut i: i64 = 0; i < count; i++) {
                 if (!this.adopts_its_type(function_, arguments[i])) { continue; }
                 const wanted: TypeRef = this.filled_by(arguments[i], function_.parameters[i]);
                 const slot: i64 = bound.binding_index(wanted);
@@ -545,7 +550,7 @@ implement struct BodyChecker {
     /// Whether each parameter of `function_` that names no type parameter of
     /// its own is given its very type.
     private takes_its_own(&this, function_: &GenericFunction, given: &[TypeRef]) -> boolean {
-        for (mut i: i64 = 0; i < given.length(); i++) {
+        for (mut i: i64 = 0; i < given.length() && i < function_.parameters.length(); i++) {
             if (given[i] != function_.parameters[i] && !this.names_own(function_, function_.parameters[i])) { return false; }
         }
         return true;
@@ -557,7 +562,7 @@ implement struct BodyChecker {
     /// is not keeps its own type.  A variant whose instance nothing in it
     /// says is of the one its parameter is, as is a `[]`.
     settle_arguments(mut &this, arguments: &[HirExpressionId], given: mut &[TypeRef], wanted: &[TypeRef]) -> void {
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
+        for (mut i: i64 = 0; i < arguments.length() && i < wanted.length(); i++) {
             if (this.undecided_variant(arguments[i]).is_some()) {
                 this.decide_variant(arguments[i], wanted[i]);
                 given[i] = this.results.type_of(arguments[i]);
@@ -873,7 +878,7 @@ implement struct BodyChecker {
     /// `wanted` are expected, but for a first one checked before, of type
     /// `receiver`; their types.
     own_arguments(mut &this, function_: &GenericFunction, receiver: Option<TypeRef>, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
+        for (mut i: i64 = 0; i < arguments.length() && i < wanted.length(); i++) {
             if (wanted[i].is_valid()) { continue; }
             const asked: Option<HeadBound> = this.asked_at_arguments(function_, function_.parameters[i]);
             if (asked.is_none()) { continue; }
@@ -881,7 +886,7 @@ implement struct BodyChecker {
             this.bounded_arguments.push(BoundedArgument { argument: arguments[i], asked: asked.unwrap() });
         }
         mut given: [TypeRef] = this.arguments_after(receiver, arguments, wanted);
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
+        for (mut i: i64 = 0; i < arguments.length() && i < wanted.length(); i++) {
             if (given[i].is_valid() && !wanted[i].is_valid()) { given[i] = this.as_growable(arguments[i], given[i], function_.parameters[i]); }
         }
         return given;
@@ -923,6 +928,7 @@ implement struct BodyChecker {
         mut passed: [TypeRef] = given;
         this.settle_arguments(arguments, &passed, &called.param_types);
         this.give_arguments(arguments, &passed, &called.param_types);
+        if (called.is_variadic) { this.refuse_unreadable(arguments, &passed, called.param_types.length()); }
         bound.append(&function_.lent);
         this.results.functions.insert(callee.index, function_.called.unwrap());
         this.results.arguments.insert(callee.index, bound);
@@ -941,7 +947,7 @@ implement struct BodyChecker {
         signatures.append(plain);
         for (mut i: i64 = 0; i < generic.length(); i++) {
             const none: [TypeRef] = [];
-            signatures.push(this.ctx.type_arena.get_function(generic[i].result, this.expected_of(&generic[i], &none), false));
+            signatures.push(this.ctx.type_arena.get_function(generic[i].result, this.expected_of(&generic[i], &none), generic[i].is_variadic));
         }
         const given: [TypeRef] = this.arguments_for(arguments, &this.signature_rules().agreed_parameters(&signatures, arguments.length()));
         if (given.contains(&TypeRef::invalid())) { return Option::Some(this.wait(id, "call")); }
@@ -1028,7 +1034,7 @@ implement struct BodyChecker {
             bound = found.bindings;
         }
         const called: FunctionType* = this.signature_rules().function(this.instance_signature(function_, &bound));
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
+        for (mut i: i64 = 0; i < called.param_types.length(); i++) {
             if (this.signature_rules().takes_exactly(called.param_types[i], given[i])) { continue; }
             if (!this.is_unsuffixed_number(arguments[i]) || !this.inference_rules().literal_adopts(called.param_types[i])) { return false; }
         }
@@ -1061,7 +1067,7 @@ implement struct BodyChecker {
             mut bound: InferCtx = InferCtx::for_template(this.ctx.type_arena, variables);
             mut parameters: [TypeRef] = [];
             parameters.append(&function_.parameters);
-            bound.unify(this.ctx.type_arena.get_function(function_.result, parameters, false), expected);
+            bound.unify(this.ctx.type_arena.get_function(function_.result, parameters, function_.is_variadic), expected);
             bindings = bound.bindings;
         }
         if (!BodyChecker::binds_every(function_, &bindings)) { return Option::None; }
@@ -1089,7 +1095,9 @@ implement struct BodyChecker {
         if (this.expected_function(expected).is_valid()) {
             mut parameters: [TypeRef] = [];
             parameters.append(&function_.parameters);
-            bound.unify(arena.get_function(function_.result, parameters, false), expected);
+            // One that takes more than `expected` says is refused for that, not for
+            // what its parameters are.
+            bound.unify(arena.get_function(function_.result, parameters, this.signature_rules().function(expected).is_variadic), expected);
         }
         for (mut i: i64 = 0; i < bound.bindings.length(); i++) {
             if (bound.bindings[i].is_valid()) { continue; }
