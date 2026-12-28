@@ -5845,6 +5845,37 @@ function main() -> i32 {
 **Imports that code chooses.** An `import` or an `export` stands in the braces of an `#if` or a `#for` among the declarations of a file, and in the code that a macro's call or a `#` call puts there. It does what the same line does in the file: the whole file may use what it names, above and below, and an `export` offers its names to whoever imports the file.
 
 ```cryo
+// src/drivers/disk.cryo
+namespace Main::drivers::disk;
+
+function open() -> i32 { return 1; }
+```
+
+```cryo
+// src/drivers/net.cryo
+namespace Main::drivers::net;
+
+function open() -> i32 { return 2; }
+```
+
+```cryo
+// src/unix.cryo
+namespace Main::unix;
+
+function open_file() -> i32 { return 3; }
+```
+
+```cryo
+// src/windows.cryo
+namespace Main::windows;
+
+function open_file() -> i32 { return 3; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import std::target;
 import std::target::{ Os };
 
@@ -5856,6 +5887,12 @@ const DRIVERS: [string; 2] = ["disk", "net"];
 
 macro uses_maps() { import std::collections::hashmap::{ HashMap }; }
 uses_maps!();
+
+function main() -> i32 {
+    mut seen: HashMap<i32, boolean> = HashMap::<i32, boolean>::new();
+    for (opened in [open_file(), open_disk(), open_net()]) { seen.insert(opened, true); }
+    return seen.length() as i32 - 3;
+}
 ```
 
 A file is read when a line that is chosen names it, and one that no such line names is not read at all: what is wrong in it is not said, and it may be missing. Where a line that is chosen names no module, or a name the module does not offer, that is refused as in the file (`E0500`, `E0502`), with where the code comes from. A name that only a branch which was not chosen imports is refused where it is used, with a note at that branch.
