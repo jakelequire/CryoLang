@@ -40,6 +40,19 @@ type struct ContentDeclarations {
         *waiting = *waiting + stage.waiting;
     }
 
+    /// Record what the types `given` hold, which waited for it.
+    static give(ctx: mut CompilationContext*, program: &HirProgram, given: &[OwnerId]) -> void {
+        mut stage: ContentDeclarations = ContentDeclarations { ctx: ctx, program: program, waiting: 0 };
+        for (id in given.iter()) {
+            const owner: &HirOwner = program.owner(id);
+            match (&owner.item.kind) {
+                HirItemKind::Struct(declared) => { stage.fields(owner, &declared); }
+                HirItemKind::Enum(declared)   => { stage.variants(owner, &declared); }
+                _                             => { }
+            }
+        }
+    }
+
     private group_contents(mut &this, group: &HirItemGroup) -> void {
         for (mut i: i64 = 0; i < group.items.length(); i++) {
             const owner: &HirOwner = this.program.owner(group.items[i]);
@@ -83,8 +96,10 @@ type struct ContentDeclarations {
     /// on the template in those parameters: what an instance is made of is
     /// those with its arguments put in.
     private fields(mut &this, owner: &HirOwner, declared: &HirStruct) -> void {
-        const recorded: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(owner.item.definition));
+        const made: TypeRef = this.ctx.decl_index.type_of_def(owner.item.definition);
+        const recorded: Type* = this.ctx.type_arena.lookup(made);
         if (recorded == null || recorded.kind != TypeKind::Struct) { return; }
+        if (this.waits(owner, made)) { return; }
         mut scope: ResolutionContext = ResolutionContext::new();
         this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
         mut fields: [FieldInfo] = [];
@@ -108,12 +123,20 @@ type struct ContentDeclarations {
         this.ctx.generic_registry.record_template_fields(owner.item.definition, fields);
     }
 
+    /// Whether `owner`, which declares the type `made`, waits for an attribute to give it
+    /// what it holds, which is noted.
+    private waits(&this, owner: &HirOwner, made: TypeRef) -> boolean {
+        if (owner.is_body_left) { this.ctx.generic_registry.contents.await(made); } else { this.ctx.generic_registry.contents.settle(made); }
+        return owner.is_body_left;
+    }
+
     /// The variants of an enum, a template's parameters standing for
     /// themselves in their payloads, each with its tag, and the type the
     /// tags are stored in where the enum declares one.
     private variants(mut &this, owner: &HirOwner, declared: &HirEnum) -> void {
-        const recorded: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(owner.item.definition));
-        if (recorded == null || recorded.kind != TypeKind::Enum) { return; }
+        const made: TypeRef = this.ctx.decl_index.type_of_def(owner.item.definition);
+        const recorded: Type* = this.ctx.type_arena.lookup(made);
+        if (recorded == null || recorded.kind != TypeKind::Enum || this.waits(owner, made)) { return; }
         const enumeration: mut EnumType* = recorded.as_enum();
         mut scope: ResolutionContext = ResolutionContext::new();
         this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
@@ -214,6 +237,12 @@ type struct ContentDeclarations {
             Option::Some(id) => { id }
             Option::None     => { return; }
         };
+        // An attribute whose own declaration waits for what was refused holds nothing that
+        // is known, and that was said.
+        if (declared.is_attribute && this.ctx.diagnostics.has_errors() && !this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope).is_valid()) {
+            this.ctx.defs.record_refused(definition);
+            return;
+        }
         match (this.written_type(owner, written, &scope, owner.item.span,
                 fmt::format("cannot resolve type for `%s`", this.ctx.resolve_str(owner.item.name)))) {
             Option::Some(value_type) => {

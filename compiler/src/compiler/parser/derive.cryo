@@ -26,8 +26,8 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, PastedFrom, Sourc
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import compiler::ast::{
-    annotation_span, ArrayAnnotation, AwaitedImplementation, CodePass, DeclarationNode, DeclKind, DerivedTrait, Directive, EnumPattern, EnumVariant, Expansion, ExpressionNode, FieldDecl,
-    FunctionDecl, ImplBlock, JsonFieldOptions, MemberAccessExpr, MethodDecl, Pattern, ScopeResolutionExpr, TraitBound, TraitRef, TypeAnnotation, Walk,
+    annotation_span, ArrayAnnotation, AwaitedImplementation, CodePass, DeclarationNode, DeclKind, DerivedTrait, Directive, DirectiveNode, EnumPattern, EnumVariant, Expansion, ExpressionNode, FieldDecl,
+    FunctionDecl, ImplBlock, InsertionExpr, JsonFieldOptions, MemberAccessExpr, MethodDecl, Pattern, RunExpr, ScopeResolutionExpr, TraitBound, TraitRef, TypeAnnotation, Walk,
     WrittenName, WrittenPath,
 };
 import compiler::modules::{ SourceContext };
@@ -130,7 +130,7 @@ implement trait Walk for DerivedNames {
 
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
         // A placeholder is one segment, the whole scope.
-        const rest: string = if (n.scope.length() == 1) {
+        const rest: string = if (n.scope.length() == 1 && n.scope.inserted_head(CodePass::as_written()) == null) {
             DerivedNames::placeholder_rest(this.ctx.intern_table.resolve(n.scope.head(CodePass::as_written())))
         } else { "" };
         match (DerivedNames::item_spelled(rest)) {
@@ -162,18 +162,47 @@ implement trait Walk for DerivedNames {
     }
 }
 
+/// Looks for what code inserts in a written type, which its text does not say.
+type struct InsertedType {
+    is_found: boolean;
+
+    static is_in(annotation: TypeAnnotation*) -> boolean {
+        mut looked: InsertedType = InsertedType { is_found: false };
+        looked.walk_annotation(annotation);
+        return looked.is_found;
+    }
+}
+
+implement trait Walk for InsertedType {
+    walk_annotation(mut &this, annotation: TypeAnnotation*) -> void {
+        if (annotation == null) { return; }
+        match (*annotation) {
+            TypeAnnotation::Pasted(_) => { this.is_found = true; }
+            TypeAnnotation::Named(n)  => { WrittenPath::walk_children(&n.path, this); }
+            _                         => { TypeAnnotation::walk_children(annotation, this); }
+        }
+    }
+
+    walk_insertion(mut &this, e: ExpressionNode*, n: InsertionExpr*) -> void { this.is_found = true; }
+    walk_run(mut &this, e: ExpressionNode*, n: RunExpr*) -> void { this.is_found = true; }
+}
+
 /// A field that generated text names, under the name it has where its type is.
 type struct DerivedField {
     name:     string;
     declared: FieldDecl*;
     /// What `declared` is of, which carries its directives.
     node:     DeclarationNode*;
+    /// Whether its type is written as it can be beside the type: not where code gives
+    /// it, or an attribute that may see other names.
+    is_named: boolean;
 }
 
 /// A variant that generated text names, under the name it has where its enum is.
 type struct DerivedVariant {
     name:     string;
     declared: EnumVariant*;
+    span:     SourceSpan;
 }
 
 /// The parts of a struct or enum generated text is written from.
@@ -185,28 +214,34 @@ type struct DerivedShape {
     /// An enum's variants; empty on a struct.
     variants:   [DerivedVariant];
     is_enum:    boolean;
+    /// Whether an attribute gave the type what it holds.
+    is_replaced: boolean;
 
-    /// That of `declared`, a struct or an enum, in `pass`.
-    static of(declared: DeclarationNode*, intern: InternTable*, pass: CodePass) -> DerivedShape {
+    /// That of `declared`, a struct or an enum in `pass`, with what it holds as it is
+    /// written in `source`, the type itself or what an attribute replaces that by, in
+    /// `source_pass`.
+    static of(declared: DeclarationNode*, pass: CodePass, source: DeclarationNode*, source_pass: CodePass, intern: InternTable*) -> DerivedShape {
         mut shape: DerivedShape = DerivedShape {
-            type_name: "", parameters: [], fields: [], variants: [], is_enum: false,
+            type_name: "", parameters: [], fields: [], variants: [], is_enum: false, is_replaced: source != declared,
         };
-        match (&declared.kind) {
+        shape.type_name = DeclarationNode::name_of(declared).unwrap().text(intern, pass);
+        match (&source.kind) {
             DeclKind::Struct(s) => {
-                shape.type_name = s.name.text(intern, pass);
                 for (listed in s.fields.iterate_references()) {
-                    const (node, within): (DeclarationNode*, CodePass) = listed.at(pass);
+                    const (node, within): (DeclarationNode*, CodePass) = listed.at(source_pass);
                     const field: FieldDecl* = DeclarationNode::field_of(node);
-                    if (field != null) { shape.fields.push(DerivedField { name: field.name.text(intern, within), declared: field, node: node }); }
+                    if (field == null) { continue; }
+                    shape.fields.push(DerivedField {
+                        name: field.name.text(intern, within), declared: field, node: node, is_named: !shape.is_replaced && !InsertedType::is_in(field.type_annotation),
+                    });
                 }
             }
             DeclKind::Enum(e) => {
-                shape.type_name = e.name.text(intern, pass);
                 shape.is_enum = true;
                 for (listed in e.variants.iterate_references()) {
-                    const (node, within): (DeclarationNode*, CodePass) = listed.at(pass);
+                    const (node, within): (DeclarationNode*, CodePass) = listed.at(source_pass);
                     const variant: EnumVariant* = DeclarationNode::variant_of(node);
-                    if (variant != null) { shape.variants.push(DerivedVariant { name: variant.name.text(intern, within), declared: variant }); }
+                    if (variant != null) { shape.variants.push(DerivedVariant { name: variant.name.text(intern, within), declared: variant, span: node.span }); }
                 }
             }
             _ => { }
@@ -288,12 +323,10 @@ type struct DerivedShape {
         return text + ")";
     }
 
-    /// Whether a variant of the enum carries a value.
-    carries_values(&this) -> boolean {
-        for (mut v: i64 = 0; v < this.variants.length(); v++) {
-            if (!this.variants[v].declared.associated_types.is_empty()) { return true; }
-        }
-        return false;
+    /// The first variant of the enum that carries a value.
+    variant_with_values(&this) -> Option<&DerivedVariant> {
+        for (variant in this.variants.iterate_references()) { if (!variant.declared.associated_types.is_empty()) { return Option::Some(variant); } }
+        return Option::None;
     }
 
     /// `match (<subject>) { V(_) => { 0 } W => { 1 } }`: the variant's
@@ -430,18 +463,39 @@ implement struct Parser {
             this.awaited_implementations.append(&asked);
             return;
         }
-        const shape: DerivedShape = DerivedShape::of(decl, this.ctx.intern_table, CodePass::as_written());
-        const is_named: boolean = this.holds_inserted_name(decl.span);
+        // A type with a name that is not known yet has it written once it is.
+        if (this.holds_inserted_name(decl.span)) {
+            this.awaited_implementations.append(&asked);
+            return;
+        }
         for (each in asked.iterate_references()) {
-            if (!this.can_derive(&shape, each)) { continue; }
-            // A type with a name that is not known yet has it written once it is.
-            if (is_named) {
-                this.awaited_implementations.push(*each);
-                continue;
-            }
-            const generated: DeclarationNode* = this.generate_implementation(decl, &shape, &each.entry, each.asked);
+            const generated: DeclarationNode* = this.implementation_for(each, decl, CodePass::as_written(), decl, CodePass::as_written());
             if (generated != null) { this.derived_implementations.push(generated); }
         }
+    }
+
+    /// The implementation that `asked` asks for, for the type `declared` in `pass`, which
+    /// holds what is written in `source` in `source_pass`; null for one that is refused.
+    private implementation_for(mut &this, asked: &AwaitedImplementation, declared: DeclarationNode*, pass: CodePass, source: DeclarationNode*,
+                               source_pass: CodePass) -> DeclarationNode* {
+        const shape: DerivedShape = DerivedShape::of(declared, pass, source, source_pass, this.ctx.intern_table);
+        const refusals: [Diagnostic] = this.underivable(&shape, asked);
+        const is_unmet: boolean = !refusals.is_empty();
+        if (is_unmet && !this.has_attribute_above) {
+            this.error_count += refusals.length() as int;
+            for (refusal in refusals) { this.ctx.diagnostics.emit(refusal); }
+            return null;
+        }
+        return this.generate_implementation(new AwaitedImplementation { declared: declared, entry: asked.entry, asked: asked.asked }, &shape, is_unmet);
+    }
+
+    /// The implementation that stands for `block`, which a `with` clause asked for, once
+    /// it is known that its type, in `pass`, holds what is written in `source` in
+    /// `source_pass`; null for one that is refused.
+    static derived_anew(block: ImplBlock*, pass: CodePass, source: DeclarationNode*, source_pass: CodePass, ctx: mut SourceContext*) -> DeclarationNode* {
+        const declared: DeclarationNode* = block.asked_by.declared;
+        mut parser: Parser = Parser::new([], declared.span.file, ctx);
+        return parser.implementation_for(block.asked_by, declared, pass, source, source_pass);
     }
 
     /// The implementations that `clause`, on the struct or the enum `decl`, asks
@@ -503,37 +557,43 @@ implement struct Parser {
         return implementations;
     }
 
-    /// Whether what `asked` asks for can be generated for `shape`; refused where
-    /// something the type holds keeps it from that.
-    private can_derive(mut &this, shape: &DerivedShape, asked: &AwaitedImplementation) -> boolean {
+    /// What keeps what `asked` asks for from being generated for `shape`, by something
+    /// the type holds; empty where nothing does.
+    private underivable(&this, shape: &DerivedShape, asked: &AwaitedImplementation) -> [Diagnostic] {
         const entry: &DerivedTrait = &asked.entry;
         const item: LangItem = asked.asked.derived_through();
+        mut refusals: [Diagnostic] = [];
         if (shape.is_enum) {
-            if ((item != LangItem::ToValue && item != LangItem::FromValue) || !shape.carries_values()) { return true; }
-            this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived for an enum whose variants carry values",
-                "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
-                entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
-            return false;
+            if (item != LangItem::ToValue && item != LangItem::FromValue) { return refusals; }
+            match (shape.variant_with_values()) {
+                Option::Some(variant) => {
+                    mut refusal: Diagnostic = Parser::derive_refusal(entry.span, f"`{entry.text}` cannot be derived for an enum whose variants carry values",
+                        "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
+                        entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
+                    if (shape.is_replaced) { refusal = refusal.with_note_at(f"an attribute gives it `{variant.name}`, which carries a value", variant.span); }
+                    refusals.push(refusal);
+                }
+                Option::None          => { }
+            }
+            return refusals;
         }
         // `Default` and `FromValue` reach each field's implementation by
         // `(Trait for Type)::member`, whose type is written as an impl head's
         // target is: by name, with arguments, or a primitive (`[T]` as the array
         // type).  A field of another shape cannot be named there.
-        if (item != LangItem::Default && item != LangItem::FromValue) { return true; }
-        mut can_name: boolean = true;
+        if (item != LangItem::Default && item != LangItem::FromValue) { return refusals; }
         for (field in shape.fields.iterate_references()) {
             const field_type: TypeAnnotation* = field.declared.type_annotation;
-            if (field_type == null || DerivedShape::can_name(field_type)) { continue; }
+            if (field_type == null || !field.is_named || DerivedShape::can_name(field_type)) { continue; }
             const written: String = this.ctx.diag_renderer.written_text(annotation_span(field_type));
             // The entry's removal is offered once.
-            this.refuse_derive(annotation_span(field_type),
+            refusals.push(Parser::derive_refusal(annotation_span(field_type),
                 f"`{shape.type_name}` cannot derive `{entry.text}`: field `{field.name}` has type `{written}`, which the derived code cannot name",
                 f"a derived `{entry.text}` names each field's type as an implementation is written for it - by name, with type arguments, or a primitive - so a field of type `{written}` needs `{entry.text}` for `{shape.type_name}` written by hand".into_raw(),
-                if (can_name) { entry.removal } else { SourceSpan::none() },
-                f"remove `{entry.text}` from the `with` clause, and implement it by hand");
-            can_name = false;
+                if (refusals.is_empty()) { entry.removal } else { SourceSpan::none() },
+                f"remove `{entry.text}` from the `with` clause, and implement it by hand"));
         }
-        return can_name;
+        return refusals;
     }
 
     /// E0318 at `span`, with `help`, and - when `removal` is located - the
@@ -542,14 +602,18 @@ implement struct Parser {
     /// nothing else the program does.
     refuse_derive<T>(mut &this, span: SourceSpan, message: T, help: string,
                      removal: SourceSpan, fix: String) -> void where T: Display {
+        this.ctx.diagnostics.emit(Parser::derive_refusal(span, message, help, removal, fix));
+        this.error_count += 1;
+    }
+
+    private static derive_refusal<T>(span: SourceSpan, message: T, help: string, removal: SourceSpan, fix: String) -> Diagnostic where T: Display {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE, message);
         d = d.at(span);
         d = d.help(help);
         if (removal.has_location()) {
             d = d.suggest(Suggestion::single(removal, "", fix, Applicability::MachineApplicable));
         }
-        this.ctx.diagnostics.emit(d);
-        this.error_count += 1;
+        return d;
     }
 
     /// The implementations that `awaited` asks for, those for the type `written`,
@@ -559,22 +623,23 @@ implement struct Parser {
         for (asked in awaited.iterate_references()) {
             if (asked.declared != written) { continue; }
             mut parser: Parser = Parser::new([], written.span.file, ctx);
-            const shape: DerivedShape = DerivedShape::of(declared, ctx.intern_table, pass);
-            if (!parser.can_derive(&shape, asked)) { continue; }
-            const generated: DeclarationNode* = parser.generate_implementation(declared, &shape, &asked.entry, asked.asked);
+            parser.has_attribute_above = DirectiveNode::any_used(&declared.directives_in(pass));
+            const generated: DeclarationNode* = parser.implementation_for(asked, declared, pass, declared, pass);
             if (generated != null) { implementations.push(generated); }
         }
         return implementations;
     }
 
-    /// Write and parse the implementation `asked` is derived as
-    /// (`LangItem::derived_through`) for `shape`, asked for by `entry`; null
-    /// where it did not parse.  An
+    /// Write and parse the implementation that `awaited` is derived as
+    /// (`LangItem::derived_through`) for `shape`; null where it did not
+    /// parse, and with no methods where `shape` `is_unmet`.  An
     /// entry asking for its own trait is the head's spelling; one derived
     /// through another names that one by identity, in the head and its bounds,
     /// and is kept to be resolved on its own.  The implementation and its
     /// methods stand at the entry, and what they say is in a text of its own.
-    private generate_implementation(mut &this, decl: DeclarationNode*, shape: &DerivedShape, entry: &DerivedTrait, asked: LangItem) -> DeclarationNode* {
+    private generate_implementation(mut &this, awaited: AwaitedImplementation*, shape: &DerivedShape, is_unmet: boolean) -> DeclarationNode* {
+        const (decl, asked): (DeclarationNode*, LangItem) = (awaited.declared, awaited.asked);
+        const entry: &DerivedTrait = &awaited.entry;
         const item: LangItem = asked.derived_through();
         const through: boolean = item != asked;
         const head_trait: string = if (through) { PLACEHOLDER_PREFIX + item.derived_spelling() } else { entry.text };
@@ -590,6 +655,7 @@ implement struct Parser {
             }
         }
         const method: string = match (item) {
+            _ if (is_unmet)   => { "" }
             LangItem::Eq      => { this.derived_equals(shape) }
             LangItem::Ord     => { this.derived_compare(shape) }
             LangItem::Hash    => { this.derived_hash(shape) }
@@ -608,6 +674,7 @@ implement struct Parser {
         const written_for: PastedFrom* = PastedFrom::of_entry(entry.text, entry.span);
         this.ctx.diagnostics.begin_text(file, written_for);
         mut parser: Parser = Parser::of_text(text, file, this.ctx);
+        parser.is_derived_text = true;
         const generated: mut DeclarationNode* = parser.parse_implementation_block();
         this.ctx.diagnostics.end_text();
         if (generated == null) { return null; }
@@ -650,8 +717,8 @@ implement struct Parser {
             _ => { }
         }
         block.derived_trait = Option::Some(item);
-        block.derived_for = decl;
-        block.derived_removal = entry.removal;
+        block.asked_by = awaited;
+        block.is_unmet = is_unmet;
         if (through) {
             block.derived_entry_trait = Option::Some(asked);
             block.derived_entry = entry.annotation;
@@ -671,7 +738,7 @@ implement struct Parser {
 
         mut names: DerivedNames = DerivedNames { ctx: this.ctx };
         names.walk_decl(generated);
-        if (item == LangItem::Hash) {
+        if (item == LangItem::Hash && !is_unmet) {
             // `where H: Hasher` on the method names the trait by identity.
             const hash_method: MethodDecl* = DeclarationNode::method_of(block.methods[0].as_written());
             const hash_function: mut FunctionDecl* = Expansion::writable(DeclarationNode::fn_of(hash_method.func));
@@ -904,7 +971,7 @@ implement struct Parser {
             if (field.has_default_value()) { continue; }
             if (written > 0) { value = value + ", "; }
             value = value + shape.fields[i].name + ": (__derived_Default for "
-                + this.defaulted_type_text(field.type_annotation) + ")::default()";
+                + this.defaulted_type_text(shape, &shape.fields[i]) + ")::default()";
             written++;
         }
         return "static default() -> " + shape.self_type() + " { return " + value + " }; }";
@@ -977,11 +1044,10 @@ implement struct Parser {
             mut fields: string = "";
             mut literal: string = shape.literal_type() + " { ";
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-                const field: FieldDecl* = shape.fields[i].declared;
                 const name: string = shape.fields[i].name;
                 const directives: [Directive] = Directive::all_of(&shape.fields[i].node.attached_directives);
                 const options: JsonFieldOptions = JsonFieldOptions::of(&directives, name);
-                const type_text: string = this.defaulted_type_text(field.type_annotation);
+                const type_text: string = this.defaulted_type_text(shape, &shape.fields[i]);
                 const local: string = "read_" + fmt::format("%lld", i).into_raw();
                 const key: string = f"__derived_Str::new({Str::new(options.key):?})".into_raw();
                 const by_default: string = "(__derived_Default for " + type_text + ")::default()";
@@ -1016,10 +1082,13 @@ implement struct Parser {
             + ", __derived_ValueDecodeError> { " + body + "}";
     }
 
-    /// A field's type as an impl-qualified path's target spells it: as
-    /// written, with `[T]` as the language's array type.
-    defaulted_type_text(&this, annotation: TypeAnnotation*) -> string {
+    /// The type of `field` as an impl-qualified path's target spells it: as
+    /// written, with `[T]` as the language's array type, or by the field itself
+    /// where what is written does not say it.
+    defaulted_type_text(&this, shape: &DerivedShape, field: &DerivedField) -> string {
+        const annotation: TypeAnnotation* = field.declared.type_annotation;
         if (annotation == null) { return ""; }
+        if (!field.is_named) { return "typeof((null as " + shape.self_type() + "*)." + field.name + ")"; }
         match (*annotation) {
             TypeAnnotation::Array(a) => {
                 if (a.size == ArrayAnnotation::heap_dynamic_size()) {

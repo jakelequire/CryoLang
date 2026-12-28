@@ -1322,6 +1322,7 @@ function main() -> i32 {
 | `macro name(...) { ... }`, `name!(...)` | declares a macro, and calls it: it writes code where it is called | [4.7](#47-macros) |
 | `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares), [16.5](#165-attributes-that-add-code) |
 | `#replace target { }`, `#original()` | gives the function an attribute is on another body, and calls it as it was | [16.6](#166-attributes-that-replace-a-body) |
+| `#replace target { }` on a type | gives the struct an attribute is on other fields, or the enum other variants | [16.7](#167-attributes-that-replace-fields-or-variants) |
 
 What begins with `#` happens while the program is compiled, and `$` puts something into the code that is written there. The examples use functions, types, generics and traits, which have sections of their own further on, and some use a macro. If these are new to you, read [section 4](#4-functions), [section 8](#8-structs) and [section 10](#10-traits) first, and [section 4.7](#47-macros) before [section 3.3](#33-looking-at-the-program). A program needs none of this until it repeats itself in a way that a function cannot take away.
 
@@ -1714,8 +1715,8 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 
 | Of a | Questions |
 |---|---|
-| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `has(![name])`, `get(![name])` |
-| `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `has(![name])`, `get(![name])` |
+| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
+| `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
 | `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()`, `has(![name])`, `get(![name])` |
@@ -7200,7 +7201,7 @@ function timespec_matches_c() -> Result<(), TestError> {
 
 ### 16.4 Attributes a Program Declares
 
-A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on ([sections 16.5](#165-attributes-that-add-code) and [16.6](#166-attributes-that-replace-a-body) have those that do). It holds what it is given, and code that runs while compiling asks for that:
+A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on ([sections 16.5](#165-attributes-that-add-code) to [16.7](#167-attributes-that-replace-fields-or-variants) have those that do). It holds what it is given, and code that runs while compiling asks for that:
 
 ```cryo
 import std::fmt;
@@ -7277,7 +7278,7 @@ function main() -> i32 {
 
 **What it is written on.** `#struct`, `#enum`, `#function` or `#field`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
 
-**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
 
 What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything.
 
@@ -7464,6 +7465,95 @@ function main() -> i32 { return area(2, 3) + price(1) - 307; }
 - The body may be put in another function only where it names nothing of its own: a parameter has no value there (`E0201`), and a type parameter or `This` is no type there (`E0203`).
 
 A stack trace and a debugger show both functions, the one that was as `f$original`. `cryo expand` prints the new body in the function's place and the old one after it, by a name that nothing in the file has.
+
+### 16.7 Attributes That Replace Fields or Variants
+
+In an attribute on a struct, `#replace target { ... }` gives the struct other fields. `($field.declaration);` in it keeps a field as it is written:
+
+```cryo
+/// Gives a type a number of its own, after the fields it has.
+macro ![numbered] on target: #struct {
+    #replace target {
+        #for (field in target.fields) { ($field.declaration); }
+        /// Which one it is.
+        id: i64 = 0;
+    }
+    implement struct $target { is_first(&this) -> boolean { return this.id == 0; } }
+}
+
+![numbered]
+type struct Player with [Eq, Clone] {
+    health: i32 = 10;
+
+    hurt(mut &this) -> void { this.health -= 1; }
+}
+
+function main() -> i32 {
+    mut player: Player = Player { id: 4 };
+    player.hurt();
+    const same: Player = player.clone();
+    return if (same == player && !same.is_first()) { player.health - 9 } else { 1 };
+}
+```
+
+`Player` has the fields `health` and `id` wherever a program names it, before and after the attribute, in this file and in others: in a literal, in a pattern, in its size, and in what `fields_of` lists.
+
+**On an enum** it gives other variants, and `($variant.declaration);` keeps one, with the values it holds. `$variant;` is a variant of that name with none.
+
+```cryo
+macro ![or_unknown] on target: #enum {
+    #replace target {
+        #for (variant in target.variants) { ($variant.declaration); }
+        Unknown(i32);
+    }
+}
+
+![or_unknown]
+type enum Color { Red; Mixed(i32, i32); }
+
+function code(color: Color) -> i32 {
+    return match (color) {
+        Color::Red         => { 1 }
+        Color::Mixed(a, b) => { a + b }
+        Color::Unknown(n)  => { n }
+    };
+}
+
+function main() -> i32 { return code(Color::Mixed(2, 3)) + code(Color::Unknown(4)) - 9; }
+```
+
+**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`).
+
+**What sees which.** `target.fields` and `target.variants` are those that the type had before this attribute, also after the `#replace`. Everything else sees the new ones: the implementations of a `with` clause, `target.type.size`, and `fields_of` and `variants_of`. An attribute on a field that is kept, or on a new one, runs once for it, and one on a field that is gone does not.
+
+**Only some fields.** An attribute on a field cannot replace that field (`E0111`). Write the attribute on the struct, and mark the fields with a tag, which `has` asks for:
+
+```cryo
+macro ![wide];
+
+/// Makes each field marked `![wide]` an `i64`.
+macro ![widened] on target: #struct {
+    #replace target {
+        #for (field in target.fields) {
+            #if (field.has(![wide])) { $field: i64; } #else { ($field.declaration); }
+        }
+    }
+}
+
+![widened]
+type struct Counters {
+    ![wide] total: i32;
+    last: i32;
+}
+
+function main() -> i32 { return (sizeof(Counters) - 16) as i32; }
+```
+
+**The order does not matter.** Code that runs while compiling and asks for the fields or the size of a type waits until its attributes have run, wherever the two are written. Only where each needs the other, such as an attribute that gives `Half` a field when the size of `Pair` is above 8, and `Pair` holds a `Half`, is there no answer, and the code that asks is refused (`E0650`).
+
+**Deciding.** `#if` in the attribute decides whether it replaces, and one that does not leaves the type as it is. An attribute gives a type its contents once (`E0151`). Several attributes replace in the order they are written, and each is given the fields that the one above it left.
+
+`cryo expand` prints the type once, with what it holds in the end.
 
 ---
 

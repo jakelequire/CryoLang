@@ -10,7 +10,7 @@ import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction,
     CompileTimeIf, DeclarationNode, DeclKind, DestructureDecl, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, FunctionDecl, IdentifierExpr, InsertedInItems,
-    InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, NameOfPass, NamesSpelled, Node, NodeNumbering, NodeRun, PastedAnnotation,
+    InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, MethodDecl, NamedArgumentExpr, NameInPass, NameOfPass, NamesSpelled, Node, NodeNumbering, NodeRun, PastedAnnotation,
     Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl,
     TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
@@ -582,6 +582,8 @@ implement struct Parser {
         if (this.opens_name_in_parentheses(offset)) { return true; }
         const name: i64 = if (this.peek_at(offset + 1).kind == TokenType::Dollar) { offset + 2 } else { offset + 1 };
         const after: TokenType = this.peek_at(name + 1).kind;
+        // What a call gives is put with `#`.
+        if (name == offset + 2 && this.peek_at(name).kind == TokenType::Identifier && after == TokenType::LParen) { return true; }
         if (this.peek_at(name).kind.is_text()) { return after == TokenType::Plus || after == TokenType::RParen; }
         return this.peek_at(name).kind == TokenType::Identifier && (after == TokenType::Plus || after == TokenType::Period);
     }
@@ -935,7 +937,7 @@ implement struct Parser {
     /// `#name(...);`, `name!(...);`, or a form.
     parse_declaration_form(mut &this, list: ListKind, directives: &[DirectiveNode*], doc: string) -> DeclarationNode* {
         const start: Token = this.current();
-        if (list.is_items() && this.at_form() && this.peek_at(1).lexeme == "replace") { return this.parse_function_replacement(directives); }
+        if (list.is_items() && this.at_form() && this.peek_at(1).lexeme == "replace") { return this.parse_declared_replacement(directives); }
         const marked: boolean = Parser::marks_a_declaration(start.kind);
         while (Parser::marks_a_declaration(this.current().kind)) { this.advance(); }
         const modifier: SourceSpan = if (marked) { this.span_from(start) } else { SourceSpan::none() };
@@ -1180,6 +1182,9 @@ implement struct Parser {
             }
             _ if (ExpressionNode::code_of_text(given).is_some()) => {
                 ("a piece of code as a value declares nothing", "write here what is in the text")
+            }
+            _ if (ExpressionNode::is_part_of_run(given)) => {
+                ("a part of what `#` gives declares nothing", "go through the list with `#for` and put a part of each, `($each.declaration);`, or have a function that returns `#block` give the code: `#name(...);`")
             }
             _                    => { ("a value declares nothing", "give it a name, `const NAME: T = ...;`, or use it in a function") }
         };
@@ -2688,23 +2693,36 @@ implement struct Parser {
     private parse_replacement(mut &this, list: ListKind, start: Token) -> CompileTimeForm* {
         this.advance(); // consume 'replace'
         const target: ExpressionNode* = if (this.attribute_target != null && this.check(TokenType::LBrace)) { this.say_what_is_replaced(start) } else { this.parse_expr_no_struct_lit() };
-        const kind: CodeKind = this.replaced_kind(target);
-        const is_of_function: boolean = this.replaces_function(target);
-        const around: boolean = this.in_replacement;
+        const kind: CodeKind = this.replaced_kind();
+        const is_of_target: boolean = this.replaces_target(target);
+        const (around, waits): (boolean, boolean) = (this.in_replacement, this.waits_for_members);
         // `#original()` in what is refused is no mistake of its own.
         this.in_replacement = kind == CodeKind::Function;
         const body: FormEntries = this.parse_form_entries(Parser::list_of(kind), start);
         this.in_replacement = around;
-        this.has_replacement = this.has_replacement || is_of_function;
+        // Only an item waits for the forms among its members.
+        if (!list.is_items()) { this.waits_for_members = waits; }
+        this.has_replacement = this.has_replacement || is_of_target;
         const is_in_code: boolean = match (list) { ListKind::Statements(is_code) => { is_code } _ => { list.is_items() } };
         if (this.attribute_target == null || !is_in_code || around) {
             this.refuse_replacement(start, target, if (this.attribute_target == null) { "" } else { "write it outside every function that the attribute declares" });
-        } else if (!is_of_function && kind == CodeKind::Function) {
+        } else if (!this.names_target(target)) {
             this.refuse_replaced(target);
-        } else if (!is_of_function) {
-            this.note_unavailable("`#replace`", this.span_from(start), this.span_from_token(start));
+        } else if (!is_of_target) {
+            this.refuse_replaced_field(start);
+        } else if (kind != CodeKind::Function) {
+            this.refuse_beside_contents(&body, if (kind == CodeKind::Enum) { ("enum", "variant") } else { ("struct", "field") });
         }
-        return new CompileTimeForm::Replace(new Replacement { target: target, body: body, is_of_function: is_of_function });
+        return new CompileTimeForm::Replace(new Replacement { target: target, body: body, is_of_target: is_of_target });
+    }
+
+    /// Refuse the `#replace` begun at `start`, which is in an attribute on a field.
+    private refuse_replaced_field(mut &this, start: Token) -> void {
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "an attribute on a field cannot replace it")
+            .at_with_label(this.span_from_token(start), "gives a function, a struct or an enum what it holds")
+            .also_at(this.attribute_target.span, "the attribute is written on a field")
+            .help("write the attribute on the struct, and mark the fields it changes with a tag: `macro ![mark];` declares one, `![mark]` goes above a field, and `field.has(![mark])` asks for it"));
     }
 
     /// Refuse the `#replace` begun at `start` that names nothing, and read it as the one
@@ -2722,17 +2740,50 @@ implement struct Parser {
         return ExpressionNode::named(name, marked);
     }
 
-    /// Whether `written` names the function that the attribute being read is on.
-    private replaces_function(&this, written: ExpressionNode*) -> boolean {
+    /// Refuse what `held`, the members that a `#replace` gives a type, has beside the
+    /// type's contents: its methods and its constants stay as they are written.  `of` is
+    /// what the type is, and what it holds.
+    private refuse_beside_contents(mut &this, held: &FormEntries, of: (string, string)) -> void {
+        const (type_, part): (string, string) = of;
+        for (entry in held.entries.iter()) {
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(entry);
+            if (form != null) {
+                for (list in form.lists().iter()) { this.refuse_beside_contents(list, of); }
+                continue;
+            }
+            const method: MethodDecl* = DeclarationNode::method_of(entry.as_decl());
+            const constant: VarDecl* = DeclarationNode::var_of(entry.as_decl());
+            if (this.panic_mode || (method == null && constant == null)) { continue; }
+            const name: WrittenName = if (method != null) { DeclarationNode::fn_of(method.func).name } else { constant.name };
+            const target: string = DeclarationNode::var_of(this.attribute_target).name.text(this.ctx.intern_table, CodePass::as_written());
+            this.error_count += 1;
+            this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
+                f"`#replace` gives {if (part == "field") { "a struct" } else { "an enum" }} its {part}s, and `{name.text(this.ctx.intern_table, CodePass::as_written())}` is a {if (method != null) { "method" } else { "constant" }}")
+                .at_with_label(entry.as_decl().name_span, f"no {part}")
+                .help(f"write it beside the `#replace`, in `implement {type_} ${target} {{ ... }}`; what the type has besides its {part}s stays as it is"));
+        }
+    }
+
+    /// Whether `written` names what the attribute being read is on.
+    private names_target(&this, written: ExpressionNode*) -> boolean {
         const target: VarDecl* = DeclarationNode::var_of(this.attribute_target);
         const named: IdentifierExpr* = ExpressionNode::identifier_of(written);
-        return target != null && target.code_kind() == Option::Some(CodeKind::Function) && named != null
-            && named.name == target.name.spelling(CodePass::as_written());
+        return target != null && named != null && named.name == target.name.spelling(CodePass::as_written());
+    }
+
+    /// Whether `written` names it, where it has something to replace: a body, fields or
+    /// variants.
+    private replaces_target(&this, written: ExpressionNode*) -> boolean {
+        if (!this.names_target(written)) { return false; }
+        return match (DeclarationNode::var_of(this.attribute_target).code_kind()) {
+            Option::Some(CodeKind::Function) | Option::Some(CodeKind::Struct) | Option::Some(CodeKind::Enum) => { true }
+            _                                                                                                => { false }
+        };
     }
 
     /// Parse `#replace target { ... }` at the cursor, among the declarations that an
-    /// attribute adds: the body it gives, as a function that nothing names.
-    private parse_function_replacement(mut &this, directives: &[DirectiveNode*]) -> DeclarationNode* {
+    /// attribute adds: what it gives, as a function or a type that nothing names.
+    private parse_declared_replacement(mut &this, directives: &[DirectiveNode*]) -> DeclarationNode* {
         const start: Token = this.current();
         const form: CompileTimeForm* = this.parse_form(ListKind::Items);
         const span: SourceSpan = this.span_from(start);
@@ -2742,7 +2793,35 @@ implement struct Parser {
             const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"`![{directive.directive_kind.as_string()}]` is above a `#replace`, which declares nothing");
             this.ctx.diagnostics.emit(refusal.at_with_label(directive.span, "on no declaration").help("write it above the function, where the attribute is"));
         }
-        if (replacement == null || !replacement.is_of_function) { return DeclarationNode::of(DeclKind::Form(form), span); }
+        if (replacement == null || !replacement.is_of_target) { return DeclarationNode::of(DeclKind::Form(form), span); }
+        const kind: CodeKind = this.replaced_kind();
+        return if (kind == CodeKind::Function) { this.given_body(replacement, span) } else { this.given_contents(replacement, kind, span) };
+    }
+
+    /// The fields or the variants that `replacement`, written at `span`, gives a type of
+    /// `kind`, as one that nothing names.
+    private given_contents(mut &this, replacement: Replacement*, kind: CodeKind, span: SourceSpan) -> DeclarationNode* {
+        const name: WrittenName = WrittenName::spelled(this.ctx.intern_table.intern("#replace"));
+        const given: DeclKind = if (kind == CodeKind::Enum) {
+            const held: mut EnumDecl* = EnumDecl::new(name);
+            held.replaced = replacement.target;
+            DeclKind::Enum(held)
+        } else {
+            const held: mut StructDecl* = StructDecl::new(name);
+            held.replaced = replacement.target;
+            DeclKind::Struct(held)
+        };
+        const declaration: mut DeclarationNode* = DeclarationNode::of(given, span);
+        declaration.set_name_span(replacement.target.span);
+        Parser::hold_members(declaration, &replacement.body.entries);
+        // The names that `$` inserts in them are among those of the item.
+        this.inserted_names.append(&replacement.body.names);
+        return declaration;
+    }
+
+    /// The body that `replacement`, written at `span`, gives a function, as one that
+    /// nothing names.
+    private given_body(mut &this, replacement: Replacement*, span: SourceSpan) -> DeclarationNode* {
         const body: mut Stmt* = Stmt::block(replacement.body.span);
         for (entry in replacement.body.entries.iter()) { Expansion::writable(body.as_block()).add_statement(entry.as_stmt()); }
         const given: mut FunctionDecl* = FunctionDecl::new(WrittenName::spelled(this.ctx.intern_table.intern("#replace")));
@@ -2780,12 +2859,11 @@ implement struct Parser {
         });
     }
 
-    /// The kind of thing `replaced` is: the one the enclosing attribute is
-    /// written on has its kind there, and anything else is a function.
-    private replaced_kind(&this, replaced: ExpressionNode*) -> CodeKind {
+    /// The kind of what a `#replace` replaces: that of what the enclosing attribute is
+    /// written on, whatever the `#replace` names, and a function outside of one.
+    private replaced_kind(&this) -> CodeKind {
         const target: VarDecl* = DeclarationNode::var_of(this.attribute_target);
-        const named: IdentifierExpr* = ExpressionNode::identifier_of(replaced);
-        if (target == null || named == null || named.name != target.name.spelling(CodePass::as_written())) { return CodeKind::Function; }
+        if (target == null) { return CodeKind::Function; }
         return match (*target.type_annotation) {
             TypeAnnotation::Code(code) => { code.kind }
             _                          => { CodeKind::Function }

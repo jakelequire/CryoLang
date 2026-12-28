@@ -29,6 +29,16 @@ type struct CheckAround {
     quiet_refusals: u32;
 }
 
+/// How things stood before something was tried whose diagnostics may be taken back.
+type struct DiagnosticMark {
+    said:          i64;
+    errors:        u32;
+    refusals:      u32;
+    warnings:      u32;
+    refused_calls: i64;
+    was_at_limit:  boolean;
+}
+
 /// Collects all diagnostics emitted during compilation.
 type struct DiagnosticSink {
     diagnostics:       [Diagnostic];
@@ -42,6 +52,8 @@ type struct DiagnosticSink {
     config:            DiagConfig;
     reached_max_errors: boolean;
     seen_keys:         HashSet<String, GlobalAllocator, FnvHasher>;
+    /// Those of the diagnostics, in their order, from the first `mark` on.
+    keys_since:        [String];
 
     // Source files whose WARNINGS are not the consumer's to act on: generated
     // vendor bindings. Nobody can fix a warning about a file that says DO NOT
@@ -92,6 +104,7 @@ type struct DiagnosticSink {
             config:            DiagConfig::default(),
             reached_max_errors: false,
             seen_keys:         HashSet::<String, GlobalAllocator, FnvHasher>::new(),
+            keys_since:        [],
             vendor_files:      [],
             suppressed_vendor_warnings: 0,
             text_file:         "",
@@ -232,6 +245,28 @@ type struct DiagnosticSink {
         return found;
     }
 
+    /// Where things stand, for `take_back`; what is said since is not printed before
+    /// that.
+    mark(mut &this) -> DiagnosticMark {
+        this.keys_since.clear();
+        return DiagnosticMark {
+            said: this.diagnostics.length(), errors: this.error_count, refusals: this.refusal_count, warnings: this.warning_count,
+            refused_calls: this.refused_calls.length(), was_at_limit: this.reached_max_errors,
+        };
+    }
+
+    /// Take back all that was said since `before`, the last `mark`.
+    take_back(mut &this, before: &DiagnosticMark) -> void {
+        for (key in this.keys_since.iterate_references()) { this.seen_keys.remove(key); }
+        this.keys_since.clear();
+        this.diagnostics.truncate(before.said);
+        this.refused_calls.truncate(before.refused_calls);
+        this.error_count = before.errors;
+        this.refusal_count = before.refusals;
+        this.warning_count = before.warnings;
+        this.reached_max_errors = before.was_at_limit;
+    }
+
     /// Count a refusal of which nothing is said: whether it is one is not known.
     refuse_unsaid(mut &this) -> void {
         OrderedJobs::take_turn();
@@ -307,9 +342,11 @@ type struct DiagnosticSink {
         if (effective_diag.severity.is_error()) {
             this.refusal_count += 1;
         }
-        if (!this.seen_keys.insert(dedup_key)) {
+        if (this.seen_keys.contains(&dedup_key)) {
             return;  // Duplicate; skip
         }
+        this.keys_since.push(dedup_key.clone());
+        this.seen_keys.insert(dedup_key);
 
         // 6. Update counters
         if (effective_diag.severity.is_error()) {

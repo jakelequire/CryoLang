@@ -12,10 +12,10 @@ namespace compiler::typeck::code_values;
 import compiler::ast::{ CodeKind, CodeQuestion, DeclarationNode, Directive, Visibility };
 import compiler::declarations::{ InstanceTypes, ItemScope };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirItem, HirItemKind, HirLocal, HirLocalKind, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
+import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::typeck::{ CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
-import compiler::types::{ CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData, TraitImplHead, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData, TemplateEntry, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::intrinsics;
@@ -24,8 +24,10 @@ import std::core::mem;
 /// A piece of the program.
 type enum CodeValue {
     Type(TypeRef);
-    /// A struct or an enum, as the item that declares it.
-    Declared(TypeRef);
+    /// A struct or an enum, as the item that declares it, and the type that holds the
+    /// fields or the variants it is seen with: what it was before, to an attribute that
+    /// gives it others.
+    Declared(TypeRef, TypeRef);
     /// A field, by its position in the struct or the union.
     Field(TypeRef, i64);
     /// A variant, by its position in the enum.
@@ -211,6 +213,7 @@ type struct CodeQuestions {
     /// of the type or the trait it names, or the position it asks for, and
     /// zero for one that names nothing.  The code at `span` asks.
     answer(&this, question: CodeQuestion, subject: u64, about: u64, span: SourceSpan) -> CodeAnswer {
+        if (span.has_location()) { this.ctx.generic_registry.contents.asking = span; }
         match (question) {
             _ if (this.ctx.code_values.at(subject).is_none()) => { return CodeQuestions::never_given(); }
             CodeQuestion::Has        => { return CodeAnswer::Truth(this.value_carried(subject, about).is_some()); }
@@ -231,7 +234,7 @@ type struct CodeQuestions {
                 if (this.ctx.code_values.is_early && question.is_of_implementations()) { this.keep_early(EarlyQuestion { question: question, held: held, about: named, answered: CodeQuestions::extent_of(&known), span: span }); }
                 known
             }
-            Option::Some(CodeValue::Declared(held))                   => { this.of_declared(question, held) }
+            Option::Some(CodeValue::Declared(held, seen))             => { this.of_declared(question, held, seen) }
             Option::Some(CodeValue::Field(owner, position))           => { this.of_field(question, owner, position) }
             Option::Some(CodeValue::Variant(owner, position))         => { this.of_variant(question, owner, position) }
             Option::Some(CodeValue::Function(piece))            => { this.of_function(question, piece) }
@@ -276,8 +279,11 @@ type struct CodeQuestions {
                 }
                 _                            => {
                     const given: DefId = this.ctx.type_arena.lookup(asked.about).as_object().trait_def;
-                    const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(given, this.ctx.type_arena.follow_alias(asked.held));
-                    refusals.implementation(name, this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given)), if (heads.is_empty()) { asked.span } else { heads[heads.length() - 1].span }, asked.span);
+                    const late: SourceSpan = match (this.ctx.generic_registry.head_for(given, this.ctx.type_arena.follow_alias(asked.held))) {
+                        Option::Some(head) => { head.span }
+                        Option::None       => { asked.span }
+                    };
+                    refusals.implementation(name, this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given)), late, asked.span);
                 }
             }
         }
@@ -323,7 +329,7 @@ type struct CodeQuestions {
     /// write.
     place_of(&this, number: u64) -> Option<SourceSpan> {
         const written: SourceSpan = match (this.ctx.code_values.at(number)?) {
-            CodeValue::Type(held) | CodeValue::Declared(held) => { this.declaration_of(held)?.item.name_span }
+            CodeValue::Type(held) | CodeValue::Declared(held, _) => { this.declaration_of(held)?.item.name_span }
             CodeValue::Field(owner, position)     => { this.field_written(owner, position)?.span }
             CodeValue::Variant(owner, position)   => { this.variant_written(owner, position)?.span }
             CodeValue::Function(piece)            => { this.function_written(piece.definition)?.item.name_span }
@@ -343,7 +349,7 @@ type struct CodeQuestions {
     /// program declares.
     private carried_by(&this, number: u64) -> Option<CarriedAttributes> {
         match (this.ctx.code_values.at(number)?) {
-            CodeValue::Type(held) | CodeValue::Declared(held) => {
+            CodeValue::Type(held) | CodeValue::Declared(held, _) => {
                 const item: &HirItem = &this.declaration_of(this.ctx.type_arena.follow_alias(held))?.item;
                 return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
             }
@@ -406,7 +412,7 @@ type struct CodeQuestions {
     private shown_piece(&this, number: u64) -> String {
         const what: string = match (this.ctx.code_values.at(number)) {
             Option::Some(CodeValue::Type(held))     => { return f"the type `{this.written(held)}`"; }
-            Option::Some(CodeValue::Declared(held)) => { if (this.is_enum(held)) { "enum" } else { "struct" } }
+            Option::Some(CodeValue::Declared(held, _)) => { if (this.is_enum(held)) { "enum" } else { "struct" } }
             Option::Some(CodeValue::Field(_, _))    => { "field" }
             Option::Some(CodeValue::Variant(_, _))  => { "variant" }
             Option::Some(CodeValue::Function(_)) => { "function" }
@@ -433,16 +439,17 @@ type struct CodeQuestions {
             }
             CodeQuestion::Implements => { CodeAnswer::Truth(this.implements(ty, about)) }
             CodeQuestion::IsStruct   => {
-                CodeAnswer::Truth(match (StructShape::of(this.ctx, ty)) {
+                CodeAnswer::Truth(match (StructShape::known(this.ctx, ty)) {
                     Option::Some(shape) => { !shape.is_union }
                     Option::None        => { false }
                 })
             }
             CodeQuestion::IsEnum     => { CodeAnswer::Truth(this.is_enum(ty)) }
             CodeQuestion::Arguments  => {
-                mut arguments: [TypeRef] = [];
-                for (mut i: i64 = 0; i < arena.inst_type_arg_count(ty); i++) { arguments.push(arena.inst_type_arg_at(ty, i)); }
-                this.several_types(&arguments)
+                // A generic type itself, as an attribute on it has it, is written with its
+                // own parameters.
+                const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
+                if (template != null) { this.several_types(&template.param_types) } else { this.several_types(&arena.inst_type_args(ty)) }
             }
             CodeQuestion::Size       => { this.size_of(ty) }
             _                        => { CodeQuestions::unasked() }
@@ -461,6 +468,7 @@ type struct CodeQuestions {
     }
 
     private fields_of(&this, ty: TypeRef) -> CodeAnswer {
+        if (this.ctx.generic_registry.lacks_contents(ty)) { return CodeAnswer::Refused; }
         match (StructShape::of(this.ctx, ty)) {
             Option::Some(shape) => {
                 mut fields: [u64] = [];
@@ -477,13 +485,14 @@ type struct CodeQuestions {
     private variants_of(&this, ty: TypeRef) -> CodeAnswer {
         const arena: TypeArena* = this.ctx.type_arena;
         if (this.is_enum(ty)) {
+            if (this.ctx.generic_registry.lacks_contents(ty)) { return CodeAnswer::Refused; }
             const count: i64 = arena.lookup(this.laid_out(ty)).as_enum().variants.length();
             mut variants: [u64] = [];
             for (mut i: i64 = 0; i < count; i++) { variants.push(this.values().held(CodeValue::Variant(ty, i))); }
             return CodeAnswer::Several(variants);
         }
         const name: string = this.written(ty);
-        const is_struct: boolean = StructShape::of(this.ctx, ty).is_some();
+        const is_struct: boolean = StructShape::known(this.ctx, ty).is_some();
         return CodeAnswer::None(f"`{CodeQuestion::VariantsOf.name()}` takes an enum, and `{name}` is {if (is_struct) { "a struct" } else { "none" }}",
             if (is_struct) { f"the fields of a struct are `{CodeQuestion::FieldsOf.name()}({this.written(ty)})`" } else { this.asked_first("is_enum()") });
     }
@@ -572,9 +581,9 @@ type struct CodeQuestions {
     /// `target` as the piece of the program that it is, and that piece's kind.
     written_on(&this, target: &HirAttributeTarget) -> (CodeKind, CodeValue) {
         match (target) {
-            HirAttributeTarget::Type(definition)       => {
+            HirAttributeTarget::Type(definition, before) => {
                 const declared: TypeRef = this.ctx.decl_index.type_of_def(definition);
-                return (if (this.is_enum(declared)) { CodeKind::Enum } else { CodeKind::Struct }, CodeValue::Declared(declared));
+                return (if (this.is_enum(declared)) { CodeKind::Enum } else { CodeKind::Struct }, CodeValue::Declared(declared, this.after(definition, before)));
             }
             HirAttributeTarget::Part(definition, name) => {
                 const owner: TypeRef = this.ctx.decl_index.type_of_def(definition);
@@ -599,14 +608,27 @@ type struct CodeQuestions {
         }
     }
 
+    /// What holds the parts of the type `definition` after `count` of the attributes that
+    /// give it others.
+    private after(&this, definition: DefId, count: i64) -> TypeRef {
+        mut held: [DefId] = [definition];
+        loop {
+            match (this.function_written(held[held.length() - 1])) {
+                Option::Some(owner) if (owner.item.original.is_some()) => { held.push(owner.item.original.unwrap().definition); }
+                _                                                      => { break; }
+            }
+        }
+        return this.ctx.decl_index.type_of_def(held[held.length() - 1 - count]);
+    }
+
     // ---- Of a struct or an enum ----
 
-    private of_declared(&this, question: CodeQuestion, held: TypeRef) -> CodeAnswer {
+    private of_declared(&this, question: CodeQuestion, held: TypeRef, seen: TypeRef) -> CodeAnswer {
         const item: &HirItem = &this.declaration_of(held).unwrap().item;
         return match (question) {
             CodeQuestion::Name          => { CodeAnswer::Text(this.ctx.resolve_str(item.name)) }
-            CodeQuestion::Fields        => { this.fields_of(held) }
-            CodeQuestion::Variants      => { this.variants_of(held) }
+            CodeQuestion::Fields        => { this.fields_of(seen) }
+            CodeQuestion::Variants      => { this.variants_of(seen) }
             CodeQuestion::Methods       => { this.methods_of(held) }
             CodeQuestion::Type          => { this.a_type(held) }
             CodeQuestion::IsPrivate     => { CodeAnswer::Truth(this.ctx.names.declared_visibility(item.definition) == Visibility::Private) }
@@ -641,6 +663,12 @@ type struct CodeQuestions {
                     Option::None        => { "" }
                 })
             }
+            CodeQuestion::Declaration   => {
+                match (written) {
+                    Option::Some(field) if (field.code.is_some()) => { this.member_code(&field.code.unwrap(), owner) }
+                    _                                             => { CodeAnswer::None("what an attribute takes is declared in no struct", String::new()) }
+                }
+            }
             CodeQuestion::Offset        => {
                 const stored: Type* = InstanceTypes { ctx: this.ctx }.stored(owner);
                 if (stored == null) { return CodeAnswer::None(f"where `{shape.fields[position].display_name(this.ctx.intern_table)}` lies in a `{this.written(owner)}` is not known yet", String::new()); }
@@ -657,6 +685,11 @@ type struct CodeQuestions {
         };
     }
 
+    /// The field or the variant `member` of `owner`, as code.
+    private member_code(&this, member: &HirMemberCode, owner: TypeRef) -> CodeAnswer {
+        return CodeAnswer::One(this.values().held(CodeValue::Code(this.of_declaration(this.ctx.pasting.lowering.member_of(this.declaration_of(owner).unwrap().item.definition, member), this.declaration_of(owner).unwrap().id))));
+    }
+
     // ---- Of a variant ----
 
     private of_variant(&this, question: CodeQuestion, owner: TypeRef, position: i64) -> CodeAnswer {
@@ -665,6 +698,7 @@ type struct CodeQuestions {
             CodeQuestion::Name          => { CodeAnswer::Text(variant.display_name(this.ctx.intern_table)) }
             CodeQuestion::Value         => { CodeAnswer::Number(variant.tag_value as i64) }
             CodeQuestion::Types         => { this.several_types(&variant.payload_types) }
+            CodeQuestion::Declaration   => { this.member_code(&this.variant_written(owner, position).unwrap().code, owner) }
             CodeQuestion::Documentation => {
                 CodeAnswer::Text(match (this.variant_written(owner, position)) {
                     Option::Some(written) => { CodeQuestions::said(written.documentation) }
