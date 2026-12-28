@@ -90,6 +90,16 @@ type struct NegExpect {
     severity: string;
     code:     String;
     msg:      String;
+    /// Texts the diagnostic says somewhere below its header.
+    says:     [String];
+}
+
+/// The `//~` annotations of a compile-fail file.
+type struct NegAnnotations {
+    expected:   [NegExpect];
+    /// Why the first annotation that says nothing the runner knows is refused;
+    /// empty where every one is read.
+    unreadable: String;
 }
 
 /// One diagnostic parsed back out of a build's rendered output: `severity`
@@ -105,6 +115,9 @@ type struct NegDiag {
     code:     String;
     message:  String;
     file:     String;
+    /// What is printed of it below its header, without the lines of source
+    /// shown there: those hold the annotations themselves.
+    body:     String;
 }
 
 /// The options of a `cryo test` that the commands it runs of its compile-fail
@@ -1342,8 +1355,15 @@ type struct Executor {
     /// test's source.  `SEV` is `ERROR` or `WARN`/`WARNING`; each `^` after `//~`
     /// backs the target line up one (`//~^` = previous line).  `<msg>` (the rest
     /// of the line, trimmed) is an optional message-substring assertion.
-    static parse_neg_expectations(content: Str) -> [NegExpect] {
+    ///
+    /// A `//~|` line goes on with the annotation above it: with a severity and
+    /// a code it is one more diagnostic of the same line, and otherwise a text
+    /// that diagnostic says in its labels, notes or help.  An annotation that
+    /// is none of these would check nothing, so it is unreadable.
+    static parse_neg_expectations(content: Str) -> NegAnnotations {
         mut out: [NegExpect] = [];
+        mut unreadable: String = String::new();
+        const bar: str::Str = str::Str::new("|");
         const newline: str::Str = str::Str::new("\n");
         const marker: str::Str = str::Str::new("//~");
         const caret: str::Str = str::Str::new("^");
@@ -1360,14 +1380,25 @@ type struct Executor {
                 up += 1;
                 rest = rest.byte_substring(1, rest.length());
             }
-            const found: Option<Pair<str::Str, str::Str>> = rest.trim_start().split_once(open);
-            if (found.is_none()) { continue; }
-            const severity_and_code: Pair<str::Str, str::Str> = found.unwrap();
+            const goes_on: boolean = up == 0 && rest.starts_with(bar);
+            if (goes_on) { rest = rest.byte_substring(1, rest.length()); }
+            rest = rest.trim();
+            const severity_and_code: Pair<str::Str, str::Str> = rest.split_once(open).unwrap_or(Pair::new(rest, str::Str::new("")));
             const written: str::Str = severity_and_code.first;
             mut severity: string = "";
             if (written == "ERROR") { severity = "error"; }
             else if (written == "WARN" || written == "WARNING") { severity = "warning"; }
-            if (severity.length() == 0) { continue; }
+            if (goes_on && !out.is_empty() && severity.length() == 0 && !rest.is_empty()) {
+                out[out.length() - 1].says.push(String::from_str(rest));
+                continue;
+            }
+            if (severity.length() == 0 || (goes_on && out.is_empty())) {
+                if (unreadable.is_empty()) {
+                    unreadable = f"line {line_no}: `{line.trim()}` checks nothing: write `//~ ERROR[CODE] text` or `//~ WARN[CODE] text`, or `//~| text` below one of these";
+                }
+                continue;
+            }
+            const pinned: i64 = if (goes_on) { out[out.length() - 1].line } else { line_no - up };
             // `CODE]` and then the optional message substring, trimmed.  A
             // code with no `]` keeps the whole rest, which matches nothing.
             rest = severity_and_code.second;
@@ -1377,11 +1408,11 @@ type struct Executor {
                 Option::Some(parts) => { code = parts.first; message = parts.second.trim(); }
                 Option::None        => { }
             }
-            out.push(NegExpect { line: line_no - up, severity: severity,
+            out.push(NegExpect { line: pinned, severity: severity,
                                  code: String::from_str(code),
-                                 msg: String::from_str(message) });
+                                 msg: String::from_str(message), says: [] });
         }
-        return out;
+        return NegAnnotations { expected: out, unreadable: unreadable };
     }
 
     /// The rendered marker a negative test's expected code must appear as.
@@ -1400,6 +1431,13 @@ type struct Executor {
         }
         if (expected.starts_with(str::Str::new("W"))) { return f"warning[{expected}]"; }
         return f"error[{expected}]";
+    }
+
+    /// Whether `line` of a rendered diagnostic is a line of source: a number,
+    /// then a bar.
+    static shows_source(line: Str) -> boolean {
+        const number: Option<Pair<str::Str, str::Str>> = line.split_once(str::Str::new("|"));
+        return number.is_some() && u64::parse_radix(number.unwrap().first.trim().as_bytes(), 10).is_some();
     }
 
     /// Enumerate the diagnostics rendered into `out` that are anchored in the
@@ -1422,8 +1460,14 @@ type struct Executor {
         // arrow, stacked under the header, and each is a diagnostic of that
         // code at that line.
         mut stacked: Option<i64> = Option::None;
+        // The first in `diags` of those the text being read belongs to.
+        mut told_of: i64 = 0;
         for (raw in out.split(newline)) {
             const line: str::Str = raw.trim_end();
+            if (line.starts_with(error_header) || line.starts_with(warning_header)) { told_of = diags.length(); }
+            else if (!Executor::shows_source(line)) {
+                for (mut d: i64 = told_of; d < diags.length(); d++) { diags[d].body.append(f"{line}\n"); }
+            }
             if (stacked.is_some()) {
                 if (line.trim_start().starts_with(arrow)) {
                     const head: i64 = stacked.unwrap();
@@ -1432,7 +1476,7 @@ type struct Executor {
                         const site: NegDiag = NegDiag { line: place.second, severity: diags[head].severity,
                                                         code: diags[head].code.clone(),
                                                         message: diags[head].message.clone(),
-                                                        file: String::from_str(place.first) };
+                                                        file: String::from_str(place.first), body: String::new() };
                         diags.push(site);
                     }
                     continue;
@@ -1454,7 +1498,7 @@ type struct Executor {
                 pending = Option::Some(NegDiag { line: -1, severity: severity,
                                                  code: String::from_str(code),
                                                  message: String::from_str(message.trim_start()),
-                                                 file: String::new() });
+                                                 file: String::new(), body: String::new() });
                 continue;
             }
             // The diagnostic's first arrow places it, and binds it to the test
@@ -1483,13 +1527,19 @@ type struct Executor {
         for (mut a: i64 = 0; a < anns.length(); a++) {
             const e: const NegExpect* = &anns[a];
             mut matched: boolean = false;
-            for (mut d: i64 = 0; d < diags.length(); d++) {
+            mut unsaid: String = String::new();
+            for (mut d: i64 = 0; d < diags.length() && !matched; d++) {
                 const g: const NegDiag* = &diags[d];
                 if (g.severity == e.severity && g.code == e.code && g.line == e.line
                         && (e.msg.length() == 0 || g.message.contains(e.msg.as_str()))) {
-                    matched = true; break;
+                    unsaid = String::new();
+                    for (text in e.says.iterate_references()) {
+                        if (unsaid.is_empty() && !g.body.contains(text.as_str())) { unsaid = text.clone(); }
+                    }
+                    matched = unsaid.is_empty();
                 }
             }
+            if (!unsaid.is_empty()) { return f"{e.severity}[{e.code}] at line {e.line} does not say \"{unsaid}\""; }
             if (!matched) {
                 if (e.msg.length() > 0) {
                     return f"expected {e.severity}[{e.code}] at line {e.line} containing \"{e.msg}\"";
@@ -1770,8 +1820,9 @@ type struct Executor {
                 Executor::remove_capture(path::Path::from(out_path.as_str()));
                 // A warning-only file still exits 0, so the suite asserts on the
                 // rendered marker, not the exit status.
-                const anns: [NegExpect] = Executor::parse_neg_expectations(content);
-                const want: String = Executor::neg_expected_marker(expected, &anns);
+                const annotations: NegAnnotations = Executor::parse_neg_expectations(content);
+                const anns: &[NegExpect] = &annotations.expected;
+                const want: String = Executor::neg_expected_marker(expected, anns);
                 // A check stopped at its limit fails whatever it printed; one
                 // without the marker says how it exited, since a crash prints
                 // nothing it could be told by.
@@ -1788,8 +1839,12 @@ type struct Executor {
                 // message text and source line, and that every diagnostic anchored in
                 // the file is annotated (so an unexpected cascade fails).  Files with
                 // no annotations keep the code-presence-only behavior.
+                if (passed && !annotations.unreadable.is_empty()) {
+                    passed = false;
+                    detail = annotations.unreadable.clone();
+                }
                 if (passed && anns.length() > 0) {
-                    detail = Executor::check_annotations(&anns, out.as_str(), name);
+                    detail = Executor::check_annotations(anns, out.as_str(), name);
                     if (detail.length() > 0) { passed = false; }
                 }
                 if (passed) {
@@ -3263,6 +3318,8 @@ type struct Executor {
         if (args.has_arg("target")) {
             config.target_triple_override = args.get_value("target");
         }
+        config.no_std = args.has_flag("no-std");
+        config.no_runtime = args.has_flag("no-runtime");
 
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
         const result: instance::CompilationResult = compiler.compile_for_check(file);
@@ -3298,6 +3355,8 @@ type struct Executor {
         mut config: instance::CompilerConfig = instance::CompilerConfig::default();
         if (args.has_arg("stdlib")) { config.stdlib_path_override = args.get_value("stdlib"); }
         if (args.has_arg("target")) { config.target_triple_override = args.get_value("target"); }
+        config.no_std = args.has_flag("no-std");
+        config.no_runtime = args.has_flag("no-runtime");
         // The text is all that goes to the standard output: code that runs
         // while compiling may print, and what it prints is no part of it.
         const output: i32 = libc::dup(1);

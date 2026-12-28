@@ -18,7 +18,7 @@ import compiler::ast::{
     CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, LoopStmt, MacroDecl,
     MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
-    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
+    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TraitBound, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
     WrittenPath,
 };
 import compiler::analysis::{
@@ -989,8 +989,8 @@ type struct CodeFiller {
     private write_inserted_head(mut &this, path: &WrittenPath, at: PathPlace) -> boolean {
         const inserted: ExpressionNode* = path.inserted_head(this.place.nodes);
         if (inserted == null) { return false; }
-        if (this.is_template) { return true; }
         const span: SourceSpan = path.segments[0].span;
+        if (this.is_left_to_template(inserted)) { return true; }
         const written: Option<[TextPiece]> = match (this.type_given(inserted)) {
             Option::Some(given) => {
                 match (this.program.names.path_head_text(given, at)) {
@@ -1025,7 +1025,12 @@ type struct CodeFiller {
             TypeAnnotation::Primitive(_)     => { this.annotation(written, this.place) }
             TypeAnnotation::Named(named)     => {
                 match (this.program.ctx.resolutions.name(this.place.nodes.of(named.id))) {
-                    ResSlot::Answered(Res::GenericParam(symbol)) => { Option::Some([TextPiece::Text(this.program.names.path_head_text(this.type_of_parameter(symbol)?, at)?)]) }
+                    ResSlot::Answered(Res::GenericParam(symbol)) => {
+                        match (this.type_of_parameter(symbol)) {
+                            Option::Some(known) => { Option::Some([TextPiece::Text(this.program.names.path_head_text(known, at)?)]) }
+                            Option::None        => { this.annotation(written, this.place) }
+                        }
+                    }
                     _                                            => { this.annotation(written, this.place) }
                 }
             }
@@ -1354,7 +1359,10 @@ type struct CodeFiller {
     private is_lost(&this, name: SymbolID) -> boolean {
         if (this.lost(name, this.place.code).is_some() || this.captured(name).is_some()) { return true; }
         return match (this.read_in()) {
-            Option::Some(environment) => { this.lowering().environments.code_of(environment, name).is_some() }
+            Option::Some(environment) => {
+                const environments: &HirEnvironments = &this.lowering().environments;
+                environments.code_of(environment, name).is_some() || environments.pieces_of(environment, name).is_some()
+            }
             Option::None              => { false }
         };
     }
@@ -1449,15 +1457,21 @@ type struct CodeFiller {
         return true;
     }
 
-    /// The type that `inserted` gave while compiling; none where it gave none.
+    /// The type that `inserted` gave while compiling; none where it gave none.  Nothing
+    /// ran in a template: there it is what the name it inserts was around that, and
+    /// none for one that the text declares, which may differ from run to run.
     private type_given(&this, inserted: ExpressionNode*) -> Option<TypeRef> {
-        const number: u64 = match (this.known_here(inserted)?.constant.value) {
+        const value: ExpressionNode* = if (this.is_template) { ExpressionNode::pasted_value(inserted) } else { inserted };
+        if (this.is_template && !this.reads_lost(value)) { return Option::None; }
+        const known: KnownValue = this.known_here(value)?;
+        if (!known.path.is_empty()) { return Option::None; }
+        const number: u64 = match (known.constant.value) {
             CompileTimeValue::Integer(held) => { held.bits as u64 }
             _                               => { return Option::None; }
         };
         return match (this.program.ctx.code_values.at(number)) {
-            Option::Some(CodeValue::Type(named)) => { Option::Some(named) }
-            _                                    => { Option::None }
+            Option::Some(CodeValue::Type(named)) | Option::Some(CodeValue::Declared(named)) => { Option::Some(named) }
+            _                                                                               => { Option::None }
         };
     }
 
@@ -1751,6 +1765,20 @@ type struct CodeFiller {
         for (mut i: i64 = 0; i < values.length(); i++) {
             this.alone.push(values[i].id);
             this.walk_expr(values[i]);
+        }
+    }
+
+    /// Fill in what the macro's call `call` is given.
+    private fill_arguments(mut &this, call: &MacroCall) -> void {
+        for (argument in call.arguments.iterate_references()) {
+            match (argument.given) {
+                PieceOfCode::Block(block)      => { this.walk_stmt(block); }
+                PieceOfCode::Type(written)     => { this.walk_annotation(written); }
+                PieceOfCode::Expression(value) => {
+                    this.alone.push(value.id);
+                    this.walk_expr(value);
+                }
+            }
         }
     }
 
@@ -2270,12 +2298,63 @@ type struct CodeFiller {
                 }
                 match (this.standing(each.inserted)) {
                     Option::Some(HirStanding::Implemented(d)) => {
-                        this.put(from, to, [TextPiece::Item(ItemUse { written: this.program.names.declared_type(d), path: this.program.names.path(d), shorthand: "" })]);
+                        const name: TextPiece = TextPiece::Item(ItemUse { written: this.program.names.declared_type(d), path: this.program.names.path(d), shorthand: "" });
+                        this.put(from, to, this.whole_type(name, CodeFiller::implemented_by(entries, each.inserted), d));
                     }
                     _                                         => { this.program.undecided += 1; }
                 }
             }
         }
+    }
+
+    /// The block among `entries` whose methods are for the type that `inserted` gives;
+    /// null for none.
+    private static implemented_by(entries: &FormEntries, inserted: ExpressionNode*) -> DeclarationNode* {
+        for (entry in entries.entries.iter()) {
+            const block: ImplBlock* = DeclarationNode::impl_of(entry.as_decl());
+            if (block != null && block.target_type.inserted(CodePass::as_written()) == inserted) { return entry.as_decl(); }
+        }
+        return null;
+    }
+
+    /// `name`, that of the type `d`, as the head of `block` says it.  A head that says
+    /// no word of the type's parameters is for each type made of it, and has them and
+    /// their bounds: they are written after its name here, and after `implement`.
+    private whole_type(mut &this, name: TextPiece, block: DeclarationNode*, d: DefId) -> [TextPiece] {
+        mut pieces: [TextPiece] = [name];
+        const declared: DeclarationNode* = this.program.ctx.declared.declaration_of(d);
+        const parameters: [DeclarationNode*] = DeclarationNode::type_parameters_of(declared);
+        const head: ImplBlock* = DeclarationNode::impl_of(block);
+        if (parameters.is_empty() || head == null || !head.generic_params.is_empty() || !head.target_args.is_empty()) { return pieces; }
+        mut listed: String = String::from("<");
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            if (i > 0) { listed.append(", "); }
+            listed.append(DeclarationNode::generic_param_of(parameters[i]).name.text(this.program.ctx.intern_table, CodePass::as_written()));
+        }
+        listed.append(">");
+        const written: string = listed.into_raw();
+        const after: i64 = this.start(&block.span) + "implement".length() as i64;
+        this.put(after, after, [TextPiece::Text(written)]);
+        pieces.push(TextPiece::Text(written));
+        const bounds: [TraitBound] = DeclarationNode::bounds_of(declared);
+        mut asked: [TextPiece] = [];
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            if (i > 0) { asked.push(TextPiece::Text(", ")); }
+            const span: SourceSpan = bounds[i].span;
+            mut filler: CodeFiller = this.filler(span.file, CodePlace::of_code(0, this.program.ctx.declared.pass_of(d)));
+            filler.walk_bound(&bounds[i]);
+            asked.append(&filler.edited(filler.start(&span), filler.end(&span)));
+        }
+        if (asked.is_empty()) { return pieces; }
+        if (head.where_bounds.is_empty()) {
+            pieces.push(TextPiece::Text(" where "));
+            pieces.append(&asked);
+        } else {
+            asked.push(TextPiece::Text(", "));
+            const first: i64 = this.start(&head.where_bounds[0].span);
+            this.put(first, first, asked);
+        }
+        return pieces;
     }
 
     /// Whether something was put in place of the source from `start` to `end`.
@@ -2307,10 +2386,16 @@ type struct CodeFiller {
         return true;
     }
 
+    /// Whether `e` stays as it is written in a template: all does that is not what the
+    /// code around the template inserts in it.
+    private is_left_to_template(&this, e: ExpressionNode*) -> boolean {
+        return this.is_template && (ExpressionNode::pasted_value(e) == null || (this.code_inserted(e).is_none() && this.type_given(e).is_none()));
+    }
+
     /// What `e` becomes where it is a macro's call or pastes code; none for
     /// any other expression.
     private filled_in(&this, e: ExpressionNode*) -> Option<FilledPiece> {
-        if (this.is_template) { return Option::None; }
+        if (this.is_left_to_template(e)) { return Option::None; }
         const changed: Option<FilledPiece> = this.changed(e);
         if (changed.is_some()) { return changed; }
         match (e.kind) {
@@ -2475,7 +2560,10 @@ implement trait Walk for CodeFiller {
     walk_call(mut &this, e: ExpressionNode*, n: CallExpr*) -> void {
         match (this.filled_in(e)) {
             Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
-            Option::None if (this.macro_call(e).is_some()) => { }
+            Option::None if (this.macro_call(e).is_some()) => {
+                // It is a call in the template too, given what is filled in there.
+                if (this.is_template) { this.fill_arguments(this.macro_call(e).unwrap()); }
+            }
             Option::None        => {
                 match (n.callee.kind) {
                     // It names a method, whatever field has its name.
@@ -2844,7 +2932,7 @@ implement trait Walk for CodeFiller {
         const symbol: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(d.id));
         const is_local: boolean = !n.is_global && !n.is_receiver() && symbol.is_valid();
         const local: i64 = if (is_local) { this.name_local(symbol, n.name.text(this.program.ctx.intern_table, this.place.nodes), &d.name_span, "") } else { -1 };
-        if (n.type_annotation != null && this.pasted_by() != null) {
+        if (n.type_annotation != null && this.pasted_by() != null && !this.is_template) {
             const span: SourceSpan = annotation_span(n.type_annotation);
             match (this.annotation(n.type_annotation, this.place)) {
                 Option::Some(written) => { this.put(this.start(&span), this.end(&span), written); }
@@ -2980,7 +3068,7 @@ implement trait Walk for CodeFiller {
         if (ann == null) { return; }
         const given: ExpressionNode* = TypeAnnotation::given_by(ann, this.place.nodes);
         match (*ann) {
-            _ if (given != null && !this.is_template) => {
+            _ if (given != null && !this.is_left_to_template(given)) => {
                 const whole: SourceSpan = annotation_span(ann);
                 this.write_inserted_type(given, &whole);
             }

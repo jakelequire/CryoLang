@@ -80,13 +80,29 @@ implement struct BodyChecker {
     }
 
     /// Refuse the function `named`, written at `id`, where it is not visible
-    /// here.  A generic body is checked for what its copies share, and who
-    /// may name a function is not asked there.
+    /// here.  Of several that share the name the one that is chosen is asked,
+    /// once it is (`refuse_hidden_overload`).
     private refuse_hidden(&this, id: HirExpressionId, named: &NamedFunction, span: SourceSpan) -> void {
-        if (this.is_open || this.owner.expression(id).origin != HirOrigin::Written) { return; }
+        if (named.entries.length() == 1 && this.may_be_hidden(id, named.definition)) {
+            this.calls().hidden(named.definition, this.ctx.names.module_of_file(span.file), span, Option::None);
+        }
+    }
+
+    /// Refuse `chosen`, declared at `declared`, which `id` means of the
+    /// several functions `named`, where it is not visible here.
+    refuse_hidden_overload(&this, id: HirExpressionId, named: &NamedFunction, chosen: DefId, declared: SourceSpan, span: SourceSpan) -> void {
+        if (named.entries.length() > 1 && this.may_be_hidden(id, chosen)) {
+            this.calls().hidden(chosen, this.ctx.names.module_of_file(span.file), span, Option::Some(declared));
+        }
+    }
+
+    /// Whether `id`, which names the function `definition`, has to be asked
+    /// whether that is visible.  A generic body is checked for what its
+    /// copies share, and who may name a function is not asked there.
+    private may_be_hidden(&this, id: HirExpressionId, definition: DefId) -> boolean {
         // Finding the module of a place is a lookup by its file's path.
-        if (this.ctx.names.declared_visibility(named.definition) == Visibility::Public) { return; }
-        this.calls().hidden(named.definition, this.ctx.names.module_of_file(span.file), span);
+        return !this.is_open && this.owner.expression(id).origin == HirOrigin::Written
+            && this.ctx.names.declared_visibility(definition) != Visibility::Public;
     }
 
     // ---- A function as a value ----
@@ -124,6 +140,7 @@ implement struct BodyChecker {
         if (differ && !expected.is_valid()) {
             return this.refuse_undecided(id, path, &named.entries, named.signatures[0]);
         }
+        this.refuse_hidden_overload(id, named, this.ctx.decl_index.entry_definition(chosen), this.ctx.decl_index.entry_span(chosen), span);
         if (this.refuse_located(chosen, span)) { return TypeRef::invalid(); }
         if (!expected.is_valid()) { this.results.only_ones.insert(id.index); }
         this.results.functions.insert(id.index, CalledFunction::Declared(chosen));
@@ -177,7 +194,10 @@ implement struct BodyChecker {
         if (fitting.is_empty()) { return this.wait(id, "path"); }
         if (fitting.length() > 1) { return this.refuse_undecided(id, path, &fitting, example); }
         return match (&generic[chosen]) {
-            Option::Some(function_) => { this.generic_value(id, path, &function_, expected) }
+            Option::Some(function_) => {
+                this.refuse_hidden_overload(id, named, function_.definition, function_.declared, span);
+                this.generic_value(id, path, &function_, expected)
+            }
             Option::None            => { this.plain_value(id, path, named, expected) }
         };
     }
@@ -388,9 +408,10 @@ implement struct BodyChecker {
         }
         if (generic.is_empty()) { return if (path.arguments.is_empty()) { Option::None } else { Option::Some(this.wait(id, "call")) }; }
         if (generic.length() == 1 && (plain.is_empty() || !path.arguments.is_empty())) {
+            this.refuse_hidden_overload(callee, named, generic[0].definition, generic[0].declared, span);
             return Option::Some(this.call_of_generic(id, callee, path, &generic[0], arguments, expected));
         }
-        return this.call_among_generic(id, callee, path, &named.signatures, &generic, &plain, &plain_spans, arguments, expected);
+        return this.call_among_generic(id, callee, path, named, &generic, &plain, &plain_spans, arguments, expected);
     }
 
     /// Check the call `id` of the function `named` by `callee`.  The one
@@ -429,6 +450,8 @@ implement struct BodyChecker {
             this.calls().no_overload(&call, name, &named.signatures, &given, &this.are_literals(arguments));
             return TypeRef::invalid();
         }
+        this.refuse_hidden_overload(callee, named, declared.entry_definition(named.entries[selected]), declared.entry_span(named.entries[selected]),
+            this.owner.expression(id).span);
         const chosen: FunctionType* = rules.function(named.signatures[selected]);
         const form: FormCalled = this.form_called(named, selected, name, arguments, &given);
         this.convert_arguments(arguments, &given, &this.parameters_of(form, &chosen.param_types, &given));

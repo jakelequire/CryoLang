@@ -1487,6 +1487,11 @@ type struct DiagRenderer {
         DiagSink::emit_raw(out, "\n");
     }
 
+    /// Whether `part` adds whole lines above the one it stands at.
+    private static adds_lines(part: &SuggestionPart) -> boolean {
+        return part.span.start_col == 1 && part.span.end_col <= 1 && part.span.end_line == part.span.start_line && Str::new(part.replacement).ends_with("\n");
+    }
+
     /// Render one (span, replacement) edit as a patched source-line
     /// snippet with a diff-glyph underline.  See `render_suggestion`
     /// for the glyph rules.
@@ -1517,7 +1522,10 @@ type struct DiagRenderer {
 
         this.load_source(part.span.file);
         const orig_line: string = this.get_line(part.span.file, part.span.start_line);
-        if (orig_line == "") {
+        const adds_lines: boolean = DiagRenderer::adds_lines(&part);
+        // A line added above an empty one is drawn below the line before it.
+        const is_drawn: boolean = orig_line != "" || (adds_lines && part.span.start_line > 1 && this.get_line(part.span.file, part.span.start_line - 1) != "");
+        if (!is_drawn) {
             // Source not available; degrade to the bare replacement row.
             if (part.replacement != "") {
                 DiagSink::emit_raw(out, this.lead());
@@ -1536,7 +1544,8 @@ type struct DiagRenderer {
         }
 
         // Multi-line replacement: if the replacement contains a literal
-        // `\n`, render each segment on its own row.  The first segment
+        // `\n`, render each segment on its own row.  Whole lines that are
+        // added leave the anchor line as it is; otherwise the first segment
         // is spliced into the anchor line (which gets a `~` indicator
         // since its content has changed); each subsequent segment is
         // shown as an inserted line - auto-indented to the anchor line's
@@ -1559,7 +1568,7 @@ type struct DiagRenderer {
         }
         if (first_nl >= 0) {
             this.render_multiline_suggestion(part, orig_line, first_nl,
-                repl_byte_count);
+                repl_byte_count, adds_lines);
             return;
         }
 
@@ -1657,7 +1666,7 @@ type struct DiagRenderer {
     /// to compute the indent themselves.
     render_multiline_suggestion(mut &this, part: SuggestionPart,
                                  orig_line: string, first_nl: i64,
-                                 repl_byte_count: i64) -> void {
+                                 repl_byte_count: i64, adds_lines: boolean) -> void {
         const green: string = this.color_green();
         const grey:  string = this.color_grey();
         const reset: string = this.color_reset();
@@ -1674,7 +1683,8 @@ type struct DiagRenderer {
         const patched_first: string = patched_first_line.as_c_string() as string;
 
         // Indent for inserted lines = anchor line's leading whitespace.
-        const indent_n: i64 = DiagRenderer::leading_whitespace_count(orig_line);
+        // Whole lines that are added are written with their own.
+        const indent_n: i64 = if (adds_lines) { 0 } else { DiagRenderer::leading_whitespace_count(orig_line) };
         const indent_str: string = DiagRenderer::substring_bytes(orig_line, 0, indent_n);
 
         // Reserve enough digits for the largest line number we'll
@@ -1697,48 +1707,51 @@ type struct DiagRenderer {
             }
         }
 
-        // Anchor line: line number kept, but gutter switched to `~` so
-        // a casual reader sees the change marker even without colour.
-        DiagSink::emit_raw(out, this.lead());
-        DiagSink::emit_raw(out, bold);
-        DiagSink::emit_raw(out, green);
-        DiagSink::emit_uint(out, part.span.start_line as u64, line_width as i32);
-        DiagSink::emit_raw(out, reset);
-        DiagSink::emit_raw(out, " ");
-        DiagSink::emit_raw(out, green);
-        DiagSink::emit_raw(out, "~");
-        DiagSink::emit_raw(out, reset);
-        DiagSink::emit_raw(out, " ");
-        this.print_source_line(out, patched_first);
-        DiagSink::emit_raw(out, "\n");
-
-        // Underline the inserted slice on the anchor line.
-        const first_seg_bytes: u32 = first_nl as u32;
-        if (first_seg_bytes > 0) {
-            const visual_start: u32 = DiagRenderer::byte_col_to_visual(patched_first,
-                part.span.start_col);
-            mut ul_start: u32 = 0;
-            if (visual_start > 0) { ul_start = visual_start - 1; }
-            const ul_len: u32 = DiagRenderer::byte_range_visual_width(patched_first,
-                part.span.start_col, part.span.start_col + first_seg_bytes);
-            this.emit_gutter_blank(out, line_width, " ");
-            for (mut s: u32 = 0; s < ul_start; s++) {
-                DiagSink::emit_raw(out, " ");
-            }
+        if (!adds_lines) {
+            // Anchor line: line number kept, but gutter switched to `~` so
+            // a casual reader sees the change marker even without colour.
+            DiagSink::emit_raw(out, this.lead());
             DiagSink::emit_raw(out, bold);
             DiagSink::emit_raw(out, green);
-            for (mut t: u32 = 0; t < ul_len; t++) {
-                DiagSink::emit_raw(out, "~");
-            }
+            DiagSink::emit_uint(out, part.span.start_line as u64, line_width as i32);
             DiagSink::emit_raw(out, reset);
+            DiagSink::emit_raw(out, " ");
+            DiagSink::emit_raw(out, green);
+            DiagSink::emit_raw(out, "~");
+            DiagSink::emit_raw(out, reset);
+            DiagSink::emit_raw(out, " ");
+            this.print_source_line(out, patched_first);
             DiagSink::emit_raw(out, "\n");
+
+            // Underline the inserted slice on the anchor line.
+            const first_seg_bytes: u32 = first_nl as u32;
+            if (first_seg_bytes > 0) {
+                const visual_start: u32 = DiagRenderer::byte_col_to_visual(patched_first,
+                    part.span.start_col);
+                mut ul_start: u32 = 0;
+                if (visual_start > 0) { ul_start = visual_start - 1; }
+                const ul_len: u32 = DiagRenderer::byte_range_visual_width(patched_first,
+                    part.span.start_col, part.span.start_col + first_seg_bytes);
+                this.emit_gutter_blank(out, line_width, " ");
+                for (mut s: u32 = 0; s < ul_start; s++) {
+                    DiagSink::emit_raw(out, " ");
+                }
+                DiagSink::emit_raw(out, bold);
+                DiagSink::emit_raw(out, green);
+                for (mut t: u32 = 0; t < ul_len; t++) {
+                    DiagSink::emit_raw(out, "~");
+                }
+                DiagSink::emit_raw(out, reset);
+                DiagSink::emit_raw(out, "\n");
+            }
         }
 
         // Each subsequent segment is a new inserted line: blank line-
         // number column, `+` gutter, anchor-indented content, then a
         // `+` underline spanning the inserted bytes.
-        mut seg_start: i64 = first_nl + 1;
-        while (seg_start <= repl_byte_count) {
+        mut seg_start: i64 = if (adds_lines) { 0 } else { first_nl + 1 };
+        const end: i64 = if (adds_lines) { repl_byte_count - 1 } else { repl_byte_count };
+        while (seg_start <= end) {
             mut seg_end: i64 = seg_start;
             while (seg_end < repl_byte_count
                     && (part.replacement[seg_end] as u8) != (10 as u8)) {
@@ -1796,8 +1809,10 @@ type struct DiagRenderer {
         // Two trailing lines of unmodified source.  Lets the reader
         // see what closes the construct (typically the `};` after a
         // struct literal, plus whatever follows it).  Stops at the
-        // first empty line past the anchor.
-        for (mut ctx_i: u32 = 1; ctx_i <= 2; ctx_i++) {
+        // first empty line past the anchor.  The anchor itself comes after
+        // lines that are added above it.
+        const first_after: u32 = if (adds_lines) { 0 } else { 1 };
+        for (mut ctx_i: u32 = first_after; ctx_i <= 2; ctx_i++) {
             const next_ln: u32 = part.span.end_line + ctx_i;
             const next_text: string = this.get_line(part.span.file, next_ln);
             if (next_text == "") { break; }

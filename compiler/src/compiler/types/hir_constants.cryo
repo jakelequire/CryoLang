@@ -69,6 +69,16 @@ type struct WrittenRun {
     expression: HirExpressionId;
 }
 
+/// A path to a constant that the type it begins with does not have.
+type struct UnknownMember {
+    path:  SourceSpan;
+    owner: string;
+    name:  string;
+    /// Whether the type is an enum, which may have a variant of the name; none for a
+    /// primitive type, among whose members nothing is declared.
+    is_of_enum: Option<boolean>;
+}
+
 /// What keeps an expression from being a constant: the first part of it that is
 /// none by itself.
 type enum LacksConstant {
@@ -78,6 +88,8 @@ type enum LacksConstant {
     Size(SourceSpan);
     /// What is refused already where it is written.
     Refused;
+    /// A path to a member that the type before it does not have.
+    Unknown(UnknownMember);
     Other;
 }
 
@@ -547,8 +559,45 @@ type struct HirConstants {
                 }
                 LacksConstant::Other
             }
+            HirExpressionKind::Path(path) => {
+                match (this.unknown_member(owner, &path, written.span)) {
+                    Option::Some(unknown) => { LacksConstant::Unknown(unknown) }
+                    Option::None          => { LacksConstant::Other }
+                }
+            }
             _ => { LacksConstant::Other }
         };
+    }
+
+    /// What `path`, written in `writer` at `span`, asks a type for that the type does not
+    /// have; none for any other path.
+    private unknown_member(&this, writer: &HirOwner, path: &HirPath, span: SourceSpan) -> Option<UnknownMember> {
+        if (path.relative.length() != 1 || this.constant_named(writer, path).is_valid()) { return Option::None; }
+        const member: SymbolStr = path.relative[0].name;
+        const name: string = this.intern.resolve(member);
+        const definition: DefId = match (this.base_meant(writer, path)) {
+            ResBase::PrimTy(spelling) => { return Option::Some(UnknownMember { path: span, owner: this.intern.resolve(spelling), name: name, is_of_enum: Option::None }); }
+            ResBase::Def(found)       => { found }
+            _                         => { return Option::None; }
+        };
+        const owner: &HirOwner = this.program.owner(this.program.owner_of(this.table.defs.table_key(definition))?);
+        const is_of_enum: boolean = match (&owner.item.kind) {
+            HirItemKind::Enum(declared) => {
+                for (variant in declared.variants.iterate_references()) { if (variant.name == member) { return Option::None; } }
+                true
+            }
+            HirItemKind::Struct(_)      => { false }
+            _                           => { return Option::None; }
+        };
+        return Option::Some(UnknownMember { path: span, owner: this.intern.resolve(this.table.defs.leaf_of(definition).spelling()), name: name, is_of_enum: Option::Some(is_of_enum) });
+    }
+
+    /// `refusal`, of what is no constant because the type has nothing `unknown` asks for.
+    static due_to_unknown(refusal: Diagnostic, unknown: &UnknownMember) -> Diagnostic {
+        const (owner, name): (string, string) = (unknown.owner, unknown.name);
+        const is_of_enum: boolean = unknown.is_of_enum.unwrap_or(false);
+        const said: Diagnostic = refusal.at_with_label(unknown.path, f"`{owner}` has no {if (is_of_enum) { "variant and no constant" } else { "constant" }} `{name}`");
+        return if (unknown.is_of_enum.is_none()) { said } else { said.help(f"a constant is declared among the members of `{owner}`: `const {name}: i32 = ...;`") };
     }
 
     /// `refusal`, of what is no constant because of the `size` in it.
