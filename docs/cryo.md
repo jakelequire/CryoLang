@@ -2034,6 +2034,8 @@ Each time the code is written, called a pass, the name after `#for` is that item
 | `($fields[0])` | of that item of a list, or which that text is |
 | `($"LIMIT_" + which)` | which the parts of the sum are when put together |
 
+A borrow of a piece or of a text is read through, so what `enumerate()` gives is inserted as an item of the list itself is: `#for (i, field) in fields_of(T).enumerate() { ... value.$field ... }`.
+
 What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
 
 **Putting declarations in a file.** A `#` call of a function that gives a block, followed by `;`, stands among the declarations of a file, and puts there what the block declares:

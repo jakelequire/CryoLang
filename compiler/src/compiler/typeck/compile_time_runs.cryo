@@ -15,7 +15,7 @@ import compiler::hir::{
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::resolver::{ InsertedAs };
 import compiler::typeck::{ BodyChecker, CapturedValue, CodeQuestions, CodeValue, CompilationContext, Conversion, GivenText, TypeckResults };
-import compiler::types::{ CompileTimeConstant, CompileTimeItems, CompileTimeValue, FoldedInteger, OverloadId, ResolutionContext, StaticData, TypeChecker, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeConstant, CompileTimeItems, CompileTimeValue, ConstantTable, FoldedInteger, OverloadId, ResolutionContext, StaticData, TypeChecker, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::core::mem;
 
@@ -490,14 +490,16 @@ implement struct BodyChecker {
         const runner: virtual mut &CompileTimeRunner = code.runner?;
         const shown: string = this.ctx.source_text(this.owner.expression(called).span);
         if (this.is_inserted(code.given) && !this.has_elements(runner, called, span)) { return Option::None; }
-        if (this.ctx.type_arena.lookup(code.given).code_kind().is_some()) {
+        const held: TypeRef = this.behind_references(code.given);
+        if (this.ctx.type_arena.lookup(held).code_kind().is_some()) {
             match (this.kept_value(called)) {
                 Option::Some(kept) => { this.ctx.const_table.record_constant(this.owner.id, run, kept); }
                 Option::None       => { this.run_checked(run, called, &code, span); }
             }
+            if (held != code.given) { this.read_through(run, held, span); }
             return Option::Some(InsertedRun::Piece);
         }
-        if (this.ctx.is_text(code.given)) {
+        if (this.ctx.is_text(held)) {
             match (this.kept_text(called, code.given)) {
                 Option::Some(kept) => { return Option::Some(InsertedRun::Text(kept)); }
                 Option::None       => { }
@@ -509,6 +511,21 @@ implement struct BodyChecker {
         }
         if (this.is_called(run)) { this.refuse_no_type(code.given, shown, span); } else { this.refuse_inserted(code.given, shown, stands_as, span); }
         return Option::None;
+    }
+
+    /// Have `run`, which at `span` gave a borrow of a piece of code of type
+    /// `held`, give the piece.
+    private read_through(&this, run: HirExpressionId, held: TypeRef, span: SourceSpan) -> void {
+        const table: mut ConstantTable* = this.ctx.const_table;
+        if (!table.is_decided(this.owner.id, run)) { return; }
+        const borrow: CompileTimeConstant = match (table.given_by(this.owner.id, run)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        match (table.piece_led_to(&borrow)) {
+            Option::Some(number) => { this.record_run(run, held, StaticData::Integer(FoldedInteger::unsigned(number as u128))); }
+            Option::None         => { this.ctx.ice_at("a borrow of a piece of code leads to none", span); }
+        }
     }
 
     /// What `called`, which is checked, is where it is nothing but the name of a
@@ -529,9 +546,12 @@ implement struct BodyChecker {
         return this.ctx.const_table.text_given(&this.kept_value(called)?);
     }
 
-    /// Whether `$` inserts a value of type `given`: a piece of the program, or
-    /// text that is a name.
-    is_inserted(&this, given: TypeRef) -> boolean { return this.ctx.type_arena.lookup(given).code_kind().is_some() || this.ctx.is_text(given); }
+    /// Whether `$` inserts a value of type `given`: a piece of the program, text
+    /// that is a name, or a borrow of either.
+    is_inserted(&this, given: TypeRef) -> boolean {
+        const held: TypeRef = this.behind_references(given);
+        return this.ctx.type_arena.lookup(held).code_kind().is_some() || this.ctx.is_text(held);
+    }
 
     /// Say that `$` at `span` does not insert `shown`, a value of type `given`,
     /// `stands_as` what is written there.
@@ -649,7 +669,7 @@ implement struct BodyChecker {
     private message_of(mut &this, report: &HirReport, run: &HirRun, part: string, before: string, span: SourceSpan) -> Option<String> {
         const code: CheckedCode = this.check_code(run, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
-        if (this.ctx.is_text(code.given)) { return Option::Some(this.text_here(runner, run.called, span)?.text); }
+        if (this.ctx.is_text(this.behind_references(code.given))) { return Option::Some(this.text_here(runner, run.called, span)?.text); }
         this.refuse_message(report, run, part, before, code.given);
         return Option::None;
     }
@@ -661,7 +681,8 @@ implement struct BodyChecker {
         const span: SourceSpan = this.owner.expression(run.called).span;
         const code: CheckedCode = this.check_code(run, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
-        if (this.ctx.is_text(code.given)) {
+        const held: TypeRef = this.behind_references(code.given);
+        if (this.ctx.is_text(held)) {
             const given: GivenText = this.text_here(runner, run.called, span)?;
             const length: i64 = given.text.length();
             const place: Option<SourceSpan> = match (this.written_part(&given, span)) {
@@ -673,20 +694,22 @@ implement struct BodyChecker {
                 Option::None     => { ReportedPlace::MadeText }
             });
         }
-        if (this.ctx.type_arena.lookup(code.given).code_kind().is_none()) {
+        if (this.ctx.type_arena.lookup(held).code_kind().is_none()) {
             const is_list: boolean = this.ctx.type_arena.holds_code(code.given);
-            const held: string = if (is_list) { "a list of them" } else { f"of type `{this.ctx.type_arena.resolve_display_name(code.given)}`".into_raw() };
-            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`{RunExpr::PLACE}` takes one piece of code or of the program, or a part of a text, and this is {held}");
+            const what: string = if (is_list) { "a list of them" } else { f"of type `{this.ctx.type_arena.resolve_display_name(code.given)}`".into_raw() };
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`{RunExpr::PLACE}` takes one piece of code or of the program, or a part of a text, and this is {what}");
             refusal = refusal.at_with_label(span, if (is_list) { "several pieces" } else { "no piece of code" });
             this.ctx.emit_diagnostic(refusal.help(if (is_list) { f"give it one of them, such as the first: `{this.ctx.source_text(span)}[0]`".into_raw() } else {
                 "give it what the macro was given, by its name, a part of a text that was given, or a field, a variant, a function or a type"
             }));
             return Option::None;
         }
-        return match (this.run_here(runner, run.called, span)) {
-            CompileTimeAnswer::Given(StaticData::Integer(number)) => { Option::Some(ReportedPlace::At(CodeQuestions::asked_in(this.ctx).place_of(number.bits as u64)?)) }
-            _                                                     => { Option::None }
+        const piece: u64 = match (this.run_here(runner, run.called, span)) {
+            CompileTimeAnswer::Given(StaticData::Integer(number)) => { number.bits as u64 }
+            CompileTimeAnswer::Given(borrow)                      => { this.ctx.const_table.piece_behind(&borrow)? }
+            _                                                     => { return Option::None; }
         };
+        return Option::Some(ReportedPlace::At(CodeQuestions::asked_in(this.ctx).place_of(piece)?));
     }
 
     private say(&this, report: &HirReport, message: String, place: Option<ReportedPlace>, help: Option<String>, span: SourceSpan) -> void {
