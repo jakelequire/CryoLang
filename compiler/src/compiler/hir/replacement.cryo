@@ -14,10 +14,10 @@ namespace compiler::hir::replacement;
 import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, FunctionDecl, ItemInPass, Node, NodeInPass, ReceiverForm };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirCarriedAttribute, HirChoiceId, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirItem, HirLocalId, HirLowering, HirMethodCall, HirNodes, HirOrigin, HirOriginal, HirOwner, HirPath, HirPlace, HirSegment,
+    CodeLooking, HirCarriedAttribute, HirChoiceId, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirGivenCode, HirItem, HirLocalId, HirLowering, HirMethodCall, HirNodes, HirOrigin, HirOriginal, HirOwner, HirPath, HirPlace, HirSegment,
     HirSignature, HirTypeId, HirTypeKind, LoweredFunction, LoweredPiece, OwnerId,
 };
-import compiler::names::{ DefId, Res, ResBase, ResSlot, SymbolID, SymbolStr };
+import compiler::names::{ DefId, DefKey, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ NamedParameter };
 import std::collections::hashset::{ HashSet };
 import std::core::mem;
@@ -312,6 +312,116 @@ implement struct HirLowering {
             .at_with_label(this.here(d.name_span), "gives the function another body")
             .also_at(function_.name_span, f"`{name}` is declared without one")
             .help(f"write the attribute above each `{name}` that has a body, in the implementations of the trait"));
+    }
+
+    // ---- The body as code ----
+
+    /// The body that `function_` is written with, as code; none where it has none.
+    ///
+    /// It means what it does in the function, but for the parameters: they are those
+    /// of the function that has the body the code is put in.
+    body_of(mut &this, function_: DefId) -> Option<HirGivenCode> {
+        const declared: DeclarationNode* = DeclarationNode::callable_of(this.declared.declaration_of(function_));
+        if (declared == null || !DeclarationNode::fn_of(declared).has_body()) { return Option::None; }
+        const key: DefKey = this.defs.table_key(function_);
+        const environment: HirEnvironmentId = match (this.bodies_read.get(&key)) {
+            Option::Some(known) if (this.environments.is_body(known, function_)) => { known }
+            _                                                                    => {
+                const around: Option<HirEnvironmentId> = match (this.program.owner_of(key)) {
+                    Option::Some(owner) => { this.declared_in.get(&owner.index) }
+                    Option::None        => { Option::None }
+                };
+                this.environments.open_body(around, function_)
+            }
+        };
+        this.bodies_read.insert(key, environment);
+        return Option::Some(CodeLooking::of_body(DeclarationNode::fn_of(declared).body, &HirPlace::outside(environment)));
+    }
+
+    /// Where lowering stands in code that is put in a body: have the parameters of the
+    /// function whose body the code is, if it is of one, be those of the function that
+    /// is lowered, where an attribute gives that one this body.
+    take_parameters(mut &this) -> void {
+        const function_: DefId = this.environments.body_around(this.place.environment);
+        if (!function_.is_valid() || this.replaced_here() != function_) { return; }
+        const pass: CodePass = this.declared.pass_of(function_);
+        const parameters: &[DeclarationNode*] = &DeclarationNode::fn_of(DeclarationNode::callable_of(this.declared.declaration_of(function_))).parameters;
+        // They are the first of its locals.
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            this.environments.bind(this.place.environment, this.answers.table().binding(pass.of(parameters[i].id)), HirLocalId { index: i as u32 }, 0);
+        }
+    }
+
+    /// Refuse the parameter `symbol`, named `name` at `span`, where it stands in the
+    /// body of its function as code that is put in another function; whether it is one.
+    refuse_parameter_elsewhere(mut &this, symbol: SymbolID, name: SymbolStr, span: SourceSpan) -> boolean {
+        const (function_, within): (DefId, OwnerId) = match (this.body_elsewhere()) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const pass: CodePass = this.declared.pass_of(function_);
+        const declared: DeclarationNode* = DeclarationNode::callable_of(this.declared.declaration_of(function_));
+        const is_parameter: boolean = DeclarationNode::fn_of(declared).parameters.iter()
+            .any((each: DeclarationNode*) -> boolean { return this.answers.table().binding(pass.of(each.id)) == symbol; });
+        if (!is_parameter) { return false; }
+        this.refuse_elsewhere(function_, within, ErrorCode::E0201_UNDEFINED_VARIABLE, f"`{this.intern.resolve(name)}` is a parameter of".into_raw(), "has no value there", span);
+        return true;
+    }
+
+    /// As `refuse_parameter_elsewhere`, for the type parameter `symbol` of the function
+    /// or of what holds it.
+    refuse_type_parameter_elsewhere(mut &this, symbol: SymbolID, name: SymbolStr, span: SourceSpan) -> boolean {
+        const (function_, within): (DefId, OwnerId) = match (this.body_elsewhere()) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const written: OwnerId = this.program.owner_of(this.defs.table_key(function_)).unwrap();
+        if (!this.program.is_in_force(written, symbol) || this.program.is_in_force(within, symbol)) { return false; }
+        const declares: string = if (this.program.owner(written).item.declares_parameter(symbol)) { "a type parameter of" } else { "a type parameter of the type of" };
+        this.refuse_elsewhere(function_, within, ErrorCode::E0203_UNDEFINED_TYPE, f"`{this.intern.resolve(name)}` is {declares}".into_raw(), "is no type there", span);
+        return true;
+    }
+
+    /// As `refuse_parameter_elsewhere`, for `This`, in a function that nothing holds.
+    refuse_this_elsewhere(mut &this, span: SourceSpan) -> boolean {
+        const (function_, within): (DefId, OwnerId) = match (this.body_elsewhere()) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const written: OwnerId = this.program.owner_of(this.defs.table_key(function_)).unwrap();
+        if (this.program.holder_of(written).is_none() || this.program.holder_of(within).is_some()) { return false; }
+        this.refuse_elsewhere(function_, within, ErrorCode::E0203_UNDEFINED_TYPE, "`This` is the type of", "is no type there", span);
+        return true;
+    }
+
+    /// The function whose body, as code, lowering stands in, and the owner that has it
+    /// put in it; none in other code, and where an attribute gives the function that body.
+    private body_elsewhere(&this) -> Option<(DefId, OwnerId)> {
+        const function_: DefId = this.environments.body_around(this.place.environment);
+        if (!function_.is_valid() || this.replaced_here() == function_) { return Option::None; }
+        return Option::Some((function_, this.nodes.within?));
+    }
+
+    /// Refuse what the body of `function_` names at `span`, where that body is put in
+    /// `within`: `is` says what it is, `lacks` what it has none of there.
+    private refuse_elsewhere(mut &this, function_: DefId, within: OwnerId, code: ErrorCode, is: string, lacks: string, span: SourceSpan) -> void {
+        // That the body is put there is the one mistake, whatever else it names.
+        if (this.refused_bodies.iter().any((known: (DefId, OwnerId)) -> boolean { return known.0 == function_ && known.1 == within; })) { return; }
+        this.refused_bodies.push((function_, within));
+        const of: string = this.intern.shown(this.defs.leaf_of(function_));
+        const into: &HirItem = &this.program.owner(within).item;
+        this.ctx.diagnostics.emit(Diagnostic::error(code, f"{is} `{of}`, whose body is put in `{this.intern.resolve(into.name)}`").at_with_label(this.here(span), lacks)
+            .also_at(into.name_span, f"the body of `{of}` is put in this function")
+            .help(f"the body of `{of}` may stand in the body that `#replace` gives `{of}`; elsewhere, call `{of}`"));
+    }
+
+    /// The function that an attribute gives the body that is lowered; invalid in any
+    /// other body.
+    private replaced_here(&this) -> DefId {
+        return match (this.nodes.original) {
+            Option::Some(original) => { this.declared_as(this.program.owner_of(this.defs.table_key(original.definition)).unwrap()) }
+            Option::None           => { DefId::invalid() }
+        };
     }
 
     // ---- The attribute around code ----

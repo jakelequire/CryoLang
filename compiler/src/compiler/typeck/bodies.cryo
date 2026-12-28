@@ -9,12 +9,12 @@
 
 namespace compiler::typeck::bodies;
 
-import compiler::ast::{ ReceiverForm };
+import compiler::ast::{ CodeKind, ReceiverForm };
 import compiler::declarations::{ OpaqueResult, TypeBounds };
 import compiler::diag::{ CheckAround, DiagnosticSnapshot, SourceSpan };
 import compiler::typeck::{
     FunctionVersion, InstanceParts,
-    HeldPiece, BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, GivenByRun, GivenTo, LiteralRules, ReceiverUse, RunningCode, TypeckResults, WaitingExpression,
+    HeldPiece, BodyRefusals, BoundedArgument, CompilationContext, DeclaredType, DeclaredValue, DroppedAtEnd, GivenByRun, GivenTo, LiteralRules, ReceiverUse, RunningCode, TypeckResults, WaitingExpression,
 };
 import compiler::hir::{
     HirArrayLength, HirAssembly, HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirExtent, HirField, HirItemKind, HirLocal, HirLocalKind,
@@ -188,8 +188,6 @@ type struct BodyChecker {
         ctx.versions.begin(id);
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         const lacking: i64 = ctx.const_table.times_lacking;
-        // A form writes what the function does.
-        if (form.is_none()) { TypeBounds::of(ctx, program).body(id, scope); }
         const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
         mut check: BodyChecker = BodyChecker::of(ctx, program, &checker, id, scope);
         match (&owner.item.kind) {
@@ -208,6 +206,9 @@ type struct BodyChecker {
             HirItemKind::Form(choice)                                            => { check.form_among_items(choice); }
             _                                                                    => { }
         }
+        // What a type is made of may be what the check of the body says.  A form writes what
+        // the function does.
+        if (form.is_none()) { TypeBounds::of(ctx, program).body(id, &check.scope); }
 
         for (held in check.code_held) {
             const holds: &HirExpression = owner.expression(held);
@@ -286,27 +287,33 @@ type struct BodyChecker {
         if (!completes || this.has_undecided_end) { return; }
         if (this.owner.item.original.is_some() && this.refusals.requires_return(this.returned)) {
             this.refusals.given_body_without_value(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.owner.item.definition)), this.owner.item.span, this.returned,
-                this.owner.expression(body).span, this.last_original(body));
+                this.owner.expression(body).span, this.dropped_at_end(body));
             return;
         }
         this.refuse_missing_return(f"function `{this.ctx.resolve_str(this.owner.item.name)}`", this.owner.item.span, this.returned, body);
     }
 
-    /// Where `#original()` is, the last statement of `body`; no location for any other.
-    private last_original(&this, body: HirExpressionId) -> SourceSpan {
-        const last: Option<HirStatementId> = match (&this.owner.expression(body).kind) {
-            HirExpressionKind::Block(block) if (!block.statements.is_empty()) => { Option::Some(block.statements[block.statements.length() - 1]) }
-            _                                                                 => { Option::None }
+    /// What the last statement of `body` drops, where that is what was most likely meant
+    /// as its value.
+    private dropped_at_end(&this, body: HirExpressionId) -> DroppedAtEnd {
+        const last: HirStatementId = match (&this.owner.expression(body).kind) {
+            HirExpressionKind::Block(block) if (!block.statements.is_empty()) => { block.statements[block.statements.length() - 1] }
+            _                                                                 => { return DroppedAtEnd::Other; }
         };
-        if (last.is_none()) { return SourceSpan::none(); }
-        return match (&this.owner.statement(last.unwrap()).kind) {
-            HirStatementKind::Expression(value) => {
-                match (&this.owner.expression(value).kind) {
-                    HirExpressionKind::Original(_) => { this.owner.expression(value).span }
-                    _                              => { SourceSpan::none() }
-                }
-            }
-            _                                   => { SourceSpan::none() }
+        const value: HirExpressionId = match (&this.owner.statement(last).kind) {
+            HirStatementKind::Expression(value) => { value }
+            _                                   => { return DroppedAtEnd::Other; }
+        };
+        const span: SourceSpan = this.owner.expression(value).span;
+        match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Original(_) => { return DroppedAtEnd::Original(span); }
+            _                              => { }
+        }
+        const given: Type* = this.ctx.type_arena.lookup(this.results.type_of(value));
+        const kind: Option<CodeKind> = if (given == null) { Option::None } else { given.code_kind() };
+        return match (kind) {
+            Option::Some(code) if (code.meant_as_value(this.ctx.source_text(span)) != "") => { DroppedAtEnd::Code(span, code) }
+            _                                                                            => { DroppedAtEnd::Other }
         };
     }
 

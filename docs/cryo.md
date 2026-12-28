@@ -1716,7 +1716,7 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 |---|---|
 | `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `has(![name])`, `get(![name])` |
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `has(![name])`, `get(![name])` |
-| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has(![name])`, `get(![name])` |
+| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
@@ -7415,6 +7415,53 @@ function main() -> i32 { return exact() + both() - 15; }
 ```
 
 **Several of them.** They replace in the order they are written, so `#original()` of a lower one calls what the one above it left, and the lowest runs first: `both` gives `5 * 2 + 1`.
+
+**Changing the body.** `target.body` is the body the function is written with, as a `#block`. It can be looked at and changed like any other piece of code ([section 3.3](#33-looking-at-the-program)), and `($target.body)` puts it in the new one, where it reaches the function's own parameters by their names:
+
+```cryo
+import std::fmt;
+
+/// Prints each statement of the function before it runs.
+macro ![stepped] on target: #function {
+    #replace target {
+        #for (each in target.body.statements) {
+            fmt::println(f"{target.name}: {each.text()}");
+            $each;
+        }
+    }
+}
+
+/// `code` with each number in it a hundred times as large.
+function with_hundreds(code: #block) -> #block {
+    mut changed = code;
+    for (part in code.expressions) {
+        if (part.is_literal()) { changed.replace(part, #expression ($part * 100)); }
+    }
+    return changed;
+}
+macro ![in_cents] on target: #function { #replace target { #with_hundreds(target.body); } }
+
+![stepped]
+function area(mut width: i32, height: i32) -> i32 {
+    width *= height;
+    return width + 1;
+}
+
+![in_cents]
+function price(count: i32) -> i32 { return count * 3; }
+
+function main() -> i32 { return area(2, 3) + price(1) - 307; }
+```
+
+`area` prints `area: width *= height;` and then `area: return width + 1;`, and `price(1)` is `300`.
+
+- A `return` in the body leaves the function, so nothing the attribute writes after `($target.body)` runs once it is reached. To do something with the result, call `#original()`.
+- Statements put one by one, as in `stepped`, are each a block of their own: a variable that one of them declares is not known in the next (`E0201`). `($target.body)` keeps them together.
+- The names in the body mean what they mean where the function is written, and those of the attribute what they mean in the attribute: neither sees the variables of the other.
+- `target.body` is the body as it is written, also where an attribute above has replaced it. One that uses it in place of `#original()` therefore leaves out what the attribute above does.
+- `target.body;` is the piece of code and does nothing. What runs is `($target.body)`, in parentheses, since `$target` alone puts the function's name.
+- A method that a trait only asks for, and a function of an `extern` block, have no body. `has_body()` says so, and `body` is refused there (`E0650`).
+- The body may be put in another function only where it names nothing of its own: a parameter has no value there (`E0201`), and a type parameter or `This` is no type there (`E0203`).
 
 A stack trace and a debugger show both functions, the one that was as `f$original`. `cryo expand` prints the new body in the function's place and the old one after it, by a name that nothing in the file has.
 

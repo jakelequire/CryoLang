@@ -11,11 +11,11 @@ import compiler::ast::{ CodeKind, CodeQuestion, InsertedPart, ListKind };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirRun, HirSegment, HirStanding };
 import compiler::lex::{ Lexer, TokenType };
-import compiler::names::{ DefId, SymbolStr };
+import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::parser::{ Parser };
 import compiler::resolver::{ InsertedAs, NameOwner };
 import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, InsertedInPlace, InsertedRun };
-import compiler::types::{ CompileTimeValue, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeValue, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ Keyword };
 import std::collections::string::{ String };
 
@@ -144,7 +144,7 @@ implement struct BodyChecker {
             InsertedRun::Text(_) => { "a text" }
             InsertedRun::Piece   => {
                 match (this.piece_given(run)) {
-                    Option::Some(CodeValue::Type(named)) | Option::Some(CodeValue::Declared(named)) => { return this.in_version(named); }
+                    Option::Some(CodeValue::Type(named)) | Option::Some(CodeValue::Declared(named)) => { return this.type_in_force(this.in_version(named), run, called); }
                     Option::Some(piece)                  => { this.what_it_is(piece) }
                     Option::None                         => { return TypeRef::invalid(); }
                 }
@@ -164,6 +164,41 @@ implement struct BodyChecker {
             _            => { refusal }
         });
         return TypeRef::invalid();
+    }
+
+    /// `named`, which `run` inserts and `called` gives; invalid, and refused, where it is
+    /// written with a type parameter that is not in force here.
+    private type_in_force(&this, named: TypeRef, run: HirExpressionId, called: HirExpressionId) -> TypeRef {
+        const unknown: SymbolStr = match (this.parameter_elsewhere(named, &this.scope.in_force())) {
+            Option::Some(found) => { found }
+            Option::None        => { return named; }
+        };
+        const name: string = this.ctx.resolve_str(unknown);
+        const written: string = this.ctx.source_text(this.owner.expression(called).span);
+        const shown: string = this.ctx.type_arena.resolve_display_name(named);
+        const what: string = if (shown == name) { f"`{written}` is `{name}`".into_raw() } else { f"`{written}` is `{shown}`, written with `{name}`".into_raw() };
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, f"{what}, a type parameter that is not declared here")
+            .at_with_label(this.owner.expression(run).span, f"`{name}` is no type here")
+            .help(f"`{name}` stands for a type only in what declares it"));
+        return TypeRef::invalid();
+    }
+
+    /// The name of a type parameter that `named` is written with and that is none of
+    /// `in_force`.
+    private parameter_elsewhere(&this, named: TypeRef, in_force: &[GenericBinding]) -> Option<SymbolStr> {
+        const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(named);
+        if (parameter != null) {
+            const is_known: boolean = !parameter.param_sym.is_valid() || in_force.iterate_references().any((each: &GenericBinding) -> boolean {
+                const given: GenericParamType* = this.ctx.type_arena.generic_param_or_null(each.ty);
+                return each.sym == parameter.param_sym || (given != null && given.param_sym == parameter.param_sym);
+            });
+            return if (is_known) { Option::None } else { Option::Some(parameter.param_name) };
+        }
+        for (mut i: i64 = 0; i < this.ctx.type_arena.part_count(named); i++) {
+            const found: Option<SymbolStr> = this.parameter_elsewhere(this.ctx.type_arena.part_at(named, i), in_force);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
     }
 
     /// Whether a `#` runs `run`, and not a `$` that inserts what it gives.
