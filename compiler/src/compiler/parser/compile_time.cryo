@@ -9,12 +9,12 @@ import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
     annotation_span, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction,
-    CompileTimeIf, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems,
-    InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, NameOfPass, Node, NodeNumbering, NodeRun, PastedAnnotation,
+    CompileTimeIf, DeclarationNode, DeclKind, DestructureDecl, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedInItems,
+    InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, NamedArgumentExpr, NameInPass, NameOfPass, NamesSpelled, Node, NodeNumbering, NodeRun, PastedAnnotation,
     Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl,
     TypeAliasDecl, TypeAnnotation, VarDecl, Visibility, WrittenName,
 };
-import compiler::parser::{ BlockUse, CodeOutsideBodies, ForInHeader, GenericParameterList, ItemOpened, MembersOfCode, Parser, ReadName };
+import compiler::parser::{ BlockUse, CodeOutsideBodies, ForInHeader, GenericParameterList, ItemOpened, MembersOfCode, NameInBody, Parser, ReadName };
 import std::core::intrinsics;
 import std::core::mem;
 import std::fmt::display::{ Display };
@@ -819,7 +819,7 @@ implement struct Parser {
     note_inserted_name(mut &this, name: &ReadName, part: InsertedPart) -> void {
         const inserted: ExpressionNode* = name.name.inserted(CodePass::as_written());
         if (inserted == null) { return; }
-        if (this.in_form_items || part == InsertedPart::Variant) {
+        if ((this.in_form_items && !this.is_of_body(inserted)) || part == InsertedPart::Variant) {
             this.inserted_names.push(InsertedInItems { inserted: inserted, part: part });
             return;
         }
@@ -829,7 +829,40 @@ implement struct Parser {
 
     /// Keep `name`, which a path in an expression or a pattern begins with, when `$`
     /// inserts it: a type, or in items a text that names one, which they wait for.
-    note_path_head(mut &this, name: &ReadName) -> void { if (this.in_form_items) { this.note_inserted_name(name, InsertedPart::Type); } }
+    note_path_head(mut &this, name: &ReadName) -> void {
+        const inserted: ExpressionNode* = name.name.inserted(CodePass::as_written());
+        if (this.in_form_items && inserted != null && !this.is_of_body(inserted)) { this.note_inserted_name(name, InsertedPart::Type); }
+    }
+
+    /// Whether `inserted` reads a name that a `#const` or a `#for` in the body around
+    /// it declares: the items the body is in do not know it, and wait for none of it.
+    private is_of_body(&this, inserted: ExpressionNode*) -> boolean {
+        if (this.names_in_bodies.is_empty()) { return false; }
+        for (read in NamesSpelled::in_expression(inserted).iter()) {
+            for (known in this.names_in_bodies.iterate_references()) { if (known.name == read) { return true; } }
+        }
+        return false;
+    }
+
+    /// Keep the names that `declared`, a `#const` or what a `#for` names, gives in
+    /// the body the cursor is in; nothing outside every body.
+    private keep_names_of(mut &this, declared: DeclarationNode*) -> void {
+        if (this.scope_depth == 0 || declared == null) { return; }
+        const one: VarDecl* = DeclarationNode::var_of(declared);
+        const several: DestructureDecl* = DeclarationNode::destructure_of(declared);
+        if (one != null) { this.names_in_bodies.push(NameInBody { name: one.name.spelling(CodePass::as_written()), depth: this.scope_depth }); }
+        if (several == null) { return; }
+        for (bound in several.bindings.iterate_references()) {
+            this.names_in_bodies.push(NameInBody { name: bound.local_name.spelling(CodePass::as_written()), depth: this.scope_depth });
+        }
+    }
+
+    /// Forget the names declared in more than `depth` scopes.
+    forget_names_past(mut &this, depth: int) -> void {
+        mut count: i64 = this.names_in_bodies.length();
+        while (count > 0 && this.names_in_bodies[count - 1].depth > depth) { count -= 1; }
+        this.names_in_bodies.truncate(count);
+    }
 
     /// Whether `.name` is at the cursor.
     at_member_access(&this) -> boolean { return this.check(TokenType::Period) && this.member_name_length(1) == 1; }
@@ -1319,6 +1352,8 @@ implement struct Parser {
         const inserted: i64 = this.inserted_names.length();
         const code: i64 = this.code_outside_bodies.length();
         const (in_items, is_read_again): (boolean, boolean) = (this.in_form_items, this.is_read_again);
+        mut around: [NameInBody] = [];
+        mem::swap(&around, &this.names_in_bodies);
         this.scope_depth = 0;
         this.in_form_items = true;
         this.is_read_again = true;
@@ -1341,6 +1376,7 @@ implement struct Parser {
         while (this.derived_implementations.length() > 0) { this.derived_implementations.pop(); }
         this.waits_for_members = false;
         this.scope_depth = depth;
+        mem::swap(&around, &this.names_in_bodies);
         this.in_form_items = in_items;
         this.is_read_again = is_read_again;
         this.unavailable_forms.truncate(unavailable);
@@ -2472,6 +2508,7 @@ implement struct Parser {
             const name: string = constant.name.text(this.ctx.intern_table, CodePass::as_written());
             this.report_invalid_at(ErrorCode::E0248_CONSTANT_WITHOUT_VALUE, f"the constant `{name}` has no value; write one, `#const {name} = value;`", declared.span);
         }
+        this.keep_names_of(declared);
         return declared;
     }
 
@@ -2588,9 +2625,12 @@ implement struct Parser {
             this.ctx.diagnostics.emit(diag.help_with_example("name each item, and give the list after `in`", "#for (slot in 0..8) { ... }"));
             while (!this.check(TokenType::LBrace) && !this.check(TokenType::RBrace) && !this.is_at_end()) { this.advance(); }
         }
-        return new CompileTimeForm::For(new CompileTimeFor {
-            binding: binding, collection: collection, header: repeated, body: this.parse_form_entries(list, start),
-        });
+        const around: i64 = this.names_in_bodies.length();
+        // Members are in the item that has them, and wait for a name it repeats them by.
+        if (!list.is_members()) { this.keep_names_of(binding); }
+        const body: FormEntries = this.parse_form_entries(list, start);
+        this.names_in_bodies.truncate(around);
+        return new CompileTimeForm::For(new CompileTimeFor { binding: binding, collection: collection, header: repeated, body: body });
     }
 
     /// Parse `return value;` of the form begun at `start`; the cursor is at its
