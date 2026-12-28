@@ -5245,7 +5245,7 @@ implement enum Outcome<T, E> {
 
 `Outcome`'s parameters `<T, E>` are fixed by the type; `map` introduces an additional `<U>`.
 
-**Naming the enclosing type.** Inside an implement block (a trait's included) or a type body, generic or not, `This` is the enclosing type with its own parameters as arguments, so `This::of(..)` in `implement struct Pair<T>` means `Pair<T>::of(..)`, and a parameter typed `&This` there is `&Pair<T>`: on a `Pair<i32>` it takes a `&Pair<i32>`. A generic type's bare name written there without arguments, `Pair::of(..)`, infers its arguments from the call:
+**Naming the enclosing type.** Inside an implement block (a trait's included) or a type body, generic or not, `This` is the enclosing type with its own parameters as arguments, so `This::of(..)` in `implement struct Pair<T>` means `Pair<T>::of(..)`, and a parameter typed `&This` there is `&Pair<T>`: on a `Pair<i32>` it takes a `&Pair<i32>`. A generic type's bare name written there without arguments, `Pair::of(..)`, infers its arguments from the call. The types a declaration writes for its own fields, and for what its variants hold, read `This` the same way, so a node may write `next: This*;` and a buffer `data: [u8; This::SIZE];`:
 
 ```cryo
 type struct Pair<T> { a: T; b: T; }
