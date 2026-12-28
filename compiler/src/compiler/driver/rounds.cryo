@@ -13,6 +13,11 @@
 /// value of a variant.  That item waits until what the code names is declared,
 /// and the code runs just before the item is.
 ///
+/// A form may also leave an `import`: the module it names is brought in before
+/// the round after it, with items of its own, and is there for that round as the
+/// modules are that a file imports.  A module that only a form not chosen names
+/// is never looked for.
+///
 /// A program with no form among its items, and no code that runs outside the
 /// bodies of its functions, has one round, the last.
 
@@ -20,10 +25,10 @@ namespace compiler::driver::rounds;
 
 import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, NamesToCome, Node, NodeInPass, ProgramNode };
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
-import compiler::driver::{ CompilerInstance, CompileTimeRuns, RoundNeed, RoundOrder };
+import compiler::driver::{ CompilerInstance, CompileTimeRuns, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
-import compiler::resolver::{ AskedName, GivenBlock, GivenNames, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
+import compiler::resolver::{ AskedName, GivenBlock, GivenNames, LeftLine, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
 import std::core::cmp::{ Ordering };
@@ -102,6 +107,8 @@ type enum RoundKind {
 
 type struct Rounds {
     ctx:     mut CompilationContext*;
+    /// The modules, which a line that a form leaves may add to.
+    modules: mut ProgramModules*;
     program: mut HirProgram*;
     /// What runs the code that decides a form.
     runs:    mut CompileTimeRuns*;
@@ -110,6 +117,9 @@ type struct Rounds {
     stamps:  mut StampCheck*;
     /// What is not lowered yet.
     next:    [RoundItems];
+    /// The `import` and `export` lines that forms left, which are read again in each
+    /// round, and lowered in the last.
+    lines:   [RoundItems];
     /// The forms lowered that hold a call which is given a block.
     calls:   [RoundItems];
     /// The blocks that wait for a name in them, by the block's node, and each such
@@ -140,10 +150,10 @@ type struct Rounds {
     before:        DiagnosticSnapshot;
     in_forms:      u32;
 
-    static of(ctx: mut CompilationContext*, program: mut HirProgram*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*,
+    static of(ctx: mut CompilationContext*, modules: mut ProgramModules*, program: mut HirProgram*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*,
               stamps: mut StampCheck*) -> Rounds {
         return Rounds {
-            ctx: ctx, program: program, runs: runs, checked: checked, stamps: stamps, next: [], calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
+            ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], lines: [], calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
             undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), in_forms: 0,
@@ -153,18 +163,7 @@ type struct Rounds {
     /// Resolve, lower and declare every item of the program, the names of whose
     /// files are declared; whether what they declare can be judged.
     run(mut &this) -> boolean {
-        const count: u32 = this.ctx.module_graph.module_count();
-        this.declared.resize(count as i64, 0);
-        for (mut i: u32 = 0; i < count; i++) {
-            if (this.ctx.module_graph.get_module_ast(i) != null) { this.program.open_module(i, this.ctx.module_graph.get_module(i as i64).def); }
-        }
-        for (module_index in this.ctx.module_graph.topo_order.iter()) {
-            const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
-            if (written != null) {
-                const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, pass: CodePass::as_written(), put: null };
-                this.next.push(RoundItems { place: place, within: [], items: OpenItem::each_of(&written.items()) });
-            }
-        }
+        this.open_modules();
         mut kind: RoundKind = RoundKind::Strict;
         loop {
             const is_stuck: boolean = kind == RoundKind::Last;
@@ -182,6 +181,7 @@ type struct Rounds {
                 NameResolutionPass::enter(this.ctx.names, module_index);
                 if (!NameResolutionPass::bind_exports(this.ctx.names, unknown).success) { return false; }
             }
+            this.bind_lines(kind, unknown);
             this.resolve(kind, unknown);
             // A written name that was neither answered nor refused is a defect
             // of the name layer.  It is reported here, where it happened: a
@@ -194,7 +194,9 @@ type struct Rounds {
             const added: [AddedItems] = this.added();
             if (!this.declare(&added, !is_stuck)) { return false; }
             if (kind == RoundKind::Last) { break; }
+            const decided_from: i64 = this.next.length();
             this.decide(&added);
+            if (!this.bring_in(this.take_lines(decided_from))) { return false; }
             kind = if (!added.is_empty()) { RoundKind::Strict } else {
                 if (kind == RoundKind::Strict) { RoundKind::GivenConstants } else { RoundKind::Last }
             };
@@ -209,6 +211,65 @@ type struct Rounds {
             return false;
         }
         return true;
+    }
+
+    /// Open each module declared since, whose items are resolved next.
+    private open_modules(mut &this) -> void {
+        const from: i64 = this.declared.length();
+        const count: i64 = this.ctx.module_graph.module_count() as i64;
+        this.declared.resize(count, 0);
+        for (mut i: i64 = from; i < count; i++) { this.program.open_module(i as u32, this.ctx.module_graph.get_module(i).def); }
+        for (module_index in this.ctx.module_graph.topo_order.iter()) {
+            if ((module_index as i64) < from) { continue; }
+            const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
+            const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, pass: CodePass::as_written(), put: null };
+            this.next.push(RoundItems { place: place, within: [], items: OpenItem::each_of(&written.items()) });
+        }
+    }
+
+    /// Take the `import` and `export` lines out of what is next, from the one at `from`
+    /// on, which forms left there.
+    private take_lines(mut &this, from: i64) -> [RoundItems] {
+        mut taken: [RoundItems] = [];
+        for (mut m: i64 = from; m < this.next.length(); m++) {
+            const held: mut RoundItems* = &this.next[m];
+            mut items: [OpenItem] = [];
+            mem::swap(&items, &held.items);
+            mut lines: [OpenItem] = [];
+            for (open in items) { if (DeclarationNode::import_of(open.item.as_decl()) == null) { held.items.push(open); } else { lines.push(open); } }
+            if (!lines.is_empty()) { taken.push(RoundItems { place: held.place, within: held.within.clone(), items: lines }); }
+        }
+        return taken;
+    }
+
+    /// Bring in the modules that `lines` name, which forms left; whether each was
+    /// found and declared.
+    private bring_in(mut &this, lines: [RoundItems]) -> boolean {
+        if (lines.is_empty()) { return true; }
+        mut left: [LeftLine] = [];
+        for (held in lines.iterate_references()) {
+            for (open in held.items.iterate_references()) { left.push(LeftLine { module_index: held.place.module_index, line: open.item.as_decl(), pass: held.place.pass, put: held.place.put }); }
+        }
+        for (held in lines) { this.lines.push(held); }
+        if (!this.modules.bring_in(&left)) { return false; }
+        this.ctx.names.left_lines.append(&left);
+        this.ctx.pasting.lowering.open_modules();
+        this.open_modules();
+        return true;
+    }
+
+    /// Bind what the lines that forms left bring in, before any name is resolved that
+    /// may be one of theirs.  In the last round they are lowered as other items are.
+    private bind_lines(mut &this, kind: RoundKind, unknown: UnknownName) -> void {
+        for (mut m: i64 = 0; m < this.lines.length(); m++) {
+            const held: mut RoundItems* = &this.lines[m];
+            NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+            NameResolutionPass::resolve_items(this.ctx.names, &held.items, held.place.names, held.place.pass, held.place.put, unknown, false);
+        }
+        if (kind != RoundKind::Last) { return; }
+        mut bound: [RoundItems] = [];
+        mem::swap(&bound, &this.lines);
+        for (held in bound) { this.next.push(held); }
     }
 
     /// Put the items of each module in the order they are written, whichever round

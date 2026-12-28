@@ -1493,7 +1493,7 @@ function main() -> i32 {
 
 In a build for another machine, `target::OS` written in the condition is that machine's. A function the condition calls runs on the machine that compiles, and reads its own machine's there, so give it the system as an argument: `#if (is_supported(target::OS))`. The same holds for every constant that a platform gate chooses ([section 3.1](#31-running-code-while-compiling)).
 
-What is chosen is declared as though it were written there without the braces: the whole file may use it, above and below, and so may every file that imports it. A global is computed in its place among the others ([section 3](#3-variables-and-constants)), whichever way it was chosen. What is not chosen is not declared, and none of its names are looked up, so it may name what only the other case has. A name that only a branch which was not chosen declares is refused where it is used, with a note at that branch. The braces hold declarations of a file, and an `#if` in them is decided once the one around it is; `import` in them is refused (`E0120`).
+What is chosen is declared as though it were written there without the braces: the whole file may use it, above and below, and so may every file that imports it. A global is computed in its place among the others ([section 3](#3-variables-and-constants)), whichever way it was chosen. What is not chosen is not declared, and none of its names are looked up, so it may name what only the other case has. A name that only a branch which was not chosen declares is refused where it is used, with a note at that branch. The braces hold declarations of a file, and an `#if` in them is decided once the one around it is. An `import` in them reads its file only where it is chosen ([section 13.3](#133-imports)).
 
 The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
 
@@ -2086,7 +2086,7 @@ function main() -> i32 {
 
 A name that is put together stands wherever a declaration writes one: as the name of a function, a constant, a global, a type, a trait or a macro, of a parameter's or a field's type, of what an `implement` block is for, and of a trait. A word of the language is such a name only where a written one may be: a member may be called `type`, and a constant may not (`E0111`). In a declaration a type may be named by a text too, as `($name + "_left")` is one. `$T` is the type itself, and an `implement` block for it is written as one for that type is, with `struct`, `enum` or `union` before one that is declared so.
 
-All that a pass declares may be used by the whole file, above and below, by the other passes and by every file that imports it, and what is written in the declaration, the bodies of its functions included, reads the item of its pass. A name that is the same in two passes is declared twice, and is refused as two such declarations are (`E0205`, `E0206`, `E0207`, `E0308`). The items may be other `#for`s and `#if`s, decided in each pass; `import` among them is refused (`E0120`). What a `#for` goes through may call the program's own functions and read its constants, as the condition of an `#if` there may, and not what the `#for` itself declares. An error in what a pass declares says which pass it is.
+All that a pass declares may be used by the whole file, above and below, by the other passes and by every file that imports it, and what is written in the declaration, the bodies of its functions included, reads the item of its pass. A name that is the same in two passes is declared twice, and is refused as two such declarations are (`E0205`, `E0206`, `E0207`, `E0308`). The items may be other `#for`s and `#if`s, decided in each pass, and `import`s, whose paths and names a pass may put together ([section 13.3](#133-imports)). What a `#for` goes through may call the program's own functions and read its constants, as the condition of an `#if` there may, and not what the `#for` itself declares. An error in what a pass declares says which pass it is.
 
 **Repeating members.** A `#for` stands among the members of a type, a trait, an `implement` block or an `extern` block too, and leaves there what its braces hold once for each item:
 
@@ -5827,6 +5827,29 @@ function main() -> i32 {
     return n - t.id - 1;
 }
 ```
+
+**Imports that code chooses.** An `import` or an `export` stands in the braces of an `#if` or a `#for` among the declarations of a file, and in the code that a macro's call or a `#` call puts there. It does what the same line does in the file: the whole file may use what it names, above and below, and an `export` offers its names to whoever imports the file.
+
+```cryo
+import std::target;
+import std::target::{ Os };
+
+const DRIVERS: [string; 2] = ["disk", "net"];
+
+#if (target::OS == Os::Windows) { import Main::windows::{ open_file }; } #else { import Main::unix::{ open_file }; }
+
+#for (name in DRIVERS) { import Main::drivers::$name::{ open as ($"open_" + name) }; }    // open_disk, open_net
+
+macro uses_maps() { import std::collections::hashmap::{ HashMap }; }
+uses_maps!();
+```
+
+A file is read when a line that is chosen names it, and one that no such line names is not read at all: what is wrong in it is not said, and it may be missing. Where a line that is chosen names no module, or a name the module does not offer, that is refused as in the file (`E0500`, `E0502`), with where the code comes from. A name that only a branch which was not chosen imports is refused where it is used, with a note at that branch.
+
+- `$` inserts any name of the line: a part of the path, an entry of the braces or what follows `as`. Each is one name, and a path of several is written with a `::` between them.
+- Code that asks about a name waits for an `#if` or a `#for` that imports it, as it waits for one that declares it ([section 3.1](#31-running-code-while-compiling)), and asks once the module is there with what it implements.
+- Code that a call puts in a file may import what the file, or the same code called before, imports already. Two lines that the file writes itself are refused then (`E0243`), in an `#if` too.
+- A `module` line stands in no braces and in no code (`E0111`): it says what the package is made of, which is known before any code runs. None of the three lines stands in a function's body (`E0111`).
 
 ### 13.4 Visibility
 

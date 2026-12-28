@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftLine, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
@@ -4182,6 +4182,26 @@ type struct NameResolver {
         return SymbolID::invalid();
     }
 
+    /// Bind `imported`, which names the declaration `target`, in the current scope as
+    /// `Resolver::declare_import` does, and in the code that the line is in.
+    private bind_import(mut &this, imported: Symbol, target: SymbolID, explicit: boolean, check_repeat: boolean) -> SymbolID {
+        this.resolver.show_import(&imported, target, explicit, this.put);
+        return this.resolver.declare_import(imported, target, explicit, check_repeat);
+    }
+
+    /// Bind `alias`, which names a module, in the current scope and in the code that
+    /// the line is in.
+    private bind_module(mut &this, alias: Symbol) -> void {
+        this.resolver.show_import(&alias, SymbolID::invalid(), true, this.put);
+        this.resolver.declare(alias);
+    }
+
+    /// Whether a line may bring in `target` although the import binding `first` does:
+    /// code that a call puts somewhere imports what it needs, which may be there.
+    private may_import_again(&this, first: SymbolID, target: SymbolID) -> boolean {
+        return this.put != null && this.resolver.declaration_of(first) == this.resolver.declaration_of(target);
+    }
+
     /// Binds what an `import` - or an `export` - names into the current scope.
     ///
     /// An export is deliberately NOT branched on here.  It grants an importer
@@ -4453,7 +4473,7 @@ type struct NameResolver {
                     const import_sym: Symbol = Symbol::import_sym(
                         id, export_sym.name, this.resolver.current_scope,
                         decl.span, export_sym.source_module, export_sym.def);
-                    this.resolver.declare_import(import_sym, this.resolver.declaration_of(exports[i]), false, false);
+                    this.bind_import(import_sym, this.resolver.declaration_of(exports[i]), false, false);
                     this.note_bound(decl, 0, exports[i]);
                 }
             }
@@ -4481,7 +4501,7 @@ type struct NameResolver {
                     const rimp: Symbol = Symbol::import_sym(
                         rid, rx_sym.name, this.resolver.current_scope,
                         decl.span, rx_sym.source_module, rx_sym.def);
-                    this.resolver.declare_import(rimp, this.resolver.declaration_of(rx_exports[re]), false, false);
+                    this.bind_import(rimp, this.resolver.declaration_of(rx_exports[re]), false, false);
                     this.note_bound(decl, 0, rx_exports[re]);
                 }
             }
@@ -4587,10 +4607,10 @@ type struct NameResolver {
                         // A name an earlier explicit import already brought in,
                         // in this declaration's namespace, binds nothing and is
                         // refused here: the first import stays the name's.
-                        const first: SymbolID = this.resolver.declare_import(import_sym, offered[k], true, done == 0);
+                        const first: SymbolID = this.bind_import(import_sym, offered[k], true, done == 0);
                         if (offers_alias && !first.is_valid()) { this.resolver.export_symbol(id); }
                         mut now: i32 = 1;
-                        if (first.is_valid()) {
+                        if (first.is_valid() && !this.may_import_again(first, offered[k])) {
                             now = 2;
                             if (!refused_twice) {
                                 this.refuse_repeated_import(bind_as, decl.span, first,
@@ -4672,11 +4692,20 @@ type struct NameResolver {
                             sub_alias_id, alias, this.resolver.current_scope,
                             decl.span, sub_module, this.ctx.module_graph.get_module(sub_idx).def);
                         if (node.is_export) { sub_alias.visibility = SymbolVisibility::Public; }
-                        this.resolver.declare(sub_alias);
+                        this.bind_module(sub_alias);
                         if (node.is_export) { this.resolver.export_symbol(sub_alias_id); }
                     }
                 }
             }
+        }
+
+        // A path that starts with the name of a module is answered by what the
+        // module it is written in imports, which for code that a call put here is
+        // not this one: the code is given the name.
+        if (node.style == ImportStyle::Module && !node.has_alias() && !is_read_again) {
+            const plain: Symbol = Symbol::import_sym(SymbolID::invalid(), node.path_segments[node.path_segments.length() - 1], this.resolver.current_scope,
+                decl.span, imported, this.ctx.module_graph.get_module(imported_idx).def);
+            this.resolver.show_import(&plain, SymbolID::invalid(), true, this.put);
         }
 
         // Handle aliased imports
@@ -4693,7 +4722,7 @@ type struct NameResolver {
             // `export M as V;` offers the alias: an importer of this module
             // is offered `V`, naming the module `M`.
             if (node.is_export) { alias_sym.visibility = SymbolVisibility::Public; }
-            this.resolver.declare(alias_sym);
+            this.bind_module(alias_sym);
             if (node.is_export) { this.resolver.export_symbol(alias_id); }
         }
     }
@@ -6053,23 +6082,45 @@ type struct NameResolutionPass {
     static bind_exports(ctx: mut NameContext*, unknown: UnknownName) -> PassResult {
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         ctx.install_prelude_modules();
-        const root: ProgramNode* = ctx.source.tree;
-        if (root == null) { return PassResult::ok(); }
         if (ctx.source.active_module_index >= 0
             && ctx.source.active_module_index < ctx.module_graph.modules.length() as i64) {
             const mod_info: ModuleInfo* = &ctx.module_graph.modules[ctx.source.active_module_index];
             if (mod_info.declares_namespace()) { ctx.resolver.set_module(mod_info.path()); }
         }
-        mut resolver: NameResolver = NameResolver::new(ctx);
-        resolver.unknown = unknown;
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const exported: Option<(DeclarationNode*, ImportDecl*)> = NameResolutionPass::export_line(root.statements[i]);
-            match (exported) {
-                Option::Some((decl, node)) => { resolver.process_import(decl, node); }
-                Option::None               => { }
-            }
+        for (exported in NameResolutionPass::export_lines(ctx, ctx.source.active_module_index as u32).iterate_references()) {
+            NameResolutionPass::bind_line(ctx, exported.line, exported.pass, exported.put, unknown);
         }
         return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// Bind what the line `line` brings in, which stands in the module stood in, in
+    /// `pass`: for that module, and where it is in code that `put` says a call put
+    /// there, for that code and what is around it.
+    private static bind_line(ctx: mut NameContext*, line: DeclarationNode*, pass: CodePass, put: PutCode*, unknown: UnknownName) -> void {
+        const outside: CodePass = ctx.read(pass);
+        mut resolver: NameResolver = NameResolver::new(ctx);
+        resolver.unknown = unknown;
+        resolver.put = put;
+        resolver.process_import(line, ImportDecl::read_in(DeclarationNode::import_of(line), pass, ctx.intern_table));
+        ctx.read(outside);
+    }
+
+    /// The `export` lines of the module at `index`: those of its file, and those that
+    /// code left there.
+    static export_lines(ctx: NameContext*, index: u32) -> [LeftLine] {
+        mut lines: [LeftLine] = [];
+        const root: ProgramNode* = ctx.module_graph.get_module_ast(index);
+        if (root == null) { return lines; }
+        for (written in root.statements.iter()) {
+            if (NameResolutionPass::is_export(written.as_decl())) { lines.push(LeftLine { module_index: index, line: written.as_decl(), pass: CodePass::as_written(), put: null }); }
+        }
+        for (left in ctx.left_lines.iter()) { if (left.module_index == index && NameResolutionPass::is_export(left.line)) { lines.push(left); } }
+        return lines;
+    }
+
+    private static is_export(item: DeclarationNode*) -> boolean {
+        const line: ImportDecl* = DeclarationNode::import_of(item);
+        return line != null && line.is_export;
     }
 
     /// The order every module's `export` lines are bound in: each module
@@ -6091,36 +6142,12 @@ type struct NameResolutionPass {
     private static place_exporter(ctx: NameContext*, index: u32, placed: mut [boolean]*, order: mut [u32]*) -> void {
         if ((*placed)[index]) { return; }
         (*placed)[index] = true;
-        const root: ProgramNode* = ctx.module_graph.get_module_ast(index);
-        if (root != null) {
-            for (mut i: i64 = 0; i < root.statements.length(); i++) {
-                match (NameResolutionPass::export_line(root.statements[i])) {
-                    Option::Some((decl, node)) => {
-                        const named: i64 = ctx.module_graph.find_module_index(ctx.module_graph.module_of_written_path(
-                            node.module_path, Str::new(decl.span.file), &ctx.module_graph.package_roots, ctx.intern_table));
-                        if (named >= 0) { NameResolutionPass::place_exporter(ctx, named as u32, placed, order); }
-                    }
-                    Option::None => { }
-                }
-            }
+        for (exported in NameResolutionPass::export_lines(ctx, index).iterate_references()) {
+            const named: i64 = ctx.module_graph.find_module_index(ctx.module_graph.module_of_written_path(
+                ImportDecl::read_in(DeclarationNode::import_of(exported.line), exported.pass, ctx.intern_table).module_path, Str::new(exported.line.span.file), &ctx.module_graph.package_roots, ctx.intern_table));
+            if (named >= 0) { NameResolutionPass::place_exporter(ctx, named as u32, placed, order); }
         }
         order.push(index);
-    }
-
-    /// The `export` line a module's top-level item is, if it is one.
-    private static export_line(item: Node) -> Option<(DeclarationNode*, ImportDecl*)> {
-        match (item) {
-            Node::Decl(d) => {
-                if (d != null) {
-                    match (d.kind) {
-                        DeclKind::Import(node) => { if (node.is_export) { return Option::Some((d, node)); } }
-                        _ => { }
-                    }
-                }
-            }
-            _ => { }
-        }
-        return Option::None;
     }
 
     /// Answer every path whose scope segment names a type alias
@@ -6358,8 +6385,9 @@ type struct NameResolutionPass {
 
     /// Resolve the names of those of `items`, of the module stood in, that are
     /// not, in order; one that names what is not declared is `unknown`, and is
-    /// left as though it had not been met unless that is refused.  An import is
-    /// read again as long as anything waits.  Where `only_let_go`, those that cannot
+    /// left as though it had not been met unless that is refused.  The imports are
+    /// before the others, wherever they stand: the whole file has what they name.  One
+    /// is read again as long as anything waits.  Where `only_let_go`, those that cannot
     /// wait are.  The items see the names at `place`,
     /// and those of the module where that is none; `pass` is the one over the code
     /// that holds them, and `put` the code they are in.
@@ -6376,13 +6404,20 @@ type struct NameResolutionPass {
         }
         for (mut i: i64 = 0; i < items.length(); i++) {
             const open: mut OpenItem* = &(*items)[i];
-            if (open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
-            if (DeclarationNode::import_of(open.item.as_decl()) != null) {
-                const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-                resolver.resolve_item(open.item);
-                open.is_resolved = unknown == UnknownName::Refused || unknown == UnknownName::Circular || ctx.diagnostics.errors_since(before) > 0;
-                continue;
+            if (DeclarationNode::import_of(open.item.as_decl()) == null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
+            // One that is an `export` line was bound before every other name.
+            const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+            if (!NameResolutionPass::is_export(open.item.as_decl())) {
+                const inside: SourcePlace = resolver.place();
+                ctx.resolver.restore_scope(outside.module, outside.scope);
+                NameResolutionPass::bind_line(ctx, open.item.as_decl(), pass, put, unknown);
+                ctx.resolver.restore_scope(inside.module, inside.scope);
             }
+            open.is_resolved = unknown == UnknownName::Refused || unknown == UnknownName::Circular || ctx.diagnostics.errors_since(before) > 0;
+        }
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const open: mut OpenItem* = &(*items)[i];
+            if (DeclarationNode::import_of(open.item.as_decl()) != null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
             // A type's constant is resolved with its type.
             const constant: VarDecl* = DeclarationNode::var_of(open.item.as_decl());
             if (constant != null && constant.owner != null) {

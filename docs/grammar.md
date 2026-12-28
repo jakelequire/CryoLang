@@ -91,6 +91,10 @@ ExportForm         ::= ModulePath "::" "{" ImportEntry ("," ImportEntry)* "}"
     importers under the alias: `export fmt::{ printf as print };`.
     `export M as V;` offers the module `M` under `V`.                    *)
 
+(*  In the braces of an `#if` or a `#for`, and in a macro's code, `$name` or
+    `($...)` may stand for any `Ident` of an import or an export.  A
+    `module` line stands in neither.                                     *)
+
 ModulePath         ::= Ident ("::" Ident)*
 QualName           ::= PathHead ("::" Ident)*
 PathHead           ::= Ident | "This"
@@ -567,7 +571,7 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    `#for` around declarations or members holds it, one that is a pattern
    alone, and what `#` begins except `#return`, `#const`
    among statements, `#if` and `#for` among the declarations of a file,
-   `import` apart, the members of what a file declares, statements, the arms of a `match`, the
+   the members of what a file declares, statements, the arms of a `match`, the
    elements of an array and the arguments of a call that is no macro's,
    `#error` and `#warning` in a body and among the declarations of a file, a
    call of the program's own function where a value, a statement, a type, a

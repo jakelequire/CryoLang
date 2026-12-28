@@ -5,7 +5,7 @@
 namespace compiler::resolver::name_context;
 
 import compiler::ast::{
-    CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, ItemInPass, NodeInPass, Stmt, Visibility,
+    CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, ImportDecl, ItemInPass, NodeInPass, Stmt, Visibility,
 };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, ForPass, SourceSpan, Suggestion, SuggestionPart };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
@@ -156,6 +156,8 @@ type struct LeftOut {
     owner:   SymbolStr;
     /// Where the name is written.
     written: SourceSpan;
+    /// Whether an import there brings it in from another module.
+    is_imported: boolean;
     /// The form around it.
     form:    SourceSpan;
     by:      LeftOutBy;
@@ -172,36 +174,48 @@ type struct LeftOut {
     /// `refusal`, of the name `shown`, written at `span`, with where the form is
     /// that would declare it.
     noted_on(&this, refusal: &Diagnostic, shown: string, span: SourceSpan) -> Diagnostic {
+        const said: string = if (this.is_imported) { "imported" } else { "declared" };
+        const write: string = if (this.is_imported) { "import" } else { "declare" };
         const undecided: CompileTimeForm* = match (this.by) {
             LeftOutBy::NotChosen(instance) => {
                 const chosen_for: String = if (instance == "") { String::new() } else { f" for {instance}" };
-                return refusal.with_note_at(f"`{shown}` is declared here, in a branch of an `#if` that was not chosen{chosen_for}", this.written);
+                return refusal.with_note_at(f"`{shown}` is {said} here, in a branch of an `#if` that was not chosen{chosen_for}", this.written);
             }
             LeftOutBy::Undecided(form) => { form }
             LeftOutBy::OfEachType(form) => {
                 const written: string = match (*form) {
-                    CompileTimeForm::Member(_) => { return refusal.with_note_at(f"`{shown}` is declared here, and is made for each type that is given", this.written); }
+                    CompileTimeForm::Member(_) => { return refusal.with_note_at(f"`{shown}` is {said} here, and is made for each type that is given", this.written); }
                     CompileTimeForm::For(_)    => { "a `#for`" }
                     _                          => { "an `#if`" }
                 };
-                return refusal.with_note_at(f"`{shown}` is declared here, by {written} that is decided for each type that is given", this.written);
+                return refusal.with_note_at(f"`{shown}` is {said} here, by {written} that is decided for each type that is given", this.written);
             }
         };
         const word: string = match (*undecided) {
             CompileTimeForm::For(_)   => { "a `#for`" }
             CompileTimeForm::Named(_) => {
-                return refusal.with_note_at(f"`{shown}` is declared here, and what it holds is never decided", this.written)
+                return refusal.with_note_at(f"`{shown}` is {said} here, and what it holds is never decided", this.written)
                     .help("what a declaration holds cannot depend on the declaration itself, directly or through another one");
             }
             _                         => { "an `#if`" }
         };
         if (span.within(&this.form)) {
-            return refusal.with_note_at(f"`{shown}` is declared here, by {word} that asks for it", this.written)
-                .help(f"{word} is decided before what is in its braces is declared: declare `{shown}` outside of it");
+            return refusal.with_note_at(f"`{shown}` is {said} here, by {word} that asks for it", this.written)
+                .help(f"{word} is decided before what is in its braces is declared: {write} `{shown}` outside of it");
         }
-        return refusal.with_note_at(f"`{shown}` is declared here, by {word} that is never decided", this.written)
-            .help(f"{word} cannot wait for what it declares itself, directly or through another form: declare `{shown}` outside of it");
+        return refusal.with_note_at(f"`{shown}` is {said} here, by {word} that is never decided", this.written)
+            .help(f"{word} cannot wait for what it declares itself, directly or through another form: {write} `{shown}` outside of it");
     }
+}
+
+/// An `import` or `export` line that code leaves in the module at `module_index`.
+type struct LeftLine {
+    module_index: u32;
+    line:         DeclarationNode*;
+    /// The pass over the code it is written in that leaves it there.
+    pass:         CodePass;
+    /// The code it is in that a call put there; null outside all of it.
+    put:          PutCode*;
 }
 
 type struct NameContext {
@@ -242,8 +256,12 @@ type struct NameContext {
     /// What each import line has bound that is read again in the next round,
     /// by its node: what it names may offer more by then.
     open_imports: HashMap<u64, [BoundImport]>;
+    /// The lines that code left.
+    left_lines: [LeftLine];
     /// What is declared where no module has it, for a refusal of its name to say.
     left_out: [LeftOut];
+    /// Whether a form was never decided: it may declare anything, and import any module.
+    has_undecided: boolean;
     /// How many names were refused that a form which is not decided would declare.
     follow_ups: i64;
     /// What code each parameter of a macro takes that takes one piece of it, by the
@@ -266,7 +284,7 @@ type struct NameContext {
             resolutions: resolutions, declared: new Declared::new(source.defs, resolutions),
             resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph), pass: CodePass::as_written(),
             entry_fn: DefId::invalid(), written_main: DefId::invalid(), test_starts: HashMap::<DefKey, DefId>::new(), lang_claims: [], alias_decls: [], alias_paths: [],
-            open_imports: HashMap::<u64, [BoundImport]>::new(), left_out: [], follow_ups: 0, code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
+            open_imports: HashMap::<u64, [BoundImport]>::new(), left_lines: [], left_out: [], has_undecided: false, follow_ups: 0, code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
             given_names: GivenNames::Known, blocks_given: [], waiting: HashSet::<DefKey>::new(), needed: [],
         };
     }
@@ -512,13 +530,16 @@ type struct NameContext {
             }
             const declaration: DeclarationNode* = entry.as_decl();
             if (declaration == null) { continue; }
-            match (DeclarationNode::named_in(declaration, pass)) {
-                Option::Some(name) => {
-                    this.left_out.push(LeftOut {
-                        name: name, module_: this.resolver.current_module, owner: owner, written: pass.at(declaration.name_span), form: pass.at(form), by: by,
-                    });
-                }
-                _                                         => { }
+            const written: ImportDecl* = DeclarationNode::import_of(declaration);
+            if (written != null && !written.is_known(pass)) { continue; }
+            const line: ImportDecl* = if (written == null) { null } else { ImportDecl::read_in(written, pass, this.intern_table) };
+            const names: [(SymbolStr, SourceSpan)] = if (line != null) { line.names_brought_in() } else {
+                match (DeclarationNode::named_in(declaration, pass)) { Option::Some(name) => { [(name, declaration.name_span)] } Option::None => { [] } }
+            };
+            for (named in names) {
+                this.left_out.push(LeftOut {
+                    name: named.0, module_: this.resolver.current_module, owner: owner, written: pass.at(named.1), is_imported: line != null, form: pass.at(form), by: by,
+                });
             }
         }
     }

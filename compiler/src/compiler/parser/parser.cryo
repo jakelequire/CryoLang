@@ -10,7 +10,7 @@ import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Sugge
 import compiler::ast::{
     AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssociatedTypeBinding, AssocTypeDeclNode, BlockStmt, CallExpr, CodePass,
     DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumDecl, EnumVariant,
-    Expansion, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedPart,
+    Expansion, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedInLine, InsertedPart, NameInLine,
     IntrinsicDecl, KindKeyword, Listed, ListKind, MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, Node, NodeId, NodeNumbering, ProgramNode,
     ReceiverForm, ReferenceAnnotation, StaticAssertItem, StaticMatchStmt, Stmt, StmtKind, StructDecl, ThisTypeAnnotation, TraitBound,
     TraitDecl, TraitRef, TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName, WrittenPath,
@@ -402,7 +402,7 @@ implement struct Parser {
                 const doc: string = this.take_documentation();
                 const first: Token = this.current();
                 const modules: [DeclarationNode*] = this.parse_module_declarations();
-                if (in_braces) { this.note_unavailable("`module` in the braces of an `#if` or a `#for`", this.span_from(first), this.span_from_token(first)); }
+                if (in_braces) { this.refuse_module_in_braces(this.span_from(first)); }
                 for (mut m: i64 = 0; m < modules.length(); m++) {
                     if (doc != "") { Expansion::writable(modules[m]).set_documentation(doc); }
                     for (mut i: i64 = 0; i < pending.length(); i++) {
@@ -419,13 +419,9 @@ implement struct Parser {
             }
 
             const errors_before: int = this.error_count;
-            const first: Token = this.current();
             const code_before: i64 = this.code_outside_bodies.length();
             const node: Node = this.parse_top_level(&pending);
             if (this.code_outside_bodies.length() > code_before && node.as_decl() != null) { Expansion::writable(node.as_decl()).runs_code = true; }
-            if (in_braces && DeclarationNode::import_of(node.as_decl()) != null) {
-                this.note_unavailable("`import` in the braces of an `#if` or a `#for`", this.span_from(first), this.span_from_token(first));
-            }
             // A file holds declarations; a statement runs only in a
             // function's body, and one kept here would reach code
             // generation with no function to run it.  It is refused at
@@ -472,6 +468,15 @@ implement struct Parser {
             }
         }
         return items;
+    }
+
+    /// Refuse the `module` line at `written`, which is in the braces of a form: the
+    /// modules of a package are found before any code runs.
+    private refuse_module_in_braces(mut &this, written: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a `module` line does not stand in the braces of an `#if` or a `#for`, or in code");
+        diag = diag.at_with_label(written, "this says what the package is made of, which is known before any code runs");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(diag.help("write the `module` line outside of them; an `import` may stand there, and chooses what is used"));
     }
 
     /// Whether the items being read are at their end.
@@ -2419,14 +2424,9 @@ implement struct Parser {
         // intermediate results on the heap.  QualifiedName::display() uses
         // string::append() + InternTable::resolve(), which share a static
         // sprintf buffer and corrupt multi-segment paths via aliasing.
-        mut first_tok: Token = this.current();
-        if (first_tok.kind == TokenType::Identifier || first_tok.kind.is_keyword()) {
-            this.advance();
-        } else {
-            first_tok = this.consume(TokenType::Identifier, "module name");
-        }
-        // Intern the first segment to get a heap-pinned copy
-        mut path_sym: SymbolStr = this.ctx.intern_table.intern(first_tok.lexeme);
+        mut inserted: [InsertedInLine] = [];
+        const first: (SymbolStr, SourceSpan) = this.read_name_in_line("module name", InsertedPart::Member, NameInLine::Segment(0), &inserted);
+        mut path_sym: SymbolStr = first.0;
         // The path without its last segment, once it has two.
         mut prefix_sym: SymbolStr = SymbolStr::empty();
 
@@ -2435,8 +2435,8 @@ implement struct Parser {
         // hover/go-to-def can target an individual segment.
         mut seg_names: [SymbolStr] = [];
         mut seg_spans: [SourceSpan] = [];
-        seg_names.push(this.ctx.intern_table.intern(first_tok.lexeme));
-        seg_spans.push(this.span_from_token(first_tok));
+        seg_names.push(first.0);
+        seg_spans.push(first.1);
 
         while (this.check(TokenType::ColonColon)) {
             this.advance();
@@ -2465,6 +2465,7 @@ implement struct Parser {
                 // silently, because a wildcard that binds no names is
                 // indistinguishable from a module that exports none.
                 const imp: mut ImportDecl* = ImportDecl::new(path_sym, ImportStyle::Wildcard);
+                imp.inserted = inserted;
                 for (mut i: i64 = 0; i < seg_names.length(); i++) {
                     imp.add_path_segment(seg_names[i], seg_spans[i]);
                 }
@@ -2480,32 +2481,33 @@ implement struct Parser {
                     imp.add_path_segment(seg_names[i], seg_spans[i]);
                 }
                 while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
-                    const item_tok: Token = this.consume(TokenType::Identifier, "import name");
+                    const entry: i64 = imp.specific_imports.length();
+                    const item: (SymbolStr, SourceSpan) = this.read_name_in_line("import name", InsertedPart::Name, NameInLine::Entry(entry), &inserted);
                     // `parse as toml_parse`: the entry's declaration, bound under
                     // another name - and, in an `export`, offered under it.
                     mut item_alias: SymbolStr = SymbolStr::empty();
                     mut item_alias_span: SourceSpan = SourceSpan::none();
                     if (this.check(TokenType::KwAs)) {
                         this.advance();
-                        const alias_tok: Token = this.consume(TokenType::Identifier, "alias name");
-                        item_alias = this.intern_lexeme(alias_tok);
-                        item_alias_span = this.span_from_token(alias_tok);
+                        const renamed: (SymbolStr, SourceSpan) = this.read_name_in_line("alias name", InsertedPart::Name, NameInLine::EntryAlias(entry), &inserted);
+                        item_alias = renamed.0;
+                        item_alias_span = renamed.1;
                     }
-                    imp.add_specific_import(this.intern_lexeme(item_tok), item_alias,
-                                            this.span_from_token(item_tok), item_alias_span);
+                    imp.add_specific_import(item.0, item_alias, item.1, item_alias_span);
                     if (!this.match_tok(TokenType::Comma)) { break; }
                 }
                 this.consume(TokenType::RBrace, "`}`");
                 this.consume(TokenType::Semicolon, "`;`");
+                imp.inserted = inserted;
                 return DeclarationNode::of(DeclKind::Import(imp), this.span_from(start));
             }
             // Append "::segment" and intern to pin on the heap
             const prev: string = this.ctx.intern_table.resolve(path_sym);
             prefix_sym = path_sym;
-            path_sym = this.ctx.intern_table.intern(fmt::format("%s::%s", prev, next.lexeme).as_str());
-            seg_names.push(this.ctx.intern_table.intern(next.lexeme));
-            seg_spans.push(this.span_from_token(next));
-            this.advance();
+            const segment: (SymbolStr, SourceSpan) = this.read_name_in_line("module name", InsertedPart::Member, NameInLine::Segment(seg_names.length()), &inserted);
+            path_sym = this.ctx.intern_table.intern(fmt::format("%s::%s", prev, this.ctx.intern_table.resolve(segment.0)).as_str());
+            seg_names.push(segment.0);
+            seg_spans.push(segment.1);
         }
 
         // `import A::B as C;` is read as the entry `B` of `A`, marked as
@@ -2516,13 +2518,16 @@ implement struct Parser {
         // renames nothing, so both stay a whole-module alias below.
         if (this.check(TokenType::KwAs) && !is_export && seg_names.length() >= 2) {
             this.advance();
-            const entry_alias: Token = this.consume(TokenType::Identifier, "alias name");
+            const entry_alias: (SymbolStr, SourceSpan) = this.read_name_in_line("alias name", InsertedPart::Name, NameInLine::EntryAlias(0), &inserted);
             const ent: mut ImportDecl* = ImportDecl::new(prefix_sym, ImportStyle::Specific);
             for (mut i: i64 = 0; i < seg_names.length() - 1; i++) {
                 ent.add_path_segment(seg_names[i], seg_spans[i]);
             }
-            ent.add_specific_import(seg_names[seg_names.length() - 1], this.intern_lexeme(entry_alias),
-                                    seg_spans[seg_spans.length() - 1], this.span_from_token(entry_alias));
+            ent.add_specific_import(seg_names[seg_names.length() - 1], entry_alias.0,
+                                    seg_spans[seg_spans.length() - 1], entry_alias.1);
+            for (made in inserted.iterate_references()) {
+                ent.inserted.push(InsertedInLine { place: if (made.place == NameInLine::Segment(seg_names.length() - 1)) { NameInLine::Entry(0) } else { made.place }, name: made.name });
+            }
             ent.path_entry = true;
             this.consume(TokenType::Semicolon, "`;`");
             return DeclarationNode::of(DeclKind::Import(ent), this.span_from(start));
@@ -2541,12 +2546,25 @@ implement struct Parser {
         // Optional alias: import A::B as C
         if (this.check(TokenType::KwAs)) {
             this.advance();
-            const alias_tok: Token = this.consume(TokenType::Identifier, "alias name");
-            imp.alias = this.intern_lexeme(alias_tok);
+            imp.alias = this.read_name_in_line("alias name", InsertedPart::Name, NameInLine::Alias, &inserted).0;
         }
+        imp.inserted = inserted;
 
         this.consume(TokenType::Semicolon, "`;`");
         return DeclarationNode::of(DeclKind::Import(imp), this.span_from(start));
+    }
+
+    /// Read the name at `place` in an `import` or `export` line, which stands where
+    /// `part` says, and where it is written.  One that `$` inserts is empty, and kept
+    /// in `inserted`.
+    private read_name_in_line(mut &this, what: string, part: InsertedPart, place: NameInLine, inserted: mut &[InsertedInLine]) -> (SymbolStr, SourceSpan) {
+        const read: ReadName = if (part == InsertedPart::Member) { this.read_member_name(what, part) } else { this.read_name(what) };
+        const spelled: Option<SymbolStr> = read.name.known(CodePass::as_written());
+        if (spelled.is_none()) {
+            if (this.at_member_access()) { this.refuse_member_in_type(read.token); }
+            inserted.push(InsertedInLine { place: place, name: read.name });
+        }
+        return (spelled.unwrap_or(SymbolStr::empty()), read.span);
     }
 
     /// Parse a namespace declaration: namespace A::B;
@@ -3155,8 +3173,7 @@ implement struct Parser {
             // `import libc::{ f }` binds nothing and every use of `f` is
             // reachable only by its bare leaf.
             mut ext_visibility: Visibility = block_visibility;
-            if (this.check(TokenType::KwPublic) || this.check(TokenType::KwPrivate)
-                    || this.check(TokenType::KwInternal)) {
+            if (this.is_visibility(0)) {
                 ext_visibility = Parser::written_visibility(this.current().kind);
                 this.advance();
             }
@@ -3923,6 +3940,7 @@ implement struct Parser {
             return null;
         }
 
+        if (this.refuse_line_in_body()) { return null; }
         return this.parse_expression_statement();
     }
 

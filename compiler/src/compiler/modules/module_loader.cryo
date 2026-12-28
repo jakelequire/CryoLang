@@ -7,6 +7,7 @@
 
 namespace compiler::modules::module_loader;
 
+import compiler::ast::{ CodePass, DeclarationNode, ImportDecl, ImportStyle };
 import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSink, ErrorCode, find_best_candidate, SourceSpan };
 import compiler::modules::{
     IndexedFile, IndexedModule, LexedSource, ModuleGraph, ModuleInfo, ModuleOrigin, ModulePackage, NamespaceIndexCache, PackageLibrary, PackageRoots,
@@ -986,11 +987,12 @@ public:
         return false;
     }
 
-    /// Merge every used vendor library's link metadata into `cfg`'s link
+    /// Merge the link metadata of the vendor libraries used, from the one at
+    /// `from` on, into `cfg`'s link
     /// arrays, so `run_linking` emits the right `-l`/`-L`/archive flags.
     /// Called after discovery, before linking.
-    merge_vendor_links(&this, cfg: mut ProjectConfig*) -> void {
-        for (mut i: i64 = 0; i < this.used_vendor_keys.length(); i++) {
+    merge_vendor_links(&this, cfg: mut ProjectConfig*, from: i64) -> void {
+        for (mut i: i64 = from; i < this.used_vendor_keys.length(); i++) {
             const idx: i64 = this.vendor_registry.find_index(this.used_vendor_keys[i].as_str());
             if (idx < 0) { continue; }
             VendorRegistry::merge_entry_link(cfg, &this.vendor_registry.entries[idx]);
@@ -1023,16 +1025,8 @@ public:
     /// E0500 for the import at `scan.import_spans[at]`, which names no
     /// module: `path` is the module it was read as.  The diagnostic is
     /// anchored at the path and notes the modules `suggest_module` finds.
-    /// The lockstep span carries no file (`scan_tokens` has none), so it is
-    /// rebuilt with this file's path.
     module_not_found(&this, file_path: string, scan: &ModuleScanResult, at: i64, path: string) -> Diagnostic {
-        mut span: SourceSpan = SourceSpan::none();
-        if (at < scan.import_spans.length()) {
-            const raw: SourceSpan = scan.import_spans[at];
-            span = SourceSpan::new(file_path,
-                raw.start_line, raw.start_col,
-                raw.end_line, raw.end_col);
-        }
+        const span: SourceSpan = scan.import_spans[at];
         match (this.undeclared_dependency(file_path, path)) {
             Option::Some(target) => { return ModuleLoader::undeclared_dependency_diagnostic(&target, this.package_roots.package_of(Path::from(file_path)), path, span); }
             Option::None => { }
@@ -1238,7 +1232,41 @@ public:
         // dependency edge degrades to the raw import path.  See `scanned_ns`.
         this.scanned_ns.insert(norm_path.clone(), mod_name_str);
 
-        // Process imports: discover dependencies recursively
+        const success: boolean = this.follow_lines(intern, graph, sink, file_path, &scan, &info);
+
+        // Register this module in the graph
+        graph.add_module(info, intern);
+
+        this.loading.insert(norm_path, false);
+
+        return success;
+    }
+
+    /// Find and load the modules that the line `line` of the module at `index` names,
+    /// which code leaves there in `pass`: `edges` takes how that module then stands to
+    /// them.  Whether each was found.
+    follow_left_line(mut &this, intern: mut InternTable*, graph: mut ModuleGraph*, sink: mut DiagnosticSink*, index: i64, line: DeclarationNode*, pass: CodePass,
+                     edges: mut &ModuleInfo) -> boolean {
+        // Its path means what it does in the file it is written in.  Text that code
+        // made is in no file, and is read as a part of the module it is left in.
+        const into: string = graph.modules[index].file_path;
+        const written_in: i64 = graph.find_module_by_path(line.span.file);
+        const from: string = if (written_in >= 0) { graph.modules[written_in].file_path } else { into };
+        mut scan: ModuleScanResult = ModuleScanResult::of_line(intern, line, pass);
+        const holder: ScannedFile = this.scan_file(intern, into);
+        scan.find_continued_paths(intern, &holder.lexed.tokens, 0);
+        if (written_in >= 0 && written_in != index) {
+            const writer: ScannedFile = this.scan_file(intern, from);
+            scan.find_continued_paths(intern, &writer.lexed.tokens, 0);
+        }
+        return this.follow_lines(intern, graph, sink, from, &scan, edges);
+    }
+
+    /// Find and load the modules that the `import`, `export` and `module` lines in
+    /// `scan` name, which are written in the file at `file_path`; `info` takes how the
+    /// module that has them stands to each.  Whether each was found.
+    private follow_lines(mut &this, intern: mut InternTable*, graph: mut ModuleGraph*, sink: mut DiagnosticSink*, file_path: string, scan: &ModuleScanResult,
+                         info: mut &ModuleInfo) -> boolean {
         mut success: boolean = true;
         // Per brace item: the import whose path could not be found and whose
         // entry this item is, or -1.  The item loop, which asks whether the
@@ -1289,7 +1317,7 @@ public:
                     entry_owner_missing[scan.import_entry_items[i]] = i;
                     continue;
                 } else {
-                    sink.emit(this.module_not_found(file_path, &scan, i, import_path));
+                    sink.emit(this.module_not_found(file_path, scan, i, import_path));
                     success = false;
                     continue;
                 }
@@ -1395,7 +1423,7 @@ public:
             // unless there is no parent module: `import A::B as C;` with no
             // module `A` names a module `A::B` or nothing.
             if (entry_owner_missing[ii] >= 0) {
-                sink.emit(this.module_not_found(file_path, &scan, entry_owner_missing[ii], item_path));
+                sink.emit(this.module_not_found(file_path, scan, entry_owner_missing[ii], item_path));
                 success = false;
             }
         }
@@ -1474,12 +1502,7 @@ public:
             }
             // An `export` naming no module at all is E0500, the same as an
             // import: the path is the only thing that could have named one.
-            mut exp_span: SourceSpan = SourceSpan::none();
-            if (ei < scan.export_spans.length()) {
-                const raw: SourceSpan = scan.export_spans[ei];
-                exp_span = SourceSpan::new(file_path,
-                    raw.start_line, raw.start_col, raw.end_line, raw.end_col);
-            }
+            const exp_span: SourceSpan = scan.export_spans[ei];
             mut exp_diag: Diagnostic = Diagnostic::error(
                 ErrorCode::E0500_MODULE_NOT_FOUND,
                 fmt::format("cannot find module `%s`", exp_path));
@@ -1570,11 +1593,6 @@ public:
                 }
             }
         }
-
-        // Register this module in the graph
-        graph.add_module(info, intern);
-
-        this.loading.insert(norm_path, false);
 
         return success;
     }
@@ -1669,10 +1687,47 @@ public:
     }
 
 
+    /// The position after the bracket that closes the one at `at`, and what is
+    /// inside.
+    private static past_group(tokens: &[Token], at: i64) -> i64 {
+        mut depth: i64 = 0;
+        mut i: i64 = at;
+        while (i < tokens.length()) {
+            match (tokens[i].kind) {
+                TokenType::LBrace | TokenType::LParen | TokenType::LSquare | TokenType::BangBracket => { depth += 1; }
+                TokenType::RBrace | TokenType::RParen | TokenType::RSquare                          => { depth -= 1; }
+                _                                                                                    => { }
+            }
+            i += 1;
+            if (depth <= 0) { break; }
+        }
+        return i;
+    }
+
+    /// The position after the declaration at `at`: after the `;` that ends it, or
+    /// the braces that hold its body.  A variable's value may hold braces of its own.
+    private static past_declaration(tokens: &[Token], at: i64) -> i64 {
+        mut i: i64 = at;
+        while (i < tokens.length() && tokens[i].kind.is_visibility()) { i += 1; }
+        const is_variable: boolean = i < tokens.length() && (tokens[i].kind == TokenType::KwConst || tokens[i].kind == TokenType::KwMut);
+        while (i < tokens.length()) {
+            match (tokens[i].kind) {
+                TokenType::Semicolon                                            => { return i + 1; }
+                TokenType::LParen | TokenType::LSquare | TokenType::BangBracket => { i = ModuleLoader::past_group(tokens, i); }
+                TokenType::LBrace                                               => {
+                    i = ModuleLoader::past_group(tokens, i);
+                    if (!is_variable) { return i; }
+                }
+                _                                                               => { i += 1; }
+            }
+        }
+        return i;
+    }
+
     /// Scan a token stream for `namespace` and `import` declarations.
     /// Does NOT build an AST; just extracts the module-level metadata
     /// needed for dependency discovery.
-    static scan_tokens(intern: mut InternTable*, tokens: &[Token]) -> ModuleScanResult {
+    static scan_tokens(intern: mut InternTable*, file_path: string, tokens: &[Token]) -> ModuleScanResult {
         mut ns: string = "";
         mut imports: [string] = [];
         mut import_spans: [SourceSpan] = [];
@@ -1689,6 +1744,8 @@ public:
         mut submodule_internal: [boolean] = [];
         const len: i64 = tokens.length();
         mut i: i64 = 0;
+        // Where the first declaration is, whose paths may go on from an import.
+        mut body: i64 = len;
 
         while (i < len) {
             const tok: Token = tokens[i];
@@ -1729,9 +1786,7 @@ public:
                 }
                 const path: string = ModuleLoader::collect_qualified_name(tokens, &i, len);
                 if (path.length() > 0) {
-                    // Underline through the last consumed name token. The
-                    // file is left empty here (scan_tokens has no path); the
-                    // caller rebuilds the span with the real source path.
+                    // Underline through the last consumed name token.
                     mut end_line: int = path_line;
                     mut end_col:  int = path_col + (path.length() as int);
                     if (i >= 1 && (i - 1) < len) {
@@ -1739,7 +1794,7 @@ public:
                         end_line = last.line;
                         end_col  = last.column + last.source_length;
                     }
-                    const path_span: SourceSpan = SourceSpan::new("",
+                    const path_span: SourceSpan = SourceSpan::new(file_path,
                         path_line as u32, path_col as u32,
                         end_line as u32, end_col as u32);
                     if (is_exp) {
@@ -1811,10 +1866,7 @@ public:
 
                     // Whole-path alias: `export A::B as C;`.  The alias renames
                     // what the path already named, so the edge is unchanged and
-                    // only the tokens need consuming - but they MUST be
-                    // consumed: `as` is a declaration keyword, so leaving it
-                    // current makes the scan below stop at this line and treat
-                    // every later import in the file as absent.
+                    // only the tokens need consuming.
                     //
                     // An import's `A::B as C` is `A::{ B as C }` (the parser
                     // reads it so): the module is `A`, and `A::B` is an entry,
@@ -1870,7 +1922,7 @@ public:
                     const mod_path: string = ModuleLoader::collect_qualified_name(tokens, &i, len);
                     if (mod_path.length() > 0) {
                         submodules.push(mod_path);
-                        submodule_spans.push(SourceSpan::new("", sub_line as u32, sub_col as u32,
+                        submodule_spans.push(SourceSpan::new(file_path, sub_line as u32, sub_col as u32,
                                                              sub_line as u32, sub_col as u32));
                         submodule_internal.push(is_internal);
                     } else {
@@ -1885,68 +1937,31 @@ public:
                 continue;
             }
 
-            // Stop scanning at the first non-import/namespace/module top-level
-            // declaration to avoid scanning into function bodies.
+            // What a gate chooses stands as though it were written without its
+            // braces.  Any other braces hold what code decides on, or the code
+            // of a macro: a line in them names a module once they are chosen.
+            if (tok.kind == TokenType::BangBracket) {
+                i = ModuleLoader::past_group(tokens, i);
+                if (i < len && tokens[i].kind == TokenType::LBrace) { i += 1; }
+                continue;
+            }
+            if (tok.kind == TokenType::LBrace || tok.kind == TokenType::LParen) {
+                if (body == len) { body = i; }
+                i = ModuleLoader::past_group(tokens, i);
+                continue;
+            }
+
+            // A line stands above, between and below the other declarations.
             if (tok.kind.is_declaration_keyword()) {
-                break;
+                if (body == len) { body = i; }
+                i = ModuleLoader::past_declaration(tokens, i);
+                continue;
             }
 
             i += 1;
         }
 
-        // A path headed by an import's binding continues into the bound
-        // module's sub-modules: `J::Inner::deep()` names the module
-        // `J::Inner` when there is one, and no import discovers it.  Each
-        // proper prefix past the head is recorded - the last segment is the
-        // member the path ends at, never a module it passes through.
-        mut binds: [Str] = [];
-        mut bind_imports: [i64] = [];
-        mut bind_items: [i64] = [];
-        for (mut k: i64 = 0; k < import_binds.length(); k++) {
-            binds.push(import_binds[k]);
-            bind_imports.push(k);
-            bind_items.push(-1);
-        }
-        for (mut k: i64 = 0; k < import_item_binds.length(); k++) {
-            binds.push(import_item_binds[k]);
-            bind_imports.push(-1);
-            bind_items.push(k);
-        }
-        mut path_imports: [i64] = [];
-        mut path_items: [i64] = [];
-        mut path_rests: [string] = [];
-        mut bi: i64 = i;
-        while (bi < len) {
-            const bt: Token = tokens[bi];
-            const starts_path: boolean =
-                (bt.kind == TokenType::Identifier || bt.kind.is_keyword())
-                && (bi + 2) < len && tokens[bi + 1].kind == TokenType::ColonColon
-                && (bi == 0 || tokens[bi - 1].kind != TokenType::ColonColon);
-            const bound: i64 = if (starts_path) { ModuleLoader::binding_of(&binds, bt.lexeme) } else { -1 };
-            if (bound < 0) {
-                bi += 1;
-                continue;
-            }
-            const by_import: i64 = bind_imports[bound];
-            const by_item: i64 = bind_items[bound];
-            mut p: i64 = bi + 2;
-            mut rest: string = "";
-            while ((p + 2) < len) {
-                const seg: Token = tokens[p];
-                const next: Token = tokens[p + 2];
-                if (!(seg.kind == TokenType::Identifier || seg.kind.is_keyword())) { break; }
-                if (tokens[p + 1].kind != TokenType::ColonColon) { break; }
-                if (!(next.kind == TokenType::Identifier || next.kind.is_keyword())) { break; }
-                rest = if (rest.length() == 0) { seg.lexeme } else { fmt::format("%s::%s", rest, seg.lexeme).into_raw() };
-                path_imports.push(by_import);
-                path_items.push(by_item);
-                path_rests.push(rest);
-                p += 2;
-            }
-            bi = p;
-        }
-
-        // The import/namespace scan above stops at the first declaration, but
+        // The import/namespace scan above passes over the declarations, and
         // f-strings live in function bodies, so do a separate full-stream pass
         // to detect whether this module uses one (drives discovery of the
         // f-string runtime, std::fmt::interpolation).
@@ -1963,7 +1978,7 @@ public:
         const import_item_count_val: i64 = import_items.length();
         const export_count_val:      i64 = exports.length();
         const export_item_count_val: i64 = export_items.length();
-        return ModuleScanResult {
+        mut scan: ModuleScanResult = ModuleScanResult {
             namespace_name:    if (ns.length() > 0) { intern.intern(ns) } else { SymbolStr::empty() },
             import_paths:      ModuleLoader::spelled(intern, &imports),
             import_spans:      import_spans,
@@ -1971,9 +1986,11 @@ public:
             import_count:      import_count_val,
             import_items:      ModuleLoader::spelled(intern, &import_items),
             import_item_count: import_item_count_val,
-            path_imports:      path_imports,
-            path_items:        path_items,
-            path_rests:        ModuleLoader::spelled(intern, &path_rests),
+            import_binds:      import_binds,
+            import_item_binds: import_item_binds,
+            path_imports:      [],
+            path_items:        [],
+            path_rests:        [],
             export_paths:      ModuleLoader::spelled(intern, &exports),
             export_spans:      export_spans,
             export_braced:     export_braced,
@@ -1986,6 +2003,8 @@ public:
             submodule_count:   submodule_count_val,
             uses_fstring:      uses_fstring_val,
         };
+        scan.find_continued_paths(intern, tokens, body);
+        return scan;
     }
 
     /// Each of the written paths `texts`, as the spelling it is.
@@ -2139,7 +2158,7 @@ private type struct ScannedFile {
         reports.set_config(DiagConfig::keeping_every_report());
         mut lexer: Lexer = Lexer::new(file_path, source, &reports);
         mut lexed: LexedSource = LexedSource { tokens: lexer.lex_for_parsing(), diagnostics: [] };
-        const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &lexed.tokens);
+        const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, file_path, &lexed.tokens);
         mem::swap(&lexed.diagnostics, &reports.diagnostics);
         return ScannedFile { scan: scan, lexed: lexed };
     }
@@ -2152,7 +2171,7 @@ private type struct ScannedFile {
 type struct ModuleScanResult {
     namespace_name:  SymbolStr;
     import_paths:    [SymbolStr]; // real `import` statements (create dependency edges)
-    import_spans:    [SourceSpan]; // span of each import path, parallel to import_paths (file unset; caller fills)
+    import_spans:    [SourceSpan]; // span of each import path, parallel to import_paths
     /// Parallel to `import_paths`: for `import A::B as C;`, whose import path
     /// is `A`, the position in `import_items` of the entry `A::B`; -1 for
     /// every other import.  The path names an item of `A` or the module
@@ -2169,6 +2188,10 @@ type struct ModuleScanResult {
     /// must be BUILT FIRST are different relations.
     import_items:    [SymbolStr];
     import_item_count: i64;
+    /// The name each import, and each brace entry, binds: its last segment or
+    /// its alias, and "" for an import that binds an entry alone.
+    import_binds:      [Str];
+    import_item_binds: [Str];
     /// Paths in the file's body whose head is a name an import binds - an
     /// import's last segment or alias, or a brace entry's: the
     /// import or brace entry the head binds (the other -1), and each proper
@@ -2191,13 +2214,106 @@ type struct ModuleScanResult {
     export_item_count: i64;
     submodule_paths: [SymbolStr]; // `module` declarations (discover only, no dep edge)
     /// Where each `module` line's path starts, parallel to
-    /// `submodule_paths` (file unset).
+    /// `submodule_paths`.
     submodule_spans: [SourceSpan];
     /// Whether each was declared `internal module`, parallel to
     /// `submodule_paths`.
     submodule_internal: [boolean];
     submodule_count: i64;
     uses_fstring:    boolean;     // file contains at least one f-string (`f"..."`)
+
+    /// What the line `line`, an `import` or an `export`, names where it stands in
+    /// `pass`.
+    static of_line(intern: mut InternTable*, line: DeclarationNode*, pass: CodePass) -> ModuleScanResult {
+        mut scan: ModuleScanResult = ModuleScanResult {
+            namespace_name: SymbolStr::empty(), import_paths: [], import_spans: [], import_entry_items: [], import_count: 0, import_items: [], import_item_count: 0,
+            import_binds: [], import_item_binds: [], path_imports: [], path_items: [], path_rests: [], export_paths: [], export_spans: [], export_braced: [], export_count: 0,
+            export_items: [], export_item_count: 0, submodule_paths: [], submodule_spans: [], submodule_internal: [], submodule_count: 0, uses_fstring: false,
+        };
+        const written: ImportDecl* = ImportDecl::read_in(DeclarationNode::import_of(line), pass, intern);
+        const path: string = intern.resolve(written.module_path);
+        const last: i64 = written.path_segment_spans.length() - 1;
+        const at: SourceSpan = pass.at(SourceSpan::covering(written.path_segment_spans[0], written.path_segment_spans[last]));
+        mut entries: [SymbolStr] = [];
+        for (entry in written.specific_imports.iter()) { entries.push(intern.intern(f"{path}::{intern.resolve(entry)}")); }
+        if (written.is_export) {
+            scan.export_paths.push(written.module_path);
+            scan.export_spans.push(at);
+            scan.export_braced.push(written.style == ImportStyle::Specific);
+            scan.export_count = 1;
+            scan.export_item_count = entries.length();
+            scan.export_items = entries;
+            return scan;
+        }
+        scan.import_paths.push(written.module_path);
+        scan.import_spans.push(at);
+        scan.import_entry_items.push(if (written.path_entry) { 0 } else { -1 });
+        const leaf: Str = if (written.has_alias()) { Str::new(intern.resolve(written.alias)) } else { QualifiedName::leaf_of(path) };
+        scan.import_binds.push(if (written.path_entry) { Str::new("") } else { leaf });
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            const alias: SymbolStr = written.specific_aliases[i];
+            scan.import_item_binds.push(intern.resolve(if (alias.is_empty()) { written.specific_imports[i] } else { alias }));
+        }
+        scan.import_count = 1;
+        scan.import_item_count = entries.length();
+        scan.import_items = entries;
+        return scan;
+    }
+
+    /// Note each path in `tokens`, from the one at `from` on, that goes on from a name
+    /// that a line binds.
+    ///
+    /// A path headed by an import's binding continues into the bound
+    /// module's sub-modules: `J::Inner::deep()` names the module
+    /// `J::Inner` when there is one, and no import discovers it.  Each
+    /// proper prefix past the head is recorded - the last segment is the
+    /// member the path ends at, never a module it passes through.
+    find_continued_paths(mut &this, intern: mut InternTable*, tokens: &[Token], from: i64) -> void {
+        mut binds: [Str] = [];
+        mut bind_imports: [i64] = [];
+        mut bind_items: [i64] = [];
+        for (mut k: i64 = 0; k < this.import_binds.length(); k++) {
+            binds.push(this.import_binds[k]);
+            bind_imports.push(k);
+            bind_items.push(-1);
+        }
+        for (mut k: i64 = 0; k < this.import_item_binds.length(); k++) {
+            binds.push(this.import_item_binds[k]);
+            bind_imports.push(-1);
+            bind_items.push(k);
+        }
+        const len: i64 = tokens.length();
+        mut bi: i64 = from;
+        while (bi < len) {
+            const bt: Token = tokens[bi];
+            const starts_path: boolean =
+                (bt.kind == TokenType::Identifier || bt.kind.is_keyword())
+                && (bi + 2) < len && tokens[bi + 1].kind == TokenType::ColonColon
+                && (bi == 0 || tokens[bi - 1].kind != TokenType::ColonColon);
+            const bound: i64 = if (starts_path) { ModuleLoader::binding_of(&binds, bt.lexeme) } else { -1 };
+            if (bound < 0) {
+                bi += 1;
+                continue;
+            }
+            const by_import: i64 = bind_imports[bound];
+            const by_item: i64 = bind_items[bound];
+            mut p: i64 = bi + 2;
+            mut rest: string = "";
+            while ((p + 2) < len) {
+                const seg: Token = tokens[p];
+                const next: Token = tokens[p + 2];
+                if (!(seg.kind == TokenType::Identifier || seg.kind.is_keyword())) { break; }
+                if (tokens[p + 1].kind != TokenType::ColonColon) { break; }
+                if (!(next.kind == TokenType::Identifier || next.kind.is_keyword())) { break; }
+                rest = if (rest.length() == 0) { seg.lexeme } else { fmt::format("%s::%s", rest, seg.lexeme).into_raw() };
+                this.path_imports.push(by_import);
+                this.path_items.push(by_item);
+                this.path_rests.push(intern.intern(rest));
+                p += 2;
+            }
+            bi = p;
+        }
+    }
 }
 
 /// The kind of line a module path is written in: an `import` or an
