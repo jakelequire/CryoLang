@@ -15,8 +15,8 @@ namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
-    CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
-    FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl,
+    CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
+    FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, LoopStmt, MacroDecl,
     MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
     ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TraitBound, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
     WrittenPath,
@@ -26,11 +26,11 @@ import compiler::analysis::{
 };
 import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
 import compiler::hir::{
-    HirChange, HirCode, HirDecidedPlace, HirEntriesOf, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLeftItems, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirSite,
+    HirCarriedAttribute, HirChange, HirCode, HirDecidedPlace, HirEntriesOf, HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirGivenCode, HirInsertedName, HirLeftItems, HirLowering, HirMeaning, HirOwner, HirPlace, HirPlacedEntries, HirReplacement, HirSite,
     HirSiteId, HirStanding, HirWrittenSite, NamesRead,
 };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
+import compiler::names::{ DefId, DefKind, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall };
 import compiler::typeck::{ Adjustment, AdjustmentStep, CapturedValue, CodeValue, CompilationContext, PastedPiece, TypeckResults };
 import compiler::types::{ CompileTimeValue, ResolutionContext, TypeArena, TypeKind, TypeRef };
@@ -41,6 +41,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::cmp::{ Ordering };
 import std::core::hash::{ FnvHasher };
+import std::core::mem;
 
 /// Where a piece of code is written.
 type struct CodePlace {
@@ -187,6 +188,36 @@ type struct ListedEntry {
     pass: PastedFrom*;
 }
 
+/// The attribute whose code is being filled in, and the function it is on.
+type struct AttributeAtWork {
+    carried:   HirCarriedAttribute;
+    function_: ItemInPass;
+    /// The code that function is written in.
+    code:      i64;
+}
+
+/// A body that an attribute gave a function, filled in.
+type struct GivenBody {
+    carried:    HirCarriedAttribute;
+    /// The parameters it may name, each by its position in `FilledText.locals`; -1 for
+    /// the receiver.
+    parameters: [i64];
+    text:       [TextPiece];
+}
+
+/// What `#original()` is written as in the body being filled in.
+type struct OriginalCall {
+    /// The function, with what it is called on.
+    callee:     string;
+    parameters: [i64];
+    is_async:   boolean;
+    /// Whether the function returns nothing, so that what the call gives, `()`, is not
+    /// what the text of it would.
+    is_void:    boolean;
+    /// How many closures of the body are around what is filled in.
+    closures:   i64;
+}
+
 /// `pieces` in place of the source from `start` to `end`.
 type struct PieceEdit {
     start:  i64;
@@ -230,6 +261,15 @@ type struct ExpandedSource {
     named:     [FormEntries*];
     /// Each entry that an import of the text has in its braces, after its module.
     imported:  HashSet<String>;
+    at_work:   Option<AttributeAtWork>;
+    /// The bodies that attributes gave functions, until those are written.
+    given:     [GivenBody];
+    /// None outside a body that an attribute gave.
+    original:  Option<OriginalCall>;
+    /// Whether the members being filled in are those of an implementation of a trait,
+    /// which has no others, and what is written after it for them.
+    is_of_trait: boolean;
+    beside:      [TextPiece];
 
     /// The text of the file `written` is the tree of, in the checked program
     /// of `ctx`, with its macro calls filled in.
@@ -261,6 +301,7 @@ type struct ExpandedSource {
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
             pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
             texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [], imported: HashSet::<String>::new(),
+            at_work: Option::None, given: [], original: Option::None, is_of_trait: false, beside: [],
         };
     }
 
@@ -419,6 +460,14 @@ type struct ExpandedSource {
         return this.local_around(if (read.after >= 0) { read.after } else { read.called_at.code }, symbol);
     }
 
+    /// Say that the parameters of `written`, which is in the code `code`, are the locals
+    /// `parameters` from here on.
+    name_parameters(mut &this, written: FunctionDecl*, pass: CodePass, code: i64, parameters: &[i64]) -> void {
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            if (parameters[i] >= 0) { this.codes[code].locals.insert(this.ctx.resolutions.binding(pass.of(written.parameters[i].id)).table_key(), parameters[i]); }
+        }
+    }
+
     next_loop(mut &this) -> i64 {
         this.loops += 1;
         return this.loops - 1;
@@ -445,6 +494,8 @@ type struct CodeFiller {
     borrowed:    [NodeId];
     /// What the `new` being filled in places: a literal, or what makes the value.
     placed:      NodeId;
+    /// The expression that a statement is, or returns.
+    is_whole:    NodeId;
     /// The field the next name is a value for, where the name stands for it
     /// too; empty elsewhere.
     shorthand:   string;
@@ -463,7 +514,7 @@ type struct CodeFiller {
 
     static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
         return CodeFiller {
-            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], borrowed: [], placed: NodeId::none(), shorthand: "",
+            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], borrowed: [], placed: NodeId::none(), is_whole: NodeId::none(), shorthand: "",
             declares_at: -1, is_unnamed: false, is_template: false, left_member: NodeId::none(), entries_at: SourceSpan::none(),
         };
     }
@@ -510,6 +561,8 @@ type struct CodeFiller {
         CodeFiller::add_text(&made, source.byte_substring(copied_to, end));
         return made;
     }
+
+    private static is_blank(piece: &TextPiece) -> boolean { return match (*piece) { TextPiece::Text(text) => { Str::new(text).trim_start().is_empty() } _ => { false } }; }
 
     private static add_text(pieces: mut &[TextPiece], text: Str) -> void {
         if (!text.is_empty()) { pieces.push(TextPiece::Text(String::from_str(text).into_raw())); }
@@ -1497,7 +1550,7 @@ type struct CodeFiller {
         const name: string = this.name_text(named.name);
         const piece: TextPiece = match (named.meant.answer) {
             Option::Some(Res::Local(symbol)) => {
-                match (this.program.local_of(this.place.code, symbol)) {
+                match (this.program.local_around(this.place.code, symbol)) {
                     Option::Some(local) => { TextPiece::Local(LocalUse { local: local, shorthand: "" }) }
                     Option::None        => { TextPiece::Text(name) }
                 }
@@ -1788,12 +1841,21 @@ type struct CodeFiller {
             if (start >= end) { continue; }
             if (!pieces.is_empty()) { pieces.push(TextPiece::LineEnd); }
             pieces.push(TextPiece::ScopeStart);
-            pieces.append(&filler.edited(start, end));
+            mut filled: [TextPiece] = filler.edited(start, end);
+            // A `#replace` leaves the space around it.
+            while (!filled.is_empty() && CodeFiller::is_blank(&filled[0])) { filled.remove(0); }
+            pieces.append(&filled);
             pieces.push(TextPiece::ScopeEnd);
         }
-        const next: u8 = this.byte_at(ends);
-        if (next != '\n' as u8 && next != '\r' as u8) { pieces.push(TextPiece::LineEnd); }
+        if (pieces.iterate_references().all((piece: &TextPiece) -> boolean { return CodeFiller::is_blank(piece) || match (*piece) { TextPiece::ScopeStart | TextPiece::ScopeEnd | TextPiece::LineEnd => { true } _ => { false } }; })) { return []; }
+        this.end_line(&pieces, ends);
         return pieces;
+    }
+
+    /// End the last line of `pieces`, which are written at `at`, unless the source does.
+    private end_line(&this, pieces: mut &[TextPiece], at: i64) -> void {
+        const next: u8 = this.byte_at(at);
+        if (next != '\n' as u8 && next != '\r' as u8) { pieces.push(TextPiece::LineEnd); }
     }
 
     /// The place that `placed` is written at.
@@ -1898,6 +1960,7 @@ type struct CodeFiller {
         const around: SourceSpan = this.entries_at;
         this.entries_at = placed.entries.span;
         for (item in items.iter()) {
+            if (this.keep_given_body(item)) { continue; }
             this.write_given_directives(item);
             this.walk_node(item);
         }
@@ -1935,17 +1998,247 @@ type struct CodeFiller {
             Option::None         => { return false; }
         };
         if (placed.is_empty()) { return false; }
-        const item: DeclarationNode* = match (*form) {
-            CompileTimeForm::Code(given, _) => { match (given.kind) { ExprKind::Applied(applied) => { applied.item } _ => { return false; } } }
-            _                               => { return false; }
-        };
         const before: i64 = this.program.undecided;
-        const end: i64 = this.item_end(&item.span);
+        const end: i64 = this.item_end(&form.applied().item.span);
+        const around: Option<AttributeAtWork> = this.program.at_work;
+        const (target, within): (DeclarationNode*, CodePass) = form.applied().target.at(this.place.nodes);
+        const function_: DeclarationNode* = DeclarationNode::callable_of(target);
+        this.program.at_work = if (function_ == null) { Option::None } else {
+            Option::Some(AttributeAtWork { carried: HirLowering::carried_by(form.applied(), this.place.nodes), function_: ItemInPass { declared: function_, pass: within }, code: this.place.code })
+        };
+        const bodies: i64 = this.program.given.length();
+        const added: [TextPiece] = this.one_by_one(&placed, end);
+        this.program.at_work = around;
+        if (this.program.undecided != before) {
+            this.program.given.truncate(bodies);
+            return false;
+        }
+        if (added.is_empty()) { return true; }
         mut pieces: [TextPiece] = [TextPiece::LineEnd];
-        pieces.append(&this.one_by_one(&placed, end));
-        if (this.program.undecided != before) { return false; }
+        pieces.append(&added);
         this.put(end, end, pieces);
         return true;
+    }
+
+    // ---- Functions that attributes give a body ----
+
+    /// Fill in the body that `item` gives a function, where it is a `#replace`, and keep
+    /// it until that function is written; whether it is one.  Nothing is written here.
+    private keep_given_body(mut &this, item: Node) -> boolean {
+        const replacing: FunctionDecl* = DeclarationNode::fn_of(item.as_decl());
+        if (replacing == null || replacing.replaced == null) { return false; }
+        const { carried: carried, function_: function_, code: code }: AttributeAtWork = match (this.program.at_work) {
+            Option::Some(known) => { known }
+            Option::None        => { return false; }
+        };
+        const written: FunctionDecl* = DeclarationNode::fn_of(function_.declared);
+        const definition: DefId = this.program.ctx.resolutions.definition(function_.pass.of(function_.declared.id));
+        const original: DefId = match (this.lowering().replacements_of(definition).iterate_references().find((each: &(&HirReplacement)) -> boolean { return each.carried == carried; })) {
+            Option::Some(found) => { found.original }
+            Option::None        => {
+                this.program.undecided += 1;
+                return false;
+            }
+        };
+        const parameters: [i64] = this.new_parameters(written, function_.pass, code);
+        this.program.name_parameters(written, function_.pass, code, &parameters);
+        mut original_here: Option<OriginalCall> = Option::Some(OriginalCall { callee: this.callee_before(written, definition, original, function_.pass), parameters: parameters.clone(), is_async: written.is_async, is_void: TypeAnnotation::is_void(written.return_type_annotation, this.program.ctx.intern_table), closures: 0 });
+        mem::swap(&original_here, &this.program.original);
+        mut filler: CodeFiller = this.filler(this.file, this.place);
+        filler.entries_at = this.entries_at;
+        // It is a function's own, whose names stand beside those of the parameters.
+        BlockStmt::walk_children(replacing.body.as_block(), &filler);
+        const text: [TextPiece] = filler.edited(filler.start(&replacing.body.span), filler.end(&replacing.body.span));
+        mem::swap(&original_here, &this.program.original);
+        this.program.given.push(GivenBody { carried: carried, parameters: parameters, text: text });
+        const span: SourceSpan = item.span();
+        this.put(this.start(&span), this.end(&span), []);
+        return true;
+    }
+
+    /// New locals for the parameters of `written`, which is in the code `code`.
+    private new_parameters(&this, written: FunctionDecl*, pass: CodePass, code: i64) -> [i64] {
+        mut declared: [i64] = [];
+        for (parameter in written.parameters.iter()) {
+            const variable: VarDecl* = DeclarationNode::var_of(parameter);
+            declared.push(if (variable.is_receiver()) { -1 } else { this.program.filled.declare(variable.name.text(this.program.ctx.intern_table, pass), code == 0) });
+        }
+        return declared;
+    }
+
+    /// What calls `original`, which is what the function `written`, declared as
+    /// `definition`, was before an attribute, from the body that has.
+    private callee_before(&this, written: FunctionDecl*, definition: DefId, original: DefId, pass: CodePass) -> string {
+        const name: string = this.name_before(definition, original);
+        const on: string = if (written.has_receiver()) { "this." } else if (this.is_method(definition)) { "This::" } else { "" };
+        if (written.generic_params.is_empty()) { return f"{on}{name}".into_raw(); }
+        mut types: [string] = [];
+        for (parameter in written.generic_params.iter()) { types.push(DeclarationNode::generic_param_of(parameter).name.text(this.program.ctx.intern_table, pass)); }
+        return f"{on}{name}::<{types.join(", ")}>".into_raw();
+    }
+
+    private is_method(&this, definition: DefId) -> boolean { return this.program.ctx.defs.kind_of(definition) == DefKind::Method; }
+
+    /// How the text names `original`, which the function `definition` was before an
+    /// attribute: no program can write the name it has.
+    private name_before(&this, definition: DefId, original: DefId) -> string {
+        const ctx: CompilationContext* = this.program.ctx;
+        const word: string = ctx.intern_table.resolve(ctx.defs.leaf_of(definition).spelling());
+        const number: Str = Str::new(ctx.intern_table.resolve(ctx.defs.leaf_of(original).spelling())).strip_prefix(f"{word}$original".into_raw()).unwrap();
+        const source: Str = this.program.files.get(&this.program.file).unwrap().source.text.as_str();
+        mut name: string = f"{word}_original".into_raw();
+        while (source.contains(name)) { name = f"{name}_body".into_raw(); }
+        return if (number.is_empty()) { name } else { f"{name}_{number}".into_raw() };
+    }
+
+    /// Write the function `function_`, all of which is `d`, with the body that an attribute
+    /// gave it, and what it was before each of them after it; whether one gave it any.
+    private write_replaced(mut &this, d: DeclarationNode*, function_: DeclarationNode*) -> boolean {
+        const definition: DefId = this.program.ctx.resolutions.definition(this.place.nodes.of(function_.id));
+        if (this.is_template || !definition.is_valid()) { return false; }
+        mut bodies: [GivenBody] = [];
+        mut before: [TextPiece] = [];
+        const replacements: [HirReplacement] = this.lowering().replacements_of(definition);
+        for (replacement in replacements.iterate_references()) {
+            match (this.program.given.iterate_references().position((each: &GivenBody) -> boolean { return each.carried == replacement.carried; })) {
+                Option::Some(at) => { bodies.push(this.program.given.remove(at)); }
+                Option::None     => { return false; }
+            }
+        }
+        if (bodies.is_empty()) { return false; }
+        const written: FunctionDecl* = DeclarationNode::fn_of(function_);
+        this.open(&d.span);
+        this.fill_signature(written, &bodies[0].parameters, definition);
+        this.put(this.start(&written.body.span), this.end(&written.body.span), bodies[0].text.clone());
+        this.close(&d.span);
+        for (mut i: i64 = 0; i < replacements.length(); i++) {
+            before.append(&this.written_before(d, written, definition, replacements[i].original, if (i + 1 < bodies.length()) { Option::Some(&bodies[i + 1]) } else { Option::None }));
+        }
+        if (this.program.is_of_trait) { this.program.beside.append(&before); } else {
+            const end: i64 = this.item_end(&d.span);
+            this.end_line(&before, end);
+            this.put(end, end, before);
+        }
+        return true;
+    }
+
+    /// The function `written`, all of which is `d` and which is declared as `definition`, as
+    /// it was before an attribute, by the name of `original`: with the body `given`, or the
+    /// one that is written.
+    private written_before(&this, d: DeclarationNode*, written: FunctionDecl*, definition: DefId, original: DefId, given: Option<&GivenBody>) -> [TextPiece] {
+        mut pieces: [TextPiece] = [TextPiece::LineEnd];
+        for (directive in d.directives_in(this.place.nodes).iter()) {
+            if (!Directive::of(directive).is_of_body()) { continue; }
+            mut above: CodeFiller = this.filler(directive.span.file, this.place);
+            above.walk_directive(directive);
+            pieces.append(&above.edited(above.start(&directive.span), above.end(&directive.span)));
+            pieces.push(TextPiece::Text(" "));
+        }
+        const is_member: boolean = this.is_method(definition);
+        if (is_member && (this.program.is_of_trait || DeclarationNode::trait_of(this.program.ctx.declared.declaration_of(this.program.ctx.defs.parent_of(definition))) == null)) { pieces.push(TextPiece::Text("private ")); }
+        mut filler: CodeFiller = this.filler(this.file, this.place);
+        filler.entries_at = this.entries_at;
+        // What stands before it is written once, above the function that is declared.
+        if (is_member && !written.has_receiver()) { pieces.push(TextPiece::Text("static ")); }
+        if (written.is_async) { pieces.push(TextPiece::Text("async ")); }
+        filler.open(&d.span);
+        const name: SourceSpan = d.name_span;
+        const (start, end): (i64, i64) = filler.name_place(&name, filler.start(&name), filler.end(&name));
+        filler.put(start, end, [TextPiece::Text(filler.name_before(definition, original))]);
+        match (given) {
+            Option::Some(body) => {
+                filler.fill_signature(written, &body.parameters, definition);
+                filler.put(filler.start(&written.body.span), filler.end(&written.body.span), body.text.clone());
+            }
+            Option::None       => {
+                filler.fill_signature(written, &filler.new_parameters(written, filler.place.nodes, filler.place.code), DefId::invalid());
+                filler.walk_stmt(written.body);
+            }
+        }
+        filler.close(&d.span);
+        pieces.append(&filler.edited(filler.start(&d.span), filler.end(&d.span)));
+        return pieces;
+    }
+
+    /// Write `s`, which returns `value`, as what works it out and then returns, where the
+    /// function returns nothing and `value` is what `#original()` gave; whether that is
+    /// all there is to write.
+    private end_void(mut &this, s: Stmt*, value: ExpressionNode*) -> boolean {
+        match (this.program.original.as_reference()) {
+            Option::Some(call) if (call.is_void && call.closures == 0) => { }
+            _                                                          => { return false; }
+        }
+        const (start, end): (i64, i64) = this.extent(value);
+        match (value.kind) {
+            ExprKind::Original      => { }
+            // Nothing happens where a variable is read.
+            ExprKind::Identifier(_) => {
+                this.put(this.start(&s.span), end, [TextPiece::Text("return")]);
+                return true;
+            }
+            _                       => {
+                this.put(this.start(&s.span), start, [TextPiece::Text("{ ")]);
+                this.put(end, this.statement_end(&s.span), [TextPiece::Text("; return; }")]);
+            }
+        }
+        return false;
+    }
+
+    /// Count one closure more or less around what is filled in.
+    private count_closure(mut &this, more: i64) -> void {
+        match (this.program.original.as_mutable_reference()) {
+            Option::Some(call) => { call.closures += more; }
+            Option::None       => { }
+        }
+    }
+
+    /// Fill in all of `written` but its body, its parameters the locals `parameters`.  Only
+    /// the body that is written says what `implement Trait` stands for, so with another the
+    /// result of `result_of` is written as the type it is.
+    private fill_signature(mut &this, written: FunctionDecl*, parameters: &[i64], result_of: DefId) -> void {
+        this.program.name_parameters(written, this.place.nodes, this.place.code, parameters);
+        for (parameter in written.parameters.iter()) { this.walk_decl(parameter); }
+        this.walk_generic_params(&written.generic_params);
+        this.walk_bounds(&written.trait_bounds);
+        const result: TypeAnnotation* = written.return_type_annotation;
+        const is_hidden: boolean = result != null && match (*result) { TypeAnnotation::ImplTrait(_) => { true } _ => { false } };
+        if (!is_hidden || !result_of.is_valid()) { return this.walk_annotation(result); }
+        const ctx: CompilationContext* = this.program.ctx;
+        match (this.program.names.type_text(ctx.type_arena.lookup(ctx.decl_index.func_type_of_def(result_of)).as_function().return_type)) {
+            Option::Some(text) => {
+                const span: SourceSpan = annotation_span(result);
+                this.replace(&span, text);
+            }
+            Option::None       => { this.is_unnamed = true; }
+        }
+    }
+
+    /// The implementation of a trait `n`, all of which is `d`, with `members` in place of
+    /// its own, and of no trait.
+    private implementation_with(&this, d: DeclarationNode*, n: ImplBlock*, members: &[TextPiece]) -> [TextPiece] {
+        mut filler: CodeFiller = this.filler(this.file, this.place);
+        filler.entries_at = this.entries_at;
+        filler.walk_name(&n.target_type);
+        filler.walk_generic_params(&n.generic_params);
+        filler.walk_annotations(&n.target_args);
+        filler.walk_bounds(&n.where_bounds);
+        const source: Str = this.text.source.text.as_str();
+        const target: i64 = this.start(if (n.kind_keyword.is_some()) { &n.kind_keyword_span } else { &n.target_type_span });
+        const opens: i64 = this.end(&n.target_type_span) + source.byte_substring(this.end(&n.target_type_span), source.length()).find("{").unwrap();
+        mut pieces: [TextPiece] = [TextPiece::LineEnd, TextPiece::Text("implement")];
+        if (!n.generic_params.is_empty()) {
+            pieces.push(TextPiece::Text("<"));
+            pieces.append(&filler.edited(this.start(&n.generic_params[0].span), this.end(&n.generic_params[n.generic_params.length() - 1].span)));
+            pieces.push(TextPiece::Text(">"));
+        }
+        pieces.push(TextPiece::Text(" "));
+        pieces.append(&filler.edited(target, opens));
+        pieces.push(TextPiece::Text("{"));
+        pieces.append(members);
+        pieces.push(TextPiece::LineEnd);
+        pieces.push(TextPiece::Text("}"));
+        this.end_line(&pieces, this.item_end(&d.span));
+        return pieces;
     }
 
     /// Write above `item`, which a form left out of its entries, the directives
@@ -2256,7 +2549,7 @@ implement trait Walk for CodeFiller {
     /// A method a `with` clause stands for is written nowhere.  The function of
     /// one that is written is only where its name is.
     walk_method(mut &this, d: DeclarationNode*, n: MethodDecl*) -> void {
-        if (d.generated) { return; }
+        if (d.generated || this.write_replaced(d, n.func)) { return; }
         this.open(&d.span);
         FunctionDecl::walk_children(DeclarationNode::fn_of(n.func), this);
         this.close(&d.span);
@@ -2345,6 +2638,7 @@ implement trait Walk for CodeFiller {
     /// drops the value.
     walk_expr_stmt(mut &this, s: Stmt*, n: ExprStmt*) -> void {
         const e: ExpressionNode* = n.expression;
+        this.is_whole = e.id;
         match (e.kind) {
             // It ran, and the text does not have what it was given.
             ExprKind::Run(_) if (this.reads_lost(e) && this.value_text(e).is_none() && this.code_inserted(e).is_none()) => {
@@ -2417,7 +2711,11 @@ implement trait Walk for CodeFiller {
     }
 
     walk_return(mut &this, s: Stmt*, n: ReturnStmt*) -> void {
-        if (n.expression != null) { this.alone.push(n.expression.id); }
+        if (n.expression != null) {
+            this.alone.push(n.expression.id);
+            this.is_whole = n.expression.id;
+            if (this.end_void(s, n.expression)) { return; }
+        }
         ReturnStmt::walk_children(n, this);
     }
 
@@ -2543,7 +2841,46 @@ implement trait Walk for CodeFiller {
 
     // ---- Scopes and what they declare ----
 
+    /// What a member of the implementation of a trait was before an attribute is written
+    /// in one of no trait, after it.
+    walk_impl(mut &this, d: DeclarationNode*, n: ImplBlock*) -> void {
+        const is_around: boolean = this.program.is_of_trait;
+        mut around: [TextPiece] = [];
+        mem::swap(&around, &this.program.beside);
+        this.program.is_of_trait = n.trait_annotation != null;
+        ImplBlock::walk_children(n, this);
+        this.program.is_of_trait = is_around;
+        mem::swap(&around, &this.program.beside);
+        if (around.is_empty()) { return; }
+        const end: i64 = this.item_end(&d.span);
+        this.put(end, end, this.implementation_with(d, n, &around));
+    }
+
+    /// `#original()` calls what the function was with its own parameters.
+    walk_original(mut &this, e: ExpressionNode*) -> void {
+        const call: &OriginalCall = match (this.program.original.as_reference()) {
+            Option::Some(known) => { known }
+            Option::None        => { return; }
+        };
+        mut pieces: [TextPiece] = [TextPiece::Text(f"{if (call.is_async) { "await " } else { "" }}{call.callee}(".into_raw())];
+        mut is_first: boolean = true;
+        for (parameter in call.parameters.iter()) {
+            if (parameter < 0) { continue; }
+            if (!is_first) { pieces.push(TextPiece::Text(", ")); }
+            pieces.push(TextPiece::Local(LocalUse { local: parameter, shorthand: "" }));
+            is_first = false;
+        }
+        pieces.push(TextPiece::Text(")"));
+        if (call.is_void && this.is_whole != e.id) {
+            pieces.insert(0, TextPiece::Text("{ "));
+            pieces.push(TextPiece::Text("; () }"));
+        }
+        const is_apart: boolean = (call.is_async || call.is_void) && this.is_whole != e.id && !this.stands_alone(e);
+        this.put(this.start(&e.span), this.end(&e.span), if (is_apart) { CodeFiller::in_parentheses(&pieces) } else { pieces });
+    }
+
     walk_function(mut &this, d: DeclarationNode*, n: FunctionDecl*) -> void {
+        if (this.write_replaced(d, d)) { return; }
         this.open(&d.span);
         FunctionDecl::walk_children(n, this);
         this.close(&d.span);
@@ -2554,7 +2891,9 @@ implement trait Walk for CodeFiller {
         const around: LoopsAround = this.place.loops;
         this.place.loops = LoopsAround::none();
         this.open(&e.span);
+        this.count_closure(1);
         LambdaExpr::walk_children(n, this);
+        this.count_closure(-1);
         this.close(&e.span);
         this.place.loops = around;
     }

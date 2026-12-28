@@ -6,12 +6,15 @@
 /// instance.  Its function's signature waits until the check of the body
 /// has typed the literal, and is registered then, before the body of any
 /// caller in its module is checked.
+///
+/// A function that an attribute gave another body returns the type it returned before:
+/// its signature is known before the attribute's code has run.
 
 namespace compiler::declarations::opaque_results;
 
 import compiler::typeck::{ CompilationContext };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirPath, HirProgram, HirSignature, HirStatementKind, HirTypeKind };
-import compiler::names::{ ResBase };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirPath, HirProgram, HirSignature, HirStatementKind, HirTypeKind, OwnerId };
+import compiler::names::{ DefId, ResBase };
 import compiler::types::{ ResolutionContext, TemplateEntry, TypeRef, TypeSubstitution };
 
 type struct OpaqueResult {
@@ -31,11 +34,20 @@ type struct OpaqueResult {
 
     /// Whether the first `return` of `owner`'s body gives a struct literal,
     /// which alone says the type.
-    static is_said(owner: &HirOwner) -> boolean { return OpaqueResult::literal(owner).is_some(); }
+    static is_said(ctx: CompilationContext*, owner: &HirOwner) -> boolean { return OpaqueResult::literal(OpaqueResult::as_written(ctx, owner)).is_some(); }
+
+    /// `owner` as it was before every attribute that gave it a body.
+    private static as_written(ctx: CompilationContext*, owner: &HirOwner) -> &HirOwner {
+        return match (owner.item.original) {
+            Option::Some(before) => { OpaqueResult::as_written(ctx, ctx.program.owner(ctx.program.owner_of(ctx.defs.table_key(before.definition)).unwrap())) }
+            Option::None         => { owner }
+        };
+    }
 
     /// Whether only the check of `owner`'s body says the type, and has not
     /// yet.
-    static waits(ctx: CompilationContext*, owner: &HirOwner) -> boolean {
+    static waits(ctx: CompilationContext*, declared: &HirOwner) -> boolean {
+        const owner: &HirOwner = OpaqueResult::as_written(ctx, declared);
         if (ctx.decl_index.decided_result(owner.item.definition).is_valid()) { return false; }
         return match (OpaqueResult::literal(owner)) {
             Option::Some(path) => {
@@ -49,17 +61,45 @@ type struct OpaqueResult {
     /// Whether the body of `owner` is to say the type: the literal leaves
     /// the arguments of a generic struct out.
     static is_decided_by_body(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
-        if (!OpaqueResult::is_written(owner, signature)) { return false; }
+        if (!OpaqueResult::is_written(owner, signature) || owner.item.original.is_some()) { return false; }
         return match (OpaqueResult::literal(owner)) {
             Option::Some(path) => { path.arguments.is_empty() && OpaqueResult::names_template(ctx, path) }
             Option::None       => { false }
         };
     }
 
+    /// The function whose body is to say the type of `owner`'s result: itself, or what
+    /// it was before an attribute gave it another body; none where no body is.
+    static deciding(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> Option<OwnerId> {
+        if (!OpaqueResult::is_written(owner, signature)) { return Option::None; }
+        const written: &HirOwner = OpaqueResult::as_written(ctx, owner);
+        return match (OpaqueResult::literal(written)) {
+            Option::Some(path) if (path.arguments.is_empty() && OpaqueResult::names_template(ctx, path)) => { Option::Some(written.id) }
+            _                                                                                             => { Option::None }
+        };
+    }
+
+    /// The functions whose results the body of `owner` says: itself, and what attributes
+    /// made of it.
+    static decided_with(program: &HirProgram, ctx: CompilationContext*, owner: &HirOwner) -> [OwnerId] {
+        mut decided: [OwnerId] = [owner.id];
+        mut at: DefId = match (owner.item.original_of) {
+            Option::Some(named) => { named }
+            Option::None        => { return decided; }
+        };
+        while (at != owner.item.definition) {
+            const replaced: OwnerId = program.owner_of(ctx.defs.table_key(at)).unwrap();
+            decided.push(replaced);
+            at = program.owner(replaced).item.original.unwrap().definition;
+        }
+        return decided;
+    }
+
     /// The type, read in `scope`; invalid for one that waits.  One the body
     /// of a trait's default decided is of the trait's parameters and `This`,
     /// which `scope` says for each type that takes the default.
-    static type_in(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, scope: &ResolutionContext) -> TypeRef {
+    static type_in(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirOwner, scope: &ResolutionContext) -> TypeRef {
+        const owner: &HirOwner = OpaqueResult::as_written(ctx, declared);
         const decided: TypeRef = ctx.decl_index.decided_result(owner.item.definition);
         if (!decided.is_valid()) {
             if (OpaqueResult::waits(ctx, owner)) { return decided; }

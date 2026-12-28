@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftBody, LeftLine, MissingName, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftBody, LeftLine, LibraryNameKind, LibraryNames, LibraryOffer, MissingName, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
@@ -101,6 +101,13 @@ type struct OfferedMember {
     member:      DefId;
 }
 
+/// A parameter that `$` puts somewhere.
+type struct NamedParameter {
+    /// Its binding; invalid where the code is not in the body of `function_`.
+    symbol:    SymbolID;
+    function_: DefId;
+}
+
 /// What a name put together with `$` means.
 type struct NameMeant {
     /// None where the type check looks it up.
@@ -180,6 +187,11 @@ type struct NameResolver {
     in_macro_parameters: boolean;
     /// The macro whose code is being walked; null outside of one.
     walked_macro: MacroDecl*;
+    /// The macro whose code is being walked, what that declares included; null outside of
+    /// one.
+    code_of: MacroDecl*;
+    /// Whether what is walked is the body that an attribute gives a function.
+    in_given_body: boolean;
     /// The parameters and the variables declared so far in that macro, and the
     /// type each is written with, null for none.
     typed_in_macro: [Pair<SymbolID, TypeAnnotation*>];
@@ -244,6 +256,8 @@ type struct NameResolver {
             taken_as_text:     "",
             in_macro_parameters: false,
             walked_macro:      null,
+            code_of:           null,
+            in_given_body:     false,
             typed_in_macro:    [],
             macros_called:     [],
             put_here:          null,
@@ -715,6 +729,8 @@ type struct NameResolver {
         const decl: DeclarationNode* = node;
         match (decl.kind) {
             DeclKind::Function(fn_node) => {
+                // A `#replace` declares nothing: what it gives is a body.
+                if (fn_node.replaced != null) { return; }
                 const fn_node_decl: DeclarationNode* = node;
                 const sym_id: SymbolID = this.resolver.declare_function(
                     fn_node.name.spelling(this.pass), fn_node_decl.span, this.symbol_visibility(fn_node.visibility));
@@ -1669,7 +1685,7 @@ type struct NameResolver {
                 fmt::format("cannot find value `%s` in this scope", name))
         };
         d = d.at_with_label(e.span, "not found in this scope");
-        const left_out: Option<Diagnostic> = this.ctx.with_left_out(&d, node.name, this.resolver.current_module, e.span);
+        const left_out: Option<Diagnostic> = this.ctx.with_left_out(&d, node.name, this.resolver.current_module, e.span, this.code_of);
         const meant: Option<ReportedAs> = if (as_callee) { ReportedAs::meant_by(Str::new(name), this.run_callee == e) } else { Option::None };
         const attribute: Option<Diagnostic> = if (as_callee) { this.ctx.with_attribute_called(&d, node.name) } else { Option::None };
         if (left_out.is_some()) {
@@ -1720,13 +1736,17 @@ type struct NameResolver {
                 const always: [string] = CodeFunction::names();
                 for (mut i: i64 = 0; i < always.length(); i++) { spellings.push(always[i]); }
                 match (find_best_candidate(name, &spellings)) {
+                    _ if (this.in_given_body && this.run_callee == e && find_best_candidate(name, &[Str::new("original")]).is_some()) => {
+                        d = d.help("`#original()` calls the function as it was before this attribute");
+                        d = d.suggest(Suggestion::machine_applicable(e.span, "original", "did you mean `#original`?"));
+                    }
                     Option::Some(best) if (best >= seen.length()) => { d = d.similar_name(always[best - seen.length()], "function", e.span, true); }
                     Option::Some(best) => {
                         const kind: string = if (seen[best].kind == SymbolKind::Macro) { "macro" } else { "function" };
                         const spelled: string = this.resolver.intern_table.resolve(seen[best].name);
                         d = d.similar_name(if (as_macro) { spelled } else { NameResolver::written_to_call(spelled, seen[best].kind) }, kind, e.span, true);
                     }
-                    Option::None => { }
+                    Option::None => { d = this.with_library_callable(d, name, e.span, as_macro); }
                 }
             }
         } else {
@@ -1749,14 +1769,19 @@ type struct NameResolver {
                 _ if (this.resolver.attribute_binding(node.name, this.resolver.current_scope).is_valid()) => {
                     d = d.help(f"an attribute is named between `![` and `]`: `![{name}]`");
                 }
+                _ if (node.name == this.this_sym && this.in_given_body) => {
+                    d = d.help("`this` is what a method is called on, and this attribute is on a function that is called on nothing");
+                }
                 _ if (this.inserted == e && this.joined_name(name).is_some()) => {
                     d = d.help(f"to put a name together, write `($f\"{this.joined_name(name).unwrap()}\")`");
                 }
                 Option::Some(best)                        => { d = d.similar_name(seen[best], if (best < local_count) { "local" } else { "constant" }, e.span, true); }
                 Option::None if (this.given_as_text == e) => { d = d.help(f"{this.taken_as_text}: write `\"{name}\"`"); }
-                Option::None if (this.walked_macro != null) => { d = d.help(this.name_of_a_caller(e, name)); }
+                Option::None if (this.code_of != null) => { d = d.help(this.name_of_a_caller(e, name)); }
                 Option::None if (this.inserted == e)      => { d = d.help(f"`$` puts in what is known while compiling: what a `#const` declares, or in a macro a parameter of it"); }
-                Option::None                              => { }
+                Option::None                              => {
+                    d = this.with_library_name(d, name, e.span, &[LibraryNameKind::Constant, LibraryNameKind::Function]);
+                }
             }
         }
         return d;
@@ -1823,6 +1848,8 @@ type struct NameResolver {
     /// What to write in a macro's code for `name`, at `e`, which it does not
     /// see: the name may be the caller's.
     private name_of_a_caller(&this, e: ExpressionNode*, name: string) -> string {
+        if (this.in_given_body)               { return f"the code of an attribute does not see the names of the function it is on: where that has a parameter `{name}`, write `($\"{name}\")`".into_raw(); }
+        if (this.code_of.target != null) { return "the code of an attribute sees what its own file declares, and what the attribute takes; it does not see the names where the attribute is written"; }
         if (this.inserted == e) { return f"`$` pastes what a parameter of the macro takes: declare it, `{name}: #{if (this.inserts_type) { "type" } else { "expression" }}`".into_raw(); }
         return f"a macro's code does not see the names of its caller: take the value as a parameter, `{name}: #expression`, and write `${name}`".into_raw();
     }
@@ -2044,6 +2071,72 @@ type struct NameResolver {
         return r.caused_by(fmt::format("import:%s:%s", span.file, line), headline);
     }
 
+    /// `d`, the refusal of `name` at `span`, which nothing in the program declares,
+    /// with where the standard library declares it as one of `wanted`, and the
+    /// import as an edit where there is one place.
+    private with_library_name(&this, d: Diagnostic, name: string, span: SourceSpan, wanted: &[LibraryNameKind]) -> Diagnostic {
+        const library: LibraryNames* = this.ctx.offered_by_library();
+        if (library == null) { return d; }
+        const offers: [LibraryOffer] = library.offers(name, wanted);
+        if (offers.is_empty()) { return d; }
+        if (offers.length() > 1) {
+            return d.with_note(f"the standard library has more than one `{name}`: in {LibraryNames::listed(&offers)}")
+                .help(f"import the one you mean, as `import {offers[0].through}::{{ {name} }};` does");
+        }
+        const line: string = f"import {offers[0].through}::{{ {name} }};".into_raw();
+        return this.with_import_fix(d.with_note(f"`{name}` is a {offers[0].kind.noun()} of the standard library, declared in `{offers[0].declared_in}`"), span, line,
+            f"import `{name}` from `{offers[0].through}`".into_raw(), f"`{name}` from `{offers[0].through}` is used here, and this file does not import it".into_raw());
+    }
+
+    /// `with_library_name` for what is called at `span`, with a `!` where it is called
+    /// `as_macro`.  A function that is called as a macro is, and the other way round, is
+    /// said to be that.
+    private with_library_callable(&this, d: Diagnostic, name: string, span: SourceSpan, as_macro: boolean) -> Diagnostic {
+        const library: LibraryNames* = this.ctx.offered_by_library();
+        if (library == null) { return d; }
+        const (meant, other): (LibraryNameKind, LibraryNameKind) = if (as_macro) { (LibraryNameKind::Macro, LibraryNameKind::Function) } else { (LibraryNameKind::Function, LibraryNameKind::Macro) };
+        if (!library.offers(name, &[meant]).is_empty()) {
+            return this.with_library_name(d, name, span, &[meant]);
+        }
+        const others: [LibraryOffer] = library.offers(name, &[other]);
+        if (others.is_empty()) { return d; }
+        const through: string = others[0].through;
+        return d.with_note(f"`{name}` is a {other.noun()} of the standard library, in {LibraryNames::listed(&others)}, and is called {if (as_macro) { "without" } else { "with" }} `!`")
+            .help(f"add `import {through}::{{ {name} }};` and write `{name}{if (as_macro) { "" } else { "!" }}(...)`");
+    }
+
+    /// `d`, the refusal of the path at `span` that begins with the module `written`,
+    /// which the program does not hold, with the module of the standard library it means,
+    /// and the import as an edit where that is one and offers `member`.  None where it
+    /// means no module there.
+    private with_library_module(&this, d: &Diagnostic, written: string, member: string, span: SourceSpan) -> Option<Diagnostic> {
+        if (member == "") { return Option::None; }
+        const library: LibraryNames* = this.ctx.offered_by_library();
+        if (library == null) { return Option::None; }
+        const spelled: [string] = library.modules_spelled(written);
+        mut meant: [string] = [];
+        for (path in spelled.iter()) { if (library.has(path, member)) { meant.push(path); } }
+        if (meant.length() == 1) { return Option::Some(this.with_module_import_fix(d.with_note(f"`{meant[0]}` is a module of the standard library"), span, meant[0])); }
+        return if (meant.is_empty() && spelled.length() == 1) { Option::Some(d.with_note(f"`{spelled[0]}` is a module of the standard library, and has no `{member}`")) } else { Option::None };
+    }
+
+    /// `d`, the refusal of a path at `span` whose module `found` is out of reach of
+    /// `use_module`: the import of `found` as an edit where it has `next`, the name that
+    /// follows it.  Where it has not, the path means another module, which may be the
+    /// library's `written` with `member`.
+    private with_unreachable_module(&this, d: Diagnostic, use_module: ModulePath, found: ModulePath, next: SymbolStr, written: string, member: string, span: SourceSpan) -> Diagnostic {
+        const intern: InternTable* = this.resolver.intern_table;
+        const owner: string = intern.shown(found.decl_name());
+        if (this.resolver.exports_named(found, next).length() > 0) {
+            const noted: Diagnostic = this.with_import_alias_note(d.with_note(f"`{owner}` is the module it would name"), use_module, found);
+            return this.with_module_import_fix(noted, span, owner);
+        }
+        return match (this.with_library_module(&d, written, member, span)) {
+            Option::Some(noted) => { noted }
+            Option::None        => { d.with_note(f"`{owner}` is a module of that name, and has no `{intern.resolve(next)}`") }
+        };
+    }
+
     /// `d` with the fix for a path whose first segment names `imported` out
     /// of the writer's reach: the plain `import <imported>;`, since a path
     /// is written through the module's binding.
@@ -2073,7 +2166,11 @@ type struct NameResolver {
     /// spelling reported what it could - a private declaration named by a
     /// path, a leaf a facade offers twice - before returning here, so those
     /// never arrive.
-    refuse_unbound_type(&this, path: &WrittenPath, span: SourceSpan) -> boolean {
+    refuse_unbound_type(&this, path: &WrittenPath, span: SourceSpan) -> boolean { return this.refuse_unbound_scope(path, "", span); }
+
+    /// `refuse_unbound_type` for a path that `::` and `member` come after, empty where
+    /// nothing does.
+    private refuse_unbound_scope(&this, path: &WrittenPath, member: string, span: SourceSpan) -> boolean {
         const use_module: ModulePath = this.ctx.module_of_file(span.file);
         if (!use_module.is_valid()) { return false; }
         if (path.is_empty()) { return false; }
@@ -2106,20 +2203,20 @@ type struct NameResolver {
                 // A module carries the spelling and the writer cannot reach
                 // it: the name exists, so this is E0240's story and not "no
                 // such name", as the scope lane says of the same prefix.
-                const owner: string = intern.shown(mods.any.decl_name());
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0240_NAMESPACE_NOT_REACHABLE,
                     fmt::format("`%s` is not reachable from this module", prefix));
                 d = d.at_with_label(span, "not reachable in this scope");
-                d = d.with_note(fmt::format("`%s` is the module it would name", owner));
-                d = this.with_import_alias_note(d, use_module, mods.any);
-                this.ctx.diagnostics.emit(this.with_module_import_fix(d, span, owner));
+                const leaf: SymbolStr = path.segments[path.length() - 1].name.spelling(this.pass);
+                this.ctx.diagnostics.emit(this.with_unreachable_module(d, use_module, mods.any, leaf, written, member, span));
                 return true;
             }
             mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
                 fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
             d = d.at_with_label(span, "not found in this scope");
-            this.ctx.diagnostics.emit(d);
+            // `written` is the module, or its last name is one of the module before it.
+            const leaf: string = path.segments[path.length() - 1].name.text(intern, this.pass);
+            this.ctx.diagnostics.emit(this.with_library_module(&d, written, member, span).or(this.with_library_module(&d, prefix, leaf, span)).unwrap_or(d));
             return true;
         }
 
@@ -2192,7 +2289,7 @@ type struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
             fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
         d = d.at_with_label(span, "not found in this scope");
-        match (this.ctx.with_left_out(&d, name, use_module, span)) {
+        match (this.ctx.with_left_out(&d, name, use_module, span, this.code_of)) {
             Option::Some(noted) => { this.ctx.diagnostics.emit(noted); return true; }
             Option::None        => { }
         }
@@ -2211,7 +2308,14 @@ type struct NameResolver {
         match (find_best_candidate(written, &names)) {
             Option::Some(best)                          => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
             Option::None if (this.in_macro_parameters)  => { d = d.help("code is taken as `#expression`, `#block` or `#type`, and a value by its type"); }
-            Option::None                                => { }
+            Option::None                                => {
+                const wanted: LibraryNameKind = if (this.naming_trait) { LibraryNameKind::Trait } else { LibraryNameKind::Type };
+                const before: Diagnostic = d.clone();
+                d = match (this.with_library_module(&before, written, member, span)) {
+                    Option::Some(noted) => { noted }
+                    Option::None        => { this.with_library_name(before, written, span, &[wanted]) }
+                };
+            }
         }
         this.ctx.diagnostics.emit(d);
         return true;
@@ -2590,7 +2694,6 @@ type struct NameResolver {
             // A module carries this spelling and the writer cannot reach it.
             // The name exists, so this is E0240's story and not "no such name"
             // (E0203) nor "reachable but private" (E0353).
-            const owner: string = this.resolver.intern_table.shown(any.decl_name());
             if (!binds_a_type) {
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0240_NAMESPACE_NOT_REACHABLE,
@@ -2599,9 +2702,8 @@ type struct NameResolver {
                 // The import names the WHOLE namespace: what makes the path
                 // unreachable is that its first segment binds to nothing here,
                 // and only the full path fixes that.
-                d = d.with_note(fmt::format("`%s` is the module it would name", owner));
-                d = this.with_import_alias_note(d, use_module, any);
-                this.ctx.diagnostics.emit(this.with_module_import_fix(d, scope_span, owner));
+                const member: string = node.member_name.text(this.resolver.intern_table, this.pass);
+                this.ctx.diagnostics.emit(this.with_unreachable_module(d, use_module, any, node.member_name.spelling(this.pass), written, member, scope_span));
                 this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
             } else {
                 // Binds in the type namespace: a declaration wearing a
@@ -2640,7 +2742,7 @@ type struct NameResolver {
                 this.ctx.resolutions.answer(this.pass.of(e.id), Res::TypeRelative(ResBase::PrimTy(canon), trailing));
                 return;
             }
-            if (this.refuse_unbound_type(&node.scope, scope_span)) {
+            if (this.refuse_unbound_scope(&node.scope, node.member_name.text(this.resolver.intern_table, this.pass), scope_span)) {
                 this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
             }
             return;
@@ -4025,6 +4127,46 @@ type struct NameResolver {
         });
     }
 
+    /// Resolve the names of the body that `replacement`, the declaration `d`, gives the
+    /// function its attribute is on: those of the attribute's code, and `this` where the
+    /// function has a receiver.  Its own declaration is where that is bound.
+    private walk_replacement(mut &this, d: DeclarationNode*, replacement: FunctionDecl*) -> void {
+        this.walk_expr(replacement.replaced);
+        this.resolver.enter_scope(ScopeKind::Function, "#replace", d.span);
+        const function_: Option<ItemInPass> = this.function_replaced();
+        const may_have_receiver: boolean = match (function_) {
+            Option::Some(replaced) => { DeclarationNode::fn_of(replaced.declared).has_receiver() }
+            Option::None           => { true }
+        };
+        if (may_have_receiver) { this.ctx.resolutions.bind(this.pass.of(d.id), this.resolver.declare_parameter(this.this_sym, d.name_span)); }
+        match (function_) {
+            Option::Some(replaced) => {
+                for (parameter in DeclarationNode::fn_of(replaced.declared).parameters.iter()) {
+                    if (!DeclarationNode::var_of(parameter).is_receiver()) { this.resolver.show_to_made_names(this.ctx.resolutions.binding(replaced.pass.of(parameter.id))); }
+                }
+            }
+            Option::None           => { }
+        }
+        const inside: SourcePlace = this.place();
+        this.resolver.exit_scope();
+        const around: WrittenRuns = this.ctx.resolutions.open_body();
+        this.in_given_body = true;
+        this.resolve_body(&inside, replacement.body);
+        this.in_given_body = false;
+        this.ctx.resolutions.close_body(this.pass.of(d.id), around);
+    }
+
+    /// The function that the attribute is on whose code is walked; none where the code is
+    /// not put anywhere yet.
+    private function_replaced(&this) -> Option<ItemInPass> {
+        mut code: PutCode* = this.put;
+        while (code != null) {
+            if (code.of.is_some()) { return code.of; }
+            code = code.around;
+        }
+        return Option::None;
+    }
+
     /// Resolve the names of the body `left`, where it is written.
     walk_left_body(mut &this, left: &LeftBody) -> void {
         const around: WrittenRuns = this.ctx.resolutions.open_body();
@@ -4070,6 +4212,7 @@ type struct NameResolver {
         mut inside: NameResolver = NameResolver::new(this.ctx);
         inside.in_placed = this.in_placed;
         inside.in_macro = this.in_macro;
+        inside.code_of = this.code_of;
         inside.typed_in_macro.append(&this.typed_in_macro);
         const before: DeclaredSoFar = this.ctx.declared_so_far();
         const asked: i64 = this.resolver.open_names.asked.length();
@@ -4448,7 +4591,7 @@ type struct NameResolver {
         if (count > cap) {
             listed = listed + fmt::format(" and %lld more", count - cap).into_raw();
         }
-        match (this.ctx.with_left_out(&d, this.resolver.intern_table.intern(name_str), m, entry_span)) {
+        match (this.ctx.with_left_out(&d, this.resolver.intern_table.intern(name_str), m, entry_span, null)) {
             Option::Some(noted) => { this.ctx.diagnostics.emit(noted); return; }
             Option::None        => { }
         }
@@ -4907,6 +5050,10 @@ implement trait Walk for struct NameResolver {
 
     // -- Declarations --
     walk_function(mut &this, node_decl: DeclarationNode*, node: FunctionDecl*) -> void {
+        if (node.replaced != null) {
+            this.walk_replacement(node_decl, node);
+            return;
+        }
         const inside: SourcePlace = this.resolve_signature(node_decl, node);
         if (!node.has_body()) { return; }
         if (this.ctx.leaves_bodies && !this.is_in_body() && !NameResolver::is_declared_by_body(node)) {
@@ -5601,11 +5748,13 @@ implement trait Walk for struct NameResolver {
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.returns = CodeReturns::FromMacro;
         this.walked_macro = node;
+        this.code_of = node;
         this.in_macro = true;
         const around: WrittenRuns = this.ctx.resolutions.open_body();
         this.visit_code(node.body);
         this.ctx.resolutions.close_body(this.pass.of(d.id), around);
         this.walked_macro = null;
+        this.code_of = null;
         this.in_macro = false;
         this.macros_called.clear();
         this.declared_in_forms.clear();
@@ -6571,14 +6720,43 @@ type struct NameResolutionPass {
         ctx.resolver.restore_scope(outside.module, outside.scope);
     }
 
+    /// Bind what the imports among `items` bring in, which are read as `resolve_items`
+    /// reads the others: before any of those, for the whole file has what they name, and
+    /// so has the code that an attribute in it adds.  One is read again as long as
+    /// anything waits.
+    static bind_imports(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName) -> void {
+        const around: CodePass = ctx.read(pass);
+        mut resolver: NameResolver = NameResolver::new(ctx);
+        resolver.unknown = unknown;
+        resolver.put = put;
+        const outside: SourcePlace = resolver.place();
+        resolver.items_of = outside.module;
+        mut bound: [DeclarationNode*] = [];
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const open: mut OpenItem* = &(*items)[i];
+            if (DeclarationNode::import_of(open.item.as_decl()) == null || open.is_resolved) { continue; }
+            // One that is an `export` line was bound before every other name.
+            const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+            if (!NameResolutionPass::is_export(open.item.as_decl())) { NameResolutionPass::bind_line(ctx, open.item.as_decl(), pass, put, unknown); }
+            open.is_resolved = unknown == UnknownName::Refused || unknown == UnknownName::Circular || ctx.diagnostics.errors_since(before) > 0;
+            if (open.is_resolved) { bound.push(open.item.as_decl()); }
+        }
+        match (place) {
+            Option::Some(seen) => { ctx.resolver.restore_scope(seen.module, seen.scope); }
+            Option::None       => { }
+        }
+        // An attribute above one of them may be what another brings in.
+        for (line in bound.iter()) { resolver.walk_attributes(line); }
+        ctx.resolver.restore_scope(outside.module, outside.scope);
+        ctx.read(around);
+    }
+
     /// Resolve the names of those of `items`, of the module stood in, that are
-    /// not, in order; one that names what is not declared is `unknown`, and is
-    /// left as though it had not been met unless that is refused.  The imports are
-    /// before the others, wherever they stand: the whole file has what they name.  One
-    /// is read again as long as anything waits.  Where `only_let_go`, those that cannot
-    /// wait are.  The items see the names at `place`,
-    /// and those of the module where that is none; `pass` is the one over the code
-    /// that holds them, and `put` the code they are in.
+    /// not, in order, but for the imports; one that names what is not declared is
+    /// `unknown`, and is left as though it had not been met unless that is refused.
+    /// Where `only_let_go`, those that cannot wait are.  The items see the names at
+    /// `place`, and those of the module where that is none; `pass` is the one over the
+    /// code that holds them, and `put` the code they are in.
     static resolve_items(ctx: mut NameContext*, items: mut &[OpenItem], place: Option<PlacedNames>, pass: CodePass, put: PutCode*, unknown: UnknownName, only_let_go: boolean, leaves_bodies: boolean) -> void {
         const around: CodePass = ctx.read(pass);
         mut resolver: NameResolver = NameResolver::new(ctx);
@@ -6590,23 +6768,6 @@ type struct NameResolutionPass {
             Option::Some(seen) => { ctx.resolver.restore_scope(seen.module, seen.scope); }
             Option::None       => { }
         }
-        mut bound: [DeclarationNode*] = [];
-        for (mut i: i64 = 0; i < items.length(); i++) {
-            const open: mut OpenItem* = &(*items)[i];
-            if (DeclarationNode::import_of(open.item.as_decl()) == null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
-            // One that is an `export` line was bound before every other name.
-            const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-            if (!NameResolutionPass::is_export(open.item.as_decl())) {
-                const inside: SourcePlace = resolver.place();
-                ctx.resolver.restore_scope(outside.module, outside.scope);
-                NameResolutionPass::bind_line(ctx, open.item.as_decl(), pass, put, unknown);
-                ctx.resolver.restore_scope(inside.module, inside.scope);
-            }
-            open.is_resolved = unknown == UnknownName::Refused || unknown == UnknownName::Circular || ctx.diagnostics.errors_since(before) > 0;
-            if (open.is_resolved) { bound.push(open.item.as_decl()); }
-        }
-        // An attribute above one of them may be what another brings in.
-        for (line in bound.iter()) { resolver.walk_attributes(line); }
         for (mut i: i64 = 0; i < items.length(); i++) {
             const open: mut OpenItem* = &(*items)[i];
             if (DeclarationNode::import_of(open.item.as_decl()) != null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
