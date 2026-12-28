@@ -1307,6 +1307,23 @@ function main() -> i32 {
 
 ---
 
+**Code that runs or is chosen while compiling.** The rest of this section, [macros](#47-macros) and [attributes that a program declares](#164-attributes-a-program-declares) belong together. This is what each piece is for:
+
+| Written | What it does | Described in |
+|---|---|---|
+| `#f(x)` | calls the function `f` while the program is compiled, and stands for what it gave | [3.1](#31-running-code-while-compiling) |
+| `#const n = ...;` | names a value that is worked out while compiling | [3.2](#32-choosing-code) |
+| `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
+| `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
+| `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
+| `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
+| `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
+| `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
+| `macro name(...) { ... }`, `name!(...)` | declares a macro, and calls it: it writes code where it is called | [4.7](#47-macros) |
+| `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares), [16.5](#165-attributes-that-add-code) |
+
+What begins with `#` happens while the program is compiled, and `$` puts something into the code that is written there. The examples use functions, types, generics and traits, which have sections of their own further on, and some use a macro. If these are new to you, read [section 4](#4-functions), [section 8](#8-structs) and [section 10](#10-traits) first, and [section 4.7](#47-macros) before [section 3.3](#33-looking-at-the-program). A program needs none of this until it repeats itself in a way that a function cannot take away.
+
 ### 3.1 Running Code While Compiling
 
 `#f(x)` calls `f` while the program is compiled, and stands for what the call gave. The function is an ordinary one: nothing marks it, and the running program may call it too.
@@ -1452,7 +1469,7 @@ An `#if` stands among the declarations of a file, the members of a type, a trait
 
 A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function, and they run in their place among the other tests of the file. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
 
-`#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0120`). Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
+`#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0111`): a constant there is written `const NAME: i32 = #f();`. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
 
 **Among the declarations of a file.** An `#if` around declarations says which of them the file has:
 
@@ -1601,7 +1618,7 @@ function main() -> i32 {
 }
 ```
 
-`Slot<i32>` has a field `padding`, and `Slot<Point>` has none. A name that only another type's members have is refused with a note at the form (`E0204`, `E0358`), and a variant is refused so where it is written of the type that lacks it (`E0640`); where nothing says which type is meant, whether the enum has the variant cannot be told (`E0307`). What a `with` clause derives is derived of the members each type has. An `implement` block for a generic type may choose its methods so too, but neither a trait nor an implementation of one may: whoever uses a trait counts on the same methods for every type (`E0111`). A form that asks about no type parameter is decided once, for every type. What is wrong in a member that is there for some types is refused for the first of them that is used, which the error names.
+`Slot<i32>` has a field `padding`, and `Slot<Point>` has none. A name that only another type's members have is refused with a note at the form (`E0204`, `E0358`), and so is a variant where it is written of a type that lacks it (`E0640`, `E0233` with the values it would hold, `E0406` in a pattern); where nothing says which type is meant, whether the enum has the variant cannot be told (`E0307`). What a `with` clause derives is derived of the members each type has. An `implement` block for a generic type may choose its methods so too, but neither a trait nor an implementation of one may: whoever uses a trait counts on the same methods for every type (`E0111`). A form that asks about no type parameter is decided once, for every type. What is wrong in a member that is there for some types is refused for the first of them that is used, which the error names.
 
 **In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
 
@@ -1868,7 +1885,9 @@ function main() -> i32 {
 }
 ```
 
-The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a piece of code as any other: it is given back, put in place with `#` or `$`, added, replaced and asked about, and `cryo expand` prints it as the text spells it. A value goes into the text by its own text, `{count}` here, and code by its `text()`; a `$` in a text inserts nothing (`E0111`). A text declares no type and no function yet (`E0120`).
+The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a piece of code as any other: it is given back, put in place with `#` or `$`, added, replaced and asked about, and `cryo expand` prints it as the text spells it. A value goes into the text by its own text, `{count}` here, and code by its `text()`; a `$` in a text inserts nothing (`E0111`).
+
+A text may hold declarations too: `#block::parse("function one() -> i32 { return 1; }")` is a block of declarations, and is put where one that is written as `#block { ... }` may be, among the declarations of a file or the members of a type ([section 3.4](#34-repeating-code)).
 
 A value or a function that nothing in the text declares is what its name means where the code is put, as `total` and `point` are here, never a variable of the function that makes the text. In a macro that is the macro's own code, which does not see its caller's names: code that holds what a macro was given is better written with `#expression` or `#block`, where `$value` keeps what the caller meant. A type, a macro and a path are what they mean where the program has the function run.
 
@@ -2000,7 +2019,7 @@ Each time the code is written, called a pass, the name after `#for` is that item
 | `($fields[0])` | of that item of a list, or which that text is |
 | `($"LIMIT_" + which)` | which the parts of the sum are when put together |
 
-What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written, among what the module declares and imports, so a local is not found by it, and it is refused as any other name is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
+What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
 
 **Putting declarations in a file.** A `#` call of a function that gives a block, followed by `;`, stands among the declarations of a file, and puts there what the block declares:
 
@@ -8210,7 +8229,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling). An attribute that runs code, `macro ![name] on target: ... { ... }`, an attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
+| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling). An attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
