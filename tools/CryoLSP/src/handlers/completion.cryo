@@ -19,7 +19,7 @@ import std::encoding::value;
 
 import compiler::analysis::{ Analysis };
 import compiler::typeck::{ CompilationContext, MacroReceiver };
-import compiler::ast::{ CodePass, DeclarationNode, DeclKind, Directive, EnumDecl, EnumVariant, FieldDecl, ProgramNode };
+import compiler::ast::{ AskedOfCode, CodePass, DeclarationNode, DeclKind, Directive, EnumDecl, EnumVariant, FieldDecl, ProgramNode };
 import compiler::modules::{ ModulePath };
 import compiler::lex::{ Lexer };
 import compiler::names::{ DefId, QualifiedName, SymbolID, SymbolStr };
@@ -33,6 +33,7 @@ import lsp::handlers::hover::{ Shown };
 import lsp::handlers::identity::{ Asked, Locator };
 import lsp::handlers::members::{ Member, Members };
 import lsp::handlers::names::{ Names, Place };
+import lsp::handlers::written_code::{ WrittenCode };
 import lsp::server::docs;
 import lsp::server::line_index::{ Columns };
 import lsp::server::session;
@@ -266,6 +267,12 @@ type struct Completer {
                 this.member_item(&all[i]);
             }
         }
+        for (asked in WrittenCode::asked_of(this.ctx, ty).iterate_references()) {
+            const answer: TypeRef = this.ctx.type_arena.get_answer(asked.answer);
+            const written: string = asked.form.spell(asked.name);
+            const detail: String = if (answer.is_valid()) { f"{written}: {this.names.type_text(answer)}" } else { String::from_string(written) };
+            this.push(str::Str::from(asked.name), detail.as_str(), if (asked.form.is_fact()) { CK_FIELD } else { CK_METHOD });
+        }
         const seen: [SymbolID] = this.ctx.resolver.visible_bindings(this.scope);
         for (mut i: i64 = 0; i < seen.length(); i++) {
             const bound: SymbolID = this.ctx.names.macro_on_value(this.ctx.resolver.get_symbol(seen[i]).name, this.module);
@@ -409,6 +416,10 @@ type struct Completer {
     /// indexings.
     step_type(&this, ty: TypeRef, s: &Step) -> TypeRef {
         const ops: [u8] = s.op_list();
+        match (AskedOfCode::named(&WrittenCode::asked_of(this.ctx, ty), this.ctx.intern_table.resolve(this.intern(s.name)))) {
+            Option::Some(asked) => { return this.apply_ops(this.ctx.type_arena.get_answer(asked.answer), &ops, if (asked.form.is_fact()) { 0 } else { 1 }); }
+            Option::None        => { }
+        }
         if (ops.length() > 0 && ops[0] == '(' as u8) {
             return this.apply_ops(this.method_return(ty, this.intern(s.name)), &ops, 1);
         }
@@ -437,7 +448,8 @@ type struct Completer {
     }
 
     /// `ty` after the calls and indexings in `ops` from position `from`: an
-    /// index takes an array's element; a call on a value is not followed.
+    /// index takes an array's element, or a slice's; a call on a value is not
+    /// followed.
     apply_ops(&this, ty: TypeRef, ops: &[u8], from: i64) -> TypeRef {
         mut cur: TypeRef = ty;
         for (mut i: i64 = from; i < ops.length() && cur.is_valid(); i++) {
@@ -446,6 +458,11 @@ type struct Completer {
             const dynamic_elem: TypeRef = this.ctx.type_arena.default_array_element(c);
             if (dynamic_elem.is_valid()) {
                 cur = dynamic_elem;
+                continue;
+            }
+            const code_elem: TypeRef = WrittenCode::element_of(this.ctx, c);
+            if (code_elem.is_valid()) {
+                cur = code_elem;
                 continue;
             }
             const t: type_base::Type* = this.ctx.type_arena.lookup(c);
@@ -634,6 +651,10 @@ type struct Completer {
             Member::Constant(d) => {
                 shown.def(d);
                 this.push(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)), shown.text.as_str(),CK_CONSTANT);
+            }
+            Member::Added(d, is_static) => {
+                shown.def(d);
+                this.push(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)), shown.text.as_str(), if (is_static) { CK_FUNCTION } else { CK_METHOD });
             }
         }
     }

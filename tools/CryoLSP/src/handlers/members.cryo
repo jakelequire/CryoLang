@@ -2,7 +2,8 @@
 ///!
 ///! A type's members are what its declaration holds - fields, constants,
 ///! methods, variants - then what every implementation block for
-///! the type adds.  A module's contents are
+///! the type adds, one that a macro or an attribute puts there included.
+///! A module's contents are
 ///! its export list and the modules nested under it.  Nothing here asks for
 ///! a member by its name: completion and the extended hover list them all.
 namespace lsp::handlers::members;
@@ -11,9 +12,11 @@ import std::collections::str;
 import compiler::analysis::{ Analysis };
 import compiler::typeck::{ CompilationContext };
 import compiler::ast::{ DeclarationNode, DeclKind, EnumDecl, FieldDecl, ImplBlock, Listed, MethodDecl, NodeLocator, ProgramNode, StructDecl, UnionDecl };
+import compiler::hir::{ HirItem, HirItemKind, HirProgram };
 import compiler::modules::{ IndexedModule, ModulePath };
 import compiler::names::{ DefId, SymbolID };
 import compiler::resolver::{ SymbolKind };
+import compiler::types::{ FamilyOwner, OverloadId };
 
 
 /// One member of a type.
@@ -26,6 +29,9 @@ type enum Member {
     Method(MethodDecl*);
     /// A constant the type declares, by its definition.
     Constant(DefId);
+    /// A method that no file writes out, by its definition, and whether it is
+    /// static: a macro, an attribute or a `with` clause puts it there.
+    Added(DefId, boolean);
 }
 
 type struct Members {
@@ -67,6 +73,7 @@ type struct Members {
             | DeclKind::Function(_) | DeclKind::Method(_) | DeclKind::Macro(_) | DeclKind::Form(_) => { return; }
         }
         this.add_blocks(d);
+        this.add_unwritten(d);
     }
 
     add_fields(mut &this, owner: DefId, fields: &[Listed<DeclarationNode>]) -> void {
@@ -110,6 +117,50 @@ type struct Members {
         }
     }
 
+    /// The methods of the implementations for the type `d` that no file writes
+    /// out, which only the program as it was lowered has.
+    add_unwritten(mut &this, d: DefId) -> void {
+        mut written: [DefId] = [];
+        for (member in this.out.iterate_references()) {
+            match (member) {
+                Member::Method(m) => { written.push(Analysis::of(this.ctx).declared_def(m.func)); }
+                _                 => { }
+            }
+        }
+        const program: &HirProgram = &this.ctx.program;
+        for (module_ in program.modules().iterate_references()) {
+            for (id in module_.items.iter()) {
+                const item: &HirItem = &program.owner(id).item;
+                const named: DefId = match (&item.kind) {
+                    HirItemKind::Implementation(block) => { program.owner(id).named_definition(block.target) }
+                    _                                  => { continue; }
+                };
+                for (member in item.members().iter()) {
+                    const method: &HirItem = &program.owner(member).item;
+                    // A block for a type that a macro was given names none itself.
+                    const owner: DefId = if (named.is_valid()) { named } else { this.registered_on(method.definition) };
+                    match (&method.kind) {
+                        HirItemKind::Function(signature) if (owner == d && !written.contains(&method.definition)) => {
+                            this.out.push(Member::Added(method.definition, signature.is_static));
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type whose method `method` is registered as; invalid where it is that of
+    /// none.
+    registered_on(&this, method: DefId) -> DefId {
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(method);
+        if (!entry.is_valid()) { return DefId::invalid(); }
+        return match (this.ctx.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner)        => { this.ctx.decl_index.def_of(owner, this.ctx.type_arena) }
+            FamilyOwner::Template(template) => { template }
+            FamilyOwner::Def(_)             => { DefId::invalid() }
+        };
+    }
 
     /// The declaration of field `index` of the type `owner`, or null.  The
     /// header: a field carries its spans and documentation there.
@@ -142,6 +193,7 @@ type struct Members {
             Member::Variant(_, _) => { false }
             Member::Method(md)    => { !md.is_static }
             Member::Constant(_)   => { false }
+            Member::Added(_, is_static) => { !is_static }
         };
     }
 
@@ -164,6 +216,10 @@ type struct Members {
                 return ctx.names.reaches(md.visibility, ctx.names.module_of_file(md.func.span.file), from);
             }
             Member::Constant(d) => { return !ctx.names.hidden_from(d, from); }
+            Member::Added(d, _) => {
+                const trait_: DefId = ctx.decl_index.entry_trait(ctx.decl_index.entry_of_def(d));
+                return !ctx.names.hidden_from(if (trait_.is_valid()) { trait_ } else { d }, from);
+            }
         }
     }
 
