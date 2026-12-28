@@ -169,6 +169,12 @@ type struct NameResolver {
     /// The module whose items are walked, which that code need not be written in;
     /// none where it is the one stood in.
     items_of: ModulePath;
+    /// The argument of a macro's call being walked that a parameter takes as a text,
+    /// and what a message says of that parameter; null for no such argument.
+    given_as_text: ExpressionNode*;
+    taken_as_text: string;
+    /// Whether the parameters of a macro are being declared.
+    in_macro_parameters: boolean;
     /// The macro whose code is being walked; null outside of one.
     walked_macro: MacroDecl*;
     /// The parameters and the variables declared so far in that macro, and the
@@ -231,6 +237,9 @@ type struct NameResolver {
             in_code:           false,
             put:               null,
             items_of:          ModulePath::none(),
+            given_as_text:     null,
+            taken_as_text:     "",
+            in_macro_parameters: false,
             walked_macro:      null,
             typed_in_macro:    [],
             macros_called:     [],
@@ -1737,7 +1746,11 @@ type struct NameResolver {
                 _ if (this.resolver.attribute_binding(node.name, this.resolver.current_scope).is_valid()) => {
                     d = d.help(f"an attribute is named between `![` and `]`: `![{name}]`");
                 }
+                _ if (this.inserted == e && this.joined_name(name).is_some()) => {
+                    d = d.help(f"to put a name together, write `($f\"{this.joined_name(name).unwrap()}\")`");
+                }
                 Option::Some(best)                        => { d = d.similar_name(seen[best], if (best < local_count) { "local" } else { "constant" }, e.span, true); }
+                Option::None if (this.given_as_text == e) => { d = d.help(f"{this.taken_as_text}: write `\"{name}\"`"); }
                 Option::None if (this.walked_macro != null) => { d = d.help(this.name_of_a_caller(e, name)); }
                 Option::None                              => { }
             }
@@ -1776,6 +1789,31 @@ type struct NameResolver {
             }
         }
         return null;
+    }
+
+    /// `name`, which nothing declares, as the format of a text with the value of a
+    /// local in it, where the name of one and a `_` begin or end it; the longest such
+    /// local, and none where there is none.
+    private joined_name(&this, name: string) -> Option<String> {
+        const written: Str = Str::new(name);
+        mut longest: Str = Str::new("");
+        mut joined: Option<String> = Option::None;
+        for (seen in this.visible_local_names()) {
+            const local: Str = Str::new(seen);
+            const more: i64 = written.length() - local.length();
+            if (more < 2 || local.length() <= longest.length()) { continue; }
+            const rest: Str = written.byte_substring(local.length(), written.length());
+            const before: Str = written.byte_substring(0, more);
+            if (written.starts_with(local) && rest.starts_with(Str::new("_"))) {
+                joined = Option::Some(f"{{{seen}}}{rest}");
+            } else if (written.ends_with(local) && before.ends_with(Str::new("_"))) {
+                joined = Option::Some(f"{before}{{{seen}}}");
+            } else {
+                continue;
+            }
+            longest = local;
+        }
+        return joined;
     }
 
     /// What to write in a macro's code for `name`, at `e`, which it does not
@@ -2164,8 +2202,9 @@ type struct NameResolver {
         mut names: [Str] = [];
         for (mut i: i64 = 0; i < candidates.length(); i++) { names.push(candidates[i].first); }
         match (find_best_candidate(written, &names)) {
-            Option::Some(best) => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
-            Option::None       => { }
+            Option::Some(best)                          => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
+            Option::None if (this.in_macro_parameters)  => { d = d.help("code is taken as `#expression`, `#block` or `#type`, and a value by its type"); }
+            Option::None                                => { }
         }
         this.ctx.diagnostics.emit(d);
         return true;
@@ -2957,10 +2996,11 @@ type struct NameResolver {
     /// (`close_repeated`).
     private open_repeated(mut &this, repeated: CompileTimeFor*) -> void {
         const header: ForInStmt* = repeated.header.as_for_in();
+        const whole: SourceSpan = SourceSpan::covering(repeated.header.span, repeated.body.span);
         this.runs_here(repeated.collection);
-        this.resolver.enter_scope(ScopeKind::Block, "<block>", repeated.header.span);
+        this.resolver.enter_scope(ScopeKind::Block, "<block>", whole);
         this.walk_iterated(repeated.header, header);
-        this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", repeated.header.span);
+        this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", whole);
         if (header.pattern != null) {
             this.walk_item_pattern(header);
         } else {
@@ -5073,13 +5113,7 @@ implement trait Walk for struct NameResolver {
             // index with nothing but a debug log, so the second binding is
             // silently accepted. Shadowing in a nested block is a distinct
             // child scope and remains allowed.
-            if (this.resolver.current_scope_has(node.name.spelling(this.pass))) {
-                this.ctx.diagnostics.error_at(
-                    ErrorCode::E0205_REDEFINED_SYMBOL,
-                    fmt::format("the name `%s` is already declared in this scope",
-                        node.name.text(this.resolver.intern_table, this.pass)),
-                    d.span);
-            }
+            if (this.resolver.current_scope_has(node.name.spelling(this.pass))) { this.refuse_declared_again(d, node); }
             const sym_id: SymbolID = this.resolver.declare_variable(node.name.spelling(this.pass), d.span, node.is_mutable,
                                                           SymbolVisibility::Private);
             this.ctx.resolutions.bind(this.pass.of(d.id), sym_id);
@@ -5360,7 +5394,13 @@ implement trait Walk for struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`#` runs a function, and `{name}` is a macro");
         d = d.at_with_label(callee.span, "a macro, whose code is pasted here");
         d = d.with_note_at(f"`{name}` is declared here", this.ctx.declared.name_span_of(called));
-        d = d.help(if (this.put_here == e) { f"write `{name}!(...);` to put its declarations here" } else { f"write `{name}!(...)` to paste its code; to run that while compiling, name its value: `#const value = {name}!(...);`" });
+        d = d.help(if (this.put_here == e) {
+            f"write `{name}!(...);` to put its declarations here"
+        } else if (this.is_in_body()) {
+            f"write `{name}!(...)` to paste its code; to run that while compiling, name its value: `#const value = {name}!(...);`"
+        } else {
+            f"write `{name}!(...)`: a `const` is worked out while compiling, and needs no `#`"
+        });
         this.ctx.diagnostics.emit(d);
     }
 
@@ -5447,7 +5487,9 @@ implement trait Walk for struct NameResolver {
         if (!node.is_attribute) { this.refuse_unlike_macro(d); }
         this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
         this.declare_generics(node.generic_params);
+        this.in_macro_parameters = true;
         this.declare_parameters(&node.parameters_and_target(), if (node.is_attribute) { "attribute" } else { "macro" });
+        this.in_macro_parameters = false;
         for (mut i: i64 = 0; i < node.parameters.length(); i++) {
             const parameter: VarDecl* = DeclarationNode::var_of(node.parameters[i]);
             const taken: CodeAnnotation* = parameter.code_taken();
@@ -5498,6 +5540,7 @@ implement trait Walk for struct NameResolver {
             this.walk_expr(node.call_reading);
             return;
         }
+        if (this.refuse_compared_types(e, node)) { return; }
         BinaryExpr::walk_children(node, this);
     }
 
