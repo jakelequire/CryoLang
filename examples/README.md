@@ -27,6 +27,7 @@ builds and executes it.
 | 19 | [19-c-header](19-c-header/)            | `extern module c := "C"`: a C library function and a project's own header's struct and enum, bound under `c::`. |
 | 20 | [20-morse](20-morse/)                  | Tables built while compiling: `#f()` calls, a constant array and a constant `HashMap`, and `#const`, `#if` and `#error` checking them in the build. |
 | 21 | [21-lander](21-lander/)                | A game whose settings are the fields of a struct: `fields_of`, `variants_of` and `#for`, a field's comment as its help, and a macro that shows the expression it was given. |
+| 22 | [22-toolbox](22-toolbox/)              | A command-line tool whose commands are methods with `![command]` above them: an attribute of its own, `methods_of`, `has` and `get`, and `#for` among the arguments of a call. |
 
 ## Running
 

@@ -91,7 +91,7 @@ release as a warning, so programs can move to it, and becomes an error at
 
 | phase | rules | 1.x warning | 2.0 error |
 |---|---|---|---|
-| 2 | the operations that need `unsafe` - a raw pointer read or written, a call to a foreign function - refused outside an `unsafe` block; `unsafe function` and `unsafe implement` arrive with it | `W0024` | `E0462` |
+| 2 | the operations that need `unsafe` - a raw pointer read or written, a call to a foreign function - refused outside an `unsafe` block; `unsafe function` and `unsafe implement` arrive with it | `W0025` | `E0462` |
 | 3 | views: a reference kept only where it cannot outlive its owner, and the collections handing out `&T` instead of `T*` | `W0020` | `E0461` |
 | 4 | loans: a place not moved, released or assigned while a reference to it is used, and shared-or-writable at every loan | `W0021`, `W0022` | `E0450`, `E0451` |
 
