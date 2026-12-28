@@ -151,12 +151,15 @@ private:
     ambig_module_b:   [ModulePath];   // the conflicting import's module
     ambig_ns:         [Namespace];
 
-    /// The binding this scope alone holds under `name`, or invalid.
+    /// The type or value this scope alone holds under `name`, the first where there
+    /// are both, or invalid.  An attribute is named only where one is asked for.
     find(&this, name: SymbolStr) -> SymbolID {
-        return match (this.symbol_index.get(&name.id)) {
-            Option::Some(idx) => { this.symbols[idx].sym }
-            Option::None      => { SymbolID::invalid() }
+        mut at: i64 = match (this.symbol_index.get(&name.id)) {
+            Option::Some(first) => { first }
+            Option::None        => { -1 }
         };
+        while (at >= 0 && this.symbols[at].namespace_ == Namespace::Attribute) { at = this.symbols[at].beside; }
+        return if (at >= 0) { this.symbols[at].sym } else { SymbolID::invalid() };
     }
 
     /// The index of the entry this scope alone holds for `name` in `ns`, or -1.
@@ -652,7 +655,11 @@ type struct Resolver {
         this.hold(sym);
         if (!this.is_definition(&this.symbols[at])) { return; }
         const declared_in: DefId = this.declaring_module_def(&this.symbols[at]);
-        this.symbols[at].def = this.defs.register(declared_in, declared_in, this.symbols[at].name,
+        // An attribute is the type of what it holds, and a type may have its name.
+        const leaf: SymbolStr = if (this.symbols[at].kind == SymbolKind::Attribute) {
+            this.intern_table.intern(f"![{this.intern_table.resolve(this.symbols[at].name)}]".into_raw())
+        } else { this.symbols[at].name };
+        this.symbols[at].def = this.defs.register(declared_in, declared_in, leaf,
             this.def_kind_of(&this.symbols[at]), this.symbols[at].declaring_span);
     }
 
@@ -679,6 +686,7 @@ type struct Resolver {
             || sym.kind == SymbolKind::Function
             || sym.kind == SymbolKind::Intrinsic
             || sym.kind == SymbolKind::Macro
+            || sym.kind == SymbolKind::Attribute
             || sym.kind == SymbolKind::Type
             || sym.kind == SymbolKind::TypeAlias
             || sym.kind == SymbolKind::Constant;
@@ -693,6 +701,7 @@ type struct Resolver {
             SymbolKind::Variable  => { DefKind::Value }
             SymbolKind::Constant  => { DefKind::Value }
             SymbolKind::Macro     => { DefKind::Macro }
+            SymbolKind::Attribute => { DefKind::Attribute }
             _                     => { DefKind::Function }
         };
     }
@@ -745,8 +754,8 @@ type struct Resolver {
     }
 
     /// Every time the scope `scope` declared a value under the name of another
-    /// it declares, where the two are not overloads of each other: `.first`
-    /// the earlier declaration, `.second` the later.
+    /// it declares, where the two are not overloads of each other, or an attribute
+    /// under that of another: `.first` the earlier declaration, `.second` the later.
     value_meetings_in(&this, scope: u64) -> [Pair<SymbolID, SymbolID>] {
         mut out: [Pair<SymbolID, SymbolID>] = [];
         if (scope == 0) { return out; }
@@ -754,8 +763,8 @@ type struct Resolver {
         for (mut i: i64 = 0; i < s.meetings.length(); i++) {
             const a: SymbolKind = this.symbols[this.symbol_ids.slot_of(s.meetings[i].first)].kind;
             const b: SymbolKind = this.symbols[this.symbol_ids.slot_of(s.meetings[i].second)].kind;
-            if (!Resolver::declares_value(a) || !Resolver::declares_value(b)) { continue; }
-            if (!a.overloads_with(b)) { out.push(s.meetings[i]); }
+            const are_values: boolean = Resolver::declares_value(a) && Resolver::declares_value(b) && !a.overloads_with(b);
+            if (are_values || (a == SymbolKind::Attribute && b == SymbolKind::Attribute)) { out.push(s.meetings[i]); }
         }
         return out;
     }
@@ -924,6 +933,10 @@ type struct Resolver {
 
     declare_macro(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
         return this.declare(Symbol::macro_sym(this.alloc_symbol_id(), name, this.current_scope, span, this.current_module, visibility));
+    }
+
+    declare_attribute(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
+        return this.declare(Symbol::attribute_sym(this.alloc_symbol_id(), name, this.current_scope, span, this.current_module, visibility));
     }
 
     declare_type(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
@@ -1115,6 +1128,30 @@ type struct Resolver {
         return this.lookup_prelude(name, Option::Some(Namespace::Value));
     }
 
+    /// The name between `![` and `]` is written as text, and names an attribute that
+    /// a program declares: the binding a rib holds under `name` for one, walking
+    /// outward from `start`, then the prelude's; or an invalid id.  A refused import
+    /// stops the walk, and no type, function or macro of the name does.
+    attribute_binding(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.attribute_bound(name, start);
+        this.note_open(name, AskedAs::Attribute, start, bound);
+        return bound;
+    }
+
+    private attribute_bound(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            for (each in scope.get_overloads(name).iter()) {
+                const symbol: Symbol = this.get_symbol(each);
+                const is_one: boolean = if (symbol.kind == SymbolKind::Import) { this.import_target(&symbol, Namespace::Attribute).is_valid() } else { Namespace::Attribute.accepts(symbol.kind) };
+                if (is_one) { return each; }
+            }
+            from = scope.parent_id;
+        }
+        return this.lookup_prelude(name, Option::Some(Namespace::Attribute));
+    }
+
     /// Keep the question what `name` is, asked from `start` and answered with
     /// `bound`, where a form may still declare it nearer, or beside that.
     private note_open(&this, name: SymbolStr, asked_as: AskedAs, start: ScopeID, bound: SymbolID) -> void {
@@ -1155,8 +1192,11 @@ type struct Resolver {
     /// one beside them where two modules give it.  Asked in the module it was.
     meaning_of(&this, asked: &AskedName) -> [SymbolID] {
         if (asked.asked_as == AskedAs::Exported) { return this.offered_under(asked.offered_by, asked.name); }
-        const ns: Namespace = if (asked.asked_as == AskedAs::Type) { Namespace::Type } else { Namespace::Value };
-        const bound: SymbolID = if (ns == Namespace::Type) { this.type_bound(asked.name, asked.start) } else { this.value_bound(asked.name, asked.start, SymbolID::invalid()) };
+        const (ns, bound): (Namespace, SymbolID) = match (asked.asked_as) {
+            AskedAs::Type      => { (Namespace::Type, this.type_bound(asked.name, asked.start)) }
+            AskedAs::Attribute => { (Namespace::Attribute, this.attribute_bound(asked.name, asked.start)) }
+            _                  => { (Namespace::Value, this.value_bound(asked.name, asked.start, SymbolID::invalid())) }
+        };
         if (!bound.is_valid() || (asked.asked_as == AskedAs::Constant && !this.is_constant(bound))) { return []; }
         const scope: ScopeID = this.get_symbol(bound).scope_id;
         mut meant: [SymbolID] = [this.declaration_of(bound)];
@@ -1224,11 +1264,15 @@ type struct Resolver {
 
     /// The declaration a value binding names: an import's target in the
     /// value namespace, any other binding itself.
-    value_target(&this, id: SymbolID) -> SymbolID {
+    value_target(&this, id: SymbolID) -> SymbolID { return this.target_in(id, Namespace::Value); }
+
+    /// The declaration the binding `id` names in `ns`: an import's target there,
+    /// any other binding itself.
+    target_in(&this, id: SymbolID, ns: Namespace) -> SymbolID {
         if (!id.is_valid()) { return id; }
         const sym: Symbol = this.get_symbol(id);
         if (sym.kind != SymbolKind::Import) { return id; }
-        const target: SymbolID = this.import_target(&sym, Namespace::Value);
+        const target: SymbolID = this.import_target(&sym, ns);
         if (target.is_valid()) { return target; }
         return id;
     }
@@ -1248,7 +1292,7 @@ type struct Resolver {
     /// property this subsystem exists to remove.
     ///
     /// Asked in a namespace, a module answers with its declaration in that
-    /// namespace.  Asked in none, a module offering several declarations
+    /// namespace.  Asked in none, for a type or a value, a module offering several
     /// under the leaf - a type and a function - is left unanswered for the
     /// same reason: which of them it lists first is declaration order.
     lookup_prelude(&this, name: SymbolStr, ns: Option<Namespace>) -> SymbolID {
@@ -1261,8 +1305,10 @@ type struct Resolver {
                 hit = this.export_in(this.prelude_modules[i], name, ns.unwrap());
                 if (!hit.is_valid()) { continue; }
             } else {
-                if (all.length() > 1) { return SymbolID::invalid(); }
-                hit = all[0];
+                const named: [SymbolID] = all.iter().filter((each: &SymbolID) -> boolean { return this.namespace_of(*each) != Namespace::Attribute; }).collect();
+                if (named.length() > 1) { return SymbolID::invalid(); }
+                if (named.is_empty()) { continue; }
+                hit = named[0];
             }
             if (found.is_valid()) { return SymbolID::invalid(); }
             found = hit;

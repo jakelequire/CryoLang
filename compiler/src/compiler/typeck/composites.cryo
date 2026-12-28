@@ -15,7 +15,7 @@ import compiler::hir::{
     HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirItemKind, HirNew, HirNewContent, HirOwner, HirPath, HirTypeId, HirTypeKind,
 };
 import compiler::modules::{ ModulePath };
-import compiler::names::{ DefId, ResBase, SymbolStr };
+import compiler::names::{ DefId, DefKind, ResBase, SymbolStr };
 import compiler::typeck::{ AggregateRefusals, BodyChecker, DeclaredType, GivenTo, InstanceParts, MemberAnswer, NamedField, StructShape };
 import compiler::types::{
     EnumType, FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef,
@@ -114,7 +114,9 @@ implement struct BodyChecker {
     /// expected; invalid where that is no array.
     element_expected(&this, expected: TypeRef) -> TypeRef {
         const arena: TypeArena* = this.ctx.type_arena;
-        return if (arena.kind_of(expected) == TypeKind::Array) { arena.lookup(expected).as_array().element } else { arena.default_array_element(expected) };
+        if (arena.kind_of(expected) == TypeKind::Array) { return arena.lookup(expected).as_array().element; }
+        const viewed: TypeRef = arena.slice_element(expected);
+        return if (viewed.is_valid()) { viewed } else { arena.default_array_element(expected) };
     }
 
     /// Check an array literal.  Where a `[T]` is expected it is that array,
@@ -128,7 +130,8 @@ implement struct BodyChecker {
         match (held) {
             HirArray::Elements(values) => {
                 if (values.is_empty()) {
-                    if (declared.is_valid()) { return expected; }
+                    // A slice views what the literal makes.
+                    if (declared.is_valid()) { return if (arena.slice_element(expected).is_valid()) { arena.get_array_of(declared, 0) } else { expected }; }
                     this.undecided.push(id);
                     return TypeRef::invalid();
                 }
@@ -418,9 +421,18 @@ implement struct BodyChecker {
     private give_field(mut &this, value: &HirFieldValue, given: TypeRef, wanted: TypeRef, built: TypeRef) -> void {
         if (this.ctx.generic_registry.is_template(built) && this.ctx.type_arena.contains_generic_param(wanted)) { return; }
         this.give(value.value, given, &DeclaredType {
-            named: wanted, written: Option::None, due_to: SourceSpan::none(),
-            given_to: GivenTo::Field(this.ctx.resolve_str(value.name)),
+            named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: this.taker_of(value.name, built),
         });
+    }
+
+    /// What the literal of `built` gives a value as its `name`: a field of it, or a
+    /// parameter of the attribute it holds the values of.
+    private taker_of(&this, name: SymbolStr, built: TypeRef) -> GivenTo {
+        const definition: DefId = this.ctx.decl_index.registered_def(built);
+        if (definition.is_valid() && this.ctx.defs.kind_of(definition) == DefKind::Attribute) {
+            return GivenTo::Attribute(this.ctx.resolve_str(name), this.ctx.intern_table.shown(this.ctx.defs.leaf_of(definition)));
+        }
+        return GivenTo::Field(this.ctx.resolve_str(name));
     }
 
     /// The instance of `template`, the generic struct or union `named`, that
@@ -534,8 +546,10 @@ implement struct BodyChecker {
         return this.ctx.type_arena.create_instantiation(named, arguments);
     }
 
+    /// Whether `id` is a `[]` or a borrow of one.
     is_empty_array(&this, id: HirExpressionId) -> boolean {
         return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Borrow(lent) => { this.is_empty_array(lent) }
             HirExpressionKind::Array(held) => {
                 match (&held) {
                     HirArray::Elements(values) => { values.is_empty() }

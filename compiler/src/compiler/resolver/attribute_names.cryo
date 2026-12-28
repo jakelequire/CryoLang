@@ -1,0 +1,151 @@
+/// Names of attributes that a program declares, `macro ![name(parameters)]`.
+///
+/// Such a name stands only between `![` and `]`, and has a name space of its own: an
+/// attribute hides no function, type or macro of its name, and none hides it.  What an
+/// attribute is given is matched with its parameters as what a macro is given is.
+
+namespace compiler::resolver::attribute_names;
+
+import compiler::ast::{
+    DeclarationNode, DeclKind, Directive, DirectiveNode, ExpressionNode, ExprKind, NodeInPass, WrittenPath,
+};
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::names::{ DefId, Res, ResSlot, SymbolID, SymbolStr };
+import compiler::resolver::{ MadeOf, Namespace, NameResolver, WrittenMacroCall };
+
+implement struct NameResolver {
+    /// Resolve the attributes on `declaration`, one of a file or a member of an item,
+    /// in the scope that what they are given sees.
+    walk_attributes(mut &this, declaration: DeclarationNode*) -> void {
+        mut held: [(DefId, SourceSpan)] = [];
+        for (directive in declaration.directives_in(this.pass).iter()) {
+            const named: DefId = this.walk_used_attribute(directive, declaration);
+            if (!named.is_valid()) { continue; }
+            for (before in held.iterate_references()) { if (before.0 == named) { this.refuse_repeated_attribute(directive, before.1); } }
+            held.push((named, this.pass.at(directive.span)));
+        }
+    }
+
+    /// Resolve `directive`, on `declaration`, where it is an attribute that a program
+    /// declares; the attribute it names, or an invalid id where nothing has its name,
+    /// which is only warned about, or it is refused.
+    private walk_used_attribute(mut &this, directive: DirectiveNode*, declaration: DeclarationNode*) -> DefId {
+        if (directive.used == null) { return DefId::invalid(); }
+        const named: DefId = this.attribute_named(directive.used.name);
+        if (!named.is_valid()) { return named; }
+        const nameless: string = match (declaration.kind) {
+            DeclKind::Import(_) => { "an import" }
+            DeclKind::Module(_) => { "a module's line" }
+            DeclKind::Impl(_)   => { "an implementation" }
+            DeclKind::Extern(_) => { "an `extern` block" }
+            // What is asked of an alias is asked of the type it names.
+            DeclKind::TypeAlias(_) => { "another name for a type" }
+            _                      => { "" }
+        };
+        if (nameless != "") {
+            this.refuse_attribute_on(directive, nameless);
+            return DefId::invalid();
+        }
+        // One above a form is on each declaration in it, and is resolved with the first.
+        const node: NodeInPass = this.pass.of(directive.id);
+        if (this.ctx.resolutions.refused(node)) { return DefId::invalid(); }
+        if (this.ctx.resolutions.macro_call(node).is_some()) { return named; }
+        const outside: Option<MadeOf> = this.part;
+        this.part = Option::Some(MadeOf::Constant);
+        const call: WrittenMacroCall = WrittenMacroCall { span: directive.span, callee: directive.used.name.span, arguments: &directive.used.arguments, is_on_value: false };
+        const is_given: boolean = this.walk_attribute_given(node, &call, named);
+        this.part = outside;
+        return if (is_given) { named } else { DefId::invalid() };
+    }
+
+    /// The attribute that `name` names; an invalid id where nothing has the name, or
+    /// it is refused, which its answer says.
+    private attribute_named(mut &this, name: ExpressionNode*) -> DefId {
+        const node: NodeInPass = this.pass.of(name.id);
+        const member: DefId = this.ctx.resolutions.member(node);
+        if (member.is_valid()) { return member; }
+        const slot: ResSlot = this.ctx.resolutions.name(node);
+        const answer: ResSlot = if (slot.is_pending()) { this.attribute_res(name) } else { slot };
+        return match (answer) {
+            ResSlot::Answered(found) => {
+                const named: DefId = found.def_id();
+                // A path is answered as any is: its scope with the module that declares
+                // what it names, and that as its member.
+                if (named.is_valid() && ExpressionNode::scope_resolution_of(name) != null) {
+                    this.ctx.resolutions.answer(node, Res::Def(this.ctx.defs.parent_of(named)));
+                    this.ctx.resolutions.define_member(node, named);
+                } else { this.ctx.resolutions.answer(node, found); }
+                named
+            }
+            _                        => { DefId::invalid() }
+        };
+    }
+
+    private attribute_res(mut &this, name: ExpressionNode*) -> ResSlot {
+        this.asks_at(name.span);
+        return match (name.kind) {
+            ExprKind::Identifier(written) => {
+                const bound: SymbolID = this.resolver.attribute_binding(written.name, this.resolver.current_scope);
+                if (!bound.is_valid()) { return ResSlot::Pending; }
+                this.resolver.note_use(bound);
+                if (this.refuse_ambiguous_import(bound, written.name, name.span, Namespace::Attribute)) { return ResSlot::Answered(Res::Err); }
+                this.bare_name_res(this.resolver.target_in(bound, Namespace::Attribute))
+            }
+            ExprKind::ScopeResolution(written) => {
+                mut whole: WrittenPath = written.scope.copy();
+                whole.push(written.member_name, written.member_span, []);
+                this.walk_module_rooted(&whole, Namespace::Attribute, this.ctx.module_of_file(name.span.file), name.span, null)
+            }
+            _ => { ResSlot::Pending }
+        };
+    }
+
+    private refuse_repeated_attribute(&this, directive: DirectiveNode*, first: SourceSpan) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"the attribute `![{directive.directive_kind.as_string()}]` is on one declaration twice")
+            .at_with_label(directive.span, "written again").also_at(first, "first written here");
+        this.ctx.diagnostics.emit(refusal.help("keep one of them; an attribute that holds several values takes them as `name: type...`"));
+    }
+
+    /// Refuse each attribute among `directives` that a program declares: they are on
+    /// `what`, which nothing asks about.
+    refuse_attributes_on(mut &this, directives: &[DirectiveNode*], what: string) -> void {
+        for (directive in directives.iter()) {
+            if (directive.used != null && this.attribute_named(directive.used.name).is_valid()) { this.refuse_attribute_on(directive, what); }
+        }
+    }
+
+    private refuse_attribute_on(&this, directive: DirectiveNode*, what: string) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"the attribute `![{directive.directive_kind.as_string()}]` is on {what}")
+            .at_with_label(directive.span, "nothing can ask for it here");
+        this.ctx.diagnostics.emit(refusal.help("write it above a type, a function, a field or a variant"));
+    }
+
+    /// Resolve the attribute `directive`, written as an expression: what a question
+    /// asks for.  It is only named there.
+    walk_attribute_asked(mut &this, directive: DirectiveNode*) -> void {
+        if (directive.used == null) {
+            if (!directive.args.is_empty()) { this.refuse_attribute_given(directive); }
+            return;
+        }
+        const name: ExpressionNode* = directive.used.name;
+        const named: DefId = this.attribute_named(name);
+        if (directive.used.has_parentheses && named.is_valid()) { this.refuse_attribute_given(directive); }
+        if (named.is_valid() || !this.ctx.resolutions.name(this.pass.of(name.id)).is_pending()) { return; }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0153_DIRECTIVE_UNKNOWN, f"nothing declares the attribute `![{directive.directive_kind.as_string()}]`")
+            .at_with_label(name.span, "not found in this scope");
+        const leaf: SymbolStr = match (name.kind) {
+            ExprKind::Identifier(written)      => { written.name }
+            ExprKind::ScopeResolution(written) => { written.member_name.spelling(this.pass) }
+            _                                  => { SymbolStr::empty() }
+        };
+        this.ctx.diagnostics.emit(this.ctx.with_attribute_meant(refusal, leaf, name.span, this.resolver.current_module_path(), (meant: string) -> boolean { return !Directive::is_built_in(meant); }));
+        this.ctx.resolutions.answer(this.pass.of(name.id), Res::Err);
+    }
+
+    private refuse_attribute_given(&this, directive: DirectiveNode*) -> void {
+        const name: string = directive.directive_kind.as_string();
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0150_DIRECTIVE_BAD_ARITY, f"the attribute `![{name}]` is asked for by its name alone")
+            .at_with_label(directive.span, "gives it values");
+        this.ctx.diagnostics.emit(refusal.help(f"write `![{name}]`"));
+    }
+}

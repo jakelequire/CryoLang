@@ -8,7 +8,7 @@ namespace compiler::parser::parser;
 import compiler::lex::{ Token, TokenType };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
-    AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssociatedTypeBinding, AssocTypeDeclNode, BlockStmt, CallExpr, CodePass,
+    AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, AssociatedTypeBinding, AssocTypeDeclNode, BlockStmt, CallExpr, CodePass, Directive, AttributeUse,
     DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumDecl, EnumVariant,
     Expansion, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, ImportStyle, InsertedInLine, InsertedPart, NameInLine,
     IntrinsicDecl, KindKeyword, Listed, ListKind, MatchArmNode, MatchStmt, MethodDecl, ModuleDecl, Node, NodeId, NodeNumbering, ProgramNode,
@@ -3640,7 +3640,7 @@ implement struct Parser {
             return this.advance();
         }
         this.report_error(ErrorCode::E0105_EXPECTED_IDENTIFIER,
-            fmt::format("expected directive name, found `%s`", tok.lexeme));
+            fmt::format("expected the name of an attribute, found `%s`", tok.lexeme));
         return this.advance();
     }
 
@@ -3652,6 +3652,8 @@ implement struct Parser {
     parse_directive(mut &this) -> DirectiveNode* {
         const start: Token = this.advance(); // consume '!['
 
+        if (this.at_attribute_name()) { return this.parse_attribute_use(start); }
+        if (this.insertion_length(0) > 0) { return this.parse_inserted_attribute(start); }
         const kind_tok: Token = this.consume_directive_name();
         mut dir: mut DirectiveNode* = DirectiveNode::new(Keyword::new(kind_tok.lexeme), this.span_from_token(start));
 
@@ -3667,8 +3669,65 @@ implement struct Parser {
             this.consume(TokenType::RParen, "`)`");
         }
 
+        this.end_directive(dir, start);
+        return dir;
+    }
+
+    /// Whether a name that is none of the compiler's follows the `![` just read.
+    private at_attribute_name(&this) -> boolean {
+        if (!this.check(TokenType::Identifier)) { return false; }
+        return this.peek_at(1).kind == TokenType::ColonColon || !Directive::is_built_in(this.current().lexeme);
+    }
+
+    /// Parse `name(arguments)]`, or `path::name(arguments)]`, after the `![` that is
+    /// `start`: an attribute that a program declares, given what a macro is.
+    private parse_attribute_use(mut &this, start: Token) -> DirectiveNode* {
+        const from: i64 = this.pos;
+        const first: Token = this.advance();
+        mut scope: WrittenPath = WrittenPath::empty();
+        mut last: Token = first;
+        while (this.check(TokenType::ColonColon) && this.peek_at(1).kind == TokenType::Identifier) {
+            scope.push(WrittenName::spelled(this.intern_lexeme(last)), this.span_from_token(last), []);
+            this.advance(); // consume '::'
+            last = this.advance();
+        }
+        const named: SourceSpan = this.span_from(first);
+        const name: SymbolStr = this.intern_lexeme(last);
+        const used: mut AttributeUse* = new AttributeUse {
+            name: if (scope.is_empty()) { ExpressionNode::identifier_expr(name, named) } else {
+                ExpressionNode::written_path_expr(scope, WrittenName::spelled(name), this.span_from_token(last), named)
+            },
+            arguments: [], has_parentheses: this.match_tok(TokenType::LParen), written: "",
+        };
+        if (used.has_parentheses) {
+            const given: mut ExpressionNode* = ExpressionNode::call_expr(used.name, named);
+            this.parse_arguments(Expansion::writable(ExpressionNode::call_of(given)));
+            used.arguments.append(&ExpressionNode::call_of(given).arguments);
+        }
+        const directive: mut DirectiveNode* = DirectiveNode::new(Keyword::new(this.written_text_of(named)), this.span_from_token(start));
+        used.written = this.tokens_text(from, this.pos);
+        directive.used = used;
+        this.end_directive(directive, start);
+        return directive;
+    }
+
+    /// Read `$name(arguments)]` after the `![` that is `start`, and refuse it whole.
+    private parse_inserted_attribute(mut &this, start: Token) -> DirectiveNode* {
+        const named: ReadName = this.take_name_or_code();
+        if (this.match_tok(TokenType::LParen)) {
+            const given: mut ExpressionNode* = ExpressionNode::call_expr(ExpressionNode::identifier_expr(this.intern_lexeme(start), named.span), named.span);
+            this.parse_arguments(Expansion::writable(ExpressionNode::call_of(given)));
+        }
+        const directive: mut DirectiveNode* = DirectiveNode::new(Keyword::new(this.written_text_of(named.span)), this.span_from_token(start));
+        this.end_directive(directive, start);
+        this.note_unavailable("naming an attribute by what `$` inserts", directive.span, named.span);
+        return directive;
+    }
+
+    /// Consume the `]` that ends `directive`, begun by `start`.
+    private end_directive(mut &this, directive: mut DirectiveNode*, start: Token) -> void {
         const close: Token = this.consume(TokenType::RSquare, "`]`");
-        dir.span = this.span_from(start);
+        directive.span = this.span_from(start);
         // Directives written between a doc comment and its declaration are
         // part of the declaration's head: one starting on the line under the
         // doc keeps the doc adjacent, so the declaration below them takes it.
@@ -3676,7 +3735,6 @@ implement struct Parser {
                 && start.line <= this.last_doc_end_line + 1) {
             this.last_doc_end_line = close.line;
         }
-        return dir;
     }
 
     /// Parse a single directive argument.  Uses the same grammar whether
@@ -3814,6 +3872,17 @@ implement struct Parser {
     }
 
 
+    /// E0102 for an attribute written above a statement that is no block.
+    private report_after_attribute(mut &this) -> void {
+        const is_told: boolean = this.is_told_here();
+        this.give_up_here();
+        this.error_count += 1;
+        if (is_told) { return; }
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected a block after an attribute in a body, found {this.found(this.current())}")
+            .at_with_label(this.current_span(), "nothing here can have an attribute");
+        this.ctx.diagnostics.emit(diag.help("in a body an attribute is written above `{ ... }` or `asm { ... }`; write it above the function, or a field, a variant or a type"));
+    }
+
     // Statement Parsing
 
     /// Parse a statement based on the current token.
@@ -3842,9 +3911,7 @@ implement struct Parser {
                 return this.parse_asm_block(pending, false);
             }
             if (!this.check(TokenType::LBrace)) {
-                this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION,
-                    fmt::format("expected `{` after `![...]` directive in statement position; got `%s`",
-                        this.current().lexeme));
+                this.report_after_attribute();
                 return null;
             }
             const block: Stmt* = this.parse_block_statement();

@@ -6,7 +6,7 @@ namespace compiler::typeck::code_questions;
 
 import compiler::ast::{ AskedOfCode, CodeAnswerKind, CodeFunction, CodeKind, CodeQuestion, CodeQuestionForm, LiteralKind, ObjectForm };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirMethodCall, HirSegment, HirTypeValue };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirMethodCall, HirNamedAttribute, HirSegment, HirTypeValue };
 import compiler::names::{ DefId };
 import compiler::typeck::{ BodyChecker, CheckedReceiver, CompilationContext, MissingMember, TypeckResults };
 import compiler::types::{ RefMutability, Type, TypeArena, TypeKind, TypeRef };
@@ -32,6 +32,8 @@ implement struct BodyChecker {
             CodeAnswerKind::Number        => { arena.get_i64() }
             CodeAnswerKind::One(kind)     => { arena.get_code(kind, false) }
             CodeAnswerKind::Several(kind) => { this.row_of(kind) }
+            // The attribute says.
+            CodeAnswerKind::Held          => { TypeRef::invalid() }
             CodeAnswerKind::Nothing       => { arena.get_void() }
         };
     }
@@ -92,7 +94,10 @@ implement struct BodyChecker {
     /// value of one.
     private about_type(mut &this, subject: HirExpressionId, place: string) -> boolean {
         match (&this.owner.expression(subject).kind) {
-            HirExpressionKind::TypeValue(value) => { return this.type_meant(subject, &value, place).is_valid(); }
+            HirExpressionKind::TypeValue(value) => {
+                this.measure_written(subject);
+                return this.type_meant(subject, &value, place).is_valid();
+            }
             _                                   => { }
         }
         const given: TypeRef = this.expression(subject, TypeRef::invalid());
@@ -197,7 +202,8 @@ implement struct BodyChecker {
             Option::Some(found) => { found }
             Option::None        => { return TypeRef::invalid(); }
         };
-        const given: TypeRef = this.answer_type(asked.answer);
+        mut given: TypeRef = this.answer_type(asked.answer);
+        mut question: CodeQuestion = asked.question;
         const whole: SourceSpan = this.owner.expression(id).span;
         if (asked.form.is_fact()) {
             mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD, f"`{asked.name}` is written without parentheses");
@@ -220,14 +226,69 @@ implement struct BodyChecker {
         match (asked.form) {
             CodeQuestionForm::AboutType  => { this.about_type(call.arguments[0], f"what `{asked.name}` takes".into_raw()); }
             CodeQuestionForm::AboutTrait => { this.about_trait(call.arguments[0], asked.name); }
+            CodeQuestionForm::AboutAttribute => {
+                match (this.about_attribute(call.arguments[0], asked.name)) {
+                    Option::Some(HirNamedAttribute::Declared(attribute)) if (question == CodeQuestion::Get) => {
+                        given = this.ctx.type_arena.get_reference_to(this.ctx.decl_index.type_of_def(attribute), RefMutability::Immutable);
+                    }
+                    Option::Some(HirNamedAttribute::Declared(_)) => { }
+                    Option::Some(HirNamedAttribute::BuiltIn(_)) if (question == CodeQuestion::Get) => {
+                        this.refuse_built_in_held(call.arguments[0], this.owner.expression(call.receiver).span);
+                        return given;
+                    }
+                    Option::Some(HirNamedAttribute::BuiltIn(_))  => { question = CodeQuestion::HasBuiltIn; }
+                    Option::None                                 => { return given; }
+                }
+            }
             CodeQuestionForm::WithBlock  => { this.code_given(call.arguments[0], CodeKind::Block, "`add` puts a `#block` at the end of a block"); }
             CodeQuestionForm::WithPart   => { this.part_given(call); }
             _                            => { }
         }
         this.record_steps(call.receiver, &receiver.steps);
-        if (asked.question.changes_what_is_asked()) { this.lend_to_change(receiver, asked.name, span); }
-        this.results.asked.insert(id.index, asked.question);
+        if (question.changes_what_is_asked()) { this.lend_to_change(receiver, asked.name, span); }
+        this.results.asked.insert(id.index, question);
         return given;
+    }
+
+    // ---- Attributes ----
+
+    /// Check `subject`, which the question `name` is about: an attribute written
+    /// there.  None where it is none, which is refused.
+    private about_attribute(mut &this, subject: HirExpressionId, name: string) -> Option<HirNamedAttribute> {
+        match (&this.owner.expression(subject).kind) {
+            HirExpressionKind::Attribute(named) => {
+                this.results.expressions[subject.index as i64] = match (named) {
+                    HirNamedAttribute::Declared(_) => { this.ctx.type_arena.get_code(CodeKind::Type, false) }
+                    HirNamedAttribute::BuiltIn(_)  => { this.ctx.type_arena.get_i64() }
+                };
+                return Option::Some(named);
+            }
+            _                                   => { }
+        }
+        const given: TypeRef = this.expression(subject, TypeRef::invalid());
+        if (!given.is_valid()) { return Option::None; }
+        const span: SourceSpan = this.owner.expression(subject).span;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"what `{name}` takes is an attribute, and this is a value of type `{this.ctx.type_arena.resolve_display_name(given)}`");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, "a value, not an attribute").help(f"write the attribute as it is above a declaration, by its name alone: `.{name}(![range])`"));
+        return Option::None;
+    }
+
+    /// Refuse to give what the attribute `asked` of the compiler's holds, which
+    /// is on what stands at `carrier`.
+    private refuse_built_in_held(&this, asked: HirExpressionId, carrier: SourceSpan) -> void {
+        const span: SourceSpan = this.owner.expression(asked).span;
+        const written: string = this.ctx.source_text(span);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`get` gives what an attribute declared with `macro` holds, and `{written}` is built in");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, "a built-in attribute").help(f"whether it is there is `{this.ctx.source_text(carrier)}.has({written})`"));
+    }
+
+    /// Refuse the attribute at `span`, which stands where a value does.
+    refuse_attribute_as_value(&this, span: SourceSpan) -> TypeRef {
+        const written: string = this.ctx.source_text(span);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found the attribute `{written}`");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, "an attribute, not a value")
+            .help(f"an attribute is asked for of a field, a variant, a function or a type: `field.has({written})`, `field.get({written})`"));
+        return TypeRef::invalid();
     }
 
     /// Check `argument`, which is to be a piece of code of `kind`; `does` says
@@ -290,6 +351,7 @@ implement struct BodyChecker {
         const written: SourceSpan = this.owner.expression(subject).span;
         match (&this.owner.expression(subject).kind) {
             HirExpressionKind::TypeValue(value) => {
+                this.measure_written(subject);
                 const required: DefId = this.trait_of_head(value.written);
                 if (required.is_valid()) {
                     const arguments: [TypeRef] = this.arguments_of_head(value.written);

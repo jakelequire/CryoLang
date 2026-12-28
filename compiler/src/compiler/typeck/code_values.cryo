@@ -9,13 +9,13 @@
 
 namespace compiler::typeck::code_values;
 
-import compiler::ast::{ CodeQuestion, DeclarationNode, Visibility };
+import compiler::ast::{ CodeQuestion, DeclarationNode, Directive, Visibility };
 import compiler::declarations::{ InstanceTypes, ItemScope };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirCapturedId, HirField, HirGivenCode, HirItemKind, HirLocal, HirLocalKind, HirOwner, HirSignature, HirTemplateId, HirVariant, OwnerId };
+import compiler::hir::{ HirAttribute, HirCapturedId, HirField, HirGivenCode, HirItem, HirItemKind, HirLocal, HirLocalKind, HirOwner, HirSignature, HirTemplateId, HirVariant, OwnerId };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::typeck::{ CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
-import compiler::types::{ CompileTimeConstant, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticData, TraitImplHead, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData, TraitImplHead, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::intrinsics;
@@ -75,6 +75,25 @@ type enum CodeAnswer {
     None(String, String);
     /// It has none, for what was reported already.
     Refused;
+}
+
+/// What an attribute holds that is on a piece of the program.
+type struct HeldAttribute {
+    block:     StaticBlockId;
+    /// The struct that lies there.
+    attribute: TypeRef;
+}
+
+/// The attributes on a piece of the program: those a program declares, and the
+/// compiler's own.
+type struct CarriedAttributes {
+    attributes: &[HirAttribute];
+    directives: &[Directive];
+
+    has_built_in(&this, name: string) -> boolean {
+        for (directive in this.directives.iterate_references()) { if (directive.is(name)) { return true; } }
+        return false;
+    }
 }
 
 /// A question about a type that a later declaration may give another answer.
@@ -139,6 +158,10 @@ type trait AskedProgram {
     /// where that program does not have it, which is reported there.
     piece_here(mut &this, number: u64, span: SourceSpan) -> Option<u64>;
 
+    /// Where `held`, of the asked program, lies in the one the code runs in; none
+    /// as by `piece_here`.
+    attribute_here(mut &this, held: &HeldAttribute, span: SourceSpan) -> Option<StaticData>;
+
     /// The template of the asked program that `id` is in the one the code runs
     /// in; none where it does not have it, which is reported at `span`.
     template_there(mut &this, id: HirTemplateId, span: SourceSpan) -> Option<HirTemplateId>;
@@ -175,6 +198,17 @@ type struct CodeQuestions {
     /// of the type or the trait it names, or the position it asks for, and
     /// zero for one that names nothing.  The code at `span` asks.
     answer(&this, question: CodeQuestion, subject: u64, about: u64, span: SourceSpan) -> CodeAnswer {
+        match (question) {
+            _ if (this.ctx.code_values.at(subject).is_none()) => { return CodeQuestions::never_given(); }
+            CodeQuestion::Has        => { return CodeAnswer::Truth(this.value_carried(subject, about).is_some()); }
+            CodeQuestion::HasBuiltIn => {
+                return CodeAnswer::Truth(match (this.carried_by(subject)) {
+                    Option::Some(carried) => { carried.has_built_in(Directive::built_in()[about as i64]) }
+                    Option::None          => { false }
+                });
+            }
+            _                        => { }
+        }
         return match (this.ctx.code_values.at(subject)) {
             Option::Some(CodeValue::Type(held))                       => {
                 const named: TypeRef = this.ctx.code_values.type_at(about);
@@ -285,6 +319,86 @@ type struct CodeQuestions {
             CodeValue::Row(_)                     => { return Option::None; }
         };
         return if (written.has_location()) { Option::Some(written) } else { Option::None };
+    }
+
+    // ---- Of the attributes on a piece ----
+
+    /// The attributes on the piece `number`; none for one that nothing in the
+    /// program declares.
+    private carried_by(&this, number: u64) -> Option<CarriedAttributes> {
+        match (this.ctx.code_values.at(number)?) {
+            CodeValue::Type(held)               => {
+                const item: &HirItem = &this.declaration_of(this.ctx.type_arena.follow_alias(held))?.item;
+                return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
+            }
+            CodeValue::Field(owner, position)   => {
+                const field: &HirField = this.field_written(owner, position)?;
+                return Option::Some(CarriedAttributes { attributes: &field.attributes, directives: &field.directives });
+            }
+            CodeValue::Variant(owner, position) => {
+                const variant: &HirVariant = this.variant_written(owner, position)?;
+                return Option::Some(CarriedAttributes { attributes: &variant.attributes, directives: &variant.directives });
+            }
+            CodeValue::Function(_, entry)       => {
+                const item: &HirItem = &this.written_as(entry)?.item;
+                return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
+            }
+            _                                   => { return Option::None; }
+        }
+    }
+
+    /// The constant that holds what the attribute is given, on the piece
+    /// `subject`, whose struct is the type `about` holds; none where it is not
+    /// on it.
+    private value_carried(&this, subject: u64, about: u64) -> Option<DefId> {
+        const asked: TypeRef = this.ctx.code_values.type_at(about);
+        for (attribute in this.carried_by(subject)?.attributes.iterate_references()) {
+            if (this.ctx.decl_index.type_of_def(attribute.attribute) == asked) { return Option::Some(attribute.value); }
+        }
+        return Option::None;
+    }
+
+    /// What the attribute `about` on the piece `subject` holds, worked out now
+    /// where nothing asked for it before; the answer to give instead where that is
+    /// not on it.
+    attribute_held(&this, subject: u64, about: u64) -> Result<HeldAttribute, CodeAnswer> {
+        if (this.ctx.code_values.at(subject).is_none()) { return Result::Err(CodeQuestions::never_given()); }
+        const attribute: TypeRef = this.ctx.code_values.type_at(about);
+        const shown: string = this.written(attribute);
+        const value: DefId = match (this.value_carried(subject, about)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                return Result::Err(CodeAnswer::None(f"{this.shown_piece(subject)} has no attribute `{shown}`", f"ask first whether it is there, with `has({shown})`"));
+            }
+        };
+        const owner: &HirOwner = MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(value).unwrap();
+        match (this.ctx.const_table.given_by(owner.id, owner.value_or_body().unwrap())) {
+            Option::Some(constant) => {
+                match (constant.value) {
+                    CompileTimeValue::Stored(block) => { return Result::Ok(HeldAttribute { block: block, attribute: attribute }); }
+                    _                               => { }
+                }
+            }
+            Option::None           => { }
+        }
+        if (!this.ctx.checked_bodies.is_unfinished(owner.id)) { return Result::Err(CodeAnswer::Refused); }
+        return Result::Err(CodeAnswer::None(f"what `{shown}` on {this.shown_piece(subject)} holds is what this code works out",
+            String::from("give the attribute values that do not ask for the attribute itself")));
+    }
+
+    /// The piece `number`, for a message.
+    private shown_piece(&this, number: u64) -> String {
+        const what: string = match (this.ctx.code_values.at(number)) {
+            Option::Some(CodeValue::Type(held))     => { return f"the type `{this.written(held)}`"; }
+            Option::Some(CodeValue::Field(_, _))    => { "field" }
+            Option::Some(CodeValue::Variant(_, _))  => { "variant" }
+            Option::Some(CodeValue::Function(_, _)) => { "function" }
+            _                                       => { return String::from("this"); }
+        };
+        return match (this.answer(CodeQuestion::Name, number, 0, SourceSpan::none())) {
+            CodeAnswer::Text(name) => { f"the {what} `{name}`" }
+            _                      => { f"the {what}" }
+        };
     }
 
     // ---- Of a type ----
