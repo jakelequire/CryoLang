@@ -14,15 +14,15 @@
 namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
-    annotation_span, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
+    annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
     CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImportDecl, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl,
-    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
+    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
     ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
     WrittenPath,
 };
 import compiler::analysis::{
-    BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, TextPiece,
+    BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, PathPlace, TextPiece,
 };
 import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
 import compiler::hir::{
@@ -443,6 +443,8 @@ type struct CodeFiller {
     alone:       [NodeId];
     /// The expressions whose reference is taken, `&name`.
     borrowed:    [NodeId];
+    /// What the `new` being filled in places: a literal, or what makes the value.
+    placed:      NodeId;
     /// The field the next name is a value for, where the name stands for it
     /// too; empty elsewhere.
     shorthand:   string;
@@ -461,7 +463,7 @@ type struct CodeFiller {
 
     static over(program: mut ExpandedSource*, file: string, place: CodePlace, site: Option<HirSiteId>) -> CodeFiller {
         return CodeFiller {
-            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], borrowed: [], shorthand: "",
+            program: program, file: file, text: program.text_in(file), place: place, site: site, edits: [], alone: [], borrowed: [], placed: NodeId::none(), shorthand: "",
             declares_at: -1, is_unnamed: false, is_template: false, left_member: NodeId::none(), entries_at: SourceSpan::none(),
         };
     }
@@ -911,6 +913,102 @@ type struct CodeFiller {
             Option::Some(Option::None)          => { this.is_unnamed = true; }
             Option::None                        => { }
         }
+    }
+
+    /// Write the type that the type parameter `symbol` is at `span`, the start of a path
+    /// to a member of it, or in a pattern.
+    private write_path_head(mut &this, symbol: SymbolID, span: &SourceSpan, at: PathPlace) -> void {
+        match (this.type_of_parameter(symbol)) {
+            Option::Some(named) => {
+                match (this.program.names.path_head_text(named, at)) {
+                    Option::Some(written) => { this.replace(span, written); }
+                    Option::None          => { this.is_unnamed = true; }
+                }
+            }
+            Option::None        => { }
+        }
+    }
+
+    private path_place(&this, e: ExpressionNode*) -> PathPlace { return if (this.placed.is_valid() && this.placed == e.id) { PathPlace::Placed } else { PathPlace::Value }; }
+
+    /// Write the type that `path` begins with where `$` inserts it, as `write_path_head`
+    /// does; whether it does.
+    private write_inserted_head(mut &this, path: &WrittenPath, at: PathPlace) -> boolean {
+        const inserted: ExpressionNode* = path.inserted_head(this.place.nodes);
+        if (inserted == null) { return false; }
+        if (this.is_template) { return true; }
+        const span: SourceSpan = path.segments[0].span;
+        const written: Option<[TextPiece]> = match (this.type_given(inserted)) {
+            Option::Some(given) => {
+                match (this.program.names.path_head_text(given, at)) {
+                    Option::Some(text) => { Option::Some([TextPiece::Text(text)]) }
+                    Option::None       => { Option::None }
+                }
+            }
+            Option::None        => { this.head_inserted(inserted, at) }
+        };
+        match (written) {
+            Option::Some(pieces) => { this.put(this.start(&span), this.end(&span), pieces); }
+            Option::None         => { this.is_unnamed = true; }
+        }
+        return true;
+    }
+
+    /// The type that `inserted` is given, as the start of a path.  None where it is
+    /// one that no path begins with.
+    private head_inserted(&this, inserted: ExpressionNode*, at: PathPlace) -> Option<[TextPiece]> {
+        const pasted: GivenCode = this.code_inserted(inserted)?;
+        return match (pasted.argument.given) {
+            PieceOfCode::Type(written) => { this.filler(annotation_span(written).file, pasted.place).head_of(written, at) }
+            _                          => { Option::None }
+        };
+    }
+
+    /// `written`, a type of this code, as the start of a path.
+    private head_of(&this, written: TypeAnnotation*, at: PathPlace) -> Option<[TextPiece]> {
+        const given: ExpressionNode* = TypeAnnotation::given_by(written, this.place.nodes);
+        if (given != null) { return this.head_inserted(given, at); }
+        return match (*written) {
+            TypeAnnotation::Primitive(_)     => { this.annotation(written, this.place) }
+            TypeAnnotation::Named(named)     => {
+                match (this.program.ctx.resolutions.name(this.place.nodes.of(named.id))) {
+                    ResSlot::Answered(Res::GenericParam(symbol)) => { Option::Some([TextPiece::Text(this.program.names.path_head_text(this.type_of_parameter(symbol)?, at)?)]) }
+                    _                                            => { this.annotation(written, this.place) }
+                }
+            }
+            TypeAnnotation::Generic(applied) => { this.head_with(this.head_of(applied.base, at)?, &applied.args, at) }
+            TypeAnnotation::Optional(held)   => { this.head_with([TextPiece::Text(this.claimed(LangItem::Option))], &[held.inner], at) }
+            TypeAnnotation::Array(items)     => {
+                if (items.size != ArrayAnnotation::heap_dynamic_size()) { return Option::None; }
+                this.head_with([TextPiece::Text(this.claimed(LangItem::Array))], &[items.element], at)
+            }
+            _                                => { Option::None }
+        };
+    }
+
+    /// `name` with `arguments`, the start of a path that is in `at`.
+    private head_with(&this, name: [TextPiece], arguments: &[TypeAnnotation*], at: PathPlace) -> Option<[TextPiece]> {
+        mut pieces: [TextPiece] = name;
+        if (at == PathPlace::Pattern) { return Option::Some(pieces); }
+        if (at == PathPlace::Value) { pieces.push(TextPiece::Text("::")); }
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            pieces.push(TextPiece::Text(if (i == 0) { "<" } else { ", " }));
+            pieces.append(&this.annotation(arguments[i], this.place)?);
+        }
+        pieces.push(TextPiece::Text(">"));
+        return Option::Some(pieces);
+    }
+
+    /// The type that the language claims as `item`, as the file names it.
+    private claimed(&this, item: LangItem) -> string { return this.program.names.declared_type(this.program.ctx.declared.wellknown(item)); }
+
+    /// The type that the type parameter `symbol` is here; none where it is one.
+    private type_of_parameter(&this, symbol: SymbolID) -> Option<TypeRef> {
+        const made: Option<TypeRef> = this.type_made(symbol);
+        if (made.is_some()) { return made; }
+        const code: &FilledCode = &this.program.codes[this.place.code];
+        for (mut i: i64 = 0; i < code.arguments.length(); i++) { if (code.type_parameters[i] == symbol) { return Option::Some(code.arguments[i]); } }
+        return Option::None;
     }
 
     /// Write `T::Member` at `span`, the associated type `member` of the type
@@ -2453,7 +2551,8 @@ implement trait Walk for CodeFiller {
 
     walk_enum_pattern(mut &this, p: Pattern*, n: EnumPattern*) -> void {
         match (this.program.ctx.resolutions.name(this.place.nodes.of(p.id))) {
-            ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_type(symbol, &n.enum_path.segments[0].span); }
+            _ if (this.write_inserted_head(&n.enum_path, PathPlace::Pattern)) => { }
+            ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_path_head(symbol, &n.enum_path.segments[0].span, PathPlace::Pattern); }
             ResSlot::Answered(Res::Def(d))               => { this.rename_type(&n.enum_path, d); }
             _                                            => { }
         }
@@ -2463,10 +2562,17 @@ implement trait Walk for CodeFiller {
 
     // ---- Names ----
 
+    walk_new(mut &this, e: ExpressionNode*, n: NewExpr*) -> void {
+        this.placed = if (n.has_value()) { ExpressionNode::call_of(n.value).callee.id } else if (n.has_struct_init()) { n.struct_init.id } else { NodeId::none() };
+        NewExpr::walk_children(n, this);
+    }
+
     walk_struct_literal(mut &this, e: ExpressionNode*, n: StructExpr*) -> void {
         match (this.program.ctx.resolutions.name(this.place.nodes.of(e.id))) {
-            ResSlot::Answered(Res::Def(d)) => { this.rename_type(&n.type_path, d); }
-            _                              => { }
+            _ if (this.write_inserted_head(&n.type_path, this.path_place(e))) => { }
+            ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_path_head(symbol, &n.type_path.segments[0].span, this.path_place(e)); }
+            ResSlot::Answered(Res::Def(d))               => { this.rename_type(&n.type_path, d); }
+            _                                            => { }
         }
         this.walk_annotations(&n.generic_args);
         for (mut i: i64 = 0; i < n.field_inits.length(); i++) {
@@ -2515,9 +2621,15 @@ implement trait Walk for CodeFiller {
             this.walk_annotations(&n.generic_args);
             return;
         }
+        if (this.write_inserted_head(&n.scope, this.path_place(e))) {
+            this.walk_annotation(n.impl_trait);
+            this.walk_name(&n.member_name);
+            this.walk_annotations(&n.generic_args);
+            return;
+        }
         match (this.program.ctx.resolutions.name(this.place.nodes.of(e.id))) {
             ResSlot::Answered(Res::GenericParam(symbol)) | ResSlot::Answered(Res::TypeRelative(ResBase::GenericParam(symbol), _)) => {
-                this.write_type(symbol, &n.scope.segments[0].span);
+                this.write_path_head(symbol, &n.scope.segments[0].span, this.path_place(e));
             }
             ResSlot::Answered(Res::Def(d)) | ResSlot::Answered(Res::TypeRelative(ResBase::Def(d), _)) => { this.rename_type(&n.scope, d); }
             _ => { }
