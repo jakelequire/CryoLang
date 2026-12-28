@@ -16,7 +16,7 @@ import compiler::hir::{
     HirArm, HirExpressionId, HirExpressionKind, HirFieldPattern, HirLiteral, HirLocal, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind,
 };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, ResBase };
+import compiler::names::{ DefId, ResBase, SymbolStr };
 import compiler::types::{ EnumType, OverloadId, TupleType, TypeArena, TypeKind, TypeRef };
 import compiler::typeck::{
     Alternative, BodyChecker, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
@@ -173,6 +173,7 @@ implement struct BodyChecker {
     enum_matched(&this, value: TypeRef) -> EnumType* {
         const arena: TypeArena* = this.ctx.type_arena;
         InstanceParts::read(this.ctx, value);
+        this.ctx.generic_registry.lacks_contents(value);
         if (InstanceParts::has_own(this.ctx, value) && arena.kind_of(arena.concrete(value)) == TypeKind::Enum) {
             return arena.lookup(arena.concrete(value)).as_enum();
         }
@@ -287,7 +288,7 @@ implement struct BodyChecker {
                 value: shape.field_type(this.ctx, position), named: Option::Some(MemberAnswer::Field(position)), text: Option::None,
             });
         }
-        if (fields.length() >= shape.fields.length()) { return; }
+        if (fields.length() >= shape.fields.length() || InstanceParts::are_refused(this.ctx, shape.definition)) { return; }
         mut missing: [string] = [];
         for (mut i: i64 = 0; i < shape.fields.length(); i++) {
             if (!positions.contains(&i)) { missing.push(this.ctx.resolve_str(shape.fields[i].decl_name().spelling())); }
@@ -502,6 +503,24 @@ implement struct BodyChecker {
         return false;
     }
 
+    /// The variants of `matched` that no pattern of `arms` names.
+    private unnamed_variants(&this, matched: EnumType*, arms: &[HirArm]) -> [SymbolStr] {
+        mut unnamed: [SymbolStr] = [];
+        for (variant in matched.variants.iterate_references()) {
+            const is_named: boolean = arms.iterate_references().any((arm: &HirArm) -> boolean {
+                return arm.patterns.iterate_references().any((pattern: &HirPatternId) -> boolean {
+                    return match (&this.owner.pattern(*pattern).kind) {
+                        HirPatternKind::Variant(path, _) => { !path.relative.is_empty() && path.relative[0].name == variant.decl_name().spelling() }
+                        HirPatternKind::Constant(path)   => { !path.relative.is_empty() && path.relative[0].name == variant.decl_name().spelling() }
+                        _                                => { false }
+                    };
+                });
+            });
+            if (!is_named) { unnamed.push(variant.decl_name().spelling()); }
+        }
+        return unnamed;
+    }
+
     /// Whether `arms`, of the `match` `id`, take every value of type `tested`
     /// that `subject` gives, as far as their patterns are decided.  A `match`
     /// the program writes on an enum is refused where they do not; one an
@@ -509,11 +528,11 @@ implement struct BodyChecker {
     private covers(&this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], tested: TypeRef) -> boolean {
         if (!tested.is_valid() || this.results.waits_for(id).is_some() || this.any_refused(arms)) { return true; }
         const missing: [string] = this.missing_patterns(arms);
-        if (missing.is_empty()) { return true; }
+        if (missing.is_empty() || this.lacks_variants(this.checker.behind_indirections(tested))) { return true; }
         const matched: EnumType* = this.enum_matched(this.checker.behind_indirections(tested));
         if (matched != null && !matched.variants.is_empty() && this.owner.expression(id).origin == HirOrigin::Written) {
             const last: SourceSpan = if (arms.is_empty()) { SourceSpan::none() } else { arms[arms.length() - 1].span };
-            this.patterns().not_covered(&missing, this.owner.expression(id).span, this.owner.expression(subject).span, tested, last);
+            this.patterns().not_covered(&missing, &this.unnamed_variants(matched, arms), this.owner.expression(id).span, this.owner.expression(subject).span, tested, last);
         }
         return false;
     }

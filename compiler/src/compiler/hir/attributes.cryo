@@ -10,7 +10,7 @@
 namespace compiler::hir::attributes;
 
 import compiler::ast::{
-    AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, ExpressionNode, ExprKind, ListKind, MacroDecl, Node, NodeInPass,
+    AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, ExpressionNode, ExprKind, ImplBlock, Listed, ListKind, MacroDecl, Node, NodeInPass,
     NodeNumbering, PieceOfCode, VarDecl, Visibility,
 };
 import compiler::diag::{ ErrorCode, SourceSpan };
@@ -18,6 +18,7 @@ import compiler::hir::{
     HirArray, HirAttribute, HirAttributeTarget, HirCalledMacro, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirGlobal, HirItem, HirItemKind, HirLowering, HirOrigin, HirPath,
     HirNamedAttribute, HirPlace, HirRun, HirSite, HirStruct, HirTypeId, HirTypeKind, HirTypeValue, Mutability, OutsideMember, OwnerId,
 };
+import compiler::parser::{ Parser };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolStr };
 import compiler::resolver::{ MacroArgument, MacroCall };
 import std::collections::str::{ Str };
@@ -102,12 +103,71 @@ implement struct HirLowering {
 
     /// The forms that put the code of each attribute on `item`, or on a member of it,
     /// beside the item, in `pass`: the ones that a program declares, or that nothing
-    /// does yet.
+    /// does yet.  Those on the fields or the variants of a type that another attribute may
+    /// replace are not among them.
     forms_beside(mut &this, item: DeclarationNode*, pass: CodePass) -> [Node] {
-        mut forms: [Node] = [];
-        if (item == null) { return forms; }
+        if (item == null) { return []; }
+        mut carriers: [Listed<DeclarationNode>] = DeclarationNode::may_carry(item);
+        if (HirLowering::may_be_replaced(item, pass) || HirLowering::gives_contents(item)) { carriers.retain((each: &Listed<DeclarationNode>) -> boolean { return !HirLowering::is_content(each.in_any()); }); }
+        return this.forms_on(item, &carriers, pass);
+    }
+
+    /// The forms that put the code of each attribute on a field or a variant of the type
+    /// `item` beside it, in `pass`: of those it has once each attribute on the type itself
+    /// has given it others or left it as it was.  None as long as one has not.
+    forms_of_contents(mut &this, item: DeclarationNode*, pass: CodePass) -> Option<[Node]> {
+        const (source, within): (DeclarationNode*, CodePass) = this.contents_from(item, pass)?;
+        mut carriers: [Listed<DeclarationNode>] = [];
+        for (listed in DeclarationNode::may_carry(source).iterate_references()) {
+            const (member, own): (DeclarationNode*, CodePass) = listed.at(within);
+            if (HirLowering::is_content(member)) { carriers.push(if (source == item) { *listed } else { Listed::<DeclarationNode>::left(member, own) }); }
+        }
+        return Option::Some(this.forms_on(item, &carriers, pass));
+    }
+
+    /// What `block`, which the `with` clause of a type in `pass` asked for, is once it is
+    /// known what the type holds: the block itself where that is what is written.  None
+    /// for one that is refused.
+    derived_from_contents(mut &this, block: DeclarationNode*, pass: CodePass) -> Option<DeclarationNode*> {
+        const written: ImplBlock* = DeclarationNode::impl_of(block);
+        const declared: DeclarationNode* = written.asked_by.declared;
+        const (source, within): (DeclarationNode*, CodePass) = this.contents_from(declared, pass).unwrap_or((declared, pass));
+        if (source == declared && !written.is_unmet) { return Option::Some(block); }
         NodeNumbering::go_on(this.ctx.resolutions.node_count());
-        for (listed in DeclarationNode::may_carry(item).iterate_references()) {
+        const derived: DeclarationNode* = Parser::derived_anew(written, pass, source, within, this.ctx.source);
+        this.end_tree();
+        return if (derived == null) { Option::None } else { Option::Some(derived) };
+    }
+
+    /// Where the fields or the variants are written that the type `item`, in `pass`, has
+    /// once each attribute on it has run, and the pass they are in there; none as long as
+    /// one has not.
+    contents_from(&this, item: DeclarationNode*, pass: CodePass) -> Option<(DeclarationNode*, CodePass)> {
+        const definition: DefId = this.answers.table().definition(pass.of(item.id));
+        if (!definition.is_valid()) { return Option::None; }
+        const owner: OwnerId = this.program.owner_of(this.defs.table_key(definition))?;
+        if (this.program.owner(owner).is_body_left) { return Option::None; }
+        return Option::Some(match (this.bodies_from.get(&owner.index)) {
+            Option::Some(given) if (given.replacement != null) => { (given.replacement, this.environments.pass_over(given.place.environment)) }
+            _                                                  => { (item, pass) }
+        });
+    }
+
+    /// Whether an attribute on `item`, a type in `pass`, may give it other fields or variants, as
+    /// far as is known before it is resolved.
+    static may_be_replaced(item: DeclarationNode*, pass: CodePass) -> boolean {
+        return item != null && HirLowering::has_contents(item) && DirectiveNode::any_used(&item.directives_in(pass));
+    }
+
+    /// Whether `member` is a field or a variant.
+    static is_content(member: DeclarationNode*) -> boolean { return DeclarationNode::field_of(member) != null || DeclarationNode::variant_of(member) != null; }
+
+    /// The forms that put the code of each attribute on one of `carriers`, which are `item`
+    /// and members that it has, beside it in `pass`.
+    private forms_on(mut &this, item: DeclarationNode*, carriers: &[Listed<DeclarationNode>], pass: CodePass) -> [Node] {
+        mut forms: [Node] = [];
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        for (listed in carriers.iterate_references()) {
             const (target, within): (DeclarationNode*, CodePass) = listed.at(pass);
             if (target.kind_as_code().is_none()) { continue; }
             for (directive in target.directives_in(within).iter()) {
@@ -158,21 +218,25 @@ implement struct HirLowering {
             id: this.site_of(applied.written.id, applied.written.span),
             macros: [HirCalledMacro { definition: used.macros[0].definition, parameters: parameters }],
             on_value: Option::None, callee: this.here(applied.written.used.name.span), mark: SourceSpan::none(), type_arguments: [], values: values,
-            target: Option::Some(this.written_on(applied.item, target, within)),
+            target: Option::Some(this.written_on(applied.item, target, within, applied.written)),
         };
         this.leave_member(outside);
         return site;
     }
 
-    /// `target` in the pass `within`, which is `item` or a member of it, as what an
-    /// attribute is written on.
-    private written_on(&this, item: DeclarationNode*, target: DeclarationNode*, within: CodePass) -> HirAttributeTarget {
+    /// `target` in the pass `within`, which is `item` or a member of it, as what the
+    /// attribute `written` is on.
+    private written_on(&this, item: DeclarationNode*, target: DeclarationNode*, within: CodePass, written: DirectiveNode*) -> HirAttributeTarget {
         return match (target.kind) {
             DeclKind::Field(field)     => { HirAttributeTarget::Part(this.answers.table().definition(this.node(item.id)), field.name.spelling(within)) }
             DeclKind::Variant(variant) => { HirAttributeTarget::Part(this.answers.table().definition(this.node(item.id)), variant.name.spelling(within)) }
             DeclKind::Method(method)   => { HirAttributeTarget::Function(this.answers.table().definition(within.of(method.func.id))) }
             DeclKind::Function(_)      => { HirAttributeTarget::Function(this.answers.table().definition(within.of(target.id))) }
-            _                          => { HirAttributeTarget::Type(this.answers.table().definition(within.of(target.id))) }
+            _                          => {
+                // It is given what the ones above it left.
+                const above: [HirCarriedAttribute] = this.replacing_until(target, within, written);
+                HirAttributeTarget::Type(this.answers.table().definition(within.of(target.id)), above.length())
+            }
         };
     }
 

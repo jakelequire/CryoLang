@@ -8,15 +8,48 @@
 namespace compiler::parser::misplaced_members;
 
 import compiler::ast::{ ListKind };
-import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::lex::{ Token, TokenType };
 import compiler::parser::{ CodeSurvey, Parser };
 
 implement struct Parser {
+    /// Refuse a part of something as an entry by itself, `f.declaration;`, which is to
+    /// put code there, without the parentheses or the `$` that do; whether it was.
+    private refuse_code_unmarked(mut &this) -> boolean {
+        const has_group: boolean = this.check(TokenType::LParen);
+        const first: i64 = if (has_group) { 1 } else { 0 };
+        const has_mark: boolean = this.peek_at(first).kind == TokenType::Dollar;
+        if (has_group && has_mark) { return false; }
+        const name: i64 = if (has_mark) { first + 1 } else { first };
+        const ends: i64 = this.path_of_members(name);
+        const closes: i64 = if (has_group) { ends + 1 } else { ends };
+        if (ends <= name + 1 || (has_group && this.peek_at(ends).kind != TokenType::RParen) || this.peek_at(closes).kind != TokenType::Semicolon) { return false; }
+        const span: SourceSpan = SourceSpan::covering(this.span_from_token(this.current()), this.span_from_token(this.peek_at(closes - 1)));
+        const (opening, closing): (SourceSpan, SourceSpan) = (this.span_from_token(this.peek_at(first)).start_point(), span.end_point());
+        const fix: Suggestion = if (has_group) { Suggestion::machine_applicable(opening, "$", "write the `$`") } else {
+            const (opens, said): (string, string) = if (has_mark) { ("(", "write the parentheses") } else { ("($", "write the `$` and its parentheses") };
+            Suggestion::multipart([SuggestionPart::new(opening, opens), SuggestionPart::new(closing, ")")], said, Applicability::MachineApplicable)
+        };
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "code that is put here stands in parentheses that begin with `$`")
+            .at_with_label(span, "puts nothing here as it is written").suggest(fix));
+        for (mut at: i64 = 0; at <= closes; at++) { this.advance(); }
+        return true;
+    }
+
+    /// Where the name `offset` tokens ahead ends, with the members after it: `a.b.c`;
+    /// `offset` itself where no name is.
+    private path_of_members(&this, offset: i64) -> i64 {
+        if (this.peek_at(offset).kind != TokenType::Identifier) { return offset; }
+        mut at: i64 = offset + 1;
+        while (this.peek_at(at).kind == TokenType::Period && this.peek_at(at + 1).kind == TokenType::Identifier) { at += 2; }
+        return at;
+    }
+
     /// Refuse the entry at the cursor where it is no member of `list`, and one
     /// that can be told for what it is; whether it was read past.
     refuse_misplaced_member(mut &this, list: ListKind) -> boolean {
-        if (this.refuse_macro_member()) { return true; }
+        if (this.refuse_macro_member() || this.refuse_code_unmarked()) { return true; }
         if (this.at_file_declaration()) {
             this.refuse_member(list, "a declaration of a file", "move it out, among the declarations of the file");
             return true;

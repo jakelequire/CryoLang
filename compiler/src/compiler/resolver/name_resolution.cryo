@@ -23,7 +23,7 @@ import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSnapshot, ErrorCode,
 import compiler::ast::{
     AlignofExpr, annotation_span, AppliedAttribute, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
     CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
-    DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
+    DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
     NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
@@ -823,6 +823,14 @@ type struct NameResolver {
                 this.ctx.claim_language_item(def, decl);
                 this.define_trait_methods(def, trait_node);
             }
+            // Nor does one that gives a type its contents, but for the variants of an enum.
+            DeclKind::Enum(given) if (given.replaced != null)   => {
+                match (this.item_replaced()) {
+                    Option::Some(replaced) => { this.define_variants(this.ctx.resolutions.definition(replaced.pass.of(replaced.declared.id)), given); }
+                    Option::None           => { }
+                }
+            }
+            DeclKind::Struct(given) if (given.replaced != null) => { }
             DeclKind::Enum(enum_node) => {
                 mut def: DefId = DefId::invalid();
                 if (!enum_node.binding_namespace.is_valid()) {
@@ -1168,9 +1176,17 @@ type struct NameResolver {
     private walk_member(mut &this, listed: &Listed<DeclarationNode>, around: ScopeID) -> void {
         const (member, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
         const outside: AroundMember = this.open_member(member.id, within, member.span, around);
+        if (DeclarationNode::field_of(member) != null) { this.keep_names_of(member); }
         this.walk_decl(member);
         this.walk_member_attributes(member, &outside, around);
         this.close_member(&outside);
+    }
+
+    /// Keep the names that are seen in `member`, a field or a variant, for where it is
+    /// put as code.
+    private keep_names_of(mut &this, member: DeclarationNode*) -> void {
+        const seen: PlacedNames = this.names_here();
+        this.ctx.resolutions.open_block(this.pass.of(member.id), NamesOfBlock { inside: seen, among_items: seen });
     }
 
     /// Resolve the attributes on `member`, which `open_member` opened with `outside`,
@@ -3015,6 +3031,14 @@ type struct NameResolver {
             this.refuse_trait_given(given);
             return;
         }
+        match (given.kind) {
+            // What generated code says a type by.
+            ExprKind::Typeof(of) => {
+                this.walk_expr(of.operand);
+                return;
+            }
+            _                    => { }
+        }
         const count: i64 = this.ctx.resolutions.given_in_trial();
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.inserts_type = true;
@@ -4056,6 +4080,13 @@ type struct NameResolver {
     /// what an item declares.
     private is_in_body(&this) -> boolean { return this.in_body || this.walked_macro != null; }
 
+    /// Resolve the names in the type `measured`, whose size is read.
+    private walk_measured(mut &this, measured: TypeAnnotation*) -> void {
+        const count: i64 = this.ctx.resolutions.given_in_trial();
+        this.stamp_annotation(measured);
+        if (!this.is_in_body()) { this.ctx.resolutions.made_of(count, MadeOf::Size); }
+    }
+
     /// Resolve the names in `value`: the item it is in is made of it, as `part`
     /// says, unless it is in a body.
     private walk_part(mut &this, value: ExpressionNode*, part: MadeOf) -> void {
@@ -4133,7 +4164,7 @@ type struct NameResolver {
     private walk_replacement(mut &this, d: DeclarationNode*, replacement: FunctionDecl*) -> void {
         this.walk_expr(replacement.replaced);
         this.resolver.enter_scope(ScopeKind::Function, "#replace", d.span);
-        const function_: Option<ItemInPass> = this.function_replaced();
+        const function_: Option<ItemInPass> = this.item_replaced();
         const may_have_receiver: boolean = match (function_) {
             Option::Some(replaced) => { DeclarationNode::fn_of(replaced.declared).has_receiver() }
             Option::None           => { true }
@@ -4156,9 +4187,9 @@ type struct NameResolver {
         this.ctx.resolutions.close_body(this.pass.of(d.id), around);
     }
 
-    /// The function that the attribute is on whose code is walked; none where the code is
-    /// not put anywhere yet.
-    private function_replaced(&this) -> Option<ItemInPass> {
+    /// The function or the type that the attribute is on whose code is walked; none where
+    /// the code is not put anywhere yet.
+    private item_replaced(&this) -> Option<ItemInPass> {
         mut code: PutCode* = this.put;
         while (code != null) {
             if (code.of.is_some()) { return code.of; }
@@ -5069,6 +5100,7 @@ implement trait Walk for struct NameResolver {
         if (Log::enabled(LogArea::Resolve, LogLevel::Trace)) {
             Log::trace(LogArea::Resolve, f"struct {node.name.text(this.resolver.intern_table, this.pass)}");
         }
+        this.walk_expr(node.replaced);
         const around: ScopeID = this.resolver.current_scope;
         // Enter type body scope
         this.resolver.enter_scope(ScopeKind::TypeBody, node.name.text(this.resolver.intern_table, this.pass), d.span);
@@ -5155,6 +5187,7 @@ implement trait Walk for struct NameResolver {
         if (Log::enabled(LogArea::Resolve, LogLevel::Trace)) {
             Log::trace(LogArea::Resolve, f"enum {node.name.text(this.resolver.intern_table, this.pass)}");
         }
+        this.walk_expr(node.replaced);
         const around: ScopeID = this.resolver.current_scope;
         this.resolver.enter_scope(ScopeKind::TypeBody, node.name.text(this.resolver.intern_table, this.pass), d.span);
 
@@ -5185,6 +5218,7 @@ implement trait Walk for struct NameResolver {
             // A payload is written type syntax; a variant carrying one spells
             // a type exactly as a field declaration does.
             const outside: AroundMember = this.open_member(declared.id, within, declared.span, around);
+            this.keep_names_of(declared);
             this.stamp_annotation_list(&variant.associated_types);
             this.walk_member_attributes(declared, &outside, around);
             this.close_member(&outside);
@@ -6026,13 +6060,9 @@ implement trait Walk for struct NameResolver {
     }
 
     // Leaf expressions: no name resolution needed
-    walk_sizeof(mut &this, e: ExpressionNode*, node: SizeofExpr*) -> void {
-        this.stamp_annotation(node.type_ann);
-    }
+    walk_sizeof(mut &this, e: ExpressionNode*, node: SizeofExpr*) -> void { this.walk_measured(node.type_ann); }
 
-    walk_alignof(mut &this, e: ExpressionNode*, node: AlignofExpr*) -> void {
-        this.stamp_annotation(node.type_ann);
-    }
+    walk_alignof(mut &this, e: ExpressionNode*, node: AlignofExpr*) -> void { this.walk_measured(node.type_ann); }
 
     /// `value ?? fallback` means the language's `Option`, answered on the
     /// operator, and its variants `Some` and `None`, which must be claimed
@@ -6403,6 +6433,10 @@ type struct OpenItem {
     goes_ahead:  boolean = false;
     /// Whether a form cannot be decided without it.
     is_wanted:   boolean;
+    /// Whether it is an implementation that a `with` clause asks for, of a type that an
+    /// attribute may still give other contents: it is written for those, and none of it
+    /// is read before.
+    is_held:     boolean = false;
     /// The blocks that the calls among declarations in it are given.
     given:       [GivenBlock] = [];
     /// Those that `$` inserts in its bodies.
@@ -6413,6 +6447,10 @@ type struct OpenItem {
     /// whether it is known without them alone and still waits.
     bodies:       [WaitingBody] = [];
     lacks_bodies: boolean = false;
+    /// The types that code in it, a form, asked for what they hold when it ran before an
+    /// attribute gave them that, and where it first did: it runs again.
+    waits_for:    [DefId] = [];
+    asked_at:     SourceSpan = SourceSpan::none();
 
     static each_of(items: &[Node]) -> [OpenItem] {
         mut opened: [OpenItem] = [];
@@ -6663,6 +6701,7 @@ type struct NameResolutionPass {
     static declare_items(ctx: mut NameContext*, items: &[Node], pass: CodePass, put: PutCode*) -> void {
         const outside: CodePass = ctx.read(pass);
         mut resolver: NameResolver = NameResolver::new(ctx);
+        resolver.put = put;
         const before: i64 = ctx.resolver.symbol_count();
         for (item in items.iter()) { resolver.forward_declare_item(item); }
         mut code: PutCode* = put;
@@ -6789,7 +6828,7 @@ type struct NameResolutionPass {
         }
         for (mut i: i64 = 0; i < items.length(); i++) {
             const open: mut OpenItem* = &(*items)[i];
-            if (DeclarationNode::import_of(open.item.as_decl()) != null || open.is_resolved || (only_let_go && !open.cannot_wait)) { continue; }
+            if (DeclarationNode::import_of(open.item.as_decl()) != null || open.is_resolved || open.is_held || (only_let_go && !open.cannot_wait)) { continue; }
             // A type's constant is resolved with its type.
             const constant: VarDecl* = DeclarationNode::var_of(open.item.as_decl());
             if (constant != null && constant.owner != null) {

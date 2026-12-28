@@ -32,9 +32,9 @@ import compiler::ast::{
 };
 import compiler::diag::{ Diagnostic, ErrorCode, ForPass, PastedFrom, SourceSpan, UsedVersion };
 import compiler::hir::{
-    HirAlias, HirArray, HirAssembly, HirAttributeCode, HirAwaitedBody, HirGivenBody, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirCapturedId, HirCarriedAttribute, HirChange, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
+    HirAlias, HirArray, HirAssembly, HirAttribute, HirAttributeCode, HirAwaitedBody, HirGivenBody, HirAssociatedBinding, HirAssociatedType, HirBound, HirCalledMacro, HirCapturedId, HirCarriedAttribute, HirChange, HirChoice, HirChoiceId, HirCode, HirCodeId, HirDerivation, HirDirectivePlace, HirEnum,
     HirEnvironmentId, HirEnvironments, HirExpressionId, HirExpressionKind, HirField, HirGenericParameter, HirGivenCode, HirGivenPieces, HirGlobal,
-    HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMeaning, HirMethodCall, HirModule, HirNodes,
+    HirImplementation, HirImport, HirInsertedName, HirItem, HirItemKind, HirKindKeyword, HirLocal, HirLocalId, HirLocalKind, HirLoopsAround, HirMeaning, HirMemberCode, HirMethodCall, HirModule, HirNodes, HirOriginal,
     HirOrigin, HirOwner, HirParameter, HirPath, HirPatternId, HirPatternKind, HirPlace, HirPlacedDirectives, HirProgram, HirRun, HirSegment, HirSignature, HirSite,
     HirSiteId, HirStanding, HirStatementId, HirStatementKind, HirStruct, HirTrait, HirTraitReference, HirTypeId, HirTypeKind, HirTypeValue,
     HirUnsettled, HirVariant, HirWrittenAttribute, HirWrittenTemplate, OwnerId,
@@ -96,6 +96,8 @@ type struct HirUndecided {
     environment: HirEnvironmentId;
     /// The item whose members it says; null for anything else.
     item:        DeclarationNode* = null;
+    /// The list where what `$` inserts stands alone, in place of declarations.
+    list:        Option<ListKind> = Option::None;
 }
 
 /// Where code is put among declarations.
@@ -354,16 +356,21 @@ type struct HirLowering {
     written_attributes: [HirWrittenAttribute];
     /// The form that puts the code of an attribute beside the item it is on.
     beside: HashMap<HirCarriedAttribute, CompileTimeForm*, GlobalAllocator, FnvHasher>;
-    /// The functions that wait for the body an attribute gives them, and those that
-    /// were given one since it was asked.
-    awaited:      [HirAwaitedBody];
-    bodies_given: [OwnerId];
+    /// The functions that wait for the body an attribute gives them, and the structs that
+    /// wait for their fields, and those of each that were given them since it was asked.
+    awaited:        [HirAwaitedBody];
+    bodies_given:   [OwnerId];
+    contents_given: [OwnerId];
     /// Where each body is written that an attribute gave, by the number of the owner
     /// that has it, and where each attribute gave one.
     bodies_from:  HashMap<u32, HirGivenBody, GlobalAllocator, FnvHasher>;
     given:        HashMap<HirCarriedAttribute, SourceSpan, GlobalAllocator, FnvHasher>;
     /// The names of what functions were before an attribute, each with what holds it.
     originals:    HashSet<string>;
+    /// The functions whose body was refused in another, each with the owner that has it.
+    refused_bodies: [(DefId, OwnerId)];
+    /// The environment of each function's body that is looked at as code.
+    bodies_read:  HashMap<DefKey, HirEnvironmentId, GlobalAllocator, FnvHasher>;
     /// Whether a body was refused, whose names nothing reads.
     has_refused:  boolean;
     /// Which attribute's code each environment is, by its number.
@@ -384,8 +391,9 @@ type struct HirLowering {
             derived_for: HashMap::<DefKey, [HirGenerated], GlobalAllocator, FnvHasher>::new(),
             members_in: HashMap::<u64, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(), left_members: HashSet::<u64>::new(), left: [],
             put_codes: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(),
-            awaited: [], bodies_given: [], bodies_from: HashMap::<u32, HirGivenBody, GlobalAllocator, FnvHasher>::new(),
+            awaited: [], bodies_given: [], contents_given: [], bodies_from: HashMap::<u32, HirGivenBody, GlobalAllocator, FnvHasher>::new(),
             given: HashMap::<HirCarriedAttribute, SourceSpan, GlobalAllocator, FnvHasher>::new(), originals: HashSet::<string>::new(),
+            refused_bodies: [], bodies_read: HashMap::<DefKey, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(),
             has_refused: false, codes_of_attributes: HashMap::<u32, HirAttributeCode, GlobalAllocator, FnvHasher>::new(),
             sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, left_bodies: [], left_here: Option::None, parted: [], lambdas: [], written_attributes: [], beside: HashMap::<HirCarriedAttribute, CompileTimeForm*, GlobalAllocator, FnvHasher>::new(), failures: [],
         };
@@ -642,6 +650,9 @@ type struct HirLowering {
         return Option::None;
     }
 
+    /// The list of declarations where what decides the choice `id` next stands alone.
+    list_put_in(&this, id: HirChoiceId) -> Option<ListKind> { return this.undecided_at(id)?.list; }
+
     /// Say that what `lower_step` gave last for the choice `id`, a report, puts
     /// nothing there.
     put_nothing(mut &this, id: HirChoiceId) -> void {
@@ -764,6 +775,10 @@ type struct HirLowering {
                 _                                                                        => { DecidesCode::Form(form) }
             },
             environment: environment,
+            list: match (*form) {
+                CompileTimeForm::Code(_, list) => { Option::Some(list) }
+                _                              => { Option::None }
+            },
         };
     }
 
@@ -1223,11 +1238,14 @@ type struct HirLowering {
     }
 
     /// The nodes lowered last, whose last is `root`.
-    piece(mut &this, root: HirExpressionId) -> LoweredPiece {
+    piece(mut &this, root: HirExpressionId) -> LoweredPiece { return LoweredPiece { nodes: this.take_nodes(), root: root }; }
+
+    /// The nodes lowered since they were last taken.
+    take_nodes(mut &this) -> HirNodes {
         this.report_failures();
         const nodes: HirNodes = pointer::read(&this.nodes);
         pointer::write(&this.nodes, HirNodes::new());
-        return LoweredPiece { nodes: nodes, root: root };
+        return nodes;
     }
 
     /// The macro's call `e`, with the values it gives lowered where it is: each
@@ -1441,6 +1459,8 @@ type struct HirLowering {
                 items.push(this.lower_macro(d, m));
             }
             DeclKind::Function(f) => { if (f.replaced == null) { this.lower_function_into(d, Option::None, items); } else { this.lower_replacement(d); } }
+            DeclKind::Struct(s) => { if (s.replaced == null) { this.lower_type_into(d, items); } else { this.lower_contents(d); } }
+            DeclKind::Enum(e)   => { if (e.replaced == null) { this.lower_type_into(d, items); } else { this.lower_contents(d); } }
             _ => {
                 const lowered: Option<OwnerId> = this.lower_item(d);
                 match (lowered) {
@@ -1633,9 +1653,9 @@ type struct HirLowering {
     lower_item(mut &this, d: DeclarationNode*) -> Option<OwnerId> {
         return match (d.kind) {
             DeclKind::Intrinsic(f)  => { Option::Some(this.lower_intrinsic(d, f)) }
-            DeclKind::Struct(s)     => { Option::Some(this.lower_struct(d, s)) }
+            DeclKind::Struct(s)     => { Option::Some(this.lower_struct(d, s, Option::None)) }
             DeclKind::Union(u)      => { Option::Some(this.lower_union(d, u)) }
-            DeclKind::Enum(e)       => { Option::Some(this.lower_enum(d, e)) }
+            DeclKind::Enum(e)       => { Option::Some(this.lower_enum(d, e, Option::None)) }
             DeclKind::Trait(t)      => { Option::Some(this.lower_trait(d, t)) }
             DeclKind::Impl(b)       => { Option::Some(this.lower_implementation(d, b)) }
             DeclKind::TypeAlias(a)  => { Option::Some(this.lower_alias(d, a)) }
@@ -1695,7 +1715,9 @@ type struct HirLowering {
         const pass: HirEnvironmentId = this.members_in.get(&member.position())?;
         const outside: OutsideMember = OutsideMember { place: this.place, around: this.around };
         this.around = Option::Some(pass);
-        this.stand_in(this.environments.open(this.around));
+        this.place.environment = this.environments.open(this.around);
+        // One that an attribute keeps is written where the program writes it.
+        this.place.pasted = this.environments.pass_around(pass);
         return Option::Some(outside);
     }
 
@@ -1940,14 +1962,18 @@ type struct HirLowering {
         };
     }
 
-    lower_struct(mut &this, d: DeclarationNode*, s: StructDecl*) -> OwnerId {
+    /// The struct `d`, without its fields where it has an `original`: an attribute gives
+    /// it others.
+    lower_struct(mut &this, d: DeclarationNode*, s: StructDecl*, original: Option<HirOriginal>) -> OwnerId {
         const members: [OwnerId] = this.lower_members(d, &s.methods, &s.constants);
         const definition: DefId = this.answers.definition(this.node(d.id));
         const lowered: HirStruct = HirStruct {
-            generics: this.lower_generics(&s.generic_params), fields: this.lower_fields(&s.fields),
+            generics: this.lower_generics(&s.generic_params), fields: if (original.is_some()) { [] } else { this.lower_fields(&s.fields) },
             bounds: this.lower_bounds(&s.where_bounds), members: members, visibility: s.visibility,
         };
-        return this.finish(this.item_of(d, definition, s.name.spelling(this.pass()), HirItemKind::Struct(lowered)), HirLowering::origin_of(d), Option::None);
+        mut item: HirItem = this.item_of(d, definition, s.name.spelling(this.pass()), HirItemKind::Struct(lowered));
+        item.original = original;
+        return this.finish(item, HirLowering::origin_of(d), Option::None);
     }
 
     lower_union(mut &this, d: DeclarationNode*, u: UnionDecl*) -> OwnerId {
@@ -1960,7 +1986,11 @@ type struct HirLowering {
         return this.finish(this.item_of(d, definition, u.name.spelling(this.pass()), HirItemKind::Union(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
-    lower_fields(mut &this, fields: &[Listed<DeclarationNode>]) -> [HirField] {
+    lower_fields(mut &this, fields: &[Listed<DeclarationNode>]) -> [HirField] { return this.lower_fields_with(fields, Option::None); }
+
+    /// Lower `fields`; the attributes on each are those at its position in `attributes`,
+    /// where they were lowered already.
+    lower_fields_with(mut &this, fields: &[Listed<DeclarationNode>], attributes: Option<[[HirAttribute]]>) -> [HirField] {
         mut lowered: [HirField] = [];
         for (mut i: i64 = 0; i < fields.length(); i++) {
             const (member, within): (DeclarationNode*, CodePass) = fields[i].at(this.pass());
@@ -1971,20 +2001,41 @@ type struct HirLowering {
             if (f.default_value != null) { default_value = Option::Some(this.lower_expression(f.default_value)); }
             lowered.push(HirField {
                 name: f.name.spelling(this.pass()), field_type: this.lower_type(f.type_annotation), default_value: default_value,
-                default_code: f.default_value, visibility: f.visibility, directives: this.directives_of(&member.directives_in(this.pass())), attributes: this.attributes_on(member),
+                default_code: f.default_value, visibility: f.visibility, directives: this.directives_of(&member.directives_in(this.pass())),
+                attributes: match (&attributes) {
+                    Option::Some(known) => { known[lowered.length()].clone() }
+                    Option::None        => { this.attributes_on(member) }
+                },
                 documentation: member.documentation, span: this.declared_at(member.span),
+                code: Option::Some(HirMemberCode { declaration: member, environment: this.place.environment }),
             });
             this.leave_member(outside);
         }
         return lowered;
     }
 
-    lower_enum(mut &this, d: DeclarationNode*, e: EnumDecl*) -> OwnerId {
+    lower_enum(mut &this, d: DeclarationNode*, e: EnumDecl*, original: Option<HirOriginal>) -> OwnerId {
         const definition: DefId = this.answers.definition(this.node(d.id));
+        mut item: HirItem = this.item_of(d, definition, e.name.spelling(this.pass()), HirItemKind::Enum(this.lower_enum_holding(e, original.is_none())));
+        item.original = original;
+        return this.finish(item, HirLowering::origin_of(d), Option::None);
+    }
+
+    /// The enum `e`, with its variants where it `has_contents`.
+    lower_enum_holding(mut &this, e: EnumDecl*, has_contents: boolean) -> HirEnum {
         const generics: [HirGenericParameter] = this.lower_generics(&e.generic_params);
+        const variants: [HirVariant] = if (has_contents) { this.lower_variants(&e.variants, Option::None) } else { [] };
+        mut discriminant_type: Option<HirTypeId> = Option::None;
+        if (e.discriminant_annotation != null) { discriminant_type = Option::Some(this.lower_type(e.discriminant_annotation)); }
+        return HirEnum { generics: generics, variants: variants, discriminant_type: discriminant_type, bounds: this.lower_bounds(&e.where_bounds), visibility: e.visibility };
+    }
+
+    /// The variants `written`, each with those of `attributes` at its position, or its
+    /// own where there are none.
+    lower_variants(mut &this, written: &[Listed<DeclarationNode>], attributes: Option<[[HirAttribute]]>) -> [HirVariant] {
         mut variants: [HirVariant] = [];
-        for (mut i: i64 = 0; i < e.variants.length(); i++) {
-            const (member, within): (DeclarationNode*, CodePass) = e.variants[i].at(this.pass());
+        for (listed in written.iterate_references()) {
+            const (member, within): (DeclarationNode*, CodePass) = listed.at(this.pass());
             const v: EnumVariant* = DeclarationNode::variant_of(member);
             if (v == null) { continue; }
             const outside: Option<OutsideMember> = this.enter_member(within.of(member.id));
@@ -1996,18 +2047,17 @@ type struct HirLowering {
             variants.push(HirVariant {
                 name: v.name.spelling(this.pass()), definition: this.answers.definition(within.of(member.id)),
                 payload: this.lower_types(&v.associated_types), discriminant: discriminant,
-                directives: this.directives_of(&member.directives_in(this.pass())), attributes: this.attributes_on(member), documentation: member.documentation,
-                span: this.declared_at(member.span),
+                directives: this.directives_of(&member.directives_in(this.pass())),
+                attributes: match (&attributes) {
+                    Option::Some(known) => { known[variants.length()].clone() }
+                    Option::None        => { this.attributes_on(member) }
+                },
+                documentation: member.documentation, span: this.declared_at(member.span),
+                code: HirMemberCode { declaration: member, environment: this.place.environment },
             });
             this.leave_member(outside);
         }
-        mut discriminant_type: Option<HirTypeId> = Option::None;
-        if (e.discriminant_annotation != null) { discriminant_type = Option::Some(this.lower_type(e.discriminant_annotation)); }
-        const lowered: HirEnum = HirEnum {
-            generics: generics, variants: variants, discriminant_type: discriminant_type,
-            bounds: this.lower_bounds(&e.where_bounds), visibility: e.visibility,
-        };
-        return this.finish(this.item_of(d, definition, e.name.spelling(this.pass()), HirItemKind::Enum(lowered)), HirLowering::origin_of(d), Option::None);
+        return variants;
     }
 
     lower_trait(mut &this, d: DeclarationNode*, t: TraitDecl*) -> OwnerId {
@@ -2052,7 +2102,7 @@ type struct HirLowering {
                 if (b.derived_entry != null) { through = Option::Some(this.lower_trait_annotation(b.derived_entry)); }
                 derived = Option::Some(HirDerivation {
                     through: through, asked: b.derived_entry_trait.unwrap_or(item), implemented: item,
-                    derived_for: this.answers.definition(this.node(b.derived_for.id)), removal: this.declared_at(b.derived_removal),
+                    derived_for: this.answers.definition(this.node(b.asked_by.declared.id)), removal: this.declared_at(b.asked_by.entry.removal),
                 });
             }
             Option::None => { }

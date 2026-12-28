@@ -15,10 +15,10 @@ namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
-    CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
-    FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, LoopStmt, MacroDecl,
+    CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumDecl, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldDecl,
+    FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, Listed, ListKind, LoopStmt, MacroDecl,
     MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
-    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TraitBound, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
+    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructDecl, StructExpr, TraitBound, TypeAnnotation, UnaryExpr, VarDecl, Visibility, Walk, WhileStmt, WrittenName,
     WrittenPath,
 };
 import compiler::analysis::{
@@ -188,12 +188,12 @@ type struct ListedEntry {
     pass: PastedFrom*;
 }
 
-/// The attribute whose code is being filled in, and the function it is on.
+/// The attribute whose code is being filled in, and the function or the type it is on.
 type struct AttributeAtWork {
-    carried:   HirCarriedAttribute;
-    function_: ItemInPass;
-    /// The code that function is written in.
-    code:      i64;
+    carried: HirCarriedAttribute;
+    on:      ItemInPass;
+    /// The code that one is written in.
+    code:    i64;
 }
 
 /// A body that an attribute gave a function, filled in.
@@ -203,6 +203,15 @@ type struct GivenBody {
     /// the receiver.
     parameters: [i64];
     text:       [TextPiece];
+    /// Whether it calls what the function was.
+    calls_original: boolean;
+}
+
+/// The fields or the variants that an attribute gave a type, filled in, without the
+/// braces around them.
+type struct GivenContents {
+    carried: HirCarriedAttribute;
+    text:    [TextPiece];
 }
 
 /// What `#original()` is written as in the body being filled in.
@@ -216,6 +225,16 @@ type struct OriginalCall {
     is_void:    boolean;
     /// How many closures of the body are around what is filled in.
     closures:   i64;
+    /// Whether the body does call it, as far as it is filled in.
+    is_called:  boolean = false;
+}
+
+/// How much was written, and kept to be written, at one time.
+type struct ExpandedExtent {
+    edits:    i64;
+    members:  i64;
+    bodies:   i64;
+    contents: i64;
 }
 
 /// `pieces` in place of the source from `start` to `end`.
@@ -264,6 +283,15 @@ type struct ExpandedSource {
     at_work:   Option<AttributeAtWork>;
     /// The bodies that attributes gave functions, until those are written.
     given:     [GivenBody];
+    /// What they gave types, until those are written.
+    contents:  [GivenContents];
+    /// Whether the members being filled in are those of a type that an attribute gave
+    /// others: the fields and the variants among them are left out.
+    leaves_contents: boolean;
+    /// Those types, for the forms among their members, which are filled in last.
+    emptied:         [NodeId];
+    /// The attributes on what a type was given whose code is written out.
+    added_by_members: [HirCarriedAttribute];
     /// None outside a body that an attribute gave.
     original:  Option<OriginalCall>;
     /// Whether the members being filled in are those of an implementation of a trait,
@@ -301,7 +329,7 @@ type struct ExpandedSource {
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
             pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
             texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [], imported: HashSet::<String>::new(),
-            at_work: Option::None, given: [], original: Option::None, is_of_trait: false, beside: [],
+            at_work: Option::None, given: [], contents: [], leaves_contents: false, emptied: [], added_by_members: [], original: Option::None, is_of_trait: false, beside: [],
         };
     }
 
@@ -603,7 +631,7 @@ type struct CodeFiller {
         mut pieces: [TextPiece] = [];
         if (!before.is_empty()) { pieces.push(TextPiece::LineEnd); }
         pieces.append(block);
-        if (this.byte_at(this.past_space(end)) == '}' as u8) { pieces.push(TextPiece::LineEnd); }
+        if (this.byte_at(this.past_space(end)) == '}' as u8) { this.end_line(&pieces, end); }
         this.put(start, end, pieces);
     }
 
@@ -1470,7 +1498,7 @@ type struct CodeFiller {
             _                               => { return Option::None; }
         };
         return match (this.program.ctx.code_values.at(number)) {
-            Option::Some(CodeValue::Type(named)) | Option::Some(CodeValue::Declared(named)) => { Option::Some(named) }
+            Option::Some(CodeValue::Type(named)) | Option::Some(CodeValue::Declared(named, _)) => { Option::Some(named) }
             _                                                                               => { Option::None }
         };
     }
@@ -1802,11 +1830,11 @@ type struct CodeFiller {
             CompileTimeForm::If(_)      => { this.leave_chosen(span, &placed[0]); }
             // The name of a variant is written with the others.
             CompileTimeForm::Code(given, _) if (this.name_inserted(given).is_some()) => { }
-            CompileTimeForm::Code(given, _) => { this.leave_put(span, given, &placed); }
+            CompileTimeForm::Code(given, list) => { this.leave_put(span, given, list, &placed); }
             _                           => {
                 const before: i64 = this.program.undecided;
                 this.lose_items(form);
-                const repeated: [TextPiece] = this.one_by_one(&placed, this.end(span));
+                const repeated: [TextPiece] = this.one_by_one(&placed, ListKind::Items, this.end(span));
                 if (this.program.undecided != before) { return; }
                 this.put(this.start(span), this.end(span), repeated);
             }
@@ -1828,19 +1856,70 @@ type struct CodeFiller {
         return false;
     }
 
-    /// `placed`, what a `#for` repeats or some code puts among a file's items, one
-    /// after another, on lines of their own; what they stand in place of ends at
-    /// `ends`.
-    private one_by_one(&this, placed: &[HirPlacedEntries], ends: i64) -> [TextPiece] {
+    /// The field or the variant that `entries` are, as `declaration` gives it; null for
+    /// anything else.
+    private static content_alone(entries: &FormEntries) -> DeclarationNode* {
+        const member: DeclarationNode* = if (entries.entries.length() == 1) { entries.entries[0].as_decl() } else { null };
+        return if (member != null && HirLowering::is_content(member)) { member } else { null };
+    }
+
+    /// Write what goes before the text of `d`, which is put in `list`: the comment that
+    /// documents it, and what may name it where a line above it says so.
+    private static write_above(d: DeclarationNode*, list: ListKind, pieces: mut &[TextPiece]) -> void {
+        if (d.documentation != "") {
+            for (line in Str::new(d.documentation).split("\n")) {
+                CodeFiller::add_text(pieces, line.trim_end());
+                pieces.push(TextPiece::LineEnd);
+            }
+        }
+        const field: FieldDecl* = DeclarationNode::field_of(d);
+        const around: Visibility = match (list) { ListKind::Members(section) => { section } _ => { Visibility::Public } };
+        if (field == null || field.visibility == around || d.modifier_span.has_location()) { return; }
+        pieces.push(TextPiece::Text(field.visibility.label()));
+        pieces.push(TextPiece::Text(" "));
+    }
+
+    /// Write the name of `d`, a field or a variant that stands in no list of its own here,
+    /// where `$` inserts it.
+    private write_own_name(mut &this, d: DeclarationNode*) -> void {
+        const name: &WrittenName = DeclarationNode::name_of(d).unwrap();
+        const given: ExpressionNode* = name.inserted(CodePass::as_written());
+        if (given == null) { return; }
+        const inserted: InsertionExpr* = ExpressionNode::insertion_of(given);
+        const (from, to): (i64, i64) = this.name_extent(given, inserted);
+        if (this.is_replaced(from, to)) { return; }
+        match (this.name_inserted(given)) {
+            Option::Some(named) => {
+                this.write_name(given, inserted, named);
+                return;
+            }
+            Option::None        => { }
+        }
+        // The pass over what a form repeats knows the names it gave.
+        match (name.known(this.place.nodes)) {
+            Option::Some(known) => { this.put(from, to, [TextPiece::Text(this.name_text(known))]); }
+            Option::None        => { this.program.undecided += 1; }
+        }
+    }
+
+    /// `placed`, what a `#for` repeats or some code puts in `list`, one after another, on
+    /// lines of their own; what they stand in place of ends at `ends`.
+    private one_by_one(&this, placed: &[HirPlacedEntries], list: ListKind, ends: i64) -> [TextPiece] {
         mut pieces: [TextPiece] = [];
         for (each in placed.iterate_references()) {
             const entries: &FormEntries = &*each.entries;
             mut filler: CodeFiller = this.filler(entries.span.file, this.place_of_entries(each));
             filler.fill_entries(each);
-            const (start, end): (i64, i64) = if (CodeFiller::declares(entries)) { (filler.start(&entries.span), filler.end(&entries.span)) } else { filler.inside(&entries.span) };
+            const member: DeclarationNode* = if (filler.byte_at(filler.start(&entries.span)) == '{' as u8) { null } else { CodeFiller::content_alone(entries) };
+            const (start, end): (i64, i64) = if (member != null) { (filler.start(&entries.span), filler.statement_end(&entries.span)) }
+                else if (CodeFiller::declares(entries)) { (filler.start(&entries.span), filler.end(&entries.span)) } else { filler.inside(&entries.span) };
             if (start >= end) { continue; }
             if (!pieces.is_empty()) { pieces.push(TextPiece::LineEnd); }
             pieces.push(TextPiece::ScopeStart);
+            if (member != null) {
+                CodeFiller::write_above(member, list, &pieces);
+                filler.write_own_name(member);
+            }
             mut filled: [TextPiece] = filler.edited(start, end);
             // A `#replace` leaves the space around it.
             while (!filled.is_empty() && CodeFiller::is_blank(&filled[0])) { filled.remove(0); }
@@ -1873,13 +1952,13 @@ type struct CodeFiller {
         }
     }
 
-    /// Write `placed`, the declarations that the code `given` puts where it stands
-    /// at `span`, in its place.  It stays as it is written where nothing decided
+    /// Write `placed`, the declarations that the code `given` puts in `list` where it
+    /// stands at `span`, in its place.  It stays as it is written where nothing decided
     /// something in them.
-    private leave_put(mut &this, span: &SourceSpan, given: ExpressionNode*, placed: &[HirPlacedEntries]) -> void {
+    private leave_put(mut &this, span: &SourceSpan, given: ExpressionNode*, list: ListKind, placed: &[HirPlacedEntries]) -> void {
         const before: i64 = this.program.undecided;
         const end: i64 = this.statement_end(span);
-        mut pieces: [TextPiece] = this.one_by_one(placed, end);
+        mut pieces: [TextPiece] = this.one_by_one(placed, list, end);
         if (this.program.undecided != before) { return; }
         if (this.program.asked == Option::Some(given.id)) {
             pieces.insert(0, TextPiece::AskedStart);
@@ -1960,7 +2039,7 @@ type struct CodeFiller {
         const around: SourceSpan = this.entries_at;
         this.entries_at = placed.entries.span;
         for (item in items.iter()) {
-            if (this.keep_given_body(item)) { continue; }
+            if (this.keep_given_body(item) || this.keep_given_contents(item, outside)) { continue; }
             this.write_given_directives(item);
             this.walk_node(item);
         }
@@ -1991,7 +2070,49 @@ type struct CodeFiller {
     /// the item it is on; whether it added any.  What every attribute there added
     /// keeps their order.
     private write_added(mut &this, carrier: DeclarationNode*, written: DirectiveNode*) -> boolean {
-        const form: CompileTimeForm* = this.lowering().form_beside(this.place.nodes.of(carrier.id), this.place.nodes.of(written.id)).unwrap_or(null);
+        return this.write_added_by(HirCarriedAttribute { carrier: this.place.nodes.of(carrier.id), written: this.place.nodes.of(written.id) });
+    }
+
+    /// Write what `write_added` says for `applied`.  Each attribute that replaces what a
+    /// function or a type holds goes on from the one above it: where the code of one of them
+    /// is not decided, as in a generic function, none is filled in.
+    private write_added_by(mut &this, applied: HirCarriedAttribute) -> boolean {
+        const form: CompileTimeForm* = this.lowering().form_beside(applied.carrier, applied.written).unwrap_or(null);
+        if (form == null) { return false; }
+        const (target, within): (DeclarationNode*, CodePass) = form.applied().target.at(this.place.nodes);
+        const replacing: [HirCarriedAttribute] = this.lowering().replacing(target, within);
+        if (!replacing.contains(&applied)) { return this.fill_added_by(applied); }
+        for (other in replacing.iter()) { if (other != applied && !this.is_decided(other)) { return false; } }
+        return this.fill_added_by(applied);
+    }
+
+    /// Whether all is decided that the code of `applied` depends on.  Nothing is written.
+    private is_decided(mut &this, applied: HirCarriedAttribute) -> boolean {
+        const form: CompileTimeForm* = this.lowering().form_beside(applied.carrier, applied.written).unwrap_or(null);
+        if (form == null || this.placed_by(form, this.place.pass).is_none()) { return false; }
+        const known: ExpandedExtent = this.extent();
+        const before: i64 = this.program.undecided;
+        this.fill_added_by(applied);
+        const is_decided: boolean = this.program.undecided == before;
+        this.take_back(&known);
+        this.program.undecided = before;
+        return is_decided;
+    }
+
+    private extent(&this) -> ExpandedExtent {
+        return ExpandedExtent { edits: this.edits.length(), members: this.program.added_by_members.length(), bodies: this.program.given.length(), contents: this.program.contents.length() };
+    }
+
+    /// Have nothing be written that came after `known`.
+    private take_back(mut &this, known: &ExpandedExtent) -> void {
+        this.edits.truncate(known.edits);
+        this.program.added_by_members.truncate(known.members);
+        this.program.given.truncate(known.bodies);
+        this.program.contents.truncate(known.contents);
+    }
+
+    private fill_added_by(mut &this, applied: HirCarriedAttribute) -> boolean {
+        const form: CompileTimeForm* = this.lowering().form_beside(applied.carrier, applied.written).unwrap_or(null);
         if (form == null || this.is_template) { return false; }
         const placed: [HirPlacedEntries] = match (this.placed_by(form, this.place.pass)) {
             Option::Some(placed) => { placed }
@@ -2002,15 +2123,16 @@ type struct CodeFiller {
         const end: i64 = this.item_end(&form.applied().item.span);
         const around: Option<AttributeAtWork> = this.program.at_work;
         const (target, within): (DeclarationNode*, CodePass) = form.applied().target.at(this.place.nodes);
-        const function_: DeclarationNode* = DeclarationNode::callable_of(target);
-        this.program.at_work = if (function_ == null) { Option::None } else {
-            Option::Some(AttributeAtWork { carried: HirLowering::carried_by(form.applied(), this.place.nodes), function_: ItemInPass { declared: function_, pass: within }, code: this.place.code })
+        const on: DeclarationNode* = if (HirLowering::has_contents(target)) { target } else { DeclarationNode::callable_of(target) };
+        this.program.at_work = if (on == null) { Option::None } else {
+            Option::Some(AttributeAtWork { carried: HirLowering::carried_by(form.applied(), this.place.nodes), on: ItemInPass { declared: on, pass: within }, code: this.place.code })
         };
-        const bodies: i64 = this.program.given.length();
-        const added: [TextPiece] = this.one_by_one(&placed, end);
+        const known: ExpandedExtent = this.extent();
+        this.write_added_by_contents();
+        const added: [TextPiece] = this.one_by_one(&placed, ListKind::Items, end);
         this.program.at_work = around;
         if (this.program.undecided != before) {
-            this.program.given.truncate(bodies);
+            this.take_back(&known);
             return false;
         }
         if (added.is_empty()) { return true; }
@@ -2027,7 +2149,7 @@ type struct CodeFiller {
     private keep_given_body(mut &this, item: Node) -> boolean {
         const replacing: FunctionDecl* = DeclarationNode::fn_of(item.as_decl());
         if (replacing == null || replacing.replaced == null) { return false; }
-        const { carried: carried, function_: function_, code: code }: AttributeAtWork = match (this.program.at_work) {
+        const { carried: carried, on: function_, code: code }: AttributeAtWork = match (this.program.at_work) {
             Option::Some(known) => { known }
             Option::None        => { return false; }
         };
@@ -2050,10 +2172,136 @@ type struct CodeFiller {
         BlockStmt::walk_children(replacing.body.as_block(), &filler);
         const text: [TextPiece] = filler.edited(filler.start(&replacing.body.span), filler.end(&replacing.body.span));
         mem::swap(&original_here, &this.program.original);
-        this.program.given.push(GivenBody { carried: carried, parameters: parameters, text: text });
+        this.program.given.push(GivenBody { carried: carried, parameters: parameters, text: text, calls_original: original_here.unwrap().is_called });
         const span: SourceSpan = item.span();
         this.put(this.start(&span), this.end(&span), []);
         return true;
+    }
+
+    // ---- Types that attributes give other contents ----
+
+    /// Write what the attributes on the fields or the variants added that the attribute at
+    /// work gives its type, where it is the last to give any.
+    private write_added_by_contents(mut &this) -> void {
+        const { carried: carried, on: type_, code: _ }: AttributeAtWork = match (this.program.at_work) {
+            Option::Some(known) => { known }
+            Option::None        => { return; }
+        };
+        if (!HirLowering::has_contents(type_.declared)) { return; }
+        const replacements: [HirReplacement] = this.lowering().replacements_of(this.program.ctx.resolutions.definition(type_.pass.of(type_.declared.id)));
+        if (replacements.is_empty() || replacements[0].carried != carried) { return; }
+        const (source, within): (DeclarationNode*, CodePass) = match (this.lowering().contents_from(type_.declared, type_.pass)) {
+            Option::Some(known) => { known }
+            Option::None        => { return; }
+        };
+        for (listed in DeclarationNode::may_carry(source).iterate_references()) {
+            const (member, own): (DeclarationNode*, CodePass) = listed.at(within);
+            if (!HirLowering::is_content(member)) { continue; }
+            for (directive in member.directives_in(own).iter()) {
+                const applied: HirCarriedAttribute = HirCarriedAttribute { carrier: own.of(member.id), written: own.of(directive.id) };
+                if (this.write_added_by(applied)) { this.program.added_by_members.push(applied); }
+            }
+        }
+    }
+
+    /// Fill in what `item` gives a type, where it is a `#replace` of one, and keep it until
+    /// that type is written; whether it is one.  `outside` is the pass over what the forms
+    /// around it are in.  Nothing is written here.
+    private keep_given_contents(mut &this, item: Node, outside: CodePass) -> boolean {
+        const replacing: DeclarationNode* = item.as_decl();
+        if (!HirLowering::gives_contents(replacing) || this.program.at_work.is_none()) { return false; }
+        const carried: HirCarriedAttribute = this.program.at_work.as_reference().unwrap().carried;
+        mut filler: CodeFiller = this.filler(this.file, this.place);
+        filler.entries_at = this.entries_at;
+        const (fields, listed): (StructDecl*, EnumDecl*) = (DeclarationNode::struct_of(replacing), DeclarationNode::enum_of(replacing));
+        const members: &[Listed<DeclarationNode>] = if (fields != null) { &fields.fields } else { &listed.variants };
+        for (member in members.iterate_references()) { filler.walk_listed(member); }
+        // They were decided where the type waits for them.
+        filler.place.nodes = outside;
+        for (form in this.forms_written_in(replacing).iter()) { filler.walk_decl(form); }
+        const opens: i64 = filler.past_space(filler.end(&replacing.name_span));
+        const span: SourceSpan = item.span();
+        const held: Str = this.text.source.text.as_str().byte_substring(0, this.end(&span) - 1).trim_end();
+        mut text: [TextPiece] = if (opens + 1 < held.length()) { filler.edited(filler.past_space(opens + 1), held.length()) } else { [] };
+        // Those of the type's own methods that follow are as public as they were.
+        if (CodeFiller::ends_in_section(replacing)) {
+            text.push(TextPiece::LineEnd);
+            text.push(TextPiece::Text("public:"));
+        }
+        this.program.contents.push(GivenContents { carried: carried, text: text });
+        this.put(this.start(&span), this.end(&span), []);
+        return true;
+    }
+
+    /// The forms among the members of `d`, one of the items whose names are known, as it is
+    /// written: it has what they left in their place.
+    private forms_written_in(&this, d: DeclarationNode*) -> [DeclarationNode*] {
+        for (entries in this.program.named.iter()) {
+            for (entry in entries.entries.iter()) { if (entry.as_decl() != null && entry.as_decl().id == d.id) { return DeclarationNode::member_forms(entry.as_decl()); } }
+        }
+        return [];
+    }
+
+    /// Whether the last field of `d` has what may name it from a line above it, which goes
+    /// for what follows too.
+    private static ends_in_section(d: DeclarationNode*) -> boolean {
+        const given: StructDecl* = DeclarationNode::struct_of(d);
+        if (given == null || given.fields.is_empty()) { return false; }
+        const last: DeclarationNode* = given.fields[given.fields.length() - 1].at(CodePass::as_written()).0;
+        const field: FieldDecl* = DeclarationNode::field_of(last);
+        return field != null && field.visibility != Visibility::Public && !last.modifier_span.has_location();
+    }
+
+    /// Write what an attribute gave the type `d` after the brace that opens it, and have
+    /// the fields and the variants that it is written with left out; whether one gave it
+    /// any.
+    private write_contents(mut &this, d: DeclarationNode*) -> boolean {
+        const definition: DefId = this.program.ctx.resolutions.definition(this.place.nodes.of(d.id));
+        if (this.is_template || !definition.is_valid()) { return false; }
+        const replacements: [HirReplacement] = this.lowering().replacements_of(definition);
+        mut given: [GivenContents] = [];
+        for (replacement in replacements.iterate_references()) {
+            match (this.program.contents.iterate_references().position((each: &GivenContents) -> boolean { return each.carried == replacement.carried; })) {
+                Option::Some(at) => { given.push(this.program.contents.remove(at)); }
+                Option::None     => { return false; }
+            }
+        }
+        if (given.is_empty()) { return false; }
+        // What each but the last gave, which is the first here, only the next one read.
+        const text: &[TextPiece] = &given[0].text;
+        const source: Str = this.text.source.text.as_str();
+        const named: i64 = this.end(&d.name_span);
+        const brace: i64 = named + source.byte_substring(named, source.length()).find("{").unwrap() + 1;
+        const held: Str = source.byte_substring(brace, this.end(&d.span));
+        const line: Str = held.byte_substring(0, held.find("\n").unwrap_or(held.length())).trim_end();
+        // A comment after the brace is about the type.
+        const opens: i64 = if (line.trim_start().starts_with("//")) { brace + line.length() } else { brace };
+        mut pieces: [TextPiece] = [];
+        if (!text.is_empty()) {
+            pieces.push(TextPiece::LineEnd);
+            pieces.push(TextPiece::ScopeStart);
+            pieces.append(text);
+            pieces.push(TextPiece::ScopeEnd);
+            if (held.find("\n").is_none()) { pieces.push(TextPiece::LineEnd); }
+        }
+        this.put(opens, opens, pieces);
+        this.program.emptied.push(d.id);
+        return true;
+    }
+
+    /// Leave out `d`, a field or a variant, with the comments that are about it and the
+    /// space before them.
+    private leave_out_content(mut &this, d: DeclarationNode*) -> void {
+        const source: Str = this.text.source.text.as_str();
+        const whole: SourceSpan = d.outer_span();
+        mut before: Str = source.byte_substring(0, this.start(&whole)).trim_end();
+        loop {
+            const line: i64 = before.find_last("\n").unwrap_or(-1) + 1;
+            if (!before.byte_substring(line, before.length()).trim_start().starts_with("//")) { break; }
+            before = before.byte_substring(0, line).trim_end();
+        }
+        const first: i64 = if (this.entries_at.has_location()) { this.inside(&this.entries_at).0 } else { 0 };
+        this.put(if (before.length() < first) { first } else { before.length() }, this.item_end(&d.span), []);
     }
 
     /// New locals for the parameters of `written`, which is in the code `code`.
@@ -2092,7 +2340,8 @@ type struct CodeFiller {
     }
 
     /// Write the function `function_`, all of which is `d`, with the body that an attribute
-    /// gave it, and what it was before each of them after it; whether one gave it any.
+    /// gave it, and what it was before each of them after it, as far as that is called;
+    /// whether one gave it any.
     private write_replaced(mut &this, d: DeclarationNode*, function_: DeclarationNode*) -> boolean {
         const definition: DefId = this.program.ctx.resolutions.definition(this.place.nodes.of(function_.id));
         if (this.is_template || !definition.is_valid()) { return false; }
@@ -2111,7 +2360,7 @@ type struct CodeFiller {
         this.fill_signature(written, &bodies[0].parameters, definition);
         this.put(this.start(&written.body.span), this.end(&written.body.span), bodies[0].text.clone());
         this.close(&d.span);
-        for (mut i: i64 = 0; i < replacements.length(); i++) {
+        for (mut i: i64 = 0; i < replacements.length() && bodies[i].calls_original; i++) {
             before.append(&this.written_before(d, written, definition, replacements[i].original, if (i + 1 < bodies.length()) { Option::Some(&bodies[i + 1]) } else { Option::None }));
         }
         if (this.program.is_of_trait) { this.program.beside.append(&before); } else {
@@ -2272,10 +2521,17 @@ type struct CodeFiller {
             }
         };
         this.program.named.push(entries);
+        const emptied: i64 = this.program.emptied.length();
         this.fill_entries(&placed[0]);
+        const around: boolean = this.program.leaves_contents;
         for (entry in entries.entries.iter()) {
+            // What gives a type its contents is filled in where that type is.
+            if (this.program.at_work.is_some() && HirLowering::gives_contents(entry.as_decl())) { continue; }
+            this.program.leaves_contents = this.program.emptied.contains(&entry.as_decl().id);
             for (form in DeclarationNode::member_forms(entry.as_decl()).iter()) { this.walk_decl(form); }
         }
+        this.program.leaves_contents = around;
+        this.program.emptied.truncate(emptied);
         this.write_names(this.start(&entries.span), this.end(&entries.span));
         this.program.named.pop();
     }
@@ -2431,13 +2687,31 @@ implement trait Walk for CodeFiller {
 
     /// A member that a form left in its item is written where the form is.
     visits_declaration(mut &this, d: DeclarationNode*) -> boolean {
-        return !this.is_left_elsewhere(d.id);
+        if (this.is_left_elsewhere(d.id)) { return false; }
+        if (!this.program.leaves_contents || !HirLowering::is_content(d)) { return true; }
+        this.leave_out_content(d);
+        return false;
+    }
+
+    walk_struct(mut &this, d: DeclarationNode*, n: StructDecl*) -> void {
+        const around: boolean = this.program.leaves_contents;
+        this.program.leaves_contents = this.write_contents(d);
+        StructDecl::walk_children(n, this);
+        this.program.leaves_contents = around;
+    }
+
+    walk_enum(mut &this, d: DeclarationNode*, n: EnumDecl*) -> void {
+        const around: boolean = this.program.leaves_contents;
+        this.program.leaves_contents = this.write_contents(d);
+        EnumDecl::walk_children(n, this);
+        this.program.leaves_contents = around;
     }
 
     /// What is above a form is written above each declaration it leaves, and not there.
     /// An attribute whose code is written out is not written as well.
     walk_directive_on(mut &this, d: DeclarationNode*, n: DirectiveNode*) -> void {
-        if (this.write_added(d, n)) {
+        const applied: HirCarriedAttribute = HirCarriedAttribute { carrier: this.place.nodes.of(d.id), written: this.place.nodes.of(n.id) };
+        if (this.program.added_by_members.contains(&applied) || this.write_added_by(applied)) {
             this.leave_out(n);
             return;
         }
@@ -2858,10 +3132,11 @@ implement trait Walk for CodeFiller {
 
     /// `#original()` calls what the function was with its own parameters.
     walk_original(mut &this, e: ExpressionNode*) -> void {
-        const call: &OriginalCall = match (this.program.original.as_reference()) {
+        const call: mut &OriginalCall = match (this.program.original.as_mutable_reference()) {
             Option::Some(known) => { known }
             Option::None        => { return; }
         };
+        call.is_called = true;
         mut pieces: [TextPiece] = [TextPiece::Text(f"{if (call.is_async) { "await " } else { "" }}{call.callee}(".into_raw())];
         mut is_first: boolean = true;
         for (parameter in call.parameters.iter()) {
