@@ -14,7 +14,7 @@ import compiler::names::{ DefId, DefKind, InternTable, Res, ResBase, ResSlot, Sy
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    AskedOfCode, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, EnumPattern,
+    annotation_span, AskedOfCode, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, EnumPattern,
     DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, Pattern, PieceOfCode,
     ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenPath,
 };
@@ -386,6 +386,10 @@ implement struct NameResolver {
                 for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_function_argument(arguments[i], false); }
                 return;
             }
+            _ if (question.is_of_program()) => {
+                this.walk_program_question(e, node, question, arguments);
+                return;
+            }
             _                      => { }
         }
         const name: string = ExpressionNode::spell(node.callee, this.resolver.intern_table);
@@ -400,13 +404,57 @@ implement struct NameResolver {
         const code: ErrorCode = if (count > 1) { ErrorCode::E0215_TOO_MANY_ARGS } else { ErrorCode::E0216_TOO_FEW_ARGS };
         mut d: Diagnostic = Diagnostic::error(code, f"`{name}` takes one type but {count} were supplied");
         d = d.at_with_label(e.span, if (count == 0) { "the type is missing" } else { "more than one type" });
-        this.ctx.diagnostics.emit(d.help(f"write the type in the parentheses: `{name}(Player)`"));
+        this.refuse_code_question(e, node, arguments, &d.help(f"write the type in the parentheses: `{name}(Player)`"));
+    }
+
+    /// Resolve the names in the call `e` of a function that asks `question` of the whole
+    /// program, about the one attribute it is given.
+    private walk_program_question(mut &this, e: ExpressionNode*, node: CallExpr*, question: CodeQuestion, arguments: &[ExpressionNode*]) -> void {
+        const name: string = question.name();
+        const count: i64 = arguments.length() + node.generic_args.length();
+        if (count != 1) {
+            const code: ErrorCode = if (count > 1) { ErrorCode::E0215_TOO_MANY_ARGS } else { ErrorCode::E0216_TOO_FEW_ARGS };
+            mut d: Diagnostic = Diagnostic::error(code, f"`{name}` takes one attribute but {count} were supplied");
+            d = d.at_with_label(e.span, if (count == 0) { "the attribute is missing" } else { "more than one attribute" });
+            this.refuse_code_question(e, node, arguments, &if (count == 0) { d.help(f"write the attribute in the parentheses, as it is above a declaration: `{name}(![command])`") }
+                else { d.help("ask for one of them, and ask each thing that has it for the other: `found.has(![command])`") });
+            return;
+        }
+        if (arguments.length() == 1 && ExpressionNode::attribute_of(arguments[0]) != null) {
+            this.ctx.resolutions.read_as(this.pass.of(node.callee.id), Reading::CodeFunction(question));
+            this.ctx.resolutions.ask_program();
+            this.walk_function_argument(arguments[0], false);
+            return;
+        }
+        const given: SourceSpan = if (arguments.length() == 1) { arguments[0].span } else { annotation_span(node.generic_args[0]) };
+        const intern: InternTable* = this.resolver.intern_table;
+        const written: string = if (arguments.length() == 0) { TypeAnnotation::spell(node.generic_args[0], intern) } else {
+            match (ExpressionNode::text_of(arguments[0])) {
+                Option::Some(text) => { "\"" + text + "\"" }
+                Option::None       => { ExpressionNode::spell(arguments[0], intern) }
+            }
+        };
+        const other: string = if (written == "" || written == "..") { "a value" } else { f"`{written}`".into_raw() };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`{name}` takes an attribute, and is given {other}").at_with_label(given, "not an attribute");
+        const meant: Option<string> = if (arguments.length() == 1) { this.attribute_meant(arguments[0]) } else { Option::None };
+        this.refuse_code_question(e, node, arguments, &match (meant) {
+            Option::Some(attribute) => { refusal.suggest(Suggestion::machine_applicable(given, f"![{attribute}]".into_raw(), "write the attribute as it is above a declaration")) }
+            Option::None            => { refusal.help(f"write the attribute as it is above a declaration, by its name alone: `{name}(![command])`") }
+        });
+    }
+
+    /// Refuse the call `e` of a function that asks about the program with `refusal`; what
+    /// it is given is never read, and a name there is not looked for.
+    private refuse_code_question(mut &this, e: ExpressionNode*, node: CallExpr*, arguments: &[ExpressionNode*], refusal: &Diagnostic) -> void {
+        this.ctx.diagnostics.emit(refusal.clone());
         this.ctx.resolutions.refuse(this.pass.of(e.id));
         this.ctx.resolutions.answer(this.pass.of(node.callee.id), Res::Err);
-        // What a refused call is given is never read.
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.stamp_type_argument_list(&node.generic_args);
-        for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_unplaced_argument(ExpressionNode::argument_value(arguments[i])); }
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            const given: ExpressionNode* = ExpressionNode::argument_value(arguments[i]);
+            if (ExpressionNode::identifier_of(given) != null) { this.ctx.resolutions.answer(this.pass.of(given.id), Res::Err); } else { this.walk_unplaced_argument(given); }
+        }
         this.ctx.resolutions.defer(outside);
     }
 

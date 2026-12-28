@@ -9,7 +9,7 @@ namespace compiler::mir::uses;
 
 import compiler::names::{ DefId, IntrinsicKind };
 import compiler::diag::{ SourceSpan };
-import compiler::ast::{ DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::ast::{ DeclarationNode, Directive, DirectiveNode, FunctionDecl, TraitDecl };
 import compiler::hir::{ OwnerId };
 import compiler::mir::{
     InstanceRefusals, MirAggregateKind, MirBlock, MirBody, MirCallee, MirConstantValue, MirFunction, MirInstance, MirInstances, MirOperand, MirOperands,
@@ -34,13 +34,18 @@ type struct NotedUses {
     globals:   [DefId];
     /// Where it catches a panic.
     caught:    [SourceSpan];
+    /// Each attribute that it may ask the whole program about, as it is written; one that is
+    /// empty where it asks, and names none.
+    asks_about: [string];
     /// What the lambdas written in it use.
     lambdas:   [NotedUses];
 
     static of(instance: MirInstance*) -> NotedUses {
         const body: MirBody* = instance.body;
         const constants: ConstantTable* = instance.ctx.const_table;
-        mut noted: NotedUses = NotedUses { functions: [], declared: [], made: [], globals: [], caught: [], lambdas: [] };
+        mut noted: NotedUses = NotedUses { functions: [], declared: [], made: [], globals: [], caught: [], asks_about: [], lambdas: [] };
+        mut asks_program: boolean = false;
+        mut named: [string] = [];
         for (mut i: i64 = 0; i < body.uses.length(); i++) { noted.functions.push(false); }
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             if (!instance.runs(b)) { continue; }
@@ -50,6 +55,10 @@ type struct NotedUses {
                 match (&block.statements[s].kind) {
                     MirStatementKind::Assign(_, MirRvalue::Intrinsic(_, named, _))                    => { noted.function_(named); }
                     MirStatementKind::Assign(place, MirRvalue::Aggregate(MirAggregateKind::Whole, _)) => { noted.made.push(instance.type_of_place(&place)); }
+                    MirStatementKind::Assign(_, MirRvalue::TypeCode(held))                            => {
+                        const declared: DefId = instance.ctx.decl_index.def_of(held, instance.ctx.type_arena);
+                        if (declared.is_valid()) { named.push(instance.ctx.intern_table.shown(instance.ctx.defs.leaf_of(declared))); }
+                    }
                     _                                                                                 => { }
                 }
             }
@@ -62,12 +71,25 @@ type struct NotedUses {
                     }
                     match (&call.callee) {
                         MirCallee::Function(named) | MirCallee::Intrinsic(_, named) => { noted.function_(named); }
+                        MirCallee::Question(asked) if (asked.is_of_program())       => {
+                            asks_program = true;
+                            match (&call.arguments[0]) {
+                                MirOperand::Constant(constant) => {
+                                    match (constant.value) {
+                                        MirConstantValue::Integer(place) => { named.push(DirectiveNode::marked(Directive::built_in()[place.bits() as i64])); }
+                                        _                                => { }
+                                    }
+                                }
+                                _                              => { }
+                            }
+                        }
                         _                                                           => { }
                     }
                 }
                 _                             => { }
             }
         }
+        if (asks_program) { noted.asks_about = if (named.is_empty()) { [""] } else { named }; }
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { noted.lambdas.push(NotedUses::of(instance.lambda(i))); }
         return noted;
     }

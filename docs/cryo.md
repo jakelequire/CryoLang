@@ -1316,6 +1316,7 @@ function main() -> i32 {
 | `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
 | `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
 | `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
+| `functions_with(![name])`, `types_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
 | `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
 | `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
 | `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
@@ -1701,15 +1702,17 @@ function main() -> i32 {
 }
 ```
 
-Three functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
+Five functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
 
 | Function | Gives |
 |---|---|
 | `fields_of(T)` | the fields of the struct or the union `T`, as `#field`s |
 | `variants_of(T)` | the variants of the enum `T`, as `#variant`s |
 | `methods_of(T)` | the methods `T` is declared with and those of its `implement` blocks that implement no trait, as `#function`s |
+| `functions_with(![name])` | the functions and methods of the whole program with the attribute `![name]`, as `#function`s |
+| `types_with(![name])` | the structs, unions and enums of the whole program with the attribute `![name]`, as `#type`s |
 
-Each lists them in the order they are written, private ones among them. `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
+Each lists them in the order they are written, private ones among them. The last two are described in [section 16.8](#168-finding-everything-with-an-attribute). `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
 
 A piece answers these questions. A fact is asked without parentheses; what is done, and whether something is so, with them (`E0204`):
 
@@ -7575,6 +7578,90 @@ function main() -> i32 {
 ```
 
 `cryo expand` prints the type once, with what it holds in the end.
+
+### 16.8 Finding Everything With an Attribute
+
+`functions_with(![name])` gives every function and method of the program that the attribute is written on, and `types_with(![name])` every struct, union and enum. So a program can list its commands, its tests or its event handlers without a table that someone has to keep up to date:
+
+```cryo
+import std::fmt;
+
+/// A function that the program can be told to run, by `name`.
+macro ![command(name: string)];
+
+![command("greet")]
+function say_hello() -> i32 { fmt::println("hello"); return 0; }
+
+![command("count")]
+function count_up() -> i32 { return 3; }
+
+type struct Files {
+    ![command("list")]
+    static list_all() -> i32 { return 4; }
+}
+
+/// Runs the command `wanted`; -1 where there is none of that name.
+function run(wanted: string) -> i32 {
+    #for (each in functions_with(![command])) {
+        if (wanted == each.get(![command]).name) { return $each(); }
+    }
+    return -1;
+}
+
+function main() -> i32 { return run("greet") + run("count") + run("list") + run("sing") - 6; }
+```
+
+A new command is a function with `![command(...)]` above it, in any file of the program, and `run` finds it.
+
+**What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list.
+
+**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. `#if` leaves out what does not fit: `#if (!each.is_private() && each.parameters.is_empty()) { ... }`.
+
+```cryo
+macro ![saved];
+
+![saved]
+type struct Player { health: i32; armor: i32; }
+![saved]
+type enum Color { Red; Green; Blue; }
+type struct Scratch { data: [i32; 100]; }
+
+/// The size of the largest type that is saved.
+function largest() -> i64 {
+    mut most: i64 = 0;
+    for (kind in types_with(![saved])) {
+        if (kind.size > most) { most = kind.size; }
+    }
+    return most;
+}
+
+const LARGEST: i64 = #largest();
+
+/// A function with the name of each of them.
+#for (kind in types_with(![saved])) {
+    function ($"name_of_" + kind.text())() -> string { return kind.text(); }
+}
+
+function main() -> i32 {
+    return if (LARGEST == 8 && name_of_Player() == "Player" && name_of_Color() == "Color") { 0 } else { 1 };
+}
+```
+
+**It is always the whole list.** Code that asks waits until all other code that is made while compiling is there, wherever in the program it is written: a function that a `#for`, a macro or another attribute declares is found like any other. The code that asks runs last, so it cannot add to what it asked for. A declaration that would have been in a list after code has read it is refused (`E0654`), at the declaration and with a note where the list was read:
+
+```cryo
+macro ![command];
+
+![command]
+function greet() -> i32 { return 1; }
+
+#for (each in functions_with(![command])) {
+    ![command]
+    function ($"again_" + each.name)() -> i32 { return $each(); }   // error[E0654]: `again_greet` is given the attribute `![command]` after code that ran has read which declarations have it
+}
+```
+
+Leave the attribute off what is made from the list, or give it another one. Two pieces of code may each ask for one attribute and declare something with another; where each adds to what the other one asks for, no order gives both the whole list, and that is refused too.
 
 ---
 

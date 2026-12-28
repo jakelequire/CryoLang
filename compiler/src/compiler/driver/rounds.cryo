@@ -31,6 +31,10 @@
 /// back, and it runs again when the type has them.  It is refused only where it still
 /// lacks them once nothing else goes ahead.
 ///
+/// Code that asks what of the whole program has an attribute on it is told only once
+/// nothing else goes ahead, so that what it is told is all there is.  Code that is made
+/// from the answer may declare more, and other code may ask then.
+///
 /// A program with no form among its items, and no code that runs outside the
 /// bodies of its functions, has one round, the last.
 
@@ -45,7 +49,7 @@ import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
 import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingBody };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
-import compiler::types::{ ContentsAsked };
+import compiler::types::{ AskedEarly, ContentsAsked, OpenContents };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
 import std::core::cmp::{ Ordering };
 import std::core::hash::{ FnvHasher };
@@ -122,6 +126,15 @@ type struct FormPlace {
 type struct UndecidedForm {
     form:  DeclarationNode*;
     place: ItemPlace;
+}
+
+/// A form that waits until all of the program is known, by its node, and where it is
+/// written.
+type struct UntoldForm {
+    form:         u64;
+    module_index: u32;
+    /// As `WrittenItem` says it.
+    position:     [i64];
 }
 
 /// An item of a module, and where it is written.
@@ -201,6 +214,10 @@ type struct Rounds {
     /// them, and the types that have such a constant: what reads one asks whatever
     /// that code asks, in whichever round it does.
     asking: HashSet<DefKey>;
+    /// What asks what of the whole program has an attribute on it, or names what does; and
+    /// the items that waited for the answer and are given it, by their nodes.
+    asking_program: HashSet<DefKey>;
+    told: HashSet<u64>;
     /// Whether an attribute in the program may run code: one that does is declared, or
     /// a form may leave one.
     has_running_attribute: boolean;
@@ -223,7 +240,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], bodies: [], lowered: [], lines: [], replaceable: [], undecided_types: HashSet::<u64>::new(), calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), has_running_attribute: false, has_code: false, has_undecided: false, undecided: [],
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), asking_program: HashSet::<DefKey>::new(), told: HashSet::<u64>::new(), has_running_attribute: false, has_code: false, has_undecided: false, undecided: [],
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), in_forms: 0,
         };
     }
@@ -283,11 +300,14 @@ type struct Rounds {
                 match (kind) {
                     RoundKind::Strict         => { RoundKind::GivenConstants }
                     RoundKind::GivenConstants => { RoundKind::LeftBodies }
+                    // All is known that is known without what waits for it.
+                    _ if (this.tell())        => { RoundKind::Strict }
                     _                         => { RoundKind::Last }
                 }
             };
         }
         this.put_in_order();
+        this.put_tests_in_order();
         this.note_given_later();
         if (this.has_code && !this.ctx.diagnostics.has_errors()) {
             BodyChecker::judge_early(this.ctx, this.program);
@@ -452,19 +472,100 @@ type struct Rounds {
     }
 
     /// Put the items of each module in the order they are written, whichever round
-    /// lowered them: the program computes its globals in that order.  One that is
-    /// written nowhere stays after them.
+    /// lowered them: the program computes its globals in that order, and code is told of
+    /// them in it.  One that is written nowhere stays after them.  All of them are declared.
     private put_in_order(mut &this) -> void {
         if (this.positions.is_empty()) { return; }
         for (mut i: i64 = 0; i < this.declared.length(); i++) {
             if (this.declared[i] == 0) { continue; }
             const module_: mut &HirModule = this.program.opened_module(i as u32);
             mut written: [WrittenItem] = [];
-            for (item in module_.items.iter()) { written.push(WrittenItem { item: item, position: this.positions.remove(&item.index).unwrap_or([i64::MAX]) }); }
+            for (item in module_.items.iter()) { written.push(WrittenItem { item: item, position: this.position_of(item) }); }
             written.sort_by((a: &WrittenItem, b: &WrittenItem) -> Ordering { return a.position.as_slice().compare(b.position.as_slice()); });
             for (mut k: i64 = 0; k < written.length(); k++) { module_.items[k] = written[k].item; }
         }
-        this.put_tests_in_order();
+    }
+
+    private position_of(&this, item: OwnerId) -> [i64] {
+        return match (this.positions.get_reference(&item.index)) {
+            Option::Some(position) => { position.clone() }
+            Option::None           => { [i64::MAX] }
+        };
+    }
+
+    // ---- What asks about the whole program ----
+
+    /// The node of `open`, which stands at `place`.
+    private static node_of(open: &OpenItem, place: &ItemPlace) -> u64 { return place.pass.of(open.item.as_decl().id).position(); }
+
+    /// Whether `open`, which stands at `place`, waits until all of the program is known: a
+    /// form whose code asked, or an item that needs what such code gives to be declared.
+    waits_for_all(&this, open: &OpenItem, place: &ItemPlace) -> boolean {
+        if (!this.ctx.resolutions.asks_program() || open.item.as_decl() == null) { return false; }
+        const asks: boolean = if (CompileTimeForm::in_place_of(open.item) != null) { !open.asks_about.is_empty() } else {
+            this.runs(open) && RoundWaits::asks_program(this, &open.named)
+        };
+        return asks && !this.told.contains(&Rounds::node_of(open, place));
+    }
+
+    /// Say that what waits for all of the program to be known goes ahead, where no more of
+    /// it appears without that; whether anything does.  A form that asks for an attribute
+    /// which something else may still put on a declaration goes after that, and the first
+    /// that is written goes where each does.
+    private tell(mut &this) -> boolean {
+        mut items: [u64] = [];
+        mut forms: [u64] = [];
+        mut first: Option<UntoldForm> = Option::None;
+        for (held in this.next.iterate_references()) {
+            for (open in held.items.iterate_references()) {
+                if (!this.waits_for_all(open, &held.place)) { continue; }
+                const node: u64 = Rounds::node_of(open, &held.place);
+                if (CompileTimeForm::in_place_of(open.item) == null) { items.push(node); continue; }
+                if (!this.may_appear(&open.asks_about, node)) { forms.push(node); continue; }
+                const found: UntoldForm = UntoldForm { form: node, module_index: held.place.module_index, position: Rounds::position_in(&held.within, open.position) };
+                const is_first: boolean = match (&first) {
+                    Option::Some(before) => { this.is_written_before(&found, &before) }
+                    Option::None         => { true }
+                };
+                if (is_first) { first = Option::Some(found); }
+            }
+        }
+        // What an item is made of declares nothing, so it is told together.
+        if (forms.is_empty()) { forms = items; }
+        if (forms.is_empty()) {
+            match (&first) {
+                Option::Some(found) => { forms.push(found.form); }
+                Option::None        => { }
+            }
+        }
+        for (each in forms.iter()) { this.told.insert(each); }
+        return !forms.is_empty();
+    }
+
+    private is_written_before(&this, a: &UntoldForm, b: &UntoldForm) -> boolean {
+        if (a.module_index != b.module_index) { return Str::new(this.path_of(a.module_index)).compare(Str::new(this.path_of(b.module_index))) == Ordering::Less; }
+        return a.position.as_slice().compare(b.position.as_slice()) == Ordering::Less;
+    }
+
+    private path_of(&this, module_index: u32) -> string { return this.ctx.intern_table.shown(this.ctx.module_graph.get_module(module_index as i64).path().decl_name()); }
+
+    /// Whether something that is next, but for the form `asking`, may declare what has an
+    /// attribute on it that is written as one of `names`.
+    private may_appear(&this, names: &[string], asking: u64) -> boolean {
+        for (held in this.next.iterate_references()) {
+            for (open in held.items.iterate_references()) {
+                if (open.item.as_decl() == null || Rounds::node_of(open, &held.place) == asking) { continue; }
+                mut given: [string] = [];
+                DeclarationNode::add_attributes_on(open.item, &given);
+                for (named in open.named.all.iter()) {
+                    const called: MacroDecl* = DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(named));
+                    const items: ItemsOfCode* = if (called == null || called.is_tag()) { null } else { called.body.as_block().items };
+                    if (items != null) { for (entry in items.list.entries.iter()) { DeclarationNode::add_attributes_on(entry, &given); } }
+                }
+                if (given.iterate_references().any((name: &string) -> boolean { return names.iterate_references().any((asked: &string) -> boolean { return Str::new(*asked) == Str::new(*name); }); })) { return true; }
+            }
+        }
+        return false;
     }
 
     /// Put the tests in the order of the items they are, module after module: a test
@@ -761,6 +862,7 @@ type struct Rounds {
             this.find_asking();
             // A function may go ahead of its body, and what runs it waits for what that names.
             if (this.has_body_left()) { this.note_names_later(false); }
+            if (this.ctx.resolutions.asks_program()) { this.note_asking_program(); }
             this.let_go();
             this.note_names_later(true);
         }
@@ -942,6 +1044,20 @@ type struct Rounds {
     /// Note which of the items and bodies that are known, or go ahead where it is
     /// `only_ahead`, name later, or name what does.
     private note_names_later(mut &this, only_ahead: boolean) -> void {
+        const followed: HashSet<DefKey> = this.leading_to(only_ahead, (named: &NamedDefinitions) -> boolean { return RoundWaits::names_later(this, named); });
+        for (key in followed.iter()) { this.names_later.insert(key); }
+    }
+
+    /// Note which of them that are known ask what of the program has an attribute on it, or
+    /// name what does.
+    private note_asking_program(mut &this) -> void {
+        const followed: HashSet<DefKey> = this.leading_to(false, (named: &NamedDefinitions) -> boolean { return RoundWaits::asks_program(this, named); });
+        for (key in followed.iter()) { this.asking_program.insert(key); }
+    }
+
+    /// What the items and the bodies declare that are known, or go ahead where it is
+    /// `only_ahead`, and name what `is_one` says, or name what does.
+    private leading_to<F>(&this, only_ahead: boolean, is_one: F) -> HashSet<DefKey> where F: (&NamedDefinitions) -> boolean {
         mut later: FoundItems = FoundItems::none(this.ctx);
         for (held in this.next.iterate_references()) {
             NameResolutionPass::enter(this.ctx.names, held.place.module_index);
@@ -951,20 +1067,20 @@ type struct Rounds {
                 leads.push(NameResolutionPass::implements_for(this.ctx.names, open.item, held.place.names, held.place.pass));
                 const at: i64 = later.add(leads);
                 for (named in open.named.all.iter()) { later.link(at, named); }
-                if (RoundWaits::names_later(this, &open.named)) { later.find(at); }
-                for (left in open.bodies.iterate_references()) { this.note_body_later(&later, left, only_ahead); }
+                if (is_one(&open.named)) { later.find(at); }
+                for (left in open.bodies.iterate_references()) { Rounds::add_body_leading(&later, left, only_ahead, &is_one); }
             }
         }
-        for (held in this.bodies.iterate_references()) { this.note_body_later(&later, &held.waiting, only_ahead); }
+        for (held in this.bodies.iterate_references()) { Rounds::add_body_leading(&later, &held.waiting, only_ahead, &is_one); }
         later.find_all();
-        for (key in later.followed.iter()) { this.names_later.insert(key); }
+        return later.followed;
     }
 
-    private note_body_later(&this, later: mut &FoundItems, left: &WaitingBody, only_ahead: boolean) -> void {
+    private static add_body_leading<F>(later: mut &FoundItems, left: &WaitingBody, only_ahead: boolean, is_one: &F) -> void where F: (&NamedDefinitions) -> boolean {
         if (only_ahead && (!left.is_resolved || !left.goes_ahead)) { return; }
         const at: i64 = later.add([left.function_]);
         for (named in left.named.all.iter()) { later.link(at, named); }
-        if (RoundWaits::names_later(this, &left.named)) { later.find(at); }
+        if ((*is_one)(&left.named)) { later.find(at); }
     }
 
     /// Note each type that waits for an attribute when nothing runs any more: the attribute
@@ -1213,6 +1329,7 @@ type struct Rounds {
             this.declared[held.module_index as i64] += held.items.length();
             groups.push(HirItemGroup { module_: this.program.module_at(held.module_index).unwrap(), items: &held.items, opens_module: opens_module });
         }
+        if (!this.told.is_empty()) { this.put_in_order(); }
         const given: [OwnerId] = this.ctx.pasting.lowering.take_contents_given();
         const before: DiagnosticMark = this.ctx.diagnostics.mark();
         // Nothing runs while they are declared: a type that has a name and no
@@ -1232,7 +1349,7 @@ type struct Rounds {
             // What code that ran had built has no such fields.
             if (!given.is_empty()) { this.ctx.declared_times += 1; }
         }
-        return !this.refuse_asked(&before, &this.ctx.generic_registry.contents.take()) && is_declared;
+        return !this.refuse_asked(&before, &this.ctx.generic_registry.contents.take().contents) && is_declared;
     }
 
     /// Refuse what `asked` for the contents of types that wait for them, in place of all
@@ -1300,6 +1417,7 @@ type struct Rounds {
     /// leaves to what is resolved next.
     private decide(mut &this, added: &[AddedItems]) -> void {
         this.open_runs();
+        const contents: mut &OpenContents = &this.ctx.generic_registry.contents;
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         for (held in added.iterate_references()) {
             for (item in held.items.iter()) {
@@ -1310,9 +1428,11 @@ type struct Rounds {
                         const start: DiagnosticMark = this.ctx.diagnostics.mark();
                         const checks: i64 = this.ctx.checked_bodies.count();
                         const needed: i64 = this.ctx.names.needed.length();
+                        contents.is_program_known = this.told.contains(&this.ctx.resolver.open_names.deciding.position());
                         BodyChecker::checked(this.ctx, this.program, item);
-                        const asked: [ContentsAsked] = this.ctx.generic_registry.contents.take();
-                        if (!asked.is_empty()) {
+                        contents.is_program_known = true;
+                        const asked: AskedEarly = contents.take();
+                        if (asked.count() > 0) {
                             this.ctx.names.needed.truncate(needed);
                             this.ctx.diagnostics.take_back(&start);
                             this.ctx.checked_bodies.forget_unready(&this.ctx.versions, checks);
@@ -1332,14 +1452,15 @@ type struct Rounds {
     }
 
     /// Have the form at `found`, which is the item `id`, run again once the types have
-    /// what they hold that it `asked` for.
-    private run_again(mut &this, id: OwnerId, found: mut &FormPlace, asked: &[ContentsAsked]) -> void {
+    /// what they hold that it `asked` for, or run once all of the program is known.
+    private run_again(mut &this, id: OwnerId, found: mut &FormPlace, asked: &AskedEarly) -> void {
         mut open: OpenItem = match (found.open.take()) {
             Option::Some(item) => { item }
             Option::None       => { this.take_call(found.form).unwrap() }
         };
-        open.waits_for = asked.iterate_references().map((each: &ContentsAsked) -> DefId { return this.ctx.decl_index.def_of(each.of, this.ctx.type_arena); }).collect();
-        open.asked_at = asked[0].span;
+        open.waits_for = asked.contents.iterate_references().map((each: &ContentsAsked) -> DefId { return this.ctx.decl_index.def_of(each.of, this.ctx.type_arena); }).collect();
+        if (!asked.contents.is_empty()) { open.asked_at = asked.contents[0].span; }
+        open.asks_about.append(&asked.attributes);
         open.goes_ahead = false;
         mut within: [i64] = found.position.clone();
         within.pop();
@@ -1604,7 +1725,7 @@ type struct RoundWaits {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
             for (open in held.items.iterate_references()) {
                 // One that lacks a name is blocked: whatever may declare it is not there.
-                const at: i64 = waits.order.add(!open.is_resolved && open.asked.is_empty(), CompileTimeForm::in_place_of(open.item) != null || rounds.runs(open));
+                const at: i64 = waits.order.add((!open.is_resolved && open.asked.is_empty()) || rounds.waits_for_all(open, &held.place), CompileTimeForm::in_place_of(open.item) != null || rounds.runs(open));
                 for (declared in NameResolutionPass::declared_by(rounds.ctx.names, open.item, held.place.pass).iter()) { waits.declare.get_or_insert(rounds.ctx.defs.table_key(declared), []).push(at); }
                 const extended: DefId = NameResolutionPass::implements_for(rounds.ctx.names, open.item, held.place.names, held.place.pass);
                 if (extended.is_valid()) { waits.extend.get_or_insert(rounds.ctx.defs.table_key(extended), []).push(at); }
@@ -1925,6 +2046,15 @@ type struct RoundWaits {
         return named.names_later || rounds.names_any(&named.all, &rounds.names_later) || named.all.iterate_references().any((each: &DefId) -> boolean {
             if (!each.is_valid() || rounds.ctx.defs.kind_of(*each) != DefKind::Macro) { return false; }
             return rounds.ctx.declared.runs_in(rounds.ctx.declared.pass_of(*each).of(rounds.ctx.declared.declaration_of(*each).id)).names_later;
+        });
+    }
+
+    /// Whether what names `named`, or a macro whose code comes to stand in it, asks what of
+    /// the program has an attribute on it, or names what does.
+    static asks_program(rounds: &Rounds, named: &NamedDefinitions) -> boolean {
+        return named.asks_program || rounds.names_any(&named.all, &rounds.asking_program) || named.all.iterate_references().any((each: &DefId) -> boolean {
+            if (!each.is_valid() || rounds.ctx.defs.kind_of(*each) != DefKind::Macro) { return false; }
+            return rounds.ctx.declared.runs_in(rounds.ctx.declared.pass_of(*each).of(rounds.ctx.declared.declaration_of(*each).id)).asks_program;
         });
     }
 
