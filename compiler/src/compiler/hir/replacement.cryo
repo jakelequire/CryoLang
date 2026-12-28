@@ -50,6 +50,15 @@ type struct HirGivenBody {
     /// The `#replace`; null where it left the function as it was.
     replacement: DeclarationNode*;
     place:       HirPlace;
+    /// The type whose contents stay beside those of a `#replace` that is known in part;
+    /// none where it says all that the type holds.
+    beside:      Option<OwnerId> = Option::None;
+}
+
+/// Fields or variants as they are written, and where.
+type struct HirWrittenContents {
+    source:      DeclarationNode*;
+    environment: Option<HirEnvironmentId>;
 }
 
 /// An attribute that gave a function a body, and what `#original()` in there calls.
@@ -199,17 +208,80 @@ implement struct HirLowering {
         this.follow(this.program.owner(awaited.owner), &place);
         // The names in it are counted as those of any item are.
         this.answers.defer(false);
+        if (this.known_in_part.contains(&carried)) {
+            this.give_beside(&awaited, HirGivenBody { carried: carried, replacement: d, place: place, beside: Option::Some(this.held_before(&awaited)) });
+            return;
+        }
         this.bodies_from.insert(awaited.owner.index, HirGivenBody { carried: carried, replacement: d, place: place });
         this.close_contents(awaited.owner, d, Option::None);
+    }
+
+    /// The type that waits as `awaited` as it was before its attribute.
+    private held_before(&this, awaited: &HirAwaitedBody) -> OwnerId {
+        return this.program.owner_of(this.defs.table_key(this.program.owner(awaited.owner).item.original.unwrap().definition)).unwrap();
+    }
+
+    /// Have the attribute `carried`, on a type, whose `#replace` holds what is not decided
+    /// give the type what is known of it, beside what the type held: for one who asks what
+    /// the program has.  The type; invalid where none waits for the attribute.
+    know_in_part(mut &this, carried: &HirCarriedAttribute) -> DefId {
+        for (awaited in this.awaited.iterate_references()) {
+            if (awaited.carried != *carried || this.program.owner(awaited.owner).item.signature().is_some()) { continue; }
+            this.known_in_part.insert(*carried);
+            return this.declared_as(awaited.owner);
+        }
+        return DefId::invalid();
+    }
+
+    /// Give the type that waits as `awaited` what it held, and beside it what `given`
+    /// adds: one of a name it has is the one it has.
+    private give_beside(mut &this, awaited: &HirAwaitedBody, given: HirGivenBody) -> void {
+        this.bodies_from.insert(awaited.owner.index, given);
+        mut fields: [HirField] = [];
+        mut variants: [HirVariant] = [];
+        mut names: HashSet<u32> = HashSet::<u32>::new();
+        mut is_enum: boolean = false;
+        for (written in this.contents_known(awaited.owner).iter()) {
+            this.place = HirPlace::outside(this.environments.open(written.environment));
+            const enum_: EnumDecl* = DeclarationNode::enum_of(written.source);
+            is_enum = enum_ != null;
+            if (is_enum) {
+                for (variant in this.lower_variants(&enum_.variants, Option::None)) { if (names.insert(variant.name.id)) { variants.push(variant); } }
+            } else {
+                for (field in this.lower_fields_with(&DeclarationNode::struct_of(written.source).fields, Option::None)) { if (names.insert(field.name.id)) { fields.push(field); } }
+            }
+        }
+        this.program.give_contents(awaited.owner, this.take_nodes(), if (is_enum) { HirContents::Variants(variants) } else { HirContents::Fields(fields) });
+        this.contents_given.push(awaited.owner);
+        this.stand_after();
+    }
+
+    /// Where all that `owner`, a type, is known to hold is written.
+    private contents_known(&this, owner: OwnerId) -> [HirWrittenContents] {
+        const given: HirGivenBody = match (this.bodies_from.get(&owner.index)) {
+            Option::Some(found) => { found }
+            Option::None        => { return [HirWrittenContents { source: this.declared.declaration_of(this.declared_as(owner)), environment: this.declared_in.get(&owner.index) }]; }
+        };
+        mut known: [HirWrittenContents] = match (given.beside) { Option::Some(before) => { this.contents_known(before) } Option::None => { [] } };
+        known.push(HirWrittenContents { source: given.replacement, environment: Option::Some(given.place.environment) });
+        return known;
     }
 
     /// Give the type that waits as `awaited`, which its attribute gave nothing, what it
     /// held.
     private leave_contents(mut &this, awaited: &HirAwaitedBody) -> void {
-        const before: DefId = this.program.owner(awaited.owner).item.original.unwrap().definition;
         // Whichever attribute was to give them, the ones before it left them as they were
         // written, or have given others.
-        const had: OwnerId = this.program.owner_of(this.defs.table_key(before)).unwrap();
+        const had: OwnerId = this.held_before(awaited);
+        match (this.bodies_from.get(&had.index)) {
+            Option::Some(given) if (given.beside.is_some()) => {
+                const place: HirPlace = HirPlace::outside(this.environments.open(Option::Some(given.place.environment)));
+                this.follow(this.program.owner(awaited.owner), &place);
+                this.give_beside(awaited, given);
+                return;
+            }
+            _                                               => { }
+        }
         const attributes: [[HirAttribute]] = this.attributes_in(had);
         const (source, around): (DeclarationNode*, Option<HirEnvironmentId>) = match (this.bodies_from.get(&had.index)) {
             Option::Some(given) => {
