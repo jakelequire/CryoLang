@@ -2653,7 +2653,7 @@ function holds(r: &Point, p: Point*) -> boolean {
 
 ```cryo
 function check(n: i64, p: i64*, f: () -> void) -> boolean {
-    return n == p;                  // error[E0229]: Cannot compare Int and Pointer
+    return n == p;                  // error[E0229]: cannot compare `i32` with `i32*`
     return n == *p;                 // the values
     return (&n as i64*) == p;       // the addresses
     return n == f;                  // error[E0229]: Cannot compare Int and Function

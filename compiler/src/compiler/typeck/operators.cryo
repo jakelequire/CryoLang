@@ -142,18 +142,96 @@ type struct OperatorRefusals {
             if (op == TokenType::Slash) { "division by zero" } else { "remainder with a zero divisor" }, span);
     }
 
-    /// E0229 for a binary operation the checker refused, with its help line
-    /// when it gave one.
-    binary(&this, refused: &TypeCheckResult, span: SourceSpan) -> void {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP, refused.error_message);
-        diag = diag.at(span);
-        if (refused.help.length() > 0) { diag = diag.help(refused.help); }
-        this.ctx.emit_diagnostic(diag);
+    /// E0229 for `left op right` at `span`, which the checker refused, with
+    /// its help line when it gave one.
+    binary(&this, refused: &TypeCheckResult, op: TokenType, left: &WrittenOperand, right: &WrittenOperand, span: SourceSpan) -> void {
+        const message: string = if (refused.error_message.length() > 0) { refused.error_message } else { this.not_taken(op, left, right) };
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP, message).at(span);
+        const help: string = if (refused.help.length() > 0) { refused.help } else { this.meant_by(op, left, right) };
+        this.ctx.emit_diagnostic(if (help.length() > 0) { diag.help(help) } else { diag });
     }
 
-    /// E0230 for a unary operation the checker refused.
-    unary(&this, refused: &TypeCheckResult, span: SourceSpan) -> void {
-        this.ctx.emit_error_at(ErrorCode::E0230_INVALID_UNARY_OP, refused.error_message, span);
+    /// What is said of `left op right`, whose operator takes no operands of
+    /// their types.
+    private not_taken(&this, op: TokenType, left: &WrittenOperand, right: &WrittenOperand) -> string {
+        const first: string = if (left.is_null) { "null" } else { this.shown(left.operand_type) };
+        const second: string = if (right.is_null) { "null" } else { this.shown(right.operand_type) };
+        if (OperatorTraitMap::for_binary(op).compares()) { return f"cannot compare `{first}` with `{second}`".into_raw(); }
+        const wanted: string = match (op) {
+            TokenType::AmpAmp | TokenType::PipePipe => { "two `boolean` values" }
+            TokenType::Amp | TokenType::Pipe | TokenType::Caret | TokenType::LessLess | TokenType::GreaterGreater => { "two integers" }
+            _ => { return f"cannot apply `{op.to_string()}` to `{first}` and `{second}`".into_raw(); }
+        };
+        return f"`{op.to_string()}` takes {wanted}, not `{first}` and `{second}`".into_raw();
+    }
+
+    /// The help for `left op right`, refused by their types: the value a
+    /// reference refers to where it is compared with one, and the text a `+`
+    /// was to put together.  Empty where neither is meant.
+    private meant_by(&this, op: TokenType, left: &WrittenOperand, right: &WrittenOperand) -> string {
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (OperatorTraitMap::for_binary(op).compares()) {
+            const is_first: boolean = arena.kind_of(left.operand_type) == TypeKind::Reference;
+            if (is_first == (arena.kind_of(right.operand_type) == TypeKind::Reference)) { return ""; }
+            const value: string = (if (is_first) { left } else { right }).as_reference("x", true);
+            return f"compare the value the reference refers to: `{value}`".into_raw();
+        }
+        return if (this.joins_text(op, left.operand_type, right.operand_type)) { this.as_one_text(left, right) } else { "" };
+    }
+
+    /// Whether `op` is a `+` beside a text.
+    joins_text(&this, op: TokenType, left: TypeRef, right: TypeRef) -> boolean {
+        return op == TokenType::Plus && (this.is_text(left) || this.is_text(right));
+    }
+
+    private is_text(&this, ty: TypeRef) -> boolean {
+        const held: TypeRef = this.checker.behind_indirections(ty);
+        if (this.ctx.type_arena.kind_of(held) == TypeKind::String) { return true; }
+        const shown: string = this.shown(held);
+        return shown == "String" || shown == "Str";
+    }
+
+    /// How `left` and `right` are written as one text: a format string with
+    /// what each literal says and each other value in braces.
+    private as_one_text(&this, left: &WrittenOperand, right: &WrittenOperand) -> string {
+        const first: string = this.in_a_text(left, "a");
+        const second: string = this.in_a_text(right, "b");
+        const is_name: boolean = Str::new(this.ctx.source_text(left.span)).starts_with("$");
+        return f"write one text with both in it: `{if (is_name) { "$" } else { "" }}f\"{first}{second}\"`".into_raw();
+    }
+
+    /// `operand` as it is written inside a format string; `placeholder` in
+    /// braces stands for one too long to show or with a quote of its own.
+    private in_a_text(&this, operand: &WrittenOperand, placeholder: string) -> string {
+        mut written: Str = Str::new(this.ctx.source_text(operand.span)).trim();
+        written = written.strip_prefix("$").unwrap_or(written);
+        const is_format: boolean = written.starts_with("f\"");
+        if (is_format) { written = written.strip_prefix("f").unwrap_or(written); }
+        match (written.strip_prefix("\"")) {
+            Option::Some(opened) if (is_format || !written.contains("{")) => {
+                match (opened.strip_suffix("\"")) {
+                    Option::Some(inside) if (!inside.contains("\"")) => { return String::from(inside).into_raw(); }
+                    _                                                => { }
+                }
+            }
+            _ => { }
+        }
+        const is_short: boolean = written.length() > 0 && written.length() <= 40 && !written.contains("\"") && !written.contains("\n") && !written.contains("{");
+        return if (is_short) { f"{{{written}}}".into_raw() } else { f"{{{placeholder}}}".into_raw() };
+    }
+
+    /// E0230 for a unary operation at `span` the checker refused, on an operand
+    /// of type `given`.
+    unary(&this, refused: &TypeCheckResult, op: TokenType, given: TypeRef, span: SourceSpan) -> void {
+        const wanted: string = match (op) {
+            TokenType::Minus   => { "a number" }
+            TokenType::Exclaim => { "a `boolean`" }
+            _                  => { "an integer" }
+        };
+        const message: string = if (refused.error_message.length() > 0) { refused.error_message } else {
+            f"`{op.to_string()}` takes {wanted}, not `{this.shown(given)}`".into_raw()
+        };
+        this.ctx.emit_error_at(ErrorCode::E0230_INVALID_UNARY_OP, message, span);
     }
 
     /// Refuse (E0229) `op` at `span` on an operand of type `ty`, a declared

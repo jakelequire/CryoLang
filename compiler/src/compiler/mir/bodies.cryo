@@ -6,7 +6,7 @@ namespace compiler::mir::bodies;
 import compiler::diag::{ SourceSpan };
 import compiler::thir::{ BodyOwner, ThirBody };
 import compiler::typeck::{ CompilationContext };
-import compiler::mir::{ DropGlue, MirBody, MirConstant, MirInstance, MirPart, MirTerminatorKind, MirVerifier, SharedMir };
+import compiler::mir::{ BodyUse, DropGlue, MirBody, MirConstant, MirInstance, MirPart, MirTerminatorKind, MirVerifier, SharedMir };
 import compiler::types::{ DeclarationIndex, OverloadId, TypeKey, TypeRef };
 import compiler::names::{ DefId, DefKey, DefTable, SymbolStr };
 import std::alloc::box::{ Box };
@@ -32,19 +32,28 @@ type struct MirBodies {
     /// The functions by the symbol each is linked under, which is what a
     /// call reaches: a declaration finds the definition another module
     /// gives it, and a `![weak]` one gives way to another's.  Filled once
-    /// the program is whole (`link`).
+    /// the program is whole (`link`), or with those a run comes to
+    /// (`link_only`).
     private functions: HashMap<u32, i64>;
     private globals:   HashMap<DefKey, i64>;
     private constants: HashMap<DefKey, OrderedConstant>;
     /// The bodies that release values, by the type they release.
     private releases:  HashMap<TypeKey, i64>;
+    /// The body of each function by its own entry, of the first `filed` kept.
+    private entries:   HashMap<OverloadId, i64>;
+    private filed:     i64;
+    /// How many of those kept were searched for what they release.
+    private searched:  i64;
+    /// What each body asked about uses, by where the instance lies.
+    private uses:      HashMap<u64, Box<[BodyUse]>>;
 
     static new(defs: DefTable*, index: mut DeclarationIndex*, shared: mut SharedMir*) -> MirBodies {
         return MirBodies {
             defs: defs, index: index, shared: shared, kept: [], made: [], used: HashSet::<u64>::new(),
             functions: HashMap::<u32, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
             constants: HashMap::<DefKey, OrderedConstant>::new(),
-            releases: HashMap::<TypeKey, i64>::new(),
+            releases: HashMap::<TypeKey, i64>::new(), entries: HashMap::<OverloadId, i64>::new(), filed: 0, searched: 0,
+            uses: HashMap::<u64, Box<[BodyUse]>>::new(),
         };
     }
 
@@ -92,23 +101,64 @@ type struct MirBodies {
     /// Find each function by the symbol it is linked under, now that every
     /// body of the program is here.
     link(mut &this) -> void {
-        for (mut i: i64 = 0; i < this.kept.length(); i++) {
-            const instance: MirInstance* = this.at(i);
-            match (instance.owner) {
-                BodyOwner::Function(entry) => {
-                    const symbol: u32 = this.index.entry_symbol(entry).spelling().id;
-                    if (!this.functions.contains_key(&symbol) || !this.index.is_weak(entry)) { this.functions.insert(symbol, i); }
-                }
-                _ => { }
+        for (mut i: i64 = 0; i < this.kept.length(); i++) { this.link_one(i); }
+    }
+
+    /// Find each function by the symbol it is linked under among the bodies at
+    /// `positions` alone, which are in order.
+    link_only(mut &this, positions: &[i64]) -> void {
+        this.functions.clear();
+        for (mut i: i64 = 0; i < positions.length(); i++) { this.link_one(positions[i]); }
+    }
+
+    private link_one(mut &this, position: i64) -> void {
+        match (this.at(position).owner) {
+            BodyOwner::Function(entry) => {
+                const symbol: u32 = this.index.entry_symbol(entry).spelling().id;
+                if (!this.functions.contains_key(&symbol) || !this.index.is_weak(entry)) { this.functions.insert(symbol, position); }
             }
+            _ => { }
         }
     }
+
+    /// Where the body of the function `entry` itself is among those kept,
+    /// whatever else is linked under its symbol; none for one with no body here.
+    position_of(mut &this, entry: OverloadId) -> Option<i64> {
+        for (; this.filed < this.kept.length(); this.filed++) {
+            match (this.at(this.filed).owner) {
+                BodyOwner::Function(own) => { this.entries.insert(own, this.filed); }
+                _                        => { }
+            }
+        }
+        return this.entries.get(&entry);
+    }
+
+    position_of_global(&this, definition: DefId) -> Option<i64> { return this.globals.get(&this.defs.table_key(definition)); }
+
+    position_of_release(&this, released: TypeRef) -> Option<i64> { return this.releases.get(&released.table_key()); }
+
+    /// What `instance`, one of the bodies here or the code of a run, uses, found
+    /// the first time.
+    uses_of(mut &this, ctx: mut CompilationContext*, instance: MirInstance*) -> [BodyUse]* {
+        const key: u64 = instance as u64;
+        match (this.uses.get_reference(&key)) {
+            Option::Some(known) => { return known.as_pointer(); }
+            Option::None        => { }
+        }
+        const found: Box<[BodyUse]> = Box::new(BodyUse::of(ctx, &this.shared.thir, instance));
+        const kept: [BodyUse]* = found.as_pointer();
+        this.uses.insert(key, found);
+        return kept;
+    }
+
+    /// Let go of what `instance` uses, which is about to go.
+    forget_uses(mut &this, instance: MirInstance*) -> void { this.uses.remove(&(instance as u64)); }
 
     /// Make the body that releases each type some body releases.  One made
     /// here releases the types of its parts in turn.
     add_releases(mut &this, ctx: mut CompilationContext*) -> void {
-        for (mut i: i64 = 0; i < this.kept.length(); i++) {
-            const instance: MirInstance* = this.at(i);
+        for (; this.searched < this.kept.length(); this.searched++) {
+            const instance: MirInstance* = this.at(this.searched);
             mut released: [TypeRef] = [];
             MirBodies::find_released(instance, &released);
             for (t in released) {
@@ -162,7 +212,7 @@ type struct MirBodies {
     /// The body that releases a value of type `released`, or null for one
     /// no body releases.
     release_body(&this, released: TypeRef) -> MirInstance* {
-        match (this.releases.get(&released.table_key())) {
+        match (this.position_of_release(released)) {
             Option::Some(position) => { return this.at(position); }
             Option::None           => { return null; }
         }
@@ -218,7 +268,7 @@ type struct MirBodies {
     /// The body giving the global `definition` the value it starts with, or
     /// null for one written without a value.
     global_body(&this, definition: DefId) -> MirInstance* {
-        match (this.globals.get(&this.defs.table_key(definition))) {
+        match (this.position_of_global(definition)) {
             Option::Some(position) => { return this.at(position); }
             Option::None           => { return null; }
         }
