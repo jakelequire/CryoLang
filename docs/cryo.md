@@ -1497,7 +1497,7 @@ What is chosen is declared as though it were written there without the braces: t
 
 The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
 
-Code that runs while compiling means by a name what the finished program means by it. So it waits for every `#if`, `#for`, macro's call and `#` call among declarations that may declare that name, implement a trait for the type it asks about, or give that type a method: `has::<Dog>()` below finds the implementation, though it is written after it.
+Code that runs while compiling means by a name what the finished program means by it. So it runs once everything is declared that waits for no code itself: what an `#if`, a `#for`, a macro's call or a `#` call among declarations leaves, whichever name it declares and whichever type it implements a trait for or gives a method. That holds for all code that a declaration needs, as in the length `[u8; #size()]`, the value of a variant or a constant. `has::<Dog>()` below finds the implementation, though it is written after it.
 
 ```cryo
 type trait Named { name(&this) -> string; }
@@ -1509,7 +1509,7 @@ function has<T>() -> boolean { return (#type T).implements(Named); }
 #if (true) { implement trait Named for struct Dog { name(&this) -> string { return "dog"; } } }
 ```
 
-A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, so code that runs the function waits for whatever may still be declared. A function that waits for that code itself is refused where the body names it (`E0650`).
+A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, and is one of those that may get no other meaning after the code ran (`E0654`, below). A function that waits for that code itself is refused where the body names it (`E0650`).
 
 Where two pieces of such code may each need what the other declares, the one written first runs first, and what it declares is there for the other:
 
