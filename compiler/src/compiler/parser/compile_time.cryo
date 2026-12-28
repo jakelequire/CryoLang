@@ -224,13 +224,16 @@ implement struct Parser {
         }
         const enclosing: DeclarationNode* = this.attribute_target;
         const enclosed: boolean = this.in_macro;
+        const enclosing_refused: boolean = this.has_refused_target;
         this.attribute_target = declared.target;
+        this.has_refused_target = declared.target == null;
         this.has_replacement = false;
         this.in_macro = true;
         this.parse_macro_body(declared, start);
         declared.replaces = this.has_replacement;
         this.in_macro = enclosed;
         this.attribute_target = enclosing;
+        this.has_refused_target = enclosing_refused;
         return head;
     }
 
@@ -305,6 +308,12 @@ implement struct Parser {
                 "the kinds are `#struct`, `#enum`, `#function` and `#field`");
             return null;
         }
+        if (this.check(TokenType::Hash) && CodeKind::named(this.peek_at(1).lexeme).is_none()) {
+            const start: Token = this.advance();
+            const word: Token = this.advance();
+            this.refuse_attribute_kind(this.span_from(start), word.lexeme);
+            return null;
+        }
         const annotation: TypeAnnotation* = this.parse_type_annotation();
         if (annotation == null) { return null; }
         const accepted: boolean = match (*annotation) {
@@ -312,10 +321,7 @@ implement struct Parser {
             _                          => { false }
         };
         if (!accepted) {
-            this.error_count += 1;
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "an attribute cannot be written on this");
-            diag = diag.at_with_label(annotation_span(annotation), "not something an attribute is written on");
-            this.ctx.diagnostics.emit(diag.help("write `#struct`, `#enum`, `#function` or `#field`"));
+            this.refuse_attribute_kind(annotation_span(annotation), "");
             return null;
         }
         const target: mut VarDecl* = VarDecl::new(name.name);
@@ -323,6 +329,15 @@ implement struct Parser {
         const declaration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(target), this.span_from(name.token));
         declaration.set_name_span(name.span);
         return declaration;
+    }
+
+    /// Refuse what stands at `span` where the kind of declaration goes that an attribute
+    /// is written on; `word` is what is written after its `#`, where that is no kind.
+    private refuse_attribute_kind(mut &this, span: SourceSpan, word: string) -> void {
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "an attribute cannot be written on this")
+            .at_with_label(span, "not something an attribute is written on").help("write `#struct`, `#enum`, `#function` or `#field`");
+        this.ctx.diagnostics.emit(refusal.did_you_mean(f"#{word}".into_raw(), ["#struct", "#enum", "#function", "#field"], "kind", span, true));
     }
 
     /// Parse `(parameters)` into `declared`.  After a mistake in them the
@@ -1039,6 +1054,22 @@ implement struct Parser {
 
     /// Whether an `if` or a `for` without its `#` is at the cursor.
     at_unmarked_form(&this) -> boolean { return this.check(TokenType::KwIf) || this.check(TokenType::KwFor); }
+
+    /// Whether a `replace` without its `#` is at the cursor, among what an attribute adds.
+    at_unmarked_replacement(&this) -> boolean {
+        return this.attribute_target != null && this.check(TokenType::Identifier) && this.current().lexeme == "replace"
+            && this.peek_at(1).kind == TokenType::Identifier && this.peek_at(2).kind == TokenType::LBrace;
+    }
+
+    /// Refuse the `replace` at the cursor, and read past what it holds.
+    refuse_unmarked_replacement(mut &this) -> void {
+        const word: SourceSpan = this.span_from_token(this.advance());
+        this.advance();
+        this.pass_group();
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "what gives the declaration other code is written `#replace`")
+            .at_with_label(word, "without its `#`").suggest(Suggestion::machine_applicable(word.start_point(), "#", "write the `#`")));
+    }
 
     /// The refusal of the statement at `span`, which stands in `list`, a list of
     /// declarations.
@@ -2693,13 +2724,21 @@ implement struct Parser {
     private parse_replacement(mut &this, list: ListKind, start: Token) -> CompileTimeForm* {
         this.advance(); // consume 'replace'
         const target: ExpressionNode* = if (this.attribute_target != null && this.check(TokenType::LBrace)) { this.say_what_is_replaced(start) } else { this.parse_expr_no_struct_lit() };
+        // What it would hold is not known where the target was refused, which was said there.
+        if (this.has_refused_target && this.check(TokenType::LBrace)) {
+            this.error_count += 1;
+            this.pass_group();
+            return new CompileTimeForm::Replace(new Replacement { target: target, body: this.no_entries(), is_of_target: false });
+        }
         const kind: CodeKind = this.replaced_kind();
         const is_of_target: boolean = this.replaces_target(target);
-        const (around, waits): (boolean, boolean) = (this.in_replacement, this.waits_for_members);
+        const (around, waits, in_contents): (boolean, boolean, boolean) = (this.in_replacement, this.waits_for_members, this.in_contents);
         // `#original()` in what is refused is no mistake of its own.
         this.in_replacement = kind == CodeKind::Function;
+        this.in_contents = !this.in_replacement;
         const body: FormEntries = this.parse_form_entries(Parser::list_of(kind), start);
         this.in_replacement = around;
+        this.in_contents = in_contents;
         // Only an item waits for the forms among its members.
         if (!list.is_items()) { this.waits_for_members = waits; }
         this.has_replacement = this.has_replacement || is_of_target;
@@ -2855,7 +2894,7 @@ implement struct Parser {
         const name: IdentifierExpr* = ExpressionNode::identifier_of(written);
         const is_near: boolean = name != null && find_best_candidate(this.ctx.intern_table.resolve(name.name), &[Str::new(target)]).is_some();
         this.ctx.diagnostics.emit(if (is_near) { refusal.suggest(Suggestion::machine_applicable(written.span, target, f"did you mean `{target}`?".into_raw())) } else {
-            refusal.help(f"write `#replace {target} {{ ... }}`, and write the attribute above each function it is to replace")
+            refusal.help(f"write `#replace {target} {{ ... }}`, and write the attribute above each declaration whose code it is to replace")
         });
     }
 
