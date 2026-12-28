@@ -286,7 +286,7 @@ public:
             owner: BodyOwner::Function(entry), source: body, part: MirPart::Own, bindings: TypeSubstitution::from_params(&found.bindings.params,
             &found.bindings.replacements),
         };
-        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition);
+        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition, &found.bindings.replacements);
         return entry;
     }
 
@@ -370,7 +370,7 @@ public:
         const waiting: InstanceOfWritten = InstanceOfWritten {
             owner: BodyOwner::Function(entry), source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner),
         };
-        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition);
+        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition, &[owner]);
         return entry;
     }
 
@@ -569,7 +569,7 @@ public:
         };
         const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending, asked), array: array };
         this.place(found, entry, true);
-        this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition);
+        this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition, &[array]);
         return entry;
     }
 
@@ -605,14 +605,23 @@ public:
     /// nothing asked for.
     position_of_table(&this, symbol: SymbolStr) -> Option<i64> { return this.table_positions.get(&symbol.id); }
 
-    /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, one
-    /// past the limit.  The first is reported; those after it follow from it.
-    refuse_endless_chain(mut &this, asking: DefId, asked: DefId) -> void {
+    /// Whether `ty` is written with more types than a copy may be given.
+    is_too_large(&this, ty: TypeRef) -> boolean { return InstantiationDepth::is_too_large(this.ctx.type_arena, ty); }
+
+    /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, past the
+    /// limit on the size of its types where `is_large`, else one past the limit on
+    /// the chain.  The first is reported; those after it follow from it.
+    refuse_endless_chain(mut &this, asking: DefId, asked: DefId, is_large: boolean) -> void {
         if (this.refused) { return; }
         this.refused = true;
+        // The check of a body for some types may meet the same chain: it is said once.
+        if (this.ctx.versions.is_endless()) { return; }
+        this.ctx.versions.end_chain();
         const names: InternTable* = this.ctx.intern_table;
-        this.ctx.diagnostics.emit(InstantiationDepth::past_limit(
-            names.shown(this.ctx.defs.path_of(asking)), names.shown(this.ctx.defs.path_of(asked)), this.ctx.defs.span_of(asking)));
+        const asks: string = names.shown(this.ctx.defs.path_of(asking));
+        const one: string = names.shown(this.ctx.defs.path_of(asked));
+        const at: SourceSpan = this.ctx.defs.span_of(asking);
+        this.ctx.diagnostics.emit(if (is_large) { InstantiationDepth::past_size(one, at) } else { InstantiationDepth::past_limit(asks, one, at) });
     }
 
     /// Keep `table`, of the values of type `table.owner` whose implementation
@@ -632,14 +641,15 @@ private:
         });
     }
 
-    /// Leave `source` to be built, unless it ends a chain of instances each
-    /// asking for the next that is taken to have no end.
-    wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId) -> void {
-        if (this.depth < INSTANTIATION_DEPTH_LIMIT) {
+    /// Leave `source`, a copy at the types `given`, to be built, unless it ends a
+    /// chain of instances each asking for the next that is taken to have no end.
+    wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId, given: &[TypeRef]) -> void {
+        const is_large: boolean = given.iter().any((ty: TypeRef) -> boolean { return this.is_too_large(ty); });
+        if (this.depth < INSTANTIATION_DEPTH_LIMIT && !is_large) {
             this.waiting.push(WaitingInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1 });
             return;
         }
-        this.refuse_endless_chain(definition, definition);
+        this.refuse_endless_chain(definition, definition, is_large);
     }
 
     /// Refuse the use at `span` of `found` where its types do not meet its
