@@ -23,7 +23,10 @@ import compiler::names::{ DefId };
 import compiler::types::{ AsyncFuture, AsyncFutures, OverloadId, ProgramNames, TypeArena, TypeRef, TypeSubstitution };
 import compiler::thir::{ BodyOwner, ThirBody, ThirFunctionUse, ThirProgram };
 import compiler::utils::{ Log, LogArea, LogLevel, OrderedJobs };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashset::{ HashSet };
 import std::collections::string::{ String };
+import std::core::hash::{ FnvHasher };
 
 /// What is built of one item of the program: the first of `bodies` is its own
 /// and the others are those of the closures made in it.
@@ -64,6 +67,32 @@ type struct ItemJob {
     built:             Option<BuiltItem>;
     /// What its own body uses, once what is built of it is kept.
     uses:              Option<NotedUses>;
+}
+
+/// The types the values of bodies have, each once, in the order they are first
+/// met.
+type struct BodyTypes {
+    found: [TypeRef];
+    met:   HashSet<u64, GlobalAllocator, FnvHasher>;
+
+    /// Those of each value of `sources` and of the lambdas written in them.
+    static of(sources: &[ThirBody*]) -> [TypeRef] {
+        mut types: BodyTypes = BodyTypes { found: [], met: HashSet::<u64, GlobalAllocator, FnvHasher>::new() };
+        for (mut i: i64 = 0; i < sources.length(); i++) { types.body(sources[i]); }
+        return types.found;
+    }
+
+    private body(mut &this, source: ThirBody*) -> void {
+        this.add(source.result);
+        for (mut i: i64 = 0; i < source.locals.length(); i++) { this.add(source.locals[i].local_type); }
+        for (mut i: i64 = 0; i < source.expressions.length(); i++) { this.add(source.expressions[i].value_type); }
+        for (mut i: i64 = 0; i < source.patterns.length(); i++) { this.add(source.patterns[i].matched_type); }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { this.body(&source.nested[i]); }
+    }
+
+    private add(mut &this, t: TypeRef) -> void {
+        if (this.met.insert(t.key())) { this.found.push(t); }
+    }
 }
 
 /// The stack of a thread that builds bodies: an expression is built by one
@@ -306,11 +335,9 @@ type struct MirBuilding {
         if (!futures.has_waiting()) { return; }
         const arena: mut TypeArena* = this.ctx.type_arena;
         const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        const written: [TypeRef] = BodyTypes::of(&[source]);
         mut reached: [TypeRef] = [];
-        MirBuilding::types_in(source, &reached);
-        mut written: [TypeRef] = [];
-        written.append(&reached);
-        for (mut i: i64 = 0; i < reached.length(); i++) { reached[i] = types.settled(bindings, reached[i]); }
+        for (mut i: i64 = 0; i < written.length(); i++) { reached.push(types.settled(bindings, written[i])); }
         mut built: [ThirBody*] = [];
         mut depths: [i64] = [];
         const around: i64 = this.held_deep;
@@ -508,19 +535,7 @@ type struct MirBuilding {
     /// reads their parts.
     private lay_out(&this, sources: &[ThirBody*]) -> void {
         const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
-        mut settled: [TypeRef] = [];
-        for (mut i: i64 = 0; i < sources.length(); i++) { MirBuilding::types_in(sources[i], &settled); }
-        for (mut i: i64 = 0; i < settled.length(); i++) { types.settle(settled[i]); }
-    }
-
-    /// Add the type of each value of `source` and of the lambdas written in it
-    /// to `found`.
-    private static types_in(source: ThirBody*, found: mut &[TypeRef]) -> void {
-        found.push(source.result);
-        for (mut i: i64 = 0; i < source.locals.length(); i++) { found.push(source.locals[i].local_type); }
-        for (mut i: i64 = 0; i < source.expressions.length(); i++) { found.push(source.expressions[i].value_type); }
-        for (mut i: i64 = 0; i < source.patterns.length(); i++) { found.push(source.patterns[i].matched_type); }
-        for (mut i: i64 = 0; i < source.nested.length(); i++) { MirBuilding::types_in(&source.nested[i], found); }
+        for (t in BodyTypes::of(sources)) { types.settle(t); }
     }
 
     /// Where `source`, or a lambda written in it, first has a value of type `t`;
