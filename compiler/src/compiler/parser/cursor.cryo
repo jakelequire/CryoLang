@@ -7,7 +7,7 @@
 namespace compiler::parser::cursor;
 
 import compiler::lex::{ Lexer, Token, TokenType };
-import compiler::diag::{ Diagnostic, ErrorCode, PastedFrom, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, PastedFrom, SourceSpan, Suggestion };
 import compiler::ast::{ AwaitedImplementation, DeclarationNode, ExpressionNode, InsertedInItems, InsertedPart, NodeRun, WrittenName };
 import compiler::modules::{ SourceContext };
 import compiler::parser::{ UnavailableForm };
@@ -325,8 +325,37 @@ implement struct Parser {
             return this.advance();
         }
 
-        this.error_expected(message);
+        if (kind == TokenType::Semicolon && this.begins_after_a_semicolon()) { this.refuse_missing_semicolon(); } else { this.error_expected(message); }
         return this.current();
+    }
+
+    /// Whether what stands at the cursor begins something of its own, so that
+    /// a `;` missing before it is all that is wrong: a statement, a
+    /// declaration, a line, or the end of the braces.
+    private begins_after_a_semicolon(&this) -> boolean {
+        const last: i64 = this.last_consumed_index();
+        if (last < 0 || this.reads_text) { return false; }
+        return this.is_at_end() || this.check(TokenType::RBrace) || this.is_statement_start() || this.is_declaration_start()
+            || this.current().line > this.tokens[last].line;
+    }
+
+    /// Report that the `;` after the last token consumed is missing: at that
+    /// token's end where what follows is on another line, which may be far
+    /// below, and otherwise at what was found.
+    private refuse_missing_semicolon(mut &this) -> void {
+        const is_told: boolean = this.is_told_here();
+        this.give_up_here();
+        this.error_count += 1;
+        if (is_told) { return; }
+        const last: Token = this.tokens[this.last_consumed_index()];
+        const end: SourceSpan = this.end_of_last_consumed();
+        const message: String = if (this.is_at_end()) { String::from("expected `;`, found the end of the file") } else { f"expected `;`, found {this.found(this.current())}" };
+        // After another mistake a `}` may close what was not read.
+        const is_sure: boolean = this.error_count == 1 || !this.check(TokenType::RBrace);
+        const is_below: boolean = is_sure && (this.is_at_end() || this.current().line > last.line);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone());
+        diag = if (is_below) { diag.at_with_label(end, "a `;` is missing here") } else { diag.at_with_label(this.current_span(), message) };
+        this.ctx.diagnostics.emit(if (is_sure) { diag.suggest(Suggestion::machine_applicable(end, ";", "end it with `;`")) } else { diag });
     }
 
     /// How many tokens the name `offset` tokens ahead takes, written or
@@ -598,8 +627,8 @@ implement struct Parser {
 
     /// Read the `;` that ends what was just read, unless `told_at_end` was said of it.
     consume_end(mut &this) -> void {
-        if (this.match_tok(TokenType::Semicolon) || (this.is_told_here() && !this.panic_mode)) { return; }
-        this.error_expected("`;`");
+        if (this.is_told_here() && !this.panic_mode && !this.check(TokenType::Semicolon)) { return; }
+        this.consume(TokenType::Semicolon, "`;`");
     }
 
     /// Whether an error is told of what stands at the cursor.

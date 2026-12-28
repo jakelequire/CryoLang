@@ -1525,7 +1525,7 @@ function second_count() -> i64 { mut count: i64 = 0; #for (name in ["made1"]) { 
 
 With the last two lines the other way around, `second_count` runs before `made1` is there, and is refused at the name (`E0202`), with a note at the `#for` that may declare it. What the second declares may change nothing of what the first saw either (`E0654`, below).
 
-Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is a function that a call which already ran would have meant, a method of a type whose methods were gone through, and a name that code took from an `import ...::*`. One more function of a name that no such call would mean is declared.
+Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is a function that a call which already ran would have meant, one that leaves it open which function a value in that code is, a method of a type whose methods were gone through, `Drop` for a type that code had a value of, and a name that code took from an `import ...::*`. One more function of a name that no such call would mean, and no such value, is declared.
 
 **Among members.** An `#if` in the braces of a type says which fields, variants, methods and constants the type has; in those of a trait, an `implement` block or an `extern` block, which functions and types stand there:
 
@@ -5864,6 +5864,37 @@ function main() -> i32 {
 **Imports that code chooses.** An `import` or an `export` stands in the braces of an `#if` or a `#for` among the declarations of a file, and in the code that a macro's call or a `#` call puts there. It does what the same line does in the file: the whole file may use what it names, above and below, and an `export` offers its names to whoever imports the file.
 
 ```cryo
+// src/drivers/disk.cryo
+namespace Main::drivers::disk;
+
+function open() -> i32 { return 1; }
+```
+
+```cryo
+// src/drivers/net.cryo
+namespace Main::drivers::net;
+
+function open() -> i32 { return 2; }
+```
+
+```cryo
+// src/unix.cryo
+namespace Main::unix;
+
+function open_file() -> i32 { return 3; }
+```
+
+```cryo
+// src/windows.cryo
+namespace Main::windows;
+
+function open_file() -> i32 { return 3; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import std::target;
 import std::target::{ Os };
 
@@ -5875,6 +5906,12 @@ const DRIVERS: [string; 2] = ["disk", "net"];
 
 macro uses_maps() { import std::collections::hashmap::{ HashMap }; }
 uses_maps!();
+
+function main() -> i32 {
+    mut seen: HashMap<i32, boolean> = HashMap::<i32, boolean>::new();
+    for (opened in [open_file(), open_disk(), open_net()]) { seen.insert(opened, true); }
+    return seen.length() as i32 - 3;
+}
 ```
 
 A file is read when a line that is chosen names it, and one that no such line names is not read at all: what is wrong in it is not said, and it may be missing. Where a line that is chosen names no module, or a name the module does not offer, that is refused as in the file (`E0500`, `E0502`), with where the code comes from. A name that only a branch which was not chosen imports is refused where it is used, with a note at that branch.

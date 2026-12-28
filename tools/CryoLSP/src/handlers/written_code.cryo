@@ -1,0 +1,124 @@
+///! The kind of code a name stands for where nothing has checked it: in a
+///! macro's body, which is checked where it is pasted, and in a `#for`, whose
+///! name has a type of its own in each pass.  What is written says it: the
+///! kind a parameter is declared with, and what is asked of it from there.
+namespace lsp::handlers::written_code;
+
+import compiler::analysis::{ Analysis, Target };
+import compiler::ast::{
+    AskedOfCode, CodeFunction, CodePass, DeclarationNode, ExpressionNode, ExprKind,
+    MemberAccessExpr, Node, TypeAnnotation, VarDecl,
+};
+import compiler::diag::{ SourceSpan };
+import compiler::names::{ SymbolID };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ TypeRef };
+import compiler::types::type_base;
+
+import lsp::handlers::identity::{ Locator };
+
+
+type struct WrittenCode {
+    ctx: CompilationContext*;
+
+    /// The type of the code that the binding `s` stands for; invalid where what is
+    /// written does not say it is code.
+    static of_binding(ctx: CompilationContext*, s: SymbolID) -> TypeRef {
+        const code: WrittenCode = WrittenCode { ctx: ctx };
+        return code.bound(s);
+    }
+
+    /// What can be asked of a value of type `ty`: nothing where that is no piece of
+    /// code.
+    static asked_of(ctx: CompilationContext*, ty: TypeRef) -> [AskedOfCode] {
+        const held: type_base::Type* = ctx.type_arena.lookup(Analysis::of(ctx).carrier(ty));
+        if (held == null) { return []; }
+        return match (held.code_kind()) {
+            Option::Some(kind) => { AskedOfCode::of(kind) }
+            Option::None if (held.code_kind_of_each().is_some()) => { AskedOfCode::of_row() }
+            Option::None       => { [] }
+        };
+    }
+
+    /// The type of one element of `row`, a row of code or any other slice; invalid
+    /// for a value of any other type.
+    static element_of(ctx: CompilationContext*, row: TypeRef) -> TypeRef {
+        const held: TypeRef = Analysis::of(ctx).carrier(row);
+        const element: TypeRef = ctx.type_arena.slice_element(held);
+        if (element.is_valid()) { return element; }
+        const type_: type_base::Type* = ctx.type_arena.lookup(held);
+        if (type_ == null) { return TypeRef::invalid(); }
+        return match (type_.code_kind_of_each()) {
+            Option::Some(kind) => { ctx.type_arena.get_code(kind, false) }
+            Option::None       => { TypeRef::invalid() }
+        };
+    }
+
+private:
+    bound(&this, s: SymbolID) -> TypeRef {
+        const at: SourceSpan = this.ctx.resolver.get_symbol(s).declaring_span;
+        const module_index: i64 = if (at.start_line == 0) { -1 } else { this.ctx.module_graph.find_module_by_path(at.file) };
+        if (module_index < 0) { return TypeRef::invalid(); }
+        const at_name: Node? = Locator::node_at(this.ctx, this.ctx.module_graph.get_module_ast(module_index as u32), at.start_line, at.start_col);
+        return match (at_name) {
+            Option::Some(Node::Stmt(loop_)) if (loop_.as_for_in() != null) => { WrittenCode::element_of(this.ctx, this.value(loop_.as_for_in().collection)) }
+            Option::Some(node) if (DeclarationNode::var_of(node.as_decl()) != null) => { this.declared(DeclarationNode::var_of(node.as_decl())) }
+            _                                                                       => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type of the code `variable` is declared to take, or is given.
+    declared(&this, variable: VarDecl*) -> TypeRef {
+        match (variable.code_kind()) {
+            Option::Some(kind) => {
+                const is_several: boolean = match (*variable.type_annotation) {
+                    TypeAnnotation::Several(_) => { true }
+                    _                          => { false }
+                };
+                return if (is_several) { this.ctx.type_arena.get_row_of_code(kind) } else { this.ctx.type_arena.get_code(kind, false) };
+            }
+            Option::None       => { }
+        }
+        return this.value(variable.initializer);
+    }
+
+    /// The type of `written`, a name or what is asked of one; invalid for any other
+    /// expression.
+    value(&this, written: ExpressionNode*) -> TypeRef {
+        if (written == null) { return TypeRef::invalid(); }
+        return match (written.kind) {
+            ExprKind::Identifier(_)        => {
+                match (Analysis::of(this.ctx).name_target(written, null)) {
+                    Target::Local(s) => {
+                        const checked: TypeRef = Analysis::of(this.ctx).binding_type(s);
+                        if (checked.is_valid()) { checked } else { this.bound(s) }
+                    }
+                    _                => { TypeRef::invalid() }
+                }
+            }
+            ExprKind::MemberAccess(member) => { this.answer(member) }
+            ExprKind::ArrayAccess(indexed) => { WrittenCode::element_of(this.ctx, this.value(indexed.array)) }
+            ExprKind::Call(call)           => {
+                match (call.callee.kind) {
+                    ExprKind::MemberAccess(member) => { this.answer(member) }
+                    ExprKind::Identifier(name)     => {
+                        match (CodeFunction::named(this.ctx.intern_table.resolve(name.name))) {
+                            Option::Some(question) => { this.ctx.type_arena.get_row_of_code(CodeFunction::gives(question)) }
+                            Option::None           => { TypeRef::invalid() }
+                        }
+                    }
+                    _                              => { TypeRef::invalid() }
+                }
+            }
+            _                              => { TypeRef::invalid() }
+        };
+    }
+
+    answer(&this, member: MemberAccessExpr*) -> TypeRef {
+        const name: string = member.member.text(this.ctx.intern_table, CodePass::as_written());
+        return match (AskedOfCode::named(&WrittenCode::asked_of(this.ctx, this.value(member.object)), name)) {
+            Option::Some(asked) => { this.ctx.type_arena.get_answer(asked.answer) }
+            Option::None        => { TypeRef::invalid() }
+        };
+    }
+}

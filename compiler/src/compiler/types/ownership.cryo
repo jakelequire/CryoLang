@@ -28,6 +28,7 @@
 
 namespace compiler::types::ownership;
 
+import compiler::diag::{ SourceSpan };
 import compiler::types::{
     ArrayType, EnumType, EnumVariantInfo, FieldInfo, GenericRegistry, InstantiatedType, OptionalType, StructType, TemplateEntry, TemplateKind, TupleType, Type,
     TypeAliasType, TypeArena, TypeKind, TypeRef, TypeSubstitution,
@@ -37,20 +38,37 @@ import compiler::utils::{ OrderedJobs };
 import std::sync::atomic::{ Atomic, MemoryOrder };
 
 
-/// What owning says of each type asked about so far.  Kept from when every
-/// generic instance is made, after which no answer changes.
+/// A type of which code that ran while the program was put together was told that
+/// it has nothing to release.
+type struct EarlyRelease {
+    held: TypeRef;
+    /// The code that asked for the run.
+    span: SourceSpan;
+}
+
+/// What owning says of each type asked about so far.  An answer holds until one
+/// more `Drop` is implemented, which nothing does once every generic instance is
+/// made.
 type struct OwnershipAnswers {
     private arena:    mut TypeArena*;
     private registry: GenericRegistry*;
     private intern:   mut InternTable*;
     /// By `TypeRef::key`: 0 for one not asked about, else 1, with 2 added
-    /// for a `Copy` type, 4 for one with something to release and 8 for one
-    /// that names a type parameter, of which neither is known.  Jobs that ask
-    /// about one type at the same time each find the same.
+    /// for a `Copy` type, 4 for one with something to release, 8 for one
+    /// that names a type parameter, of which neither is known, and 16 for one
+    /// that is among `early`.  Jobs that ask about one type at the same time each
+    /// find the same.
     private answers:  [Atomic<u8>];
+    /// How many implementations of `Drop` there were for `answers`.
+    private drops:    i64;
+
+    /// The code that asked for what runs now, while not all of the program is
+    /// declared, and what such code was told that one more `Drop` may change.
+    asked_by: Option<SourceSpan>;
+    early:    [EarlyRelease];
 
     static new(arena: mut TypeArena*, registry: GenericRegistry*, intern: mut InternTable*) -> OwnershipAnswers {
-        return OwnershipAnswers { arena: arena, registry: registry, intern: intern, answers: [] };
+        return OwnershipAnswers { arena: arena, registry: registry, intern: intern, answers: [], drops: 0, asked_by: Option::None, early: [] };
     }
 
     is_copy(mut &this, t: TypeRef) -> boolean { return (this.of(t) & 2) != 0; }
@@ -61,6 +79,11 @@ type struct OwnershipAnswers {
     is_open(mut &this, t: TypeRef) -> boolean { return (this.of(t) & 8) != 0; }
 
     private of(mut &this, t: TypeRef) -> u8 {
+        if (this.drops != this.registry.drops) {
+            OrderedJobs::take_turn();
+            this.answers.clear();
+            this.drops = this.registry.drops;
+        }
         const at: i64 = t.key() as i64;
         if (at >= this.answers.length()) {
             OrderedJobs::take_turn();
@@ -74,6 +97,15 @@ type struct OwnershipAnswers {
             if (OwnershipQuery::needs_drop(this.arena, this.registry, this.intern, t)) { answer |= 4; }
             if (this.arena.contains_generic_param(t)) { answer |= 8; }
             this.answers[at].store(answer, MemoryOrder::Relaxed);
+        }
+        if ((answer & 20) == 0) {
+            match (this.asked_by) {
+                Option::Some(span) => {
+                    this.early.push(EarlyRelease { held: t, span: span });
+                    this.answers[at].store(answer | 16, MemoryOrder::Relaxed);
+                }
+                Option::None       => { }
+            }
         }
         return answer;
     }
@@ -560,7 +592,14 @@ type struct OwnershipQuery {
     // drop and NOT also recurse into the fields (which would double-free).
     static needs_drop(arena: mut TypeArena*, registry: GenericRegistry*,
                       intern: mut InternTable*, ty: TypeRef) -> boolean {
-        return OwnershipQuery::needs_drop_at_depth(arena, registry, intern, ty, 0);
+        return OwnershipQuery::released_in(arena, registry, intern, ty).is_some();
+    }
+
+    /// The type of the first part of a value of type `ty`, or `ty`, whose release
+    /// is its own; none where `needs_drop` is not so.
+    static released_in(arena: mut TypeArena*, registry: GenericRegistry*,
+                       intern: mut InternTable*, ty: TypeRef) -> Option<TypeRef> {
+        return OwnershipQuery::released_at_depth(arena, registry, intern, ty, 0);
     }
 
     /// True when a value of `ty` has no room to store an address, so it
@@ -695,13 +734,13 @@ type struct OwnershipQuery {
         return true;
     }
 
-    static needs_drop_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
+    private static released_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
                                intern: mut InternTable*, ty: TypeRef,
-                               depth: i32) -> boolean {
-        if (depth >= 32) { return false; }
-        if (arena == null) { return false; }
+                               depth: i32) -> Option<TypeRef> {
+        if (depth >= 32) { return Option::None; }
+        if (arena == null) { return Option::None; }
         const t: Type* = arena.lookup(ty);
-        if (t == null) { return false; }
+        if (t == null) { return Option::None; }
         const k: TypeKind = t.kind;
 
         // Scalars and address-sized handles never own their referent.
@@ -711,28 +750,28 @@ type struct OwnershipQuery {
             k == TypeKind::String  || k == TypeKind::Never ||
             k == TypeKind::Pointer || k == TypeKind::Reference ||
             k == TypeKind::Function) {
-            return false;
+            return Option::None;
         }
 
         // Self-contained: the parts are not asked.
         if (OwnershipQuery::releases_itself(arena, registry, intern, ty)) {
-            return true;
+            return Option::Some(ty);
         }
 
         if (k == TypeKind::Array) {
             const at: ArrayType* = t.as_array();
             // A fixed array `[E; N]` drops if its element does.
-            return OwnershipQuery::needs_drop_at_depth(arena, registry, intern,
+            return OwnershipQuery::released_at_depth(arena, registry, intern,
                                                        at.element, depth + 1);
         }
         if (k == TypeKind::Optional) {
             const ot: OptionalType* = t.as_optional();
-            return OwnershipQuery::needs_drop_at_depth(arena, registry, intern,
+            return OwnershipQuery::released_at_depth(arena, registry, intern,
                                                        ot.wrapped, depth + 1);
         }
         if (k == TypeKind::Tuple) {
             const tt: TupleType* = t.as_tuple();
-            return OwnershipQuery::any_needs_drop(arena, registry, intern,
+            return OwnershipQuery::released_in_any(arena, registry, intern,
                                                   tt.elements, depth + 1);
         }
         if (k == TypeKind::Struct) {
@@ -741,78 +780,75 @@ type struct OwnershipQuery {
             // is unknown).  Any user-written `drop` was already handled above
             // and returned true; here a union owns nothing droppable.
             if (st.is_union) {
-                return false;
+                return Option::None;
             }
-            return OwnershipQuery::any_field_needs_drop(arena, registry, intern,
+            return OwnershipQuery::released_in_fields(arena, registry, intern,
                                                         st.fields, depth + 1);
         }
         if (k == TypeKind::Enum) {
             const et: EnumType* = t.as_enum();
-            return OwnershipQuery::any_variant_needs_drop(arena, registry, intern,
+            return OwnershipQuery::released_in_variants(arena, registry, intern,
                                                           et.variants, depth + 1);
         }
         if (k == TypeKind::TypeAlias) {
             const al: TypeAliasType* = t.as_alias();
-            if (!al.target.is_valid()) { return false; }
-            return OwnershipQuery::needs_drop_at_depth(arena, registry, intern,
+            if (!al.target.is_valid()) { return Option::None; }
+            return OwnershipQuery::released_at_depth(arena, registry, intern,
                                                        al.target, depth + 1);
         }
         if (k == TypeKind::InstantiatedType) {
             const inst: InstantiatedType* = t.as_instantiated();
             if (inst.has_resolved_type()) {
-                return OwnershipQuery::needs_drop_at_depth(arena, registry, intern,
+                return OwnershipQuery::released_at_depth(arena, registry, intern,
                                                            inst.resolved_type, depth + 1);
             }
-            if (OwnershipQuery::instance_of_union(registry, inst)) { return false; }
+            if (OwnershipQuery::instance_of_union(registry, inst)) { return Option::None; }
             match (OwnershipQuery::instance_components(arena, registry, inst)) {
                 Option::Some(components) => {
-                    return OwnershipQuery::any_needs_drop(arena, registry, intern, &components, depth + 1);
+                    return OwnershipQuery::released_in_any(arena, registry, intern, &components, depth + 1);
                 }
-                Option::None => { return false; }
+                Option::None => { return Option::None; }
             }
         }
         // Generic params, traits, templates, error placeholders: not a
         // concrete droppable value position.
-        return false;
+        return Option::None;
     }
 
-    /// True when any element type in `tys` needs drop.
-    static any_needs_drop(arena: mut TypeArena*, registry: GenericRegistry*,
+    /// The first part to release among values of the types `tys`.
+    private static released_in_any(arena: mut TypeArena*, registry: GenericRegistry*,
                           intern: mut InternTable*, tys: &[TypeRef],
-                          depth: i32) -> boolean {
+                          depth: i32) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < tys.length(); i++) {
-            if (OwnershipQuery::needs_drop_at_depth(arena, registry, intern,
-                                                    tys[i], depth)) {
-                return true;
-            }
+            const part: Option<TypeRef> = OwnershipQuery::released_at_depth(arena, registry, intern,
+                                                    tys[i], depth);
+            if (part.is_some()) { return part; }
         }
-        return false;
+        return Option::None;
     }
 
-    /// True when any field's type needs drop.
-    static any_field_needs_drop(arena: mut TypeArena*, registry: GenericRegistry*,
+    /// The first part to release among `fields`.
+    private static released_in_fields(arena: mut TypeArena*, registry: GenericRegistry*,
                                 intern: mut InternTable*, fields: &[FieldInfo],
-                                depth: i32) -> boolean {
+                                depth: i32) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < fields.length(); i++) {
-            if (OwnershipQuery::needs_drop_at_depth(arena, registry, intern,
-                                                    fields[i].field_type, depth)) {
-                return true;
-            }
+            const part: Option<TypeRef> = OwnershipQuery::released_at_depth(arena, registry, intern,
+                                                    fields[i].field_type, depth);
+            if (part.is_some()) { return part; }
         }
-        return false;
+        return Option::None;
     }
 
-    /// True when any variant payload type needs drop.
-    static any_variant_needs_drop(arena: mut TypeArena*, registry: GenericRegistry*,
+    /// The first part to release among what `variants` hold.
+    private static released_in_variants(arena: mut TypeArena*, registry: GenericRegistry*,
                                   intern: mut InternTable*, variants: &[EnumVariantInfo],
-                                  depth: i32) -> boolean {
+                                  depth: i32) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < variants.length(); i++) {
-            if (OwnershipQuery::any_needs_drop(arena, registry, intern,
-                                               variants[i].payload_types, depth)) {
-                return true;
-            }
+            const part: Option<TypeRef> = OwnershipQuery::released_in_any(arena, registry, intern,
+                                               variants[i].payload_types, depth);
+            if (part.is_some()) { return part; }
         }
-        return false;
+        return Option::None;
     }
 
     /// Whether the release of a value of type `ty` is the type's own, whatever

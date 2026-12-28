@@ -353,6 +353,47 @@ implement struct Parser {
         return program;
     }
 
+    /// Refuse and pass over what stands at the cursor among declarations where
+    /// it is what a macro or an attribute is, written with marks that mean
+    /// nothing: `name! twice { ... }` or `@name(...)`.
+    private refuse_other_mark(mut &this) -> boolean {
+        const first: Token = this.current();
+        const is_attribute: boolean = first.kind == TokenType::At && this.peek_at(1).kind == TokenType::Identifier;
+        const opens: TokenType = this.peek_at(3).kind;
+        const is_macro: boolean = first.kind == TokenType::Identifier && this.peek_at(1).kind == TokenType::Exclaim && this.peek_at(2).kind == TokenType::Identifier
+            && (opens == TokenType::LBrace || opens == TokenType::LParen);
+        if (!is_attribute && !is_macro) { return false; }
+        this.error_count += 1;
+        const name: string = this.peek_at(if (is_macro) { 2 } else { 1 }).lexeme;
+        this.advance();
+        this.advance();
+        if (is_macro) {
+            const head: SourceSpan = this.span_from(first);
+            this.advance();
+            while (this.check(TokenType::LParen) || this.check(TokenType::LBrace)) { this.pass_group(); }
+            this.match_tok(TokenType::Semicolon);
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "a macro is declared with the word `macro`");
+            this.ctx.diagnostics.emit(refusal.at_with_label(head, "declares nothing")
+                .help(f"write its parameters with their types, and its code in braces: `macro {name}(value: i32) {{ ... }}`"));
+            return true;
+        }
+        if (this.check(TokenType::LParen)) { this.pass_group(); }
+        const whole: SourceSpan = this.span_from(first);
+        const mark: SourceSpan = this.span_from_token(first);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, "an attribute is written between `![` and `]`");
+        this.ctx.diagnostics.emit(refusal.at_with_label(whole, f"no attribute with `@`").suggest(Suggestion::multipart(
+            [SuggestionPart::new(mark, "!["), SuggestionPart::new(whole.end_point(), "]")], f"write `![{name}]`", Applicability::MachineApplicable)));
+        return true;
+    }
+
+    /// Refuse the `!` at the cursor, after the name an `import` brings in.
+    private refuse_mark_in_import(mut &this) -> void {
+        this.error_count += 1;
+        const mark: SourceSpan = this.span_from_token(this.advance());
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "an import names a macro without its `!`");
+        this.ctx.diagnostics.emit(refusal.at_with_label(mark, "only a call has it").suggest(Suggestion::machine_applicable(mark, "", "remove the `!`")));
+    }
+
     /// Parse the items of a file, or of the braces of a form when `in_braces`:
     /// declarations, loose directives, `asm` blocks and static assertions.
     parse_items(mut &this, in_braces: boolean) -> [Node] {
@@ -413,6 +454,8 @@ implement struct Parser {
                 }
                 continue;
             }
+
+            if (this.refuse_other_mark()) { continue; }
 
             if (this.at_unmarked_form()) {
                 if (previous_item_failed) { this.parse_statement(); } else { this.refuse_unmarked_form(ListKind::Items); }
@@ -2495,6 +2538,7 @@ implement struct Parser {
                         item_alias_span = renamed.1;
                     }
                     imp.add_specific_import(item.0, item_alias, item.1, item_alias_span);
+                    if (this.check(TokenType::Exclaim)) { this.refuse_mark_in_import(); }
                     if (!this.match_tok(TokenType::Comma)) { break; }
                 }
                 this.consume(TokenType::RBrace, "`}`");
