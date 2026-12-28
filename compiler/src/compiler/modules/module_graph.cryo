@@ -52,7 +52,7 @@ private type struct FilePathLetters {
     at:   i64;
 
     next(mut &this) -> Option<u8> {
-        while ((this.at == 0 || FilePathLetters::separates(this.path[this.at - 1])) && this.at < this.path.length() && this.path[this.at] == '.'
+        while (this.at < this.path.length() && (this.at == 0 || FilePathLetters::separates(this.path[this.at - 1])) && this.path[this.at] == '.'
                 && (this.at + 1 == this.path.length() || FilePathLetters::separates(this.path[this.at + 1]))) {
             this.at += 2;
         }
@@ -1013,11 +1013,6 @@ public:
         return out;
     }
 
-    /// Record what the module at `idx` can see through its imports.
-    set_visible_modules(mut &this, idx: i64, visible: [ModulePath]) -> void {
-        this.modules[idx].visible = visible;
-    }
-
     /// The module the `module` line of module `m` whose path starts
     /// at `line`:`col` names; none for any other position.
     submodule_written_at(&this, m: ModulePath, line: u32, col: u32) -> ModulePath {
@@ -1290,17 +1285,18 @@ public:
     /// when discovery has finished and the graph holds every module an edge
     /// can name.  A recorded namespace the graph holds no module for names
     /// nothing.
-    resolve_edges(mut &this) -> void {
-        for (mut i: i64 = 0; i < this.modules.length(); i++) {
+    resolve_edges(mut &this, from: i64) -> void {
+        const none: [ModulePath] = [];
+        for (mut i: i64 = from; i < this.modules.length(); i++) {
             // A module is no dependency of its own: `import A::{ X };` records
             // the parent path `A`, so a file whose own namespace is `A` would
             // gain an unsatisfiable self-edge and be reported as a cycle
             // ("blocked by itself").  The edge orders nothing, and the brace
             // items are recorded separately as visibility edges.  A module
             // re-exporting itself is dropped for the same reason.
-            this.modules[i].dependencies = this.modules_of(&this.modules[i].written_dependencies, i, false);
-            this.modules[i].imported_namespaces = this.modules_of(&this.modules[i].written_imported, -1, true);
-            this.modules[i].submodules = this.modules_of(&this.modules[i].written_submodules, -1, true);
+            this.modules[i].dependencies = this.modules_of(&this.modules[i].written_dependencies, &none, i, false);
+            this.modules[i].imported_namespaces = this.modules_of(&this.modules[i].written_imported, &none, -1, true);
+            this.modules[i].submodules = this.modules_of(&this.modules[i].written_submodules, &none, -1, true);
             mut sites: [SubmoduleSite] = [];
             for (mut k: i64 = 0; k < this.modules[i].written_submodules.length(); k++) {
                 const m: ModulePath = this.edge_module(&this.modules[i].written_submodules[k]);
@@ -1314,13 +1310,84 @@ public:
             }
             this.modules[i].submodule_sites = sites;
             this.modules[i].written_submodule_at = [];
-            this.modules[i].reexports = this.modules_of(&this.modules[i].written_reexports, i, true);
+            this.modules[i].reexports = this.modules_of(&this.modules[i].written_reexports, &none, i, true);
             this.modules[i].written_dependencies = [];
             this.modules[i].written_imported = [];
             this.modules[i].written_submodules = [];
             this.modules[i].written_reexports = [];
         }
         this.record_module_reach();
+    }
+
+    /// Have the module at `index` stand as `written` says to the modules that lines
+    /// name which code left in it.  What one of them depends on it for, it cannot wait
+    /// for: that module it only sees, as it does in any other cycle of imports.
+    add_edges(mut &this, index: i64, written: &ModuleInfo) -> void {
+        const module_: mut ModuleInfo* = &this.modules[index];
+        for (named in this.modules_of(&written.written_dependencies, &module_.dependencies, index, true)) {
+            if (!this.leads_to(this.find_module_index(named), index)) {
+                module_.dependencies.push(named);
+            } else {
+                if (!module_.imported_namespaces.contains(&named)) { module_.imported_namespaces.push(named); }
+            }
+        }
+        module_.imported_namespaces.append(&this.modules_of(&written.written_imported, &module_.imported_namespaces, -1, true));
+        module_.reexports.append(&this.modules_of(&written.written_reexports, &module_.reexports, index, true));
+    }
+
+    /// Whether the module at `from` depends on the one at `to`, directly or through
+    /// others, before any order is computed.
+    private leads_to(&this, from: i64, to: i64) -> boolean {
+        mut reached: [i64] = [from];
+        for (mut at: i64 = 0; at < reached.length(); at++) {
+            if (reached[at] == to) { return true; }
+            for (named in this.modules[reached[at]].dependencies.iter().chain(this.modules[reached[at]].implicit_dependencies.iter())) {
+                const next: i64 = this.find_module_index(named);
+                if (next >= 0 && !reached.contains(&next)) { reached.push(next); }
+            }
+        }
+        return false;
+    }
+
+    /// Give each module the modules it sees: those its lines name, and what each of
+    /// those passes on (`imports`).
+    find_visible_modules(mut &this) -> void {
+        // Modules carrying at least one `export`.  Collected once so the closure
+        // below scans only re-exporters instead of the whole graph per visible
+        // namespace; on a program that writes no `export` this list is empty and
+        // the closure costs nothing.
+        mut reexporters: [i64] = [];
+        for (mut i: i64 = 0; i < this.modules.length(); i++) { if (!this.modules[i].reexports.is_empty()) { reexporters.push(i); } }
+        for (mut i: i64 = 0; i < this.modules.length(); i++) {
+            const own: ModulePath = this.modules[i].path();
+            // What a module can SEE is its dependency edges PLUS the brace-list
+            // items, which are deliberately not dependencies (they would create
+            // false cycles in `compute_order`); with only `dependencies`, a
+            // module would not reach what its brace items name.
+            mut visible: [ModulePath] = [];
+            visible.append(&this.modules[i].dependencies);
+            visible.append(&this.modules[i].imported_namespaces);
+            // Re-export closure: importing a module grants what that module
+            // re-exports, and what THAT one re-exports, without limit.
+            //
+            // `visible` is both the worklist and the visited set - a namespace
+            // already present is never appended again - which is what terminates
+            // the walk.  It cannot terminate on the graph being acyclic, because
+            // mutual re-export is legal by design.
+            //
+            // Every file sharing a namespace is consulted, not the first match:
+            // a namespace can span files, and whichever the graph enumerated
+            // first would depend on the order of a directory.
+            for (mut at: i64 = 0; at < visible.length(); at++) {
+                for (exporter in reexporters.iter()) {
+                    if (this.modules[exporter].path() != visible[at]) { continue; }
+                    for (passed_on in this.modules[exporter].reexports.iter()) {
+                        if (passed_on != own && !visible.contains(&passed_on)) { visible.push(passed_on); }
+                    }
+                }
+            }
+            this.modules[i].visible = visible;
+        }
     }
 
     /// Record each module's reach on its definition: internal to its package
@@ -1343,24 +1410,14 @@ public:
     /// The modules a recorded list of namespaces names, in order; one the
     /// graph holds no module for is left out.  The module at index `except`
     /// (-1 for none) is left out, and with `once` a module recorded twice
-    /// appears once, where it was first recorded - both judged by the module,
-    /// after the namespace is resolved.
-    modules_of(&this, written: &[RecordedEdge], except: i64, once: boolean) -> [ModulePath] {
+    /// appears once, where it was first recorded, and one of `held` not at all -
+    /// each judged by the module, after the namespace is resolved.
+    modules_of(&this, written: &[RecordedEdge], held: &[ModulePath], except: i64, once: boolean) -> [ModulePath] {
         mut out: [ModulePath] = [];
-        mut seen: [i64] = [];
         for (mut i: i64 = 0; i < written.length(); i++) {
             const m: ModulePath = this.edge_module(&written[i]);
             if (!m.is_valid()) { continue; }
-            const idx: i64 = this.find_module_index(m);
-            if (idx == except) { continue; }
-            if (once) {
-                mut dup: boolean = false;
-                for (mut k: i64 = 0; k < seen.length(); k++) {
-                    if (seen[k] == idx) { dup = true; break; }
-                }
-                if (dup) { continue; }
-                seen.push(idx);
-            }
+            if (this.find_module_index(m) == except || (once && (held.contains(&m) || out.contains(&m)))) { continue; }
             out.push(m);
         }
         return out;
@@ -1733,7 +1790,6 @@ public:
     }
 
 
-
     // Free helper for topological sort (avoids method-in-complex-function issues)
 
     /// Check if a value is in the order array (linear scan).
@@ -1766,4 +1822,3 @@ public:
         return true;
     }
 }
-

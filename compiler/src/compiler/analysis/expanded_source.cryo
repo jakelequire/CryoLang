@@ -15,8 +15,8 @@ namespace compiler::analysis::expanded_source;
 
 import compiler::ast::{
     annotation_span, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
-    CompileTimeForm, DeclarationNode, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
-    FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl,
+    CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumPattern, ExpressionNode, ExprKind, ExprStmt,
+    FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImportDecl, InsertionExpr, LambdaExpr, LoopStmt, MacroDecl,
     MatchArmNode, MatchExpr, MatchStmt, MethodDecl, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
     ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructExpr, TypeAnnotation, UnaryExpr, VarDecl, Walk, WhileStmt, WrittenName,
     WrittenPath,
@@ -30,12 +30,13 @@ import compiler::hir::{
     HirSiteId, HirStanding, HirWrittenSite, NamesRead,
 };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
+import compiler::names::{ DefId, InternTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ CalledMacro, MacroArgument, MacroCall };
 import compiler::typeck::{ Adjustment, AdjustmentStep, CapturedValue, CodeValue, CompilationContext, PastedPiece, TypeckResults };
 import compiler::types::{ CompileTimeValue, ResolutionContext, TypeArena, TypeKind, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::cmp::{ Ordering };
@@ -227,6 +228,8 @@ type struct ExpandedSource {
     /// The items around what is filled in for which it is known what `$` inserts in
     /// them as a name.
     named:     [FormEntries*];
+    /// Each entry that an import of the text has in its braces, after its module.
+    imported:  HashSet<String>;
 
     /// The text of the file `written` is the tree of, in the checked program
     /// of `ctx`, with its macro calls filled in.
@@ -257,14 +260,32 @@ type struct ExpandedSource {
             ctx: ctx, file: file, names: names, asked: asked, codes: [FilledCode::of_file()],
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
             pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
-            texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [],
+            texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [], imported: HashSet::<String>::new(),
         };
     }
 
     private pieces_of(mut &this, written: ProgramNode*) -> [TextPiece] {
         mut filler: CodeFiller = CodeFiller::over(&this as mut ExpandedSource*, this.file, CodePlace::of_file(), Option::None);
+        for (each in written.statements.iter()) {
+            match (each) {
+                Node::Decl(d) => { match (d.kind) { DeclKind::Import(line) => { this.import_once(line); } _ => { } } }
+                _             => { }
+            }
+        }
         filler.walk_program(written);
         return filler.edited(0, filler.text.source.length());
+    }
+
+    /// The entries of `line` that no import of the text has so far, which it has
+    /// from now on.
+    import_once(mut &this, line: ImportDecl*) -> [String] {
+        mut left: [String] = [];
+        const intern: InternTable* = this.ctx.intern_table;
+        for (mut i: i64 = 0; i < line.specific_imports.length(); i++) {
+            const entry: String = line.entry_text(i, intern);
+            if (this.imported.insert(f"{intern.resolve(line.module_path)}::{entry}")) { left.push(entry); }
+        }
+        return left;
     }
 
     private static decided_places(lowering: &HirLowering) -> HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher> {
@@ -1873,6 +1894,24 @@ implement trait Walk for CodeFiller {
             for (directive in d.attached_directives.iter()) { if (this.is_written_here(directive)) { this.replace(&directive.span, ""); } }
         }
         return true;
+    }
+
+    /// Code may import what the file has, or what the same code imported before, and
+    /// a file may not say so twice.
+    walk_import(mut &this, d: DeclarationNode*, n: ImportDecl*) -> void {
+        if (this.entries_at.has_location() && !this.is_template) {
+            const line: ImportDecl* = ImportDecl::read_in(n, this.place.nodes, this.program.ctx.intern_table);
+            const left: [String] = this.program.import_once(line);
+            if (left.length() < line.specific_imports.length()) {
+                const word: string = if (line.is_export) { "export" } else { "import" };
+                const entries: String = left.join(Str::new(", "));
+                this.put(this.start(&d.span), this.statement_end(&d.span), if (left.is_empty()) { [] } else {
+                    [TextPiece::Text(f"{word} {this.name_text(line.module_path)}::{{ {entries} }};".into_raw())]
+                });
+                return;
+            }
+        }
+        ImportDecl::walk_children(n, this);
     }
 
     walk_associated_type_binding(mut &this, n: AssociatedTypeBinding*) -> void {

@@ -20,7 +20,7 @@ import compiler::ast::{
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::fmt;
-import compiler::names::{ LangItem, Res, ResBase, ResSlot, SymbolStr };
+import compiler::names::{ InternTable, LangItem, Res, ResBase, ResSlot, SymbolStr };
 import compiler::modules::{ ModulePath };
 import compiler::utils::{ Keyword };
 
@@ -942,6 +942,23 @@ implement trait Allocate for struct IntrinsicDecl {
 }
 
 
+/// Where a name stands in an `import` or `export` line.
+type enum NameInLine with [Eq] {
+    /// In its path, by position.
+    Segment(i64);
+    /// In its braces: an entry, and the name after its `as`.
+    Entry(i64);
+    EntryAlias(i64);
+    /// After the `as` of the path.
+    Alias;
+}
+
+/// A name of such a line that `$` inserts.
+type struct InsertedInLine {
+    place: NameInLine;
+    name:  WrittenName;
+}
+
 /// `import M;`, `import M::{ a, b as c };`, `import M::*;`, `import A::B as
 /// C;`, and the same forms written `export`.
 type struct ImportDecl {
@@ -986,6 +1003,10 @@ type struct ImportDecl {
     /// new name written down at neither end.
     is_export: boolean;
 
+    /// Each name of the line that `$` inserts.  Every list above holds an empty name
+    /// in its place: what it is, `read_in` says.
+    inserted: [InsertedInLine];
+
     /// `import A::B as C;`: the one entry was written as the path's last
     /// segment rather than in braces, so the path names either an item `B`
     /// of the module `A` or the module `A::B`, and naming both is refused.
@@ -1004,11 +1025,83 @@ type struct ImportDecl {
             path_segments:          [],
             path_segment_spans:     [],
             is_export:              false,
+            inserted:               [],
             path_entry:             false,
         };
     }
 
     has_alias(&this) -> boolean { return !this.alias.is_empty(); }
+
+    /// `line` as it is in `pass`, which says what each name is that `$` inserts.
+    static read_in(line: ImportDecl*, pass: CodePass, intern: mut InternTable*) -> ImportDecl* {
+        if (line.inserted.is_empty()) { return line; }
+        const read: mut ImportDecl* = ImportDecl::new(SymbolStr::empty(), line.style);
+        read.is_export = line.is_export;
+        read.path_entry = line.path_entry;
+        read.alias = line.name_at(NameInLine::Alias, line.alias, pass);
+        mut path: String = String::new();
+        for (mut i: i64 = 0; i < line.path_segments.length(); i++) {
+            const segment: SymbolStr = line.name_at(NameInLine::Segment(i), line.path_segments[i], pass);
+            if (i > 0) { path.append("::"); }
+            path.append(intern.resolve(segment));
+            read.add_path_segment(segment, line.path_segment_spans[i]);
+        }
+        read.module_path = intern.intern(path.as_str());
+        for (mut i: i64 = 0; i < line.specific_imports.length(); i++) {
+            read.add_specific_import(line.name_at(NameInLine::Entry(i), line.specific_imports[i], pass),
+                line.name_at(NameInLine::EntryAlias(i), line.specific_aliases[i], pass), line.specific_spans[i], line.specific_alias_spans[i]);
+        }
+        return read;
+    }
+
+    static walk_children<V>(n: ImportDecl*, v: mut &V) -> void where V: Walk {
+        for (inserted in n.inserted.iterate_references()) { v.walk_name(&inserted.name); }
+    }
+
+    /// Its path, to show: a name that `$` inserts as it is written.
+    written_path(&this, intern: InternTable*) -> String {
+        if (this.inserted.is_empty()) { return String::from(intern.resolve(this.module_path)); }
+        mut path: String = String::new();
+        for (mut i: i64 = 0; i < this.path_segments.length(); i++) {
+            if (i > 0) { path.append("::"); }
+            mut segment: string = intern.resolve(this.path_segments[i]);
+            for (made in this.inserted.iterate_references()) { if (made.place == NameInLine::Segment(i)) { segment = made.name.text(intern, CodePass::as_written()); } }
+            path.append(segment);
+        }
+        return path;
+    }
+
+    /// The name at `place`, which is `spelled` where `$` does not insert it.
+    private name_at(&this, place: NameInLine, spelled: SymbolStr, pass: CodePass) -> SymbolStr {
+        for (inserted in this.inserted.iterate_references()) { if (inserted.place == place) { return inserted.name.spelling(pass); } }
+        return spelled;
+    }
+
+    /// Whether `pass` says what each name is that `$` inserts.
+    is_known(&this, pass: CodePass) -> boolean {
+        return this.inserted.iterate_references().all((inserted: &InsertedInLine) -> boolean { return inserted.name.known(pass).is_some(); });
+    }
+
+    /// The entry `i` of its braces, as it is written there.
+    entry_text(&this, i: i64, intern: InternTable*) -> String {
+        const name: string = intern.resolve(this.specific_imports[i]);
+        return if (this.specific_aliases[i].is_empty()) { String::from(name) } else { f"{name} as {intern.resolve(this.specific_aliases[i])}" };
+    }
+
+    /// Each name that the line brings in and where it is written; none for `*`, which
+    /// brings in whatever the module offers.
+    names_brought_in(&this) -> [(SymbolStr, SourceSpan)] {
+        mut names: [(SymbolStr, SourceSpan)] = [];
+        for (mut i: i64 = 0; i < this.specific_imports.length(); i++) {
+            const is_renamed: boolean = !this.specific_aliases[i].is_empty();
+            names.push(if (is_renamed) { (this.specific_aliases[i], this.specific_alias_spans[i]) } else { (this.specific_imports[i], this.specific_spans[i]) });
+        }
+        if (this.style == ImportStyle::Module) {
+            const last: i64 = this.path_segments.length() - 1;
+            names.push((if (this.has_alias()) { this.alias } else { this.path_segments[last] }, this.path_segment_spans[last]));
+        }
+        return names;
+    }
 
     add_specific_import(mut &this, name: SymbolStr, alias: SymbolStr,
                         span: SourceSpan, alias_span: SourceSpan) -> void {
