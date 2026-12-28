@@ -1717,7 +1717,7 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `has(![name])`, `get(![name])` |
 | `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
-| `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_enum()`, `has(![name])`, `get(![name])` |
+| `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
 
