@@ -2426,6 +2426,25 @@ A function does for most things and is the first choice. A macro is for what a f
 
 A value is worked out once, in the order the call is written, before the macro's code. What it borrows of a value that nothing names lives until the macro's code ends, as it lives until a function that is given it returns: with `macro show(text: &String)`, `show!(&greeting())` is good in all of the code, and what `greeting()` gave is released where the code ends or is left. So the macro may not give a borrow of it (`E0460`), nor of a local its own code declares (`E0455`). Code is worked out wherever the macro pastes it: as often as that is, or never. The name of such a parameter without `$` is the code itself, which may be asked how it is written ([section 3.3](#33-looking-at-the-program)). The last parameter, written `values: T...`, takes any number of arguments.
 
+**A path that begins with a type.** A `#type` stands wherever the name of the type would: before `::` and before the braces of a struct literal too, in a value, a pattern, a `new` and the length of an array.
+
+```cryo
+type struct Point { x: i32; const SIDES: i32 = 3; static new() -> Point { return Point { x: 7 }; } }
+type enum Color { Red; Mixed(i32); }
+
+macro total(T: #type) {
+    {
+        const values: [i32; $T::SIDES] = [1, 2, 3];
+        $T::new().x + $T { x: 4 }.x + values[2]
+    }
+}
+macro amount(T: #type, color: #expression) { match ($color) { $T::Mixed(n) => { n } _ => { 0 } } }
+
+function main() -> i32 { return total!(Point) + amount!(Color, Color::Mixed(6)) - 20; }
+```
+
+The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. No arguments are written after it (`E0120`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
+
 Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). An argument given by name, as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
 
 **What the code means.** The names in a macro's body are resolved in the macro's own module, once, so a macro may use what is private there, wherever it is called. Code the caller gives means what it does where the caller wrote it. No name in the macro's code is the caller's, and in a body none of its own is seen by the caller, so neither has to avoid the other's. The name of the macro itself is the one the module declares or imports, whatever the locals of the function are.
@@ -8173,7 +8192,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling). An attribute that runs code, `macro ![name] on target: ... { ... }`, an attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
+| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling). An attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |

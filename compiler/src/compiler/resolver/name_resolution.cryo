@@ -146,6 +146,8 @@ type struct NameResolver {
     /// What `$` inserts, while it is visited: only there does a name stand
     /// for the code a macro is given.
     inserted: ExpressionNode*;
+    /// Whether what `$` inserts there is a type.
+    inserts_type: boolean = false;
     /// Whether the walk is in the code of a macro where that is declared, which is
     /// where it is said whether what `$` inserts may stand there.
     in_macro: boolean;
@@ -1752,6 +1754,7 @@ type struct NameResolver {
                 Option::Some(best)                        => { d = d.similar_name(seen[best], if (best < local_count) { "local" } else { "constant" }, e.span, true); }
                 Option::None if (this.given_as_text == e) => { d = d.help(f"{this.taken_as_text}: write `\"{name}\"`"); }
                 Option::None if (this.walked_macro != null) => { d = d.help(this.name_of_a_caller(e, name)); }
+                Option::None if (this.inserted == e)      => { d = d.help(f"`$` puts in what is known while compiling: what a `#const` declares, or in a macro a parameter of it"); }
                 Option::None                              => { }
             }
         }
@@ -1819,7 +1822,7 @@ type struct NameResolver {
     /// What to write in a macro's code for `name`, at `e`, which it does not
     /// see: the name may be the caller's.
     private name_of_a_caller(&this, e: ExpressionNode*, name: string) -> string {
-        if (this.inserted == e) { return f"`$` pastes what a parameter of the macro takes: declare it, `{name}: #expression`".into_raw(); }
+        if (this.inserted == e) { return f"`$` pastes what a parameter of the macro takes: declare it, `{name}: #{if (this.inserts_type) { "type" } else { "expression" }}`".into_raw(); }
         return f"a macro's code does not see the names of its caller: take the value as a parameter, `{name}: #expression`, and write `${name}`".into_raw();
     }
 
@@ -2191,8 +2194,7 @@ type struct NameResolver {
         const value: SymbolID = this.resolver.lookup_value(name, this.resolver.current_scope);
         const is_local: boolean = match (this.bare_name_res(value)) { ResSlot::Answered(Res::Local(_)) => { true } _ => { false } };
         if (is_local) {
-            const inserted: string = f"`{written}` is a value here: a type that is known while compiling is inserted with `$`, `${written}`".into_raw();
-            this.ctx.diagnostics.emit(d.help(inserted));
+            this.ctx.diagnostics.emit(d.help(this.type_of_local(value, written)));
             return true;
         }
         // The pool holds traits and types alike, each named for what it is,
@@ -2446,12 +2448,10 @@ type struct NameResolver {
         mut through_alias: ModuleSpellingMatch = this.module_alias_match(SymbolID::invalid());
         if (binds_in_scope) {
             const s: Symbol = this.resolver.get_symbol(scope_sym);
-            if (s.kind == SymbolKind::GenericParam) {
-                base = ResBase::GenericParam(scope_sym);
-            } else {
-                base = ResBase::Def(s.def);
-            }
-            have_base = true;
+            // A local is no definition, and what follows `::` is in none.  A refused
+            // import has its report.
+            have_base = s.kind == SymbolKind::GenericParam || s.kind == SymbolKind::Refused || s.def.is_valid();
+            base = if (s.kind == SymbolKind::GenericParam) { ResBase::GenericParam(scope_sym) } else { ResBase::Def(s.def) };
         } else if (ResBase::is_primitive_spelling(written)) {
             base = ResBase::PrimTy(scope_name);
             have_base = true;
@@ -2903,13 +2903,17 @@ type struct NameResolver {
     }
 
     /// Resolve `given`, which gives the type that stands where it is.
-    private stamp_type_given(mut &this, given: ExpressionNode*) -> void {
+    stamp_type_given(mut &this, given: ExpressionNode*) -> void {
         if (this.naming_trait) {
             this.refuse_trait_given(given);
             return;
         }
         const count: i64 = this.ctx.resolutions.given_in_trial();
+        const outside: boolean = this.ctx.resolutions.defer(true);
+        this.inserts_type = true;
         this.walk_pasted(given, true);
+        this.inserts_type = false;
+        this.ctx.resolutions.defer(outside);
         if (!this.is_in_body()) { this.ctx.resolutions.made_of(count, MadeOf::Run); }
     }
 
@@ -3587,10 +3591,69 @@ type struct NameResolver {
         this.ctx.diagnostics.emit(d);
     }
 
+    /// Say what the path of the `new` `e` names, `node`, which spells its type.  The
+    /// variant after it `is_inserted` where `$` puts it there.
+    private answer_new(mut &this, e: ExpressionNode*, node: NewExpr*, is_inserted: boolean) -> void {
+        const count: i64 = node.type_path.length();
+        mut do_split: boolean = is_inserted;
+        if (!is_inserted) {
+            match (this.type_spelling_res(&node.type_path, e.span)) {
+                ResSlot::Answered(r) => {
+                    match (r) {
+                        Res::TypeRelative(_, _) => { do_split = true; }
+                        _                       => { }
+                    }
+                }
+                _ => {
+                    if (count > 1) {
+                        const parent: WrittenPath = node.type_path.leading(count - 1);
+                        match (this.type_spelling_res(&parent, e.span)) {
+                            ResSlot::Answered(pr) => {
+                                match (pr) {
+                                    Res::Def(_) => { do_split = true; }
+                                    _           => { }
+                                }
+                            }
+                            _ => { }
+                        }
+                    }
+                }
+            }
+        }
+        const type_path: WrittenPath = node.type_path.leading(if (do_split) { count - 1 } else { count });
+        const type_name: SymbolStr = type_path.spelling(this.resolver.intern_table, this.pass);
+        if (do_split) { this.ctx.resolutions.read_as(this.pass.of(e.id), Reading::NewOfVariant); }
+
+        // The node is stamped from the path it actually names - the type,
+        // after any variant segment has been taken off it.  Stamping the
+        // classification answer instead records the enum by a `Def` that
+        // carries no generic arguments, and `new Option<i64>::Some(41)` then
+        // resolves to `Option` rather than `Option<i64>`.
+        match (this.type_spelling_res(&type_path, e.span)) {
+            ResSlot::Answered(r2) => { this.ctx.resolutions.answer(this.pass.of(e.id), r2); }
+            _                     => { }
+        }
+
+        // Resolve type name.  After the split above, so a variant path records
+        // the ENUM rather than a leaf no scope binds.
+        const type_sym: SymbolID = this.resolver.type_binding(
+            type_name, this.resolver.current_scope);
+        if (type_sym.is_valid()) {
+            this.resolver.note_use(type_sym);
+        }
+    }
+
     /// Answer the struct literal `e` with the type its path names where it is
     /// written.
     answer_struct_literal(mut &this, e: ExpressionNode*, node: StructExpr*) -> void {
         this.asks_at(e.span);
+        match (this.given_by_head(&node.type_path, node.type_path.length() - 1)) {
+            Option::Some(given) => {
+                this.ctx.resolutions.answer(this.pass.of(e.id), given);
+                return;
+            }
+            Option::None        => { }
+        }
         // Resolve struct type name
         const type_sym: SymbolID = this.resolver.type_binding(
             node.type_path.spelling(this.resolver.intern_table, this.pass), this.resolver.current_scope);
@@ -5309,7 +5372,9 @@ implement trait Walk for struct NameResolver {
         }
         this.asks_at(e.span);
         const outside: boolean = this.defer_for(&DecidesCode::written_in(e));
-        if (!this.stamp_this_scope(e, node)) {
+        const given: Option<Res> = this.given_by_head(&node.scope, node.scope.length());
+        if (given.is_some()) { this.ctx.resolutions.answer(this.pass.of(e.id), given.unwrap()); }
+        if (given.is_none() && !this.stamp_this_scope(e, node)) {
             // The scope's segments, spelled as one: the type door's question
             // is asked of the whole scope, which a C import binds whole.
             const scope_name: SymbolStr = node.scope.spelling(this.resolver.intern_table, this.pass);
@@ -5608,57 +5673,19 @@ implement trait Walk for struct NameResolver {
         // contains, one segment shorter: that is what `Mod::Enum::Variant` is.
         // Any other answer means the whole path names the type being allocated.
         const count: i64 = node.type_path.length();
-        mut do_split: boolean = false;
-        match (this.type_spelling_res(&node.type_path, e.span)) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::TypeRelative(_, _) => { do_split = true; }
-                    _                       => { }
-                }
+        const variant: ExpressionNode* = if (count > 1) { node.type_path.segments[count - 1].name.inserted(this.pass) } else { null };
+        const outside: boolean = this.defer_for(&DecidesCode::written_in(e));
+        match (this.given_by_head(&node.type_path, if (count > 2) { count - 2 } else { 0 })) {
+            Option::Some(given) => {
+                this.ctx.resolutions.answer(this.pass.of(e.id), given);
+                if (count > 1) { this.ctx.resolutions.read_as(this.pass.of(e.id), Reading::NewOfVariant); }
             }
-            _ => {
-                if (count > 1) {
-                    const parent: WrittenPath = node.type_path.leading(count - 1);
-                    match (this.type_spelling_res(&parent, e.span)) {
-                        ResSlot::Answered(pr) => {
-                            match (pr) {
-                                Res::Def(_) => { do_split = true; }
-                                _           => { }
-                            }
-                        }
-                        _ => { }
-                    }
-                }
-            }
+            Option::None        => { this.answer_new(e, node, variant != null); }
         }
-        const type_path: WrittenPath = node.type_path.leading(if (do_split) { count - 1 } else { count });
-        const type_name: SymbolStr = type_path.spelling(this.resolver.intern_table, this.pass);
-        if (do_split) { this.ctx.resolutions.read_as(this.pass.of(e.id), Reading::NewOfVariant); }
-
-        // The node is stamped from the path it actually names - the type,
-        // after any variant segment has been taken off it.  Stamping the
-        // classification answer instead records the enum by a `Def` that
-        // carries no generic arguments, and `new Option<i64>::Some(41)` then
-        // resolves to `Option` rather than `Option<i64>`.
-        match (this.type_spelling_res(&type_path, e.span)) {
-            ResSlot::Answered(r2) => { this.ctx.resolutions.answer(this.pass.of(e.id), r2); }
-            _                     => { }
-        }
-
-        // Resolve type name.  After the split above, so a variant path records
-        // the ENUM rather than a leaf no scope binds.
-        const type_sym: SymbolID = this.resolver.type_binding(
-            type_name, this.resolver.current_scope);
-        if (type_sym.is_valid()) {
-            this.resolver.note_use(type_sym);
-        }
-
+        this.walk_inserted_name(variant, NameOwner::BeforeIt);
         this.stamp_annotation_list(&node.generic_args);
-
-        if (node.has_array_size()) {
-            this.walk_expr(node.array_size);
-        }
-
+        if (node.has_array_size()) { this.walk_expr(node.array_size); }
+        this.ctx.resolutions.defer(outside);
     }
 
     walk_cast(mut &this, e: ExpressionNode*, node: CastExpr*) -> void {
@@ -5983,8 +6010,9 @@ implement trait Walk for struct NameResolver {
     walk_enum_pattern(mut &this, p: Pattern*, node: EnumPattern*) -> void {
         // A desugaring's `Option::Some` names the language's enum, answered
         // before the walk; only its bindings are this scope's.
-        mut is_named: boolean = false;
-        if (!this.answered_before_walk(p.id, node.language_item, false)) {
+        const is_given: boolean = this.walk_enum_given(p, node);
+        mut is_named: boolean = is_given && node.elements.length() == 0;
+        if (!is_given && !this.answered_before_walk(p.id, node.language_item, false)) {
             const is_this_type: boolean = node.is_of_this_type && this.this_means.owner_decl.is_some();
             const enum_sym: SymbolID = if (is_this_type) {
                 this.this_means.owner_sym

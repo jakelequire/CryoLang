@@ -14,8 +14,8 @@ import compiler::names::{ DefId, DefKind, InternTable, Res, ResBase, ResSlot, Sy
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    AskedOfCode, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode,
-    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, PieceOfCode,
+    AskedOfCode, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, EnumPattern,
+    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, Pattern, PieceOfCode,
     ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenPath,
 };
 import compiler::lex::{ TokenType };
@@ -1566,6 +1566,18 @@ implement struct NameResolver {
         return null;
     }
 
+    /// What to write for the type that the local `declared`, spelled `name`, is or has.
+    type_of_local(&this, declared: SymbolID, name: string) -> string {
+        const inserted: string = f"a type that is known while compiling is inserted with `$`, `${name}`".into_raw();
+        const written: TypeAnnotation* = this.type_in_macro(declared);
+        if (written == null) { return f"`{name}` is a value here: the type of a value is `typeof({name})`, and {inserted}".into_raw(); }
+        return match (*written) {
+            TypeAnnotation::Code(taken) if (taken.kind == CodeKind::Type) => { f"`{name}` is a value here: {inserted}".into_raw() }
+            TypeAnnotation::Code(_) => { f"`{name}` is code here, and no type: a macro takes a type as `#type`".into_raw() }
+            _                       => { f"`{name}` is a value here: its type is `typeof({name})`".into_raw() }
+        };
+    }
+
     /// The type that `value`, which `==` compares, names, as it is asked for what it
     /// is and as it is given to another; none where it names no type.
     private type_compared(&this, value: ExpressionNode*) -> Option<(String, String)> {
@@ -1630,7 +1642,11 @@ implement struct NameResolver {
         const written: string = ExpressionNode::spell(value, this.resolver.intern_table);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`$` inserts code, and `{written}` is a value");
         d = d.at_with_label(e.span, "a value, not code");
-        this.ctx.diagnostics.emit(d.suggest(Suggestion::machine_applicable(e.span, written, "write it without `$`")));
+        this.ctx.diagnostics.emit(if (this.inserts_type) {
+            d.help("a type stands here: take one as `#type`")
+        } else {
+            d.suggest(Suggestion::machine_applicable(e.span, written, "write it without `$`"))
+        });
         return true;
     }
 
@@ -1662,6 +1678,38 @@ implement struct NameResolver {
         d = d.at_with_label(e.span, "not a name").also_at(taken.span, "what it takes is said here");
         this.ctx.diagnostics.emit(d.help("a name is a text, or a piece of the program such as what `fields_of` gives"));
         this.ctx.resolutions.refuse(this.pass.of(e.id));
+    }
+
+    /// What `path` names, `members` names of the type that `$` inserts at its start:
+    /// the type is a type parameter that is known where the path is pasted.  `Err`
+    /// where what is inserted is refused, and none for a path that is spelled.
+    given_by_head(mut &this, path: &WrittenPath, members: i64) -> Option<Res> {
+        const inserted: ExpressionNode* = path.inserted_head(this.pass);
+        if (inserted == null) { return Option::None; }
+        const node: NodeInPass = this.pass.of(inserted.id);
+        this.stamp_type_given(inserted);
+        if (this.ctx.resolutions.refused(node)) { return Option::Some(Res::Err); }
+        if (!this.ctx.resolutions.binding(node).is_valid()) { this.ctx.resolutions.bind(node, this.resolver.alloc_synthetic_binding()); }
+        const base: ResBase = ResBase::GenericParam(this.ctx.resolutions.binding(node));
+        return Option::Some(if (members == 0) { base.answer() } else { Res::TypeRelative(base, members as u32) });
+    }
+
+    /// Say what the path of the pattern `p`, `node`, names where `$` inserts the enum;
+    /// whether it does.
+    walk_enum_given(mut &this, p: Pattern*, node: EnumPattern*) -> boolean {
+        const inserted: ExpressionNode* = node.enum_path.inserted_head(this.pass);
+        if (inserted == null) { return false; }
+        const members: i64 = node.enum_path.length() - 1;
+        if (node.elements.length() > 0) {
+            this.ctx.resolutions.answer(this.pass.of(p.id), this.given_by_head(&node.enum_path, members).unwrap());
+            return true;
+        }
+        // The path as a value holds the same insertion.
+        this.walk_expr(node.written_path);
+        const base: ResBase = ResBase::GenericParam(this.ctx.resolutions.binding(this.pass.of(inserted.id)));
+        this.ctx.resolutions.answer(this.pass.of(p.id), if (this.ctx.resolutions.refused(this.pass.of(inserted.id))) { Res::Err } else { base.answer() });
+        this.ctx.resolutions.read_as(this.pass.of(p.id), Reading::TypePath);
+        return true;
     }
 
     /// Refuse `value`, which `e` inserts where a type stands, where it names
