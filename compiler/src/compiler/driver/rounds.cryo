@@ -25,7 +25,7 @@ namespace compiler::driver::rounds;
 
 import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DirectiveNode, NamesToCome, Node, NodeInPass, ProgramNode };
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
-import compiler::driver::{ CompilerInstance, CompileTimeRuns, ProgramModules, RoundNeed, RoundOrder };
+import compiler::driver::{ CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
 import compiler::resolver::{ AskedName, GivenBlock, GivenNames, LeftLine, LeftOutBy, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName };
@@ -138,6 +138,9 @@ type struct Rounds {
     /// runs has a part in: neither is there for code that runs before them.
     undeclared:  HashSet<DefKey>;
     made_by_run: HashSet<DefKey>;
+    /// What is declared and holds a name that is known only once it is checked, or
+    /// names what does: code that runs it may come to name anything.
+    names_later: HashSet<DefKey>;
     /// Whether a form is, or was, among the items, or code outside every body.
     has_code:      boolean;
     /// Whether a form was refused, or was not decided because the program was, or
@@ -155,7 +158,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], lines: [], calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), has_code: false, has_undecided: false,
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), in_forms: 0,
         };
     }
@@ -334,7 +337,7 @@ type struct Rounds {
     }
 
     /// Whether one of `named`, or what it is declared in, is among `items`.
-    private names_any(&this, named: &[DefId], items: &HashSet<DefKey>) -> boolean {
+    names_any(&this, named: &[DefId], items: &HashSet<DefKey>) -> boolean {
         return named.iterate_references().any((each: &DefId) -> boolean { return this.ctx.names.is_among(items, *each); });
     }
 
@@ -396,10 +399,10 @@ type struct Rounds {
                 mut coming: NamesToCome = NamesToCome::none();
                 coming.add(open.item, held.place.pass);
                 const form: NodeInPass = held.place.pass.of(open.item.as_decl().id);
-                this.ctx.resolver.open_names.open(this.ctx.names.scope_of(this.ctx.module_graph.get_module(held.place.module_index as i64).path()), &coming, form);
+                this.ctx.resolver.open_names.open(this.ctx.names.scope_of(this.ctx.module_graph.get_module(held.place.module_index as i64).path()), &coming, form, open.item.span());
                 mut code: PutCode* = held.place.put;
                 while (code != null) {
-                    this.ctx.resolver.open_names.open(ScopeID { id: code.names.scope }, &coming, form);
+                    this.ctx.resolver.open_names.open(ScopeID { id: code.names.scope }, &coming, form, open.item.span());
                     code = code.around;
                 }
             }
@@ -415,6 +418,7 @@ type struct Rounds {
         if (kind != RoundKind::Last) {
             this.find_undeclared();
             this.let_go();
+            this.note_names_later();
         }
         mut open_items: [RoundItems] = [];
         mem::swap(&open_items, &this.next);
@@ -472,6 +476,24 @@ type struct Rounds {
                     _                                          => { }
                 }
             }
+        }
+    }
+
+    /// Note which of the items that go ahead name later, or name what does.
+    private note_names_later(mut &this) -> void {
+        mut has_changed: boolean = true;
+        while (has_changed) {
+            const before: i64 = this.names_later.length();
+            for (held in this.next.iterate_references()) {
+                NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+                for (open in held.items.iterate_references()) {
+                    if (!open.is_resolved || !open.goes_ahead || !RoundWaits::names_later(this, open)) { continue; }
+                    for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, held.place.pass).iter()) { this.names_later.insert(this.ctx.defs.table_key(declared)); }
+                    const extended: DefId = NameResolutionPass::implements_for(this.ctx.names, open.item, held.place.names, held.place.pass);
+                    if (extended.is_valid()) { this.names_later.insert(this.ctx.defs.table_key(extended)); }
+                }
+            }
+            has_changed = this.names_later.length() > before;
         }
     }
 
@@ -662,13 +684,17 @@ type struct Rounds {
         for (held in added.iterate_references()) {
             for (item in held.items.iter()) {
                 match (this.forms.remove(&item.index)) {
-                    Option::Some(found) => { this.decide_form(item, &found); }
+                    Option::Some(found) => {
+                        this.ctx.resolver.open_names.deciding = found.place.pass.of(found.form.id);
+                        this.decide_form(item, &found);
+                    }
                     Option::None        => { }
                 }
             }
         }
         this.in_forms += this.ctx.diagnostics.errors_since(before);
         this.forms.clear();
+        this.ctx.resolver.open_names.deciding = NodeInPass::none();
         this.close_runs();
     }
 
@@ -780,7 +806,7 @@ type struct RoundWaits {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
             for (open in held.items.iterate_references()) {
                 // One that lacks a name is blocked: whatever may declare it is not there.
-                const at: i64 = waits.order.add(!open.is_resolved && open.asked.is_empty());
+                const at: i64 = waits.order.add(!open.is_resolved && open.asked.is_empty(), CompileTimeForm::in_place_of(open.item) != null || Rounds::runs_code(open));
                 for (declared in NameResolutionPass::declared_by(rounds.ctx.names, open.item, held.place.pass).iter()) { waits.declare.get_or_insert(rounds.ctx.defs.table_key(declared), []).push(at); }
                 const extended: DefId = NameResolutionPass::implements_for(rounds.ctx.names, open.item, held.place.names, held.place.pass);
                 if (extended.is_valid()) { waits.extend.get_or_insert(rounds.ctx.defs.table_key(extended), []).push(at); }
@@ -794,7 +820,7 @@ type struct RoundWaits {
             for (open in held.items.iterate_references()) {
                 waits.add_item(rounds, at, open);
                 match (waits.given_any) {
-                    Option::Some(group) if (RoundWaits::asks(rounds, open)) => { waits.order.wait(at, RoundNeed { on: group, is_must: false, is_before: true }); }
+                    Option::Some(group) if (RoundWaits::asks(rounds, open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
                     _                                                       => { }
                 }
                 at++;
@@ -820,11 +846,11 @@ type struct RoundWaits {
                             Option::None        => { this.order.add_group() }
                         };
                         this.given.insert(name.id, group);
-                        this.order.wait(group, RoundNeed { on: at, is_must: false, is_before: true });
+                        this.order.wait(group, RoundNeed { on: at, kind: NeedKind::May, is_before: true });
                     }
                     if (coming.has_given) {
                         if (this.given_any.is_none()) { this.given_any = Option::Some(this.order.add_group()); }
-                        this.order.wait(this.given_any.unwrap(), RoundNeed { on: at, is_must: false, is_before: true });
+                        this.order.wait(this.given_any.unwrap(), RoundNeed { on: at, kind: NeedKind::May, is_before: true });
                     }
                 }
                 at++;
@@ -847,7 +873,7 @@ type struct RoundWaits {
                 const block: u64 = given.pass.of(given.block.id).position();
                 const lacking: Option<&[AskedName]> = rounds.unready.get_reference(&block);
                 const at: i64 = match (lacking) {
-                    Option::Some(asked) => { this.order.add(asked.is_empty()) }
+                    Option::Some(asked) => { this.order.add(asked.is_empty(), false) }
                     Option::None        => { this.order.add_group() }
                 };
                 this.blocks.insert(block, at);
@@ -855,7 +881,7 @@ type struct RoundWaits {
                     Option::Some(asked) => { this.wait_for_names(rounds, at, asked); }
                     Option::None        => { }
                 }
-                for (named in held.items[0].named.all.iter()) { this.wait_for(rounds, at, named, &this.declare, true, false); }
+                for (named in held.items[0].named.all.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false); }
             }
         }
     }
@@ -863,24 +889,24 @@ type struct RoundWaits {
     private add_item(mut &this, rounds: &Rounds, at: i64, open: &OpenItem) -> void {
         this.wait_for_names(rounds, at, &open.asked);
         for (named in open.named.all.iter()) {
-            this.wait_for(rounds, at, named, &this.declare, true, false);
+            this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false);
             // What names a type may ask for a method of it.
-            this.wait_for(rounds, at, named, &this.extend, false, false);
+            this.wait_for(rounds, at, named, &this.extend, NeedKind::May, false);
             if (!named.is_valid()) { continue; }
             match (this.given.get(&rounds.ctx.defs.leaf_of(named).spelling().id)) {
-                Option::Some(group) => { this.order.wait(at, RoundNeed { on: group, is_must: false, is_before: true }); }
+                Option::Some(group) => { this.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
                 Option::None        => { }
             }
         }
-        for (named in open.named.by_runs.iter()) { this.wait_for(rounds, at, named, &this.declare, true, true); }
-        for (named in open.named.by_values.iter()) { if (rounds.ctx.names.is_among(&rounds.made_by_run, named)) { this.wait_for(rounds, at, named, &this.declare, true, true); } }
+        for (named in open.named.by_runs.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, true); }
+        for (named in open.named.by_values.iter()) { if (rounds.ctx.names.is_among(&rounds.made_by_run, named)) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, true); } }
         // What a type's own constants run may be made of that type, so it can do
         // without.
-        for (named in open.named.by_constants.iter()) { this.wait_for(rounds, at, named, &this.declare, false, true); }
-        if (RoundWaits::names_later(rounds, open)) { this.order.wait(at, RoundNeed { on: this.standing_for_every(rounds), is_must: false, is_before: false }); }
+        for (named in open.named.by_constants.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::May, true); }
+        if (RoundWaits::names_later(rounds, open)) { this.order.wait(at, RoundNeed { on: this.standing_for_every(rounds), kind: NeedKind::May, is_before: false }); }
         for (block in open.inserted.iter()) {
             match (this.blocks.get(&block.position())) {
-                Option::Some(on) => { this.order.wait(at, RoundNeed { on: on, is_must: true, is_before: false }); }
+                Option::Some(on) => { this.order.wait(at, RoundNeed { on: on, kind: NeedKind::Must, is_before: false }); }
                 Option::None     => { }
             }
         }
@@ -888,11 +914,11 @@ type struct RoundWaits {
 
     /// Have the one at `at` wait for the items that `among` has for `definition`, or
     /// for what it is declared in.
-    private wait_for(mut &this, rounds: &Rounds, at: i64, definition: DefId, among: &HashMap<DefKey, [i64]>, is_must: boolean, is_before: boolean) -> void {
+    private wait_for(mut &this, rounds: &Rounds, at: i64, definition: DefId, among: &HashMap<DefKey, [i64]>, kind: NeedKind, is_before: boolean) -> void {
         mut around: DefId = definition;
         while (around.is_valid()) {
             match (among.get_reference(&rounds.ctx.defs.table_key(around))) {
-                Option::Some(items) => { for (on in items.iter()) { this.order.wait(at, RoundNeed { on: on, is_must: is_must, is_before: is_before }); } }
+                Option::Some(items) => { for (on in items.iter()) { this.order.wait(at, RoundNeed { on: on, kind: kind, is_before: is_before }); } }
                 Option::None        => { }
             }
             around = rounds.ctx.defs.parent_of(around);
@@ -903,14 +929,14 @@ type struct RoundWaits {
     /// another meaning.
     private wait_for_names(mut &this, rounds: &Rounds, at: i64, asked: &[AskedName]) -> void {
         for (name in asked.iterate_references()) {
-            for (coming in name.waits_on.iter()) { this.order.wait(at, RoundNeed { on: this.standing_for(rounds, coming), is_must: false, is_before: true }); }
+            for (coming in name.waits_on.iter()) { this.order.wait(at, RoundNeed { on: this.standing_for(rounds, coming), kind: NeedKind::Meaning, is_before: true }); }
         }
     }
 
     /// Whether `open`, or a macro whose code comes to stand in it, holds a name that
-    /// is known only once it is checked.
-    private static names_later(rounds: &Rounds, open: &OpenItem) -> boolean {
-        return open.named.names_later || open.named.all.iterate_references().any((each: &DefId) -> boolean {
+    /// is known only once it is checked, or `open` names what is declared and does.
+    static names_later(rounds: &Rounds, open: &OpenItem) -> boolean {
+        return open.named.names_later || rounds.names_any(&open.named.all, &rounds.names_later) || open.named.all.iterate_references().any((each: &DefId) -> boolean {
             if (!each.is_valid() || rounds.ctx.defs.kind_of(*each) != DefKind::Macro) { return false; }
             return rounds.ctx.declared.runs_in(rounds.ctx.declared.pass_of(*each).of(rounds.ctx.declared.declaration_of(*each).id)).names_later;
         });
@@ -928,7 +954,7 @@ type struct RoundWaits {
         mut at: i64 = 0;
         for (held in rounds.next.iterate_references()) {
             for (open in held.items.iterate_references()) {
-                this.order.wait(every, RoundNeed { on: at, is_must: false, is_before: CompileTimeForm::in_place_of(open.item) != null });
+                this.order.wait(every, RoundNeed { on: at, kind: NeedKind::May, is_before: CompileTimeForm::in_place_of(open.item) != null });
                 at++;
             }
         }
@@ -945,7 +971,7 @@ type struct RoundWaits {
         const forms: &[NodeInPass] = rounds.ctx.resolver.open_names.forms_of(&coming);
         const at: i64 = this.order.add_group();
         this.coming.insert(coming, at);
-        for (form in forms.iter()) { this.order.wait(at, RoundNeed { on: this.forms.get(&form.position()).unwrap(), is_must: false, is_before: true }); }
+        for (form in forms.iter()) { this.order.wait(at, RoundNeed { on: this.forms.get(&form.position()).unwrap(), kind: NeedKind::May, is_before: true }); }
         return at;
     }
 }
