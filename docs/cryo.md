@@ -3239,7 +3239,7 @@ function fill(count: u64) -> u8 {
 
 **`unsafe` relaxes nothing else.** Every other check stays in force inside the block - use after a move, a value released twice, a reference outliving what it names, the borrow rules, bounds, initialisation. An operation that is refused outside `unsafe` for any reason but being unsafe is refused inside it too, so wrapping code in `unsafe` never silences a diagnostic it did not name. Making a raw pointer, copying one and comparing one are safe and need no block; so is `null` as a value.
 
-An unsafe operation outside `unsafe` is reported as a warning (`W0024`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
+An unsafe operation outside `unsafe` is reported as a warning (`W0025`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
 
 ### 6.12 Inline Assembly
 
@@ -6890,7 +6890,7 @@ warning, so that existing code can move to them, and becomes an error at 2.0
 | phase | rules | today |
 |---|---|---|
 | 1 | initialisation of every local (rule 2: `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced, for a local of every type; a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
-| 2 | unsafe operations (rule 7): warning `W0024`, then `E0462` | not yet |
+| 2 | unsafe operations (rule 7): warning `W0025`, then `E0462` | not yet |
 | 3 | views (rule 3): warning `W0020`, then `E0461` | not yet |
 | 4 | loans and shared-or-writable (rules 5 and 6): warnings `W0021` and `W0022`, then `E0450` and `E0451` | not yet |
 | 5 | threads (rule 8) | not yet |
