@@ -236,9 +236,10 @@ type enum GivenAnswer {
     Runs(u64);
     InType(u64);
     ThisOf(u64);
-    /// `This` where a type stands, which means the definition, and what an attribute
-    /// is written on.
+    /// `This` where a type stands, which means the definition.
     Enclosing(DefId);
+    /// What an attribute whose code runs is written on.
+    ToldOf(DefId);
     /// A name is known only once what it is in is checked.
     NamedLater;
     /// Code is given a type, which it may ask anything of.
@@ -296,8 +297,10 @@ type struct NamedDefinitions {
     names_later: boolean;
     /// Whether code in it is given a type, and so may ask what that implements.
     gives_type: boolean;
+    /// What an attribute whose code runs is written on, which that code is told of.
+    told_of:    [DefId];
 
-    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], names_later: false, gives_type: false }; }
+    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], names_later: false, gives_type: false, told_of: [] }; }
 }
 
 type struct Resolutions {
@@ -351,6 +354,10 @@ private:
     /// Each block given to a call among declarations in which a name was not there
     /// when it was looked up last, by the block's node.
     lacking:      HashSet<u64>;
+    /// The functions whose body is resolved apart from what declares them, by the
+    /// node of each, and those of them that are declared without it so far.
+    apart:        HashSet<u64>;
+    left_bodies:  HashSet<u64>;
     /// The blocks that such a call puts among declarations, or may, and those it
     /// puts in a body.
     among_items:  HashSet<u64>;
@@ -416,7 +423,7 @@ private:
             GivenAnswer::Runs(at)       => { this.runs.remove(&at); }
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
             GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
-            GivenAnswer::Enclosing(_)   => { }
+            GivenAnswer::Enclosing(_) | GivenAnswer::ToldOf(_) => { }
             GivenAnswer::NamedLater | GivenAnswer::GivenType => { }
         }
     }
@@ -471,7 +478,7 @@ public:
             placed: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
             codes: HashMap::<u64, PutCode*, GlobalAllocator, FnvHasher>::new(),
             wrong_in_body: HashMap::<u64, [Diagnostic], GlobalAllocator, FnvHasher>::new(),
-            lacking: HashSet::<u64>::new(), among_items: HashSet::<u64>::new(), in_bodies: HashSet::<u64>::new(),
+            lacking: HashSet::<u64>::new(), apart: HashSet::<u64>::new(), left_bodies: HashSet::<u64>::new(), among_items: HashSet::<u64>::new(), in_bodies: HashSet::<u64>::new(),
             block_names: HashMap::<u64, NamesOfBlock, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
             in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), this_of: HashMap::<u64, ItemInPass, GlobalAllocator, FnvHasher>::new(),
@@ -597,6 +604,12 @@ public:
         this.add_named(answers, &named.all);
         named.names_later = answers.iter().any((given: GivenAnswer) -> boolean { return match (given) { GivenAnswer::NamedLater => { true } _ => { false } }; });
         named.gives_type = answers.iter().any((given: GivenAnswer) -> boolean { return match (given) { GivenAnswer::GivenType => { true } _ => { false } }; });
+        for (given in answers.iter()) {
+            match (given) {
+                GivenAnswer::ToldOf(d) => { named.told_of.push(d); }
+                _                      => { }
+            }
+        }
         for (extent in trial.made_of.iterate_references()) {
             if (extent.first < count) { continue; }
             this.add_named(trial.given[extent.first..extent.end], match (extent.part) {
@@ -641,6 +654,7 @@ public:
                 }
                 GivenAnswer::Member(at)    => { named.push(this.members[at as i64]); }
                 GivenAnswer::Enclosing(d)  => { named.push(d); }
+                GivenAnswer::ToldOf(d)     => { named.push(d); }
                 GivenAnswer::MacroCall(at) => {
                     for (called in this.macro_calls.get_reference(&at).unwrap().macros.iterate_references()) { named.push(called.definition); }
                 }
@@ -908,6 +922,21 @@ public:
     /// when it was looked up last.
     is_lacking(&this, block: NodeInPass) -> boolean { return this.lacking.contains(&block.position()); }
 
+    /// Say that `function_` is declared without its body, until `take_body`.
+    leave_body(mut &this, function_: NodeInPass) -> void {
+        this.apart.insert(function_.position());
+        this.left_bodies.insert(function_.position());
+    }
+
+    /// Say that each name in the body of `function_`, which was left, is resolved.
+    take_body(mut &this, function_: NodeInPass) -> void { this.left_bodies.remove(&function_.position()); }
+
+    /// Whether `function_` is declared without its body so far.
+    is_body_left(&this, function_: NodeInPass) -> boolean { return this.left_bodies.contains(&function_.position()); }
+
+    /// Whether the names in the body of `function_` were resolved apart from it.
+    is_apart(&this, function_: NodeInPass) -> boolean { return this.apart.contains(&function_.position()); }
+
     /// Say that every name in `block` is there, or that what is not was refused.
     settle_given(mut &this, block: Stmt*, pass: CodePass) -> void {
         this.lacking.remove(&pass.of(block.id).position());
@@ -1047,7 +1076,7 @@ public:
     apply_attribute(mut &this, attribute: DefId, target: DefId) -> void {
         this.runs_here.macros.push(attribute);
         this.note(GivenAnswer::Enclosing(attribute));
-        this.note(GivenAnswer::Enclosing(target));
+        this.note(GivenAnswer::ToldOf(target));
     }
 
     /// Record what `call` says is given to what `node` calls, or uses as an attribute,

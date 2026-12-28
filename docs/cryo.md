@@ -1528,6 +1528,21 @@ function has<T>() -> boolean { return (#type T).implements(Named); }
 
 A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, and is one of those that may get no other meaning after the code ran (`E0654`, below). A function that waits for that code itself is refused where the body names it (`E0650`).
 
+A function's body says nothing of what the program declares, so a function is declared even where only its body names what is not there yet, and the body is read once that is. Two bodies may name each other's functions, and a name in a body has the meaning it has once every form is decided. Code that runs waits for the body of each function it calls, and of each those call:
+
+```cryo
+function first() -> i32 { return second() + 1; }
+
+function names() -> [string] { return ["second"]; }
+#for (name in #names()) { function ($name)() -> i32 { return 4; } }
+
+#if (#first() == 5) { function third() -> i32 { return first() * 2; } }
+
+function main() -> i32 { return third() - 10; }
+```
+
+Two kinds of function are declared only with their body, since it says what they are: one whose result is written `implement Trait`, and one whose body is `asm` alone.
+
 Where two pieces of such code may each need what the other declares, the one written first runs first, and what it declares is there for the other:
 
 ```cryo
@@ -7256,6 +7271,23 @@ function main() -> i32 {
 **What it is written on.** `#struct`, `#enum`, `#function` or `#field`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
 
 **What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+
+What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything.
+
+```cryo
+macro ![counted] on target: #struct {
+    function ($f"fields_of_{target.name}")() -> i32 { return target.fields.length() as i32; }
+}
+
+![counted]
+type struct Player {
+    health: i32;
+    armor:  i32;
+    size(&this) -> i32 { return fields_of_Player(); }
+}
+
+function main() -> i32 { return Player { health: 1, armor: 2 }.size() - 2; }
+```
 
 **What it is given.** An attribute with a body has parameters as one without has, and the body reads each by its name. What it is given is held as well: `has` and `get` ask for it as for any other.
 

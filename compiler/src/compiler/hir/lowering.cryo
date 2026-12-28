@@ -45,6 +45,7 @@ import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
+import std::core::mem;
 import std::core::pointer;
 
 /// Syntax lowering has no form for, and where it is.
@@ -223,6 +224,14 @@ type struct LoweredFunction {
     body:   Option<HirExpressionId>;
 }
 
+/// The body of a function that was lowered without it, and where lowering stood
+/// before it.
+type struct HirLeftBody {
+    function_: NodeInPass;
+    owner:     OwnerId;
+    place:     HirPlace;
+}
+
 /// What decides about a choice, as code that runs while compiling.
 type enum LoweredStep {
     /// The condition of an `#if`.
@@ -332,6 +341,10 @@ type struct HirLowering {
     /// lowered.
     templates: [HirWrittenTemplate];
     templates_before: i64;
+    /// The bodies left so far, and the one of the owner being lowered, which has no
+    /// owner yet; none where that has its body.
+    left_bodies: [HirLeftBody];
+    left_here:   Option<HirLeftBody>;
     /// The locals that a part of some code uses and another declares, each
     /// refused once.
     parted:   [SymbolID];
@@ -357,7 +370,7 @@ type struct HirLowering {
             derived_for: HashMap::<DefKey, [HirGenerated], GlobalAllocator, FnvHasher>::new(),
             members_in: HashMap::<u64, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(), left_members: HashSet::<u64>::new(), left: [],
             put_codes: HashMap::<u32, PutCode*, GlobalAllocator, FnvHasher>::new(),
-            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, parted: [], lambdas: [], written_attributes: [], beside: HashMap::<HirCarriedAttribute, CompileTimeForm*, GlobalAllocator, FnvHasher>::new(), failures: [],
+            sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0, left_bodies: [], left_here: Option::None, parted: [], lambdas: [], written_attributes: [], beside: HashMap::<HirCarriedAttribute, CompileTimeForm*, GlobalAllocator, FnvHasher>::new(), failures: [],
         };
     }
 
@@ -1253,7 +1266,10 @@ type struct HirLowering {
         pointer::write(&this.nodes, HirNodes::new());
         // What a site in it is given, and what a template in it is written with,
         // is lowered later, where this one's names are what they are now.
-        if (this.sites.length() == this.sites_before && this.choices.length() == this.choices_before && this.templates.length() == this.templates_before) {
+        // So is a body that is left.
+        const left: Option<HirLeftBody> = this.left_here;
+        this.left_here = Option::None;
+        if (left.is_none() && this.sites.length() == this.sites_before && this.choices.length() == this.choices_before && this.templates.length() == this.templates_before) {
             this.environments.keep_first(this.place.environment.index as i64);
         }
         this.sites_before = this.sites.length();
@@ -1265,6 +1281,13 @@ type struct HirLowering {
         const id: OwnerId = this.program.add(HirOwner::new(item, origin, body, nodes), this.module_index, key);
         match (this.around) {
             Option::Some(pass) => { this.declared_in.insert(id.index, pass); }
+            Option::None       => { }
+        }
+        match (left) {
+            Option::Some(body) => {
+                this.program.leave_body(id);
+                this.left_bodies.push(HirLeftBody { function_: body.function_, owner: id, place: body.place });
+            }
             Option::None       => { }
         }
         return id;
@@ -1720,8 +1743,10 @@ type struct HirLowering {
             &f.trait_bounds, f.bounds_anchor, visibility, is_static, f.is_async, f.is_variadic, is_extern, false);
         mut body: Option<HirExpressionId> = Option::None;
         if (f.body != null) {
-            body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written));
-            this.nodes.runs_code = this.declared.runs_in(this.node(d.id)).holds_one;
+            const node: NodeInPass = this.node(d.id);
+            if (this.answers.table().is_body_left(node)) {
+                this.left_here = Option::Some(HirLeftBody { function_: node, owner: OwnerId { index: 0 }, place: this.place });
+            } else { body = Option::Some(this.lower_body(f.body, node)); }
         }
         this.place.pasted = around;
         const kind: HirItemKind = if (f.is_intrinsic) { HirItemKind::Intrinsic(signature) } else { HirItemKind::Function(signature) };
@@ -1730,6 +1755,37 @@ type struct HirLowering {
             documentation: documentation, span: this.declared_at(span), name_span: this.declared_at(d.name_span),
         };
         return LoweredFunction { item: item, origin: HirLowering::origin_of(d), body: body };
+    }
+
+    /// Lower `body`, that of the function `node`, where lowering stands.
+    private lower_body(mut &this, body: Stmt*, node: NodeInPass) -> HirExpressionId {
+        // The name layer does not count on what it answered apart being read.
+        const outside: boolean = this.answers.defer(true);
+        if (!this.answers.table().is_apart(node)) { this.answers.defer(outside); }
+        const root: HirExpressionId = this.lower_block_statement(body, HirOrigin::Written);
+        this.answers.defer(outside);
+        this.nodes.runs_code = this.declared.runs_in(node).holds_one;
+        return root;
+    }
+
+    /// Lower the body of `function_`, which was left, for each owner it is lowered as:
+    /// those.
+    lower_left_body(mut &this, function_: NodeInPass, body: Stmt*) -> [OwnerId] {
+        mut owners: [OwnerId] = [];
+        mut left: [HirLeftBody] = [];
+        mem::swap(&left, &this.left_bodies);
+        for (each in left) {
+            if (each.function_.position() != function_.position()) {
+                this.left_bodies.push(each);
+                continue;
+            }
+            this.pasted_at = Option::None;
+            this.follow(this.program.owner(each.owner), &each.place);
+            const { nodes: nodes, root: root }: LoweredPiece = this.piece(this.lower_body(body, function_));
+            this.program.give_body(each.owner, nodes, root);
+            owners.push(each.owner);
+        }
+        return owners;
     }
 
     lower_intrinsic(mut &this, d: DeclarationNode*, f: IntrinsicDecl*) -> OwnerId {
