@@ -28,6 +28,10 @@ type struct UnavailableForm {
     written: SourceSpan;
     /// The part of it the refusal points at.
     head:    SourceSpan;
+    /// What is said there.
+    label:   string = "written correctly, but nothing expands it";
+    /// What to write instead; empty where nothing does the same.
+    instead: string = "";
 }
 
 implement struct Parser {
@@ -37,11 +41,24 @@ implement struct Parser {
     /// Keep the form just read, for `refuse_unavailable_forms`.  The forms
     /// written inside it are dropped: they are refused with it.
     note_unavailable(mut &this, what: string, written: SourceSpan, head: SourceSpan) -> void {
+        this.keep_unavailable(UnavailableForm { what: what, written: written, head: head });
+    }
+
+    private keep_unavailable(mut &this, form: UnavailableForm) -> void {
         while (this.unavailable_forms.length() > 0
-                && this.unavailable_forms[this.unavailable_forms.length() - 1].written.within(&written)) {
+                && this.unavailable_forms[this.unavailable_forms.length() - 1].written.within(&form.written)) {
             this.unavailable_forms.pop();
         }
-        this.unavailable_forms.push(UnavailableForm { what: what, written: written, head: head });
+        this.unavailable_forms.push(form);
+    }
+
+    /// Keep the macro or the attribute at `written`, which `what` says is declared
+    /// in a function.
+    private note_declared_in_function(mut &this, what: string, written: SourceSpan, head: SourceSpan) -> void {
+        this.keep_unavailable(UnavailableForm {
+            what: what, written: written, head: head,
+            label: "macros are declared outside every function", instead: "move it out of the function",
+        });
     }
 
     /// Refuse each form of the file that nothing expands (E0120).  A file
@@ -52,8 +69,8 @@ implement struct Parser {
             const form: UnavailableForm* = &this.unavailable_forms[i];
             this.error_count += 1;
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"{form.what} is not available yet");
-            diag = diag.at_with_label(form.head, "written correctly, but nothing expands it");
-            this.ctx.diagnostics.emit(diag);
+            diag = diag.at_with_label(form.head, form.label);
+            this.ctx.diagnostics.emit(if (form.instead == "") { diag } else { diag.help(form.instead) });
         }
     }
 
@@ -92,7 +109,7 @@ implement struct Parser {
             const head: SourceSpan = this.parse_attribute_head(declared, start);
             declaration.span = this.span_from(start);
             this.refuse_code_held(declared);
-            if (this.scope_depth > 0) { this.note_unavailable("declaring an attribute in a function", declaration.span, head); }
+            if (this.scope_depth > 0) { this.note_declared_in_function("declaring an attribute in a function", declaration.span, head); }
             return declaration;
         }
 
@@ -114,7 +131,7 @@ implement struct Parser {
         this.in_macro = enclosed;
 
         declaration.span = this.span_from(start);
-        if (this.scope_depth > 0) { this.note_unavailable("declaring a macro in a function", declaration.span, head); }
+        if (this.scope_depth > 0) { this.note_declared_in_function("declaring a macro in a function", declaration.span, head); }
         return declaration;
     }
 
@@ -327,6 +344,13 @@ implement struct Parser {
     /// Parse one parameter of a macro, or of an attribute: a function's, whose
     /// type may be a kind of code, and may be followed by `...`.
     private parse_macro_parameter(mut &this, of_attribute: boolean) -> DeclarationNode* {
+        const leads: boolean = this.check(TokenType::Ellipsis) && this.member_name_length(1) > 0;
+        const several: SourceSpan = if (leads) { this.span_from_token(this.advance()) } else { SourceSpan::none() };
+        if (leads && this.peek_at(this.member_name_length(0)).kind != TokenType::Colon) {
+            this.refuse_leading_ellipsis(several, null);
+            this.read_member_name("a parameter name", InsertedPart::Value);
+            return null;
+        }
         const start: Token = this.current();
         const opens_name: boolean = this.member_name_length(0) > 0 || start.kind == TokenType::Amp;
         if (!opens_name) {
@@ -341,6 +365,7 @@ implement struct Parser {
         const parameter: mut VarDecl* = Expansion::writable(DeclarationNode::var_of(declaration));
         const untyped: boolean = this.pending_named_variadic;
         this.pending_named_variadic = false;
+        if (leads && !this.panic_mode) { this.refuse_leading_ellipsis(several, parameter.type_annotation); }
         if (untyped) {
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
                 f"parameter `{parameter.name.text(this.ctx.intern_table, CodePass::as_written())}` has no type");
@@ -362,6 +387,22 @@ implement struct Parser {
             this.report_invalid_at(ErrorCode::E0111_INVALID_SYNTAX, "a parameter that takes code cannot be `mut`", declaration.span);
         }
         return declaration;
+    }
+
+    /// Refuse the `...` at `written`, before the name of a parameter of the type
+    /// `annotation`, null where none is written.
+    private refuse_leading_ellipsis(mut &this, written: SourceSpan, annotation: TypeAnnotation*) -> void {
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `...` of a parameter is written after its type")
+            .at_with_label(written, "stands before the name");
+        this.ctx.diagnostics.emit(if (annotation == null) {
+            refusal.help_with_example("write the type of each argument, and the `...` after it", "values: #expression...")
+        } else if (this.check(TokenType::Ellipsis)) {
+            refusal.suggest(Suggestion::machine_applicable(written, "", "one is written after the type already"))
+        } else {
+            refusal.suggest(Suggestion::multipart([SuggestionPart::new(written, ""), SuggestionPart::new(annotation_span(annotation).end_point(), "...")],
+                "move it after the type", Applicability::MachineApplicable))
+        });
     }
 
     /// Refuse `parameter`, written from `start` after the parameters
@@ -736,13 +777,27 @@ implement struct Parser {
     }
 
     /// Read and refuse the parentheses at the cursor, which follow the `$` of
-    /// `dollar` where it belongs in them.
+    /// `dollar`: it belongs in them before a name or a text, and nowhere where
+    /// neither is in them.
     private parse_after_dollar(mut &this, dollar: Token) -> ExpressionNode* {
         const opened: Token = this.advance();
+        const first: Token = this.current();
+        const first_at: i64 = this.pos;
         const value: ExpressionNode* = this.parse_expression();
         this.consume(TokenType::RParen, "`)`");
         this.error_count += 1;
         const mark: SourceSpan = this.span_from_token(dollar);
+        if (first.kind != TokenType::Identifier && first.kind != TokenType::KwThis && !first.kind.is_text()) {
+            const has_name: boolean = this.tokens[first_at..this.pos].iter().any((token: Token) -> boolean { return token.kind == TokenType::Identifier; });
+            const unnamed: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`$` inserts what a name stands for, and no name follows it")
+                .at_with_label(mark, "inserts nothing");
+            this.ctx.diagnostics.emit(if (has_name) {
+                unnamed.help("write the `$` right before the name of what is inserted, as in `(-$name)`; a value is written without it")
+            } else {
+                unnamed.suggest(Suggestion::machine_applicable(mark, "", "a value is written without the `$`"))
+            });
+            return value;
+        }
         const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `$` of what is inserted is written inside the parentheses").at_with_label(mark, "this goes after the `(`");
         this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart(
             [SuggestionPart::new(mark, ""), SuggestionPart::new(this.span_from_token(opened).end_point(), "$")],
@@ -840,6 +895,8 @@ implement struct Parser {
         if (this.at_form()) {
             form = this.parse_form(list);
             this.refuse_unmarked_else_of(form, list);
+        } else if (this.refuse_marked_line()) {
+            form = new CompileTimeForm::Code(null, list);
         } else {
             mut given: ExpressionNode* = null;
             if (this.insertion_length(0) == 0) {
@@ -852,7 +909,7 @@ implement struct Parser {
             }
             // Nothing is read, nor passed, where a mistake before it was not
             // got over.
-            if (given == null) { this.synchronize(); } else { this.consume(TokenType::Semicolon, "`;`"); }
+            if (given == null) { this.synchronize(); } else { this.consume_end(); }
             form = new CompileTimeForm::Code(given, list);
         }
         if (marked) {
@@ -1372,10 +1429,35 @@ implement struct Parser {
         };
     }
 
+    /// Whether a statement or a declaration begins with what is at `span`, which is
+    /// read already: it is the first thing after a `;` or a brace.
+    private begins_statement(&this, span: SourceSpan) -> boolean {
+        mut before: i64 = this.pos - 1;
+        while (before >= 0 && !this.span_from_token(this.tokens[before]).is_at(&span)) { before -= 1; }
+        before -= 1;
+        while (before >= 0 && Parser::is_comment(this.tokens[before].kind)) { before -= 1; }
+        if (before < 0) { return false; }
+        return match (this.tokens[before].kind) {
+            TokenType::Semicolon | TokenType::LBrace | TokenType::RBrace => { true }
+            _                                                            => { false }
+        };
+    }
+
+    /// Whether what was just read, which began a statement, needs no `;` here: one is
+    /// there, the block ends, or the statement goes on.
+    private ends_statement(&this) -> boolean {
+        const next: TokenType = this.current().kind;
+        return match (next) {
+            TokenType::Semicolon | TokenType::RBrace | TokenType::RParen | TokenType::Comma | TokenType::Period | TokenType::Question | TokenType::KwAs => { true }
+            _ => { next.binary_precedence() > 0 && !next.is_unary_prefix_op() }
+        };
+    }
+
     /// Refuse the call of the macro `callee`, whose arguments are in no
     /// parentheses, and parse what is written as them: `callee![a, b]`,
     /// `callee! { .. }` or nothing.
     parse_macro_call_without_parentheses(mut &this, callee: mut ExpressionNode*) -> mut ExpressionNode* {
+        const is_statement: boolean = this.begins_statement(callee.span);
         const mark: Token = this.advance();
         const after: SourceSpan = this.span_from_token(mark).end_point();
         const call: mut ExpressionNode* = ExpressionNode::call_expr(callee, callee.span);
@@ -1391,7 +1473,9 @@ implement struct Parser {
             this.consume(TokenType::RSquare, "`]`");
         } else if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed()) {
             found = this.current_span();
-            const block: ExpressionNode* = this.parse_argument_value();
+            if (!this.opens_members() && this.refuse_unnamed_literal()) { return null; }
+            // What follows the braces is no part of what the macro is given.
+            const block: ExpressionNode* = this.parse_block_value([], false, false, this.current());
             if (block == null) { return null; }
             written.add_argument(block);
             const before: SourceSpan = after.part(after.start_line, after.start_col, block.span.start_line, block.span.start_col);
@@ -1400,13 +1484,18 @@ implement struct Parser {
         call.span = Parser::merge_spans(callee.span, this.span_from_token(this.tokens[this.last_consumed_index()]));
         if (this.panic_mode) { return call; }
         this.error_count += 1;
+        if (is_statement && !this.ends_statement()) {
+            // The one fix writes the `;` too.
+            const last: SuggestionPart = edits.pop().unwrap();
+            edits.push(SuggestionPart::new(last.span, f"{last.replacement};".into_raw()));
+            this.told_at_end();
+        }
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "the arguments of a macro's call are in parentheses");
         diag = diag.at_with_label(found, "expected `(`");
         const fix: string = if (edits.length() == 1) { "a macro given nothing is called with `()`" } else { "write them in parentheses" };
         this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart(edits, fix, Applicability::MachineApplicable)));
         return call;
     }
-
 
     // Arguments
 
@@ -1810,6 +1899,7 @@ implement struct Parser {
             return this.parse_block_value([], false, true, start);
         }
 
+        if (kind != CodeKind::Type && this.refuse_statements_in_expression()) { return this.nothing_run(start); }
         const braced: boolean = this.match_tok(TokenType::LBrace);
         mut code: PieceOfCode = PieceOfCode::Expression(null);
         if (kind == CodeKind::Type) {
@@ -1825,6 +1915,29 @@ implement struct Parser {
         return ExpressionNode::of(ExprKind::Code(new CodeExpr {
             code: code, names_kind: true, parameters: [], lists_parameters: false,
         }), this.span_from(start));
+    }
+
+    /// Whether the braces at the cursor, which hold the code of an `#expression`, have
+    /// a statement in them.  They are refused, for that, and passed over.
+    private refuse_statements_in_expression(mut &this) -> boolean {
+        if (!this.check(TokenType::LBrace)) { return false; }
+        const ends: i64 = this.after_group(0) - 1;
+        mut end: i64 = 1;
+        while (end < ends && this.peek_at(end).kind != TokenType::Semicolon) { end = this.after_group(end); }
+        if (end >= ends) { return false; }
+        const (first, semicolon): (Token, SourceSpan) = (this.peek_at(1), this.span_from_token(this.peek_at(end)));
+        const declares: boolean = first.kind == TokenType::KwConst || first.kind == TokenType::KwMut || first.kind == TokenType::KwReturn;
+        const is_value: boolean = end == ends - 1 && end > 1 && !declares;
+        this.pass_group();
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#expression` holds one expression");
+        this.ctx.diagnostics.emit(if (is_value) {
+            refusal.at_with_label(semicolon, "makes a statement of it").suggest(Suggestion::machine_applicable(semicolon, "", "remove the `;`"))
+        } else {
+            refusal.at_with_label(this.span_from_token(first), "a statement begins here")
+                .help("write a block in it, `#expression { { ... } }`, or give the statements as `#block { ... }`")
+        });
+        return true;
     }
 
     /// Refuse the list at the cursor, of values that a block written as a value
@@ -1864,10 +1977,8 @@ implement struct Parser {
         const start: Token = this.advance(); // consume '#'
         if (this.is_statement_keyword()) {
             this.refuse_marked_statement(start);
-            // A `match` may stand for a value, which the code goes on from.
-            if (this.check(TokenType::KwMatch)) { return this.parse_primary(); }
-            this.give_up_here();
-            return null;
+            this.pass_statement();
+            return this.nothing_run(start);
         }
         const made: Option<CodeKind> = if (this.peek_at(1).kind == TokenType::ColonColon) { CodeKind::named(this.current().lexeme) } else { Option::None };
         match (made) {
@@ -1882,8 +1993,12 @@ implement struct Parser {
         const is_word: boolean = called != null;
         if (!is_word) {
             if (this.member_name_length(0) == 0) {
-                this.refuse_no_call("a function's name after `#`");
+                this.refuse_no_function();
                 if (this.check(TokenType::LParen) || this.at_literal_pattern()) { return this.parse_unary(); }
+                if (this.check(TokenType::LBrace)) {
+                    this.pass_group();
+                    return this.nothing_run(start);
+                }
                 this.give_up_here();
                 return null;
             }
@@ -1897,9 +2012,7 @@ implement struct Parser {
         const call: CallExpr* = ExpressionNode::call_of(called);
         if (call == null) {
             if (this.check(TokenType::Period) || this.check(TokenType::LSquare)) { return this.refuse_run_of_part(called); }
-            this.refuse_no_call("`(` and the arguments of the function `#` runs");
-            this.give_up_here();
-            return null;
+            return this.refuse_not_called(start, called);
         }
         const span: SourceSpan = this.span_from(start);
         const run: RunExpr* = new RunExpr { call: called };
@@ -1913,14 +2026,186 @@ implement struct Parser {
         return running;
     }
 
-    /// Refuse what is at the cursor, where a `#` that runs code needs
-    /// `expected`.
-    private refuse_no_call(mut &this, expected: string) -> void {
+    /// Refuse what is at the cursor, where a `#` that runs code needs a function's
+    /// name.
+    private refuse_no_function(mut &this) -> void {
         this.error_count += 1;
-        const message: String = f"expected {expected}, found {this.found(this.current())}";
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message);
-        refusal = refusal.help_with_example("`#` runs the call of a function, `#name(...)`; to work out anything else while compiling, name its value", "#const value = 2 * 1024;");
-        this.ctx.diagnostics.emit(refusal);
+        const message: String = f"expected a function's name after `#`, found {this.found(this.current())}";
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message)
+            .help("`#` runs the call of a function, `#name(...)`");
+        this.ctx.diagnostics.emit(this.name_value_instead(refusal, "2 * 1024", "i64"));
+    }
+
+    /// `refusal`, with how `value`, of the type `kind`, is worked out while compiling
+    /// at the cursor without a `#` before it.
+    private name_value_instead(&this, refusal: Diagnostic, value: string, kind: string) -> Diagnostic {
+        return if (this.scope_depth == 0) {
+            refusal.help_with_example("a `const` is worked out while compiling, and needs no `#`", f"const VALUE: {kind} = {value};".into_raw())
+        } else {
+            refusal.help_with_example("to work out anything else while compiling, name its value", f"#const value = {value};".into_raw())
+        };
+    }
+
+    /// Refuse `named`, the function that the `#` at `start` is to run, which is not
+    /// called, and give the run that is meant.  The cursor is after it.
+    private refuse_not_called(mut &this, start: Token, named: mut ExpressionNode*) -> mut ExpressionNode* {
+        const written: string = this.written_text_of(named.span);
+        this.error_count += 1;
+        if (this.check(TokenType::LAngle)) {
+            const open: SourceSpan = this.current_span();
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "type arguments in an expression are written with `::<`")
+                .at_with_label(open, "`::` goes before this");
+            this.ctx.diagnostics.emit(refusal.suggest(Suggestion::machine_applicable(open.start_point(), "::", "write `::` before generic arguments")));
+            this.parse_generic_args();
+            const called: mut ExpressionNode* = if (this.check(TokenType::LParen) && !this.panic_mode) { this.parse_call_args(named) } else { null };
+            if (called == null) { return this.nothing_run(start); }
+            return ExpressionNode::of(ExprKind::Run(new RunExpr { call: called }), this.span_from(start));
+        }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"`#` runs a function, and `{written}` is not called")
+            .at_with_label(this.span_from(start), "no `(...)` after the name");
+        this.ctx.diagnostics.emit(refusal.help(f"call it: `#{written}()`, with what it takes in the parentheses"));
+        this.told_at_end();
+        return ExpressionNode::of(ExprKind::Run(new RunExpr { call: ExpressionNode::call_expr(named, named.span) }), this.span_from(start));
+    }
+
+    /// Whether the `#` at the cursor, where a statement or a declaration begins,
+    /// begins no call: what is written with it is another thing, `#[inline]`,
+    /// `#define SIZE 4` or `#let n = 1;`.  It is refused whole, and reading goes on
+    /// after it.
+    refuse_marked_line(mut &this) -> boolean {
+        if (!this.check(TokenType::Hash)) { return false; }
+        const next: TokenType = this.peek_at(1).kind;
+        if (next == TokenType::LSquare || next == TokenType::BangBracket) {
+            this.refuse_marked_attribute();
+        } else if (!this.at_marked_word()) {
+            return false;
+        } else {
+            this.refuse_marked_word();
+        }
+        this.told_at_end();
+        return true;
+    }
+
+    /// Refuse the attribute at the cursor, whose `[` a `#` stands before.
+    private refuse_marked_attribute(mut &this) -> void {
+        const mark: SourceSpan = this.span_from_token(this.advance());
+        const open: Token = this.current();
+        const ends: i64 = this.after_group(0);
+        const name: string = this.peek_at(1).lexeme;
+        const is_one: boolean = ends == 3 || (this.peek_at(2).kind == TokenType::LParen && this.after_group(2) == ends - 1);
+        this.pass_group();
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "an attribute is written between `![` and `]`");
+        this.ctx.diagnostics.emit(if (open.kind == TokenType::BangBracket) {
+            refusal.at_with_label(mark, "no `#` goes before it").suggest(Suggestion::machine_applicable(mark, "", "remove the `#`"))
+        } else {
+            const begins: SourceSpan = SourceSpan::covering(mark, this.span_from_token(open));
+            const placed: Diagnostic = refusal.at_with_label(begins, "`#` runs a function while compiling");
+            if (name == "derive") {
+                placed.help("`with [Debug]` after the type's name derives what a trait asks for")
+            } else if (is_one) {
+                placed.suggest(Suggestion::machine_applicable(begins, "![", "write `![`"))
+            } else {
+                placed.help("write each attribute in an `![...]` of its own")
+            }
+        });
+    }
+
+    /// How many tokens stand on the line of the one at the cursor, from it on.
+    private tokens_on_line(&this) -> i64 {
+        const line: int = this.current().line;
+        mut count: i64 = 0;
+        while (this.peek_at(count).kind != TokenType::EOF && this.peek_at(count).line == line) { count += 1; }
+        return count;
+    }
+
+    /// Whether the `#` at the cursor stands before a word that is written with one
+    /// for another thing than a call, and which is not called.
+    private at_marked_word(&this) -> boolean {
+        const (word, next): (Token, Token) = (this.peek_at(1), this.peek_at(2));
+        const goes_on: boolean = next.line == word.line;
+        return match (word.lexeme) {
+            "define" | "undef" | "ifdef" | "ifndef" | "endif" | "pragma" => {
+                !goes_on || match (next.kind) {
+                    TokenType::LParen | TokenType::ColonColon | TokenType::LAngle | TokenType::Period | TokenType::Exclaim | TokenType::Semicolon => { false }
+                    _                                                                                                    => { true }
+                }
+            }
+            "include"            => { goes_on && (next.kind.is_text() || (next.kind == TokenType::LAngle && !this.calls_on_line())) }
+            "error" | "warning"  => { goes_on && (next.kind.is_text() || next.kind == TokenType::Identifier) }
+            "let" | "var"        => { goes_on && next.kind == TokenType::Identifier }
+            _                    => { false }
+        };
+    }
+
+    /// Whether a `(` stands on the line of the cursor.
+    private calls_on_line(&this) -> boolean {
+        const count: i64 = this.tokens_on_line();
+        for (mut at: i64 = 0; at < count; at++) { if (this.peek_at(at).kind == TokenType::LParen) { return true; } }
+        return false;
+    }
+
+    /// Refuse the word at the cursor, for which `at_marked_word` holds, and pass over
+    /// what belongs to it: the rest of the line, or up to the `;` of a declaration.
+    private refuse_marked_word(mut &this) -> void {
+        const mark: Token = this.current();
+        const word: Token = this.peek_at(1);
+        const place: SourceSpan = SourceSpan::covering(this.span_from_token(mark), this.span_from_token(word));
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"Cryo has no `#{word.lexeme}`").at_with_label(place, "`#` runs a function, or begins a form such as `#if`");
+        const declares: boolean = word.lexeme == "let" || word.lexeme == "var";
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(match (word.lexeme) {
+            "define"             => { refusal.help("a constant is written `const SIZE: i32 = 4;`, and code with a name `macro name(...) { ... }`") }
+            "include"            => { refusal.help("`import a::b;` brings in a module, and `extern \"C\"` declares what C has") }
+            "error" | "warning"  => { this.with_message_called(word) }
+            "let" if (this.scope_depth > 0) => { refusal.suggest(Suggestion::machine_applicable(place, "#const", "what is known while compiling is declared with `#const`")) }
+            "var" if (this.scope_depth > 0) => { refusal.help("what is known while compiling does not change; it is declared with `#const`") }
+            "let" | "var"        => { refusal.help("a constant of a file is written `const NAME: i32 = ...;`, and is worked out while compiling") }
+            "undef" | "pragma"   => { refusal.help("nothing stands for it: a declaration holds in the whole file, and what the compiler is told of one is an attribute, `![name]`") }
+            _                    => { refusal.help("write `#if (condition) { ... }`: its braces say where it ends") }
+        });
+        if (declares) {
+            while (!this.is_at_end() && !this.check(TokenType::Semicolon) && !this.check(TokenType::RBrace)) { this.pass_group(); }
+            this.match_tok(TokenType::Semicolon);
+            return;
+        }
+        const line: int = mark.line;
+        while (!this.is_at_end() && this.current().line == line && !this.check(TokenType::RBrace)) { this.pass_group(); }
+    }
+
+    /// The refusal of `#error` or `#warning` at the cursor, `word`, whose message is in
+    /// no parentheses.
+    private with_message_called(&this, word: Token) -> Diagnostic {
+        const count: i64 = this.tokens_on_line();
+        const message: Token = this.peek_at(2);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"the message of `#{word.lexeme}` is in parentheses")
+            .at_with_label(this.span_from_token(message), "expected `(`");
+        const has_end: boolean = this.peek_at(3).kind == TokenType::Semicolon;
+        const is_alone: boolean = message.kind.is_text() && (count == 3 || has_end || this.peek_at(3).kind == TokenType::RBrace);
+        if (!is_alone) { return refusal.help(f"write `#{word.lexeme}(\"what is wrong\");`"); }
+        const (after_word, text): (SourceSpan, SourceSpan) = (this.span_from_token(word).end_point(), this.span_from_token(message));
+        return refusal.suggest(Suggestion::multipart([
+            SuggestionPart::new(after_word.part(after_word.start_line, after_word.start_col, text.start_line, text.start_col), "("),
+            SuggestionPart::new(text.end_point(), if (has_end) { ")" } else { ");" }),
+        ], "write the parentheses", Applicability::MachineApplicable));
+    }
+
+    /// What stands for the code from the `#` at `start` to the cursor, which is
+    /// refused.
+    private nothing_run(mut &this, start: Token) -> mut ExpressionNode* {
+        this.told_at_end();
+        return ExpressionNode::identifier_expr(this.intern_lexeme(start), this.span_from(start));
+    }
+
+    /// Pass over the statement that begins with the keyword at the cursor: through its
+    /// braces, or up to its `;`.
+    private pass_statement(mut &this) -> void {
+        const word: TokenType = this.advance().kind;
+        while (!this.is_at_end() && !this.check(TokenType::Semicolon) && !this.check(TokenType::RBrace)) {
+            const is_body: boolean = this.check(TokenType::LBrace);
+            this.pass_group();
+            if (is_body && word != TokenType::KwDo) { return; }
+        }
     }
 
     /// Refuse the member, the method or the element written at the cursor after
@@ -1945,9 +2230,7 @@ implement struct Parser {
             }
         };
         this.error_count += 1;
-        this.ctx.diagnostics.emit(if (called == null) { refusal } else {
-            refusal.help_with_example("to work out anything else while compiling, name its value", f"#const value = {written};".into_raw())
-        });
+        this.ctx.diagnostics.emit(if (called == null) { refusal } else { this.name_value_instead(refusal, written, "i32") });
         return part;
     }
 
@@ -2141,10 +2424,28 @@ implement struct Parser {
             TokenType::KwReturn                 => { true }
             _                                   => { false }
         };
-        if (!is_expanded) {
+        if (!is_expanded && word.kind == TokenType::KwConst) {
+            this.refuse_constant_outside(SourceSpan::covering(this.span_from_token(start), head), list);
+        } else if (!is_expanded) {
             this.note_unavailable(f"`#{word.lexeme}`".into_raw(), this.span_from(start), SourceSpan::covering(this.span_from_token(start), head));
         }
         return form;
+    }
+
+    /// Refuse the `#const` at `written`, which stands in `list`, a list of no
+    /// statements.
+    private refuse_constant_outside(mut &this, written: SourceSpan, list: ListKind) -> void {
+        if (this.panic_mode) { return; }
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#const` stands among the statements of a body")
+            .at_with_label(written, "no statement stands here");
+        this.ctx.diagnostics.emit(refusal.help(if (list.is_items()) {
+            "a constant of a file is written `const NAME: i32 = ...;`, and `#f()` in its value runs `f` while compiling"
+        } else if (list.is_members()) {
+            "a constant of a type is written `const NAME: i32 = ...;` in it, and one of a file stands outside the type"
+        } else {
+            "write it before the statement that this is in"
+        }));
     }
 
     /// Parse the declaration of the `#const` begun at `start`; the cursor is at

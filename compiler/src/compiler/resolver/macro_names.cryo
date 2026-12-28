@@ -14,7 +14,7 @@ import compiler::names::{ DefId, DefKind, InternTable, Res, ResBase, ResSlot, Sy
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find_best_candidate, PastedFrom, SourceSpan, Suggestion };
 import std::core::option::{ Option };
 import compiler::ast::{
-    AskedOfCode, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode,
+    AskedOfCode, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode,
     DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, PieceOfCode,
     ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenPath,
 };
@@ -776,6 +776,12 @@ implement struct NameResolver {
     private walk_macro_argument(mut &this, call: &WrittenMacroCall, read: &ReadMacroCall, i: i64) -> void {
         const code: CodeAnnotation* = if (read.taken.declaration.is_attribute) { null } else { NameResolver::code_for(read, i) };
         const outside: boolean = this.ctx.resolutions.defer(code != null || this.ctx.resolutions.is_deferred());
+        const parameter: i64 = read.parameters[i];
+        const annotation: TypeAnnotation* = read.taken.parameter(parameter).type_annotation;
+        if (annotation != null && TypeAnnotation::spell(annotation, this.resolver.intern_table) == "string") {
+            this.given_as_text = ExpressionNode::argument_value(call.arguments[i]);
+            this.taken_as_text = f"`{read.taken.parameter_name(parameter, this.resolver.intern_table)}` of {read.taken.what(this.resolver.intern_table)} is a text".into_raw();
+        }
         this.walk_given(ExpressionNode::argument_value(call.arguments[i]), read.arguments[i].unwrap().given, code);
         this.ctx.resolutions.defer(outside);
     }
@@ -1078,8 +1084,7 @@ implement struct NameResolver {
         const parameter: i64 = taken.declaration.parameter_in_order(i);
         if (parameter >= 0) { return Option::Some(parameter); }
         if (i == count) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS,
-                f"{callee} takes {count - call.count_before()} argument(s) but {call.count_given()} were supplied");
+            const d: Diagnostic = Diagnostic::wrong_count(callee, count - call.count_before(), false, call.count_given());
             this.ctx.diagnostics.emit(d.at_with_label(written[i].span, "unexpected argument").help(this.parameters_of(call, &taken)));
         }
         return Option::None;
@@ -1131,8 +1136,7 @@ implement struct NameResolver {
             if (giving[p] < 0 && p < fewest) { missing.push(f"`{taken.parameter_name(p, this.resolver.intern_table)}`".into_raw()); }
         }
         if (missing.is_empty()) { return false; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0216_TOO_FEW_ARGS,
-            f"{taken.what(this.resolver.intern_table)} takes {if (taken.declaration.takes_any_number()) { "at least " } else { "" }}{fewest - call.count_before()} argument(s) but {call.count_given()} were supplied");
+        mut d: Diagnostic = Diagnostic::wrong_count(taken.what(this.resolver.intern_table), fewest - call.count_before(), taken.declaration.takes_any_number(), call.count_given());
         d = d.at_with_label(call.span, f"missing {missing.join(", ")}");
         for (mut p: i64 = 0; p < giving.length(); p++) {
             if (giving[p] < 0 && p < fewest) { d = d.also_at(taken.parameter_span(p), "for this parameter"); }
@@ -1543,17 +1547,75 @@ implement struct NameResolver {
         return Option::None;
     }
 
+    /// Refuse the local `node`, declared by `d`, whose name its scope has already.
+    refuse_declared_again(&this, d: DeclarationNode*, node: VarDecl*) -> void {
+        const name: string = node.name.text(this.resolver.intern_table, this.pass);
+        const before: SymbolID = this.resolver.lookup_value(node.name.spelling(this.pass), this.resolver.current_scope);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0205_REDEFINED_SYMBOL, f"the name `{name}` is already declared in this scope")
+            .at_with_label(d.span, "declared again").also_at(this.resolver.get_symbol(before).declaring_span, "first declared here");
+        const annotation: TypeAnnotation* = this.type_in_macro(before);
+        const is_text: boolean = annotation != null && this.resolver.get_symbol(before).kind == SymbolKind::Parameter
+            && TypeAnnotation::spell(annotation, this.resolver.intern_table) == "string";
+        this.ctx.diagnostics.emit(if (is_text) { refusal.help(f"for a name that is what `{name}` is, write `(${name})`") } else { refusal });
+    }
+
+    /// The type that `declared`, a parameter or a variable of the macro being walked,
+    /// is written with; null for none.
+    type_in_macro(&this, declared: SymbolID) -> TypeAnnotation* {
+        for (typed in this.typed_in_macro.iterate_references()) { if (typed.first == declared) { return typed.second; } }
+        return null;
+    }
+
+    /// The type that `value`, which `==` compares, names, as it is asked for what it
+    /// is and as it is given to another; none where it names no type.
+    private type_compared(&this, value: ExpressionNode*) -> Option<(String, String)> {
+        const name: IdentifierExpr* = ExpressionNode::identifier_of(value);
+        if (name == null) {
+            return match (value.kind) {
+                ExprKind::Code(code) => {
+                    match (code.code) {
+                        PieceOfCode::Type(annotation) => {
+                            const spelled: string = TypeAnnotation::spell(annotation, this.resolver.intern_table);
+                            Option::Some((f"(#type {spelled})", String::from(spelled)))
+                        }
+                        _                             => { Option::None }
+                    }
+                }
+                _                    => { Option::None }
+            };
+        }
+        const written: string = this.resolver.intern_table.resolve(name.name);
+        if (this.type_and_no_value(value).is_some()) { return Option::Some((f"(#type {written})", String::from(written))); }
+        const annotation: TypeAnnotation* = this.type_in_macro(this.resolver.lookup_value(name.name, this.resolver.current_scope));
+        const is_type: boolean = annotation != null && match (*annotation) { TypeAnnotation::Code(code) => { code.kind == CodeKind::Type } _ => { false } };
+        return if (is_type) { Option::Some((String::from(written), f"${written}")) } else { Option::None };
+    }
+
+    /// Refuse `node`, the expression `e`, where each side of its `==` or `!=` names a
+    /// type; whether it did.
+    refuse_compared_types(mut &this, e: ExpressionNode*, node: BinaryExpr*) -> boolean {
+        const is_unequal: boolean = node.op.kind == TokenType::ExclaimEqual;
+        if (!is_unequal && node.op.kind != TokenType::EqualEqual) { return false; }
+        const (left, right): (Option<(String, String)>, Option<(String, String)>) = (this.type_compared(node.left), this.type_compared(node.right));
+        if (left.is_none() || right.is_none()) { return false; }
+        const (asked, _): (String, String) = left.unwrap();
+        const (_, other): (String, String) = right.unwrap();
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP, f"`{node.op.lexeme}` compares values, and these are types")
+            .at_with_label(e.span, "two types");
+        this.ctx.diagnostics.emit(refusal.help(f"ask with `is`: `{if (is_unequal) { "!" } else { "" }}{asked}.is({other})`"));
+        for (side in [node.left, node.right]) {
+            if (ExpressionNode::identifier_of(side) == null) { this.walk_expr(side); } else { this.ctx.resolutions.answer(this.pass.of(side.id), Res::Err); }
+        }
+        return true;
+    }
+
     /// Refuse `value`, which `e` inserts and which is `named`, where it is
     /// written with a type whose values are neither code nor a name; whether it
     /// was.  What is written with none is the type check's to judge.
     private refuse_plain_value(&this, e: ExpressionNode*, value: ExpressionNode*, named: Res) -> boolean {
         mut type_written: TypeAnnotation* = null;
         match (named) {
-            Res::Local(declared) => {
-                for (mut i: i64 = 0; i < this.typed_in_macro.length(); i++) {
-                    if (this.typed_in_macro[i].first == declared) { type_written = this.typed_in_macro[i].second; }
-                }
-            }
+            Res::Local(declared) => { type_written = this.type_in_macro(declared); }
             Res::Def(declared)   => {
                 const variable: VarDecl* = DeclarationNode::var_of(this.ctx.declared.declaration_of(declared));
                 if (variable != null) { type_written = variable.type_annotation; }
