@@ -2488,7 +2488,7 @@ macro amount(T: #type, color: #expression) { match ($color) { $T::Mixed(n) => { 
 function main() -> i32 { return total!(Point) + amount!(Color, Color::Mixed(6)) - 20; }
 ```
 
-The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. No arguments are written after it (`E0120`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
+The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. A generic type given without its arguments takes them as its name does: with `Held` given, `$T<i32>` is `Held<i32>`, `$T::<i32> { value: 3 }` is a literal of it, and `new $T<i32>` makes one. Arguments for a type that has none, that has them already, or that takes another number of them are refused where the `$` is (`E0307`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
 
 Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). An argument given by name, as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
 
@@ -7646,6 +7646,23 @@ const LARGEST: i64 = #largest();
 
 function main() -> i32 {
     return if (LARGEST == 8 && name_of_Player() == "Player" && name_of_Color() == "Color") { 0 } else { 1 };
+}
+```
+
+A generic type is in the list once, without arguments, and is given them where it is used:
+
+```cryo
+macro ![kept];
+
+![kept]
+type struct Cell<T> { value: T; }
+![kept]
+type struct Pair<T> { left: T; right: T; }
+
+function main() -> i32 {
+    mut sum: u64 = 0;
+    #for (kind in types_with(![kept])) { sum += sizeof($kind<i32>); }
+    return if (sum == 12) { 0 } else { 1 };
 }
 ```
 

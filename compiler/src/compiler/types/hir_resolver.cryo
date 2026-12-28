@@ -155,6 +155,11 @@ implement struct TypeResolver {
         match (&owner.type_at(id).kind) {
             HirTypeKind::Error(_) | HirTypeKind::Inferred => { return true; }
             HirTypeKind::Path(path) => {
+                match (owner.type_given(&path)) {
+                    Option::Some(given) if (this.written_refused(program, owner, given)) => { return true; }
+                    _                                                                    => { }
+                }
+                if (this.misgives_arguments(program, owner, &path)) { return true; }
                 for (mut i: i64 = 0; i < path.arguments.length(); i++) {
                     if (this.written_refused(program, owner, path.arguments[i])) { return true; }
                 }
@@ -467,7 +472,12 @@ implement struct TypeResolver {
         match (path.base) {
             ResBase::GenericParam(symbol) => {
                 match (owner.type_given(path)) {
-                    Option::Some(given) => { return this.resolve_written(program, owner, given, ctx); }
+                    Option::Some(given) => {
+                        if (path.arguments.is_empty()) { return this.resolve_written(program, owner, given, ctx); }
+                        const generic: TypeRef = this.generic_given(program, owner, path, ctx);
+                        if (!generic.is_valid()) { return generic; }
+                        return this.resolve_written_instance(program, owner, this.decl_index.def_of(generic, this.arena), &path.arguments, ctx);
+                    }
                     Option::None        => { return this.made_parameters.get(&symbol.table_key()).unwrap_or(ctx.lookup_binding(symbol)); }
                 }
             }
@@ -480,6 +490,45 @@ implement struct TypeResolver {
                 return this.resolve_written_instance(program, owner, definition, &path.arguments, ctx);
             }
         }
+    }
+
+    /// The generic type that `path`, written in `owner`, begins with where `$` inserts
+    /// it before it is given anything; invalid for any other path.  With type arguments
+    /// after it, one that has the default of every parameter is it too: both are
+    /// written by its name alone.
+    generic_given(&this, program: &HirProgram, owner: &HirOwner, path: &HirPath, ctx: ResolutionContext*) -> TypeRef {
+        const named: TypeRef = match (owner.type_given(path)) {
+            Option::Some(given) => { this.resolve_written(program, owner, given, ctx) }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        if (this.generic_registry.is_template(named)) { return named; }
+        const base: TypeRef = this.arena.inst_generic_base(named);
+        return if (!path.arguments.is_empty() && base.is_valid() && this.arguments_shown(named, base) == 0) { base } else { TypeRef::invalid() };
+    }
+
+    /// How many type arguments the generic type `generic` takes: at least the first,
+    /// the parameters up to the last that has no default, and at most the second.
+    arguments_taken(&this, program: &HirProgram, generic: TypeRef) -> (i64, i64) {
+        const template: const TemplateEntry* = this.generic_registry.template_of_type(generic);
+        mut required: i64 = 0;
+        match (this.template_owner(program, template)) {
+            Option::Some(declared) => {
+                const parameters: &Slice<HirGenericParameter> = declared.item.generics();
+                for (mut i: i64 = 0; i < parameters.length(); i++) { if (parameters[i].default_type.is_none()) { required = i + 1; } }
+            }
+            Option::None           => { }
+        }
+        return (required, template.param_count);
+    }
+
+    /// Whether `path`, written in `owner`, gives type arguments to a type that `$`
+    /// inserts at its start and that does not take them.
+    private misgives_arguments(&this, program: &HirProgram, owner: &HirOwner, path: &HirPath) -> boolean {
+        if (path.arguments.is_empty() || owner.type_given(path).is_none()) { return false; }
+        const generic: TypeRef = this.generic_given(program, owner, path, &ResolutionContext::new());
+        if (!generic.is_valid()) { return true; }
+        const (least, most): (i64, i64) = this.arguments_taken(program, generic);
+        return path.arguments.length() < least || path.arguments.length() > most;
     }
 
     /// `I::member`, the associated type of the trait among `parameter`'s
