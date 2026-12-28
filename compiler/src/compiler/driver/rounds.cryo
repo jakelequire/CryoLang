@@ -298,6 +298,27 @@ type struct Rounds {
             written.sort_by((a: &WrittenItem, b: &WrittenItem) -> Ordering { return a.position.as_slice().compare(b.position.as_slice()); });
             for (mut k: i64 = 0; k < written.length(); k++) { module_.items[k] = written[k].item; }
         }
+        this.put_tests_in_order();
+    }
+
+    /// Put the tests in the order of the items they are, module after module: a test
+    /// program runs them in that order, whichever round declared them.
+    private put_tests_in_order(&this) -> void {
+        const tests: mut &[DefId] = &this.ctx.decl_index.tests;
+        if (tests.is_empty()) { return; }
+        mut place: HashMap<DefKey, i64> = HashMap::<DefKey, i64>::new();
+        for (module_index in this.ctx.module_graph.topo_order.iter()) {
+            match (this.program.module_at(module_index)) {
+                Option::Some(module_) => {
+                    for (item in module_.items.iter()) {
+                        const definition: DefId = this.program.owner(item).item.definition;
+                        if (definition.is_valid()) { place.insert(this.ctx.defs.table_key(definition), place.length()); }
+                    }
+                }
+                Option::None          => { }
+            }
+        }
+        tests.sort_by_key((test: &DefId) -> i64 { return place.get(&this.ctx.defs.table_key(*test)).unwrap_or(i64::MAX); });
     }
 
     /// Whether a form is among the items not lowered yet.
@@ -677,6 +698,7 @@ type struct Rounds {
         this.ctx.runner = Option::Some(&*this.runs);
         this.ctx.const_table.items = Option::Some(&*this.checked);
         this.ctx.code_values.is_early = true;
+        this.ctx.resolver.open_names.is_tried = true;
     }
 
     private close_runs(mut &this) -> void {
@@ -684,6 +706,7 @@ type struct Rounds {
         this.ctx.runner = Option::None;
         this.ctx.const_table.items = Option::None;
         this.ctx.code_values.is_early = false;
+        this.ctx.resolver.open_names.is_tried = false;
     }
 
     /// Decide the forms among the items `added`, and add the declarations each
@@ -829,14 +852,17 @@ type struct RoundWaits {
     /// those that may implement anything.
     given:     HashMap<u32, i64>;
     given_any: Option<i64>;
-    /// What stands for every item, once one waits that may name any of them.
-    every:     Option<i64>;
+    /// What stands for every item, once code waits that may be told of any of them:
+    /// for code that runs after the items of its round are declared, and for code
+    /// that runs ahead of them.
+    every:       Option<i64>;
+    every_ahead: Option<i64>;
 
     static of(rounds: &Rounds) -> RoundWaits {
         mut waits: RoundWaits = RoundWaits {
             order: RoundOrder::new(), blocks: HashMap::<u64, i64>::new(), declare: HashMap::<DefKey, [i64]>::new(), extend: HashMap::<DefKey, [i64]>::new(),
             forms: HashMap::<u64, i64>::new(), coming: HashMap::<NameToCome, i64>::new(),
-            given: HashMap::<u32, i64>::new(), given_any: Option::None, every: Option::None,
+            given: HashMap::<u32, i64>::new(), given_any: Option::None, every: Option::None, every_ahead: Option::None,
         };
         for (held in rounds.next.iterate_references()) {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
@@ -914,7 +940,7 @@ type struct RoundWaits {
                 };
                 this.blocks.insert(block, at);
                 match (lacking) {
-                    Option::Some(asked) => { this.wait_for_names(rounds, at, asked); }
+                    Option::Some(asked) => { this.wait_for_names(rounds, at, asked, true); }
                     Option::None        => { }
                 }
                 for (named in held.items[0].named.all.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false); }
@@ -923,7 +949,7 @@ type struct RoundWaits {
     }
 
     private add_item(mut &this, rounds: &Rounds, at: i64, open: &OpenItem) -> void {
-        this.wait_for_names(rounds, at, &open.asked);
+        this.wait_for_names(rounds, at, &open.asked, !open.is_resolved);
         for (named in open.named.all.iter()) {
             this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false);
             // What names a type may ask for a method of it.
@@ -939,7 +965,13 @@ type struct RoundWaits {
         // What a type's own constants run may be made of that type, so it can do
         // without.
         for (named in open.named.by_constants.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::May, true); }
-        if (RoundWaits::names_later(rounds, open)) { this.order.wait(at, RoundNeed { on: this.standing_for_every(rounds), kind: NeedKind::May, is_before: false }); }
+        // Code may be told of anything, whether or not it has a name for it: it runs
+        // once all is declared that waits for no code.
+        const names_later: boolean = RoundWaits::names_later(rounds, open);
+        if (names_later || RoundWaits::asks(rounds, open)) {
+            const every: i64 = this.standing_for_every(rounds, CompileTimeForm::in_place_of(open.item) == null);
+            this.order.wait(at, RoundNeed { on: every, kind: if (names_later) { NeedKind::May } else { NeedKind::Told }, is_before: false });
+        }
         for (block in open.inserted.iter()) {
             match (this.blocks.get(&block.position())) {
                 Option::Some(on) => { this.order.wait(at, RoundNeed { on: on, kind: NeedKind::Must, is_before: false }); }
@@ -962,10 +994,11 @@ type struct RoundWaits {
     }
 
     /// Have the one at `at` wait for the forms that may give a name in `asked`
-    /// another meaning.
-    private wait_for_names(mut &this, rounds: &Rounds, at: i64, asked: &[AskedName]) -> void {
+    /// another meaning, or a first one where it `lacks` names.
+    private wait_for_names(mut &this, rounds: &Rounds, at: i64, asked: &[AskedName], lacks: boolean) -> void {
         for (name in asked.iterate_references()) {
-            for (coming in name.waits_on.iter()) { this.order.wait(at, RoundNeed { on: this.standing_for(rounds, coming), kind: NeedKind::Meaning, is_before: true }); }
+            const kind: NeedKind = if (lacks && name.meant.is_empty()) { NeedKind::Lacks } else { NeedKind::Meaning };
+            for (coming in name.waits_on.iter()) { this.order.wait(at, RoundNeed { on: this.standing_for(rounds, coming), kind: kind, is_before: true }); }
         }
     }
 
@@ -979,18 +1012,19 @@ type struct RoundWaits {
     }
 
     /// Where every item stands in the order, together.  What a form leaves is there
-    /// in a round after it.
-    private standing_for_every(mut &this, rounds: &Rounds) -> i64 {
-        match (this.every) {
+    /// in a round after it, and so is what any item declares for code that runs
+    /// ahead of the items of its round, as `is_ahead` says.
+    private standing_for_every(mut &this, rounds: &Rounds, is_ahead: boolean) -> i64 {
+        match (if (is_ahead) { this.every_ahead } else { this.every }) {
             Option::Some(known) => { return known; }
             Option::None        => { }
         }
         const every: i64 = this.order.add_group();
-        this.every = Option::Some(every);
+        if (is_ahead) { this.every_ahead = Option::Some(every); } else { this.every = Option::Some(every); }
         mut at: i64 = 0;
         for (held in rounds.next.iterate_references()) {
             for (open in held.items.iterate_references()) {
-                this.order.wait(every, RoundNeed { on: at, kind: NeedKind::May, is_before: CompileTimeForm::in_place_of(open.item) != null });
+                this.order.wait(every, RoundNeed { on: at, kind: NeedKind::May, is_before: is_ahead || CompileTimeForm::in_place_of(open.item) != null });
                 at++;
             }
         }

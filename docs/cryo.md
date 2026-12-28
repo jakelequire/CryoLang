@@ -1450,7 +1450,7 @@ function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i3
 
 An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
 
-A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
+A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function, and they run in their place among the other tests of the file. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
 
 `#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0120`). Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
 
@@ -1497,7 +1497,7 @@ What is chosen is declared as though it were written there without the braces: t
 
 The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
 
-Code that runs while compiling means by a name what the finished program means by it. So it waits for every `#if`, `#for`, macro's call and `#` call among declarations that may declare that name, implement a trait for the type it asks about, or give that type a method: `has::<Dog>()` below finds the implementation, though it is written after it.
+Code that runs while compiling means by a name what the finished program means by it. So it runs once everything is declared that waits for no code itself: what an `#if`, a `#for`, a macro's call or a `#` call among declarations leaves, whichever name it declares and whichever type it implements a trait for or gives a method. That holds for all code that a declaration needs, as in the length `[u8; #size()]`, the value of a variant or a constant. `has::<Dog>()` below finds the implementation, though it is written after it.
 
 ```cryo
 type trait Named { name(&this) -> string; }
@@ -1509,7 +1509,7 @@ function has<T>() -> boolean { return (#type T).implements(Named); }
 #if (true) { implement trait Named for struct Dog { name(&this) -> string { return "dog"; } } }
 ```
 
-A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, so code that runs the function waits for whatever may still be declared. A function that waits for that code itself is refused where the body names it (`E0650`).
+A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, and is one of those that may get no other meaning after the code ran (`E0654`, below). A function that waits for that code itself is refused where the body names it (`E0650`).
 
 Where two pieces of such code may each need what the other declares, the one written first runs first, and what it declares is there for the other:
 
