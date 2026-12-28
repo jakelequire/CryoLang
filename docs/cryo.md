@@ -7459,12 +7459,12 @@ function main() -> i32 { return area(2, 3) + price(1) - 307; }
 - A `return` in the body leaves the function, so nothing the attribute writes after `($target.body)` runs once it is reached. To do something with the result, call `#original()`.
 - Statements put one by one, as in `stepped`, are each a block of their own: a variable that one of them declares is not known in the next (`E0201`). `($target.body)` keeps them together.
 - The names in the body mean what they mean where the function is written, and those of the attribute what they mean in the attribute: neither sees the variables of the other.
-- `target.body` is the body as it is written, also where an attribute above has replaced it. One that uses it in place of `#original()` therefore leaves out what the attribute above does.
+- `target.body` is the body as it is written, also where an attribute above has replaced it. One that uses it in place of `#original()` would lose what the attribute above did, and is refused (`E0151`): write it above that one, so that it changes the code first. One that calls `#original()` as well, or that uses neither, is accepted.
 - `target.body;` is the piece of code and does nothing. What runs is `($target.body)`, in parentheses, since `$target` alone puts the function's name.
 - A method that a trait only asks for, and a function of an `extern` block, have no body. `has_body()` says so, and `body` is refused there (`E0650`).
 - The body may be put in another function only where it names nothing of its own: a parameter has no value there (`E0201`), and a type parameter or `This` is no type there (`E0203`).
 
-A stack trace and a debugger show both functions, the one that was as `f$original`. `cryo expand` prints the new body in the function's place and the old one after it, by a name that nothing in the file has.
+A stack trace and a debugger show both functions, the one that was as `f$original`. `cryo expand` prints the new body in the function's place and after it the old one, where that is called, by a name that nothing in the file has.
 
 ### 16.7 Attributes That Replace Fields or Variants
 
@@ -7551,7 +7551,28 @@ function main() -> i32 { return (sizeof(Counters) - 16) as i32; }
 
 **The order does not matter.** Code that runs while compiling and asks for the fields or the size of a type waits until its attributes have run, wherever the two are written. Only where each needs the other, such as an attribute that gives `Half` a field when the size of `Pair` is above 8, and `Pair` holds a `Half`, is there no answer, and the code that asks is refused (`E0650`).
 
-**Deciding.** `#if` in the attribute decides whether it replaces, and one that does not leaves the type as it is. An attribute gives a type its contents once (`E0151`). Several attributes replace in the order they are written, and each is given the fields that the one above it left.
+**Deciding.** `#if` in the attribute decides whether it replaces, and one that does not leaves the type as it is. An attribute gives a type its contents once (`E0151`). Several attributes run in the order they are written, and each is given the fields that the ones above it left. That holds for one that only adds code too, so write an attribute that lists the fields below the one that adds some:
+
+```cryo
+macro ![with_id] on target: #struct {
+    #replace target {
+        id: i32 = 0;
+        #for (field in target.fields) { ($field.declaration); }
+    }
+}
+macro ![counts_written] on target: #struct { function written() -> i64 { return target.fields.length(); } }
+macro ![counts_all] on target: #struct { function in_all() -> i64 { return target.fields.length(); } }
+
+![counts_written]
+![with_id]
+![counts_all]
+type struct City { people: i32; }
+
+function main() -> i32 {
+    // 1 field above `![with_id]`, 2 below it.
+    return (written() * 10 + in_all() - 12) as i32;
+}
+```
 
 `cryo expand` prints the type once, with what it holds in the end.
 

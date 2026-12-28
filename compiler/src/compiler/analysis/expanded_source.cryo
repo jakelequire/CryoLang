@@ -203,6 +203,8 @@ type struct GivenBody {
     /// the receiver.
     parameters: [i64];
     text:       [TextPiece];
+    /// Whether it calls what the function was.
+    calls_original: boolean;
 }
 
 /// The fields or the variants that an attribute gave a type, filled in, without the
@@ -223,6 +225,16 @@ type struct OriginalCall {
     is_void:    boolean;
     /// How many closures of the body are around what is filled in.
     closures:   i64;
+    /// Whether the body does call it, as far as it is filled in.
+    is_called:  boolean = false;
+}
+
+/// How much was written, and kept to be written, at one time.
+type struct ExpandedExtent {
+    edits:    i64;
+    members:  i64;
+    bodies:   i64;
+    contents: i64;
 }
 
 /// `pieces` in place of the source from `start` to `end`.
@@ -2061,8 +2073,45 @@ type struct CodeFiller {
         return this.write_added_by(HirCarriedAttribute { carrier: this.place.nodes.of(carrier.id), written: this.place.nodes.of(written.id) });
     }
 
-    /// Write what `write_added` says for `applied`.
+    /// Write what `write_added` says for `applied`.  Each attribute that replaces what a
+    /// function or a type holds goes on from the one above it: where the code of one of them
+    /// is not decided, as in a generic function, none is filled in.
     private write_added_by(mut &this, applied: HirCarriedAttribute) -> boolean {
+        const form: CompileTimeForm* = this.lowering().form_beside(applied.carrier, applied.written).unwrap_or(null);
+        if (form == null) { return false; }
+        const (target, within): (DeclarationNode*, CodePass) = form.applied().target.at(this.place.nodes);
+        const replacing: [HirCarriedAttribute] = this.lowering().replacing(target, within);
+        if (!replacing.contains(&applied)) { return this.fill_added_by(applied); }
+        for (other in replacing.iter()) { if (other != applied && !this.is_decided(other)) { return false; } }
+        return this.fill_added_by(applied);
+    }
+
+    /// Whether all is decided that the code of `applied` depends on.  Nothing is written.
+    private is_decided(mut &this, applied: HirCarriedAttribute) -> boolean {
+        const form: CompileTimeForm* = this.lowering().form_beside(applied.carrier, applied.written).unwrap_or(null);
+        if (form == null || this.placed_by(form, this.place.pass).is_none()) { return false; }
+        const known: ExpandedExtent = this.extent();
+        const before: i64 = this.program.undecided;
+        this.fill_added_by(applied);
+        const is_decided: boolean = this.program.undecided == before;
+        this.take_back(&known);
+        this.program.undecided = before;
+        return is_decided;
+    }
+
+    private extent(&this) -> ExpandedExtent {
+        return ExpandedExtent { edits: this.edits.length(), members: this.program.added_by_members.length(), bodies: this.program.given.length(), contents: this.program.contents.length() };
+    }
+
+    /// Have nothing be written that came after `known`.
+    private take_back(mut &this, known: &ExpandedExtent) -> void {
+        this.edits.truncate(known.edits);
+        this.program.added_by_members.truncate(known.members);
+        this.program.given.truncate(known.bodies);
+        this.program.contents.truncate(known.contents);
+    }
+
+    private fill_added_by(mut &this, applied: HirCarriedAttribute) -> boolean {
         const form: CompileTimeForm* = this.lowering().form_beside(applied.carrier, applied.written).unwrap_or(null);
         if (form == null || this.is_template) { return false; }
         const placed: [HirPlacedEntries] = match (this.placed_by(form, this.place.pass)) {
@@ -2078,17 +2127,12 @@ type struct CodeFiller {
         this.program.at_work = if (on == null) { Option::None } else {
             Option::Some(AttributeAtWork { carried: HirLowering::carried_by(form.applied(), this.place.nodes), on: ItemInPass { declared: on, pass: within }, code: this.place.code })
         };
-        const bodies: i64 = this.program.given.length();
-        const contents: i64 = this.program.contents.length();
-        const (edits, members): (i64, i64) = (this.edits.length(), this.program.added_by_members.length());
+        const known: ExpandedExtent = this.extent();
         this.write_added_by_contents();
         const added: [TextPiece] = this.one_by_one(&placed, ListKind::Items, end);
         this.program.at_work = around;
         if (this.program.undecided != before) {
-            this.edits.truncate(edits);
-            this.program.added_by_members.truncate(members);
-            this.program.given.truncate(bodies);
-            this.program.contents.truncate(contents);
+            this.take_back(&known);
             return false;
         }
         if (added.is_empty()) { return true; }
@@ -2128,7 +2172,7 @@ type struct CodeFiller {
         BlockStmt::walk_children(replacing.body.as_block(), &filler);
         const text: [TextPiece] = filler.edited(filler.start(&replacing.body.span), filler.end(&replacing.body.span));
         mem::swap(&original_here, &this.program.original);
-        this.program.given.push(GivenBody { carried: carried, parameters: parameters, text: text });
+        this.program.given.push(GivenBody { carried: carried, parameters: parameters, text: text, calls_original: original_here.unwrap().is_called });
         const span: SourceSpan = item.span();
         this.put(this.start(&span), this.end(&span), []);
         return true;
@@ -2296,7 +2340,8 @@ type struct CodeFiller {
     }
 
     /// Write the function `function_`, all of which is `d`, with the body that an attribute
-    /// gave it, and what it was before each of them after it; whether one gave it any.
+    /// gave it, and what it was before each of them after it, as far as that is called;
+    /// whether one gave it any.
     private write_replaced(mut &this, d: DeclarationNode*, function_: DeclarationNode*) -> boolean {
         const definition: DefId = this.program.ctx.resolutions.definition(this.place.nodes.of(function_.id));
         if (this.is_template || !definition.is_valid()) { return false; }
@@ -2315,7 +2360,7 @@ type struct CodeFiller {
         this.fill_signature(written, &bodies[0].parameters, definition);
         this.put(this.start(&written.body.span), this.end(&written.body.span), bodies[0].text.clone());
         this.close(&d.span);
-        for (mut i: i64 = 0; i < replacements.length(); i++) {
+        for (mut i: i64 = 0; i < replacements.length() && bodies[i].calls_original; i++) {
             before.append(&this.written_before(d, written, definition, replacements[i].original, if (i + 1 < bodies.length()) { Option::Some(&bodies[i + 1]) } else { Option::None }));
         }
         if (this.program.is_of_trait) { this.program.beside.append(&before); } else {
@@ -3087,10 +3132,11 @@ implement trait Walk for CodeFiller {
 
     /// `#original()` calls what the function was with its own parameters.
     walk_original(mut &this, e: ExpressionNode*) -> void {
-        const call: &OriginalCall = match (this.program.original.as_reference()) {
+        const call: mut &OriginalCall = match (this.program.original.as_mutable_reference()) {
             Option::Some(known) => { known }
             Option::None        => { return; }
         };
+        call.is_called = true;
         mut pieces: [TextPiece] = [TextPiece::Text(f"{if (call.is_async) { "await " } else { "" }}{call.callee}(".into_raw())];
         mut is_first: boolean = true;
         for (parameter in call.parameters.iter()) {

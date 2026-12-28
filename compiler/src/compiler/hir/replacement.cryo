@@ -58,6 +58,16 @@ type struct HirReplacement {
     original: DefId;
 }
 
+/// Attributes whose work another one, below them, loses.
+type struct HirUndone {
+    /// Where each is written: the one that loses it, and then the others, the nearest
+    /// first.
+    attributes: [SourceSpan];
+    /// The nearest of the others that would lose what the first does, were it below that;
+    /// none where none would.
+    rival:      Option<SourceSpan>;
+}
+
 implement struct HirLowering {
     /// Lower the function `d`, with what it is lowered as beside it, into `owners`;
     /// `holder` is the item it is a member of, if it is one.
@@ -86,9 +96,13 @@ implement struct HirLowering {
     }
 
     /// The attributes on `d`, in `pass`, that give it a body or its fields, in order.
-    replacing(&this, d: DeclarationNode*, pass: CodePass) -> [HirCarriedAttribute] {
+    replacing(&this, d: DeclarationNode*, pass: CodePass) -> [HirCarriedAttribute] { return this.replacing_until(d, pass, null); }
+
+    /// Those of them above `last`, or all where that is null.
+    replacing_until(&this, d: DeclarationNode*, pass: CodePass, last: DirectiveNode*) -> [HirCarriedAttribute] {
         mut found: [HirCarriedAttribute] = [];
         for (directive in d.directives_in(pass).iter()) {
+            if (directive == last) { break; }
             match (this.answers.table().macro_call(pass.of(directive.id))) {
                 Option::Some(used) if (DeclarationNode::macro_of(this.declared.declaration_of(used.macros[0].definition)).replaces) => {
                     found.push(HirCarriedAttribute { carrier: pass.of(d.id), written: pass.of(directive.id) });
@@ -405,6 +419,37 @@ implement struct HirLowering {
         }
     }
 
+    /// The attributes whose work `body`, which an attribute gave a function, loses; none
+    /// where nothing is lost.
+    undone_by(&this, body: &HirOwner) -> Option<HirUndone> {
+        if (!HirLowering::begins_anew(body)) { return Option::None; }
+        const given: [HirReplacement] = this.replacements_of(body.item.definition);
+        if (given.length() < 2) { return Option::None; }
+        const declared: DefId = body.item.original_of.unwrap_or(body.item.definition);
+        mut attributes: [SourceSpan] = [];
+        mut rival: Option<SourceSpan> = Option::None;
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            attributes.push(this.written_at(declared, &given[i].carried).unwrap());
+            if (i == 0 || rival.is_some()) { continue; }
+            const left: OwnerId = this.program.owner_of(this.defs.table_key(given[i - 1].original)).unwrap();
+            if (HirLowering::begins_anew(this.program.owner(left))) { rival = Option::Some(attributes[i]); }
+        }
+        return Option::Some(HirUndone { attributes: attributes, rival: rival });
+    }
+
+    /// Whether `body`, which an attribute gave a function, holds what the function was
+    /// written with and does not call what the attributes before it left.
+    private static begins_anew(body: &HirOwner) -> boolean {
+        if (body.written_body.is_none()) { return false; }
+        for (mut i: i64 = 0; i < body.expressions.length(); i++) {
+            match (&body.expression(HirExpressionId { index: i as u32 }).kind) {
+                HirExpressionKind::Original(_) => { return false; }
+                _                              => { }
+            }
+        }
+        return true;
+    }
+
     /// Those that wait for a body, or for their fields.
     awaiting(&this) -> &[HirAwaitedBody] { return &this.awaited; }
 
@@ -577,12 +622,13 @@ implement struct HirLowering {
         return environment;
     }
 
-    /// Where lowering stands in code that is put in a body: have the parameters of the
-    /// function whose body the code is, if it is of one, be those of the function that
-    /// is lowered, where an attribute gives that one this body.
-    take_parameters(mut &this) -> void {
+    /// Where lowering stands in code that is put in a body, at `span`: have the parameters
+    /// of the function whose body the code is, if it is of one, be those of the function
+    /// that is lowered, where an attribute gives that one this body.
+    take_parameters(mut &this, span: SourceSpan) -> void {
         const function_: DefId = this.environments.body_around(this.place.environment);
         if (!function_.is_valid() || this.replaced_here() != function_) { return; }
+        if (this.nodes.written_body.is_none()) { this.nodes.written_body = Option::Some(this.here(span)); }
         const pass: CodePass = this.declared.pass_of(function_);
         const parameters: &[DeclarationNode*] = &DeclarationNode::fn_of(DeclarationNode::callable_of(this.declared.declaration_of(function_))).parameters;
         // They are the first of its locals.
