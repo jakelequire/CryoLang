@@ -16,11 +16,11 @@
 namespace compiler::hir::made_text;
 
 import compiler::ast::{
-    BlockStmt, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, ExpressionNode, FormEntries, HeldMember,
+    BlockStmt, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DirectiveNode, ExpressionNode, FormEntries, HeldMember,
     ImplBlock, InsertedInItems, InsertedPart, ItemsOfCode, ListKind, NameOfPass, Node, NodeId, NodeInPass, NodeNumbering, PieceOfCode, Stmt, StmtKind,
 };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan, UsedVersion };
-import compiler::hir::{ CodeMaker, HirCapturedId, HirCode, HirEntriesOf, HirEnvironmentId, HirGenerated, HirGivenCode, HirItemBeside, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirPutPlace, HirRunPlace, HirStanding, HirVaryingItem, HirWrittenSite };
+import compiler::hir::{ CodeMaker, HirCapturedId, HirChosenCode, HirCode, HirEntriesOf, HirEnvironmentId, HirGenerated, HirGivenCode, HirItemBeside, HirLeftItems, HirLowering, HirPlace, HirPlacedEntries, HirPutPlace, HirRunPlace, HirStanding, HirVaryingItem, HirWrittenSite };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::parser::{ Parser };
 import compiler::passes::{ ASTValidationPass, ConfigGatingPasses };
@@ -103,7 +103,7 @@ implement struct HirLowering {
         const members: [Node] = DeclarationNode::members_of(written);
         mut names: [NameOfPass] = this.names_known(entries, environment);
         names.append(&this.names_among(&members, environment));
-        const within: HirEnvironmentId = this.open_pass_over(entries, names, environment, this.environments.pass_over(environment));
+        const within: HirEnvironmentId = this.open_item(written, entries, names, environment);
         const pass: CodePass = this.environments.pass_over(within);
         mut held: HirHeldMembers = HirHeldMembers { written: written, pass: pass };
         this.hold_members(&held, &members, &MemberPlace { names: Option::None, environment: environment, within: within });
@@ -117,6 +117,35 @@ implement struct HirLowering {
         // What is wrong with an item as it is written was said of it there.
         ASTValidationPass::check_items(&left.items, pass, this.ctx.source);
         return left;
+    }
+
+    /// The item that `written`, a form in the pass `pass` of its file, stands for until
+    /// the forms among its members are decided, where the names in it are known: what is
+    /// beside those forms can be declared without them.
+    known_beside_forms(&this, written: DeclarationNode*, pass: CodePass) -> Option<HirPlacedEntries> {
+        const items: FormEntries* = match (*CompileTimeForm::in_place_of(Node::Decl(written))) {
+            CompileTimeForm::Named(entries) if (entries.item_that_waits() != null) => { entries }
+            _                                                                      => { return Option::None; }
+        };
+        const names: [DecidesCode] = items.deciding_names();
+        const form: NodeInPass = pass.of(written.id);
+        for (choice in this.choices.iterate_references()) {
+            const environment: HirEnvironmentId = choice.place.environment;
+            match (choice.code) {
+                HirChosenCode::Declarations(waiting) if (waiting == written && this.environments.node_in(environment, written.id).position() == form.position()) => {
+                    if (this.undecided_among(&names, environment).is_some()) { return Option::None; }
+                    return Option::Some(HirPlacedEntries { entries: items, environment: environment });
+                }
+                _                                                                                                                                              => { }
+            }
+        }
+        return Option::None;
+    }
+
+    /// What `form`, among the members of an item in `environment`, leaves there: nothing
+    /// while it is not decided (`known_beside_forms`).
+    private placed_so_far(&this, form: CompileTimeForm*, environment: HirEnvironmentId) -> [HirPlacedEntries] {
+        return match (this.placed_by(form, environment)) { Option::Some(placed) => { placed } Option::None => { [] } };
     }
 
     /// Add to `held` the `members`, which stand at `place`, and what each form among
@@ -152,7 +181,7 @@ implement struct HirLowering {
             CompileTimeForm::For(_) => { this.answers.table().placed_at(this.environments.node_in(place.environment, written.id)) }
             _                       => { place.names }
         };
-        for (placed in this.placed_by(form, place.environment).unwrap().iterate_references()) {
+        for (placed in this.placed_so_far(form, place.environment).iterate_references()) {
             const own: Option<PlacedNames> = placed.put_by.names();
             const inside: MemberPlace = MemberPlace {
                 names: if (own.is_some()) { own } else { seen }, environment: placed.environment, within: this.members_within(form, placed, place),
@@ -194,7 +223,7 @@ implement struct HirLowering {
             if (form == null) { continue; }
             match (*form) {
                 CompileTimeForm::If(_) => {
-                    for (placed in this.placed_by(form, environment).unwrap().iterate_references()) {
+                    for (placed in this.placed_so_far(form, environment).iterate_references()) {
                         names.append(&this.names_known(placed.entries, environment));
                         names.append(&this.names_among(&placed.entries.entries, environment));
                     }
@@ -282,6 +311,16 @@ implement struct HirLowering {
         // What is wrong with items as they are written was said of them there.
         if (is_named) { ASTValidationPass::check_items(&items, pass, this.ctx.source); }
         return HirLeftItems { placed: HirPlacedEntries { entries: entries, environment: environment }, items: items, environment: within, are_members: false };
+    }
+
+    /// An environment in `environment` for the item `written` that `entries` are, in which
+    /// `$` inserts `names`.  Where the editor asks about it and it is there once, its nodes
+    /// are those that are written, so that what is written says what it is.
+    private open_item(mut &this, written: DeclarationNode*, entries: &FormEntries, names: [NameOfPass], environment: HirEnvironmentId) -> HirEnvironmentId {
+        const around: CodePass = this.environments.pass_over(environment);
+        const is_repeated: boolean = !around.is_written() || this.answers.table().parameters_asked(around.of(written.id)).is_some();
+        if (is_repeated || this.ctx.source.options.mode.decides_declarations()) { return this.open_pass_over(entries, names, environment, around); }
+        return this.environments.open_over(environment, CodePass::standing_in(entries.nodes, names, entries.span, around));
     }
 
     /// An environment in `environment` for one more pass over `entries`, in which
@@ -378,7 +417,12 @@ implement struct HirLowering {
     /// decided in `environment`, does not choose.
     private leave_out_of(&this, written: DeclarationNode*, owner: SymbolStr, environment: HirEnvironmentId) -> void {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(written));
-        const placed: [HirPlacedEntries] = this.placed_by(form, environment).unwrap();
+        const decided: Option<[HirPlacedEntries]> = this.placed_by(form, environment);
+        if (decided.is_none()) {
+            for (list in form.lists().iter()) { this.ctx.leave_out(list, this.environments.pass_over(environment), owner, written.span, LeftOutBy::Undecided(form)); }
+            return;
+        }
+        const placed: [HirPlacedEntries] = decided.unwrap();
         if (this.is_left_open(form, environment)) {
             for (list in form.lists().iter()) { this.ctx.leave_out(list, this.environments.pass_over(environment), owner, written.span, LeftOutBy::OfEachType(form)); }
             return;
