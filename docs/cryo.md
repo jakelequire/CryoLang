@@ -6158,6 +6158,8 @@ What a type is called and what a function, a macro, a constant or a variable is 
 
 Nothing outside the tiers is reachable. A name declared exactly once in the whole program still does not resolve where nothing brings it into scope, and a path whose first segment no tier binds is not found, however fully it is spelled: `std::math::power(2.0, 3.0)` in a file that imports no `std::math` is E0203.
 
+When a name is found nowhere in the program, and nothing there is spelled nearly like it, the error says where the standard library offers it. If one public declaration is meant, the error names its module and offers the `import` as an edit: `println("hi")` without an import of `std::fmt` offers `import std::fmt::{ println };`, and `fmt::println("hi")` offers `import std::fmt;`. If several modules declare the name, the error lists them and chooses none. A function called with `!`, or a macro called without it, is said to be one. What the library keeps to itself is never named, and a program built with `no_std` is offered nothing from it.
+
 A path resolves one segment at a time. Its first segment is a bare name, looked up as above in the type namespace, since it names what owns the rest of the path - a type or a module, never a function or a variable; each later segment is looked up in what the segment before it named. A first segment spelled like a primitive type (`u16`, `boolean`, `string`) names that type before any tier is asked, as it does in a type annotation, so a function named `u16` neither hides `u16::MAX` nor is reached by it, and a plain call `u16()` still names the function:
 
 ```cryo

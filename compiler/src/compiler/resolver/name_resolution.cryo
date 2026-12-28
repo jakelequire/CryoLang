@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftBody, LeftLine, MissingName, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenBlock, LeftBody, LeftLine, LibraryNameKind, LibraryNames, LibraryOffer, MissingName, NameContext, MadeOf, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
@@ -1746,7 +1746,7 @@ type struct NameResolver {
                         const spelled: string = this.resolver.intern_table.resolve(seen[best].name);
                         d = d.similar_name(if (as_macro) { spelled } else { NameResolver::written_to_call(spelled, seen[best].kind) }, kind, e.span, true);
                     }
-                    Option::None => { }
+                    Option::None => { d = this.with_library_callable(d, name, e.span, as_macro); }
                 }
             }
         } else {
@@ -1779,7 +1779,9 @@ type struct NameResolver {
                 Option::None if (this.given_as_text == e) => { d = d.help(f"{this.taken_as_text}: write `\"{name}\"`"); }
                 Option::None if (this.code_of != null) => { d = d.help(this.name_of_a_caller(e, name)); }
                 Option::None if (this.inserted == e)      => { d = d.help(f"`$` puts in what is known while compiling: what a `#const` declares, or in a macro a parameter of it"); }
-                Option::None                              => { }
+                Option::None                              => {
+                    d = this.with_library_name(d, name, e.span, &[LibraryNameKind::Constant, LibraryNameKind::Function]);
+                }
             }
         }
         return d;
@@ -2069,6 +2071,72 @@ type struct NameResolver {
         return r.caused_by(fmt::format("import:%s:%s", span.file, line), headline);
     }
 
+    /// `d`, the refusal of `name` at `span`, which nothing in the program declares,
+    /// with where the standard library declares it as one of `wanted`, and the
+    /// import as an edit where there is one place.
+    private with_library_name(&this, d: Diagnostic, name: string, span: SourceSpan, wanted: &[LibraryNameKind]) -> Diagnostic {
+        const library: LibraryNames* = this.ctx.offered_by_library();
+        if (library == null) { return d; }
+        const offers: [LibraryOffer] = library.offers(name, wanted);
+        if (offers.is_empty()) { return d; }
+        if (offers.length() > 1) {
+            return d.with_note(f"the standard library has more than one `{name}`: in {LibraryNames::listed(&offers)}")
+                .help(f"import the one you mean, as `import {offers[0].through}::{{ {name} }};` does");
+        }
+        const line: string = f"import {offers[0].through}::{{ {name} }};".into_raw();
+        return this.with_import_fix(d.with_note(f"`{name}` is a {offers[0].kind.noun()} of the standard library, declared in `{offers[0].declared_in}`"), span, line,
+            f"import `{name}` from `{offers[0].through}`".into_raw(), f"`{name}` from `{offers[0].through}` is used here, and this file does not import it".into_raw());
+    }
+
+    /// `with_library_name` for what is called at `span`, with a `!` where it is called
+    /// `as_macro`.  A function that is called as a macro is, and the other way round, is
+    /// said to be that.
+    private with_library_callable(&this, d: Diagnostic, name: string, span: SourceSpan, as_macro: boolean) -> Diagnostic {
+        const library: LibraryNames* = this.ctx.offered_by_library();
+        if (library == null) { return d; }
+        const (meant, other): (LibraryNameKind, LibraryNameKind) = if (as_macro) { (LibraryNameKind::Macro, LibraryNameKind::Function) } else { (LibraryNameKind::Function, LibraryNameKind::Macro) };
+        if (!library.offers(name, &[meant]).is_empty()) {
+            return this.with_library_name(d, name, span, &[meant]);
+        }
+        const others: [LibraryOffer] = library.offers(name, &[other]);
+        if (others.is_empty()) { return d; }
+        const through: string = others[0].through;
+        return d.with_note(f"`{name}` is a {other.noun()} of the standard library, in {LibraryNames::listed(&others)}, and is called {if (as_macro) { "without" } else { "with" }} `!`")
+            .help(f"add `import {through}::{{ {name} }};` and write `{name}{if (as_macro) { "" } else { "!" }}(...)`");
+    }
+
+    /// `d`, the refusal of the path at `span` that begins with the module `written`,
+    /// which the program does not hold, with the module of the standard library it means,
+    /// and the import as an edit where that is one and offers `member`.  None where it
+    /// means no module there.
+    private with_library_module(&this, d: &Diagnostic, written: string, member: string, span: SourceSpan) -> Option<Diagnostic> {
+        if (member == "") { return Option::None; }
+        const library: LibraryNames* = this.ctx.offered_by_library();
+        if (library == null) { return Option::None; }
+        const spelled: [string] = library.modules_spelled(written);
+        mut meant: [string] = [];
+        for (path in spelled.iter()) { if (library.has(path, member)) { meant.push(path); } }
+        if (meant.length() == 1) { return Option::Some(this.with_module_import_fix(d.with_note(f"`{meant[0]}` is a module of the standard library"), span, meant[0])); }
+        return if (meant.is_empty() && spelled.length() == 1) { Option::Some(d.with_note(f"`{spelled[0]}` is a module of the standard library, and has no `{member}`")) } else { Option::None };
+    }
+
+    /// `d`, the refusal of a path at `span` whose module `found` is out of reach of
+    /// `use_module`: the import of `found` as an edit where it has `next`, the name that
+    /// follows it.  Where it has not, the path means another module, which may be the
+    /// library's `written` with `member`.
+    private with_unreachable_module(&this, d: Diagnostic, use_module: ModulePath, found: ModulePath, next: SymbolStr, written: string, member: string, span: SourceSpan) -> Diagnostic {
+        const intern: InternTable* = this.resolver.intern_table;
+        const owner: string = intern.shown(found.decl_name());
+        if (this.resolver.exports_named(found, next).length() > 0) {
+            const noted: Diagnostic = this.with_import_alias_note(d.with_note(f"`{owner}` is the module it would name"), use_module, found);
+            return this.with_module_import_fix(noted, span, owner);
+        }
+        return match (this.with_library_module(&d, written, member, span)) {
+            Option::Some(noted) => { noted }
+            Option::None        => { d.with_note(f"`{owner}` is a module of that name, and has no `{intern.resolve(next)}`") }
+        };
+    }
+
     /// `d` with the fix for a path whose first segment names `imported` out
     /// of the writer's reach: the plain `import <imported>;`, since a path
     /// is written through the module's binding.
@@ -2098,7 +2166,11 @@ type struct NameResolver {
     /// spelling reported what it could - a private declaration named by a
     /// path, a leaf a facade offers twice - before returning here, so those
     /// never arrive.
-    refuse_unbound_type(&this, path: &WrittenPath, span: SourceSpan) -> boolean {
+    refuse_unbound_type(&this, path: &WrittenPath, span: SourceSpan) -> boolean { return this.refuse_unbound_scope(path, "", span); }
+
+    /// `refuse_unbound_type` for a path that `::` and `member` come after, empty where
+    /// nothing does.
+    private refuse_unbound_scope(&this, path: &WrittenPath, member: string, span: SourceSpan) -> boolean {
         const use_module: ModulePath = this.ctx.module_of_file(span.file);
         if (!use_module.is_valid()) { return false; }
         if (path.is_empty()) { return false; }
@@ -2131,20 +2203,20 @@ type struct NameResolver {
                 // A module carries the spelling and the writer cannot reach
                 // it: the name exists, so this is E0240's story and not "no
                 // such name", as the scope lane says of the same prefix.
-                const owner: string = intern.shown(mods.any.decl_name());
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0240_NAMESPACE_NOT_REACHABLE,
                     fmt::format("`%s` is not reachable from this module", prefix));
                 d = d.at_with_label(span, "not reachable in this scope");
-                d = d.with_note(fmt::format("`%s` is the module it would name", owner));
-                d = this.with_import_alias_note(d, use_module, mods.any);
-                this.ctx.diagnostics.emit(this.with_module_import_fix(d, span, owner));
+                const leaf: SymbolStr = path.segments[path.length() - 1].name.spelling(this.pass);
+                this.ctx.diagnostics.emit(this.with_unreachable_module(d, use_module, mods.any, leaf, written, member, span));
                 return true;
             }
             mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
                 fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
             d = d.at_with_label(span, "not found in this scope");
-            this.ctx.diagnostics.emit(d);
+            // `written` is the module, or its last name is one of the module before it.
+            const leaf: string = path.segments[path.length() - 1].name.text(intern, this.pass);
+            this.ctx.diagnostics.emit(this.with_library_module(&d, written, member, span).or(this.with_library_module(&d, prefix, leaf, span)).unwrap_or(d));
             return true;
         }
 
@@ -2236,7 +2308,14 @@ type struct NameResolver {
         match (find_best_candidate(written, &names)) {
             Option::Some(best)                          => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
             Option::None if (this.in_macro_parameters)  => { d = d.help("code is taken as `#expression`, `#block` or `#type`, and a value by its type"); }
-            Option::None                                => { }
+            Option::None                                => {
+                const wanted: LibraryNameKind = if (this.naming_trait) { LibraryNameKind::Trait } else { LibraryNameKind::Type };
+                const before: Diagnostic = d.clone();
+                d = match (this.with_library_module(&before, written, member, span)) {
+                    Option::Some(noted) => { noted }
+                    Option::None        => { this.with_library_name(before, written, span, &[wanted]) }
+                };
+            }
         }
         this.ctx.diagnostics.emit(d);
         return true;
@@ -2615,7 +2694,6 @@ type struct NameResolver {
             // A module carries this spelling and the writer cannot reach it.
             // The name exists, so this is E0240's story and not "no such name"
             // (E0203) nor "reachable but private" (E0353).
-            const owner: string = this.resolver.intern_table.shown(any.decl_name());
             if (!binds_a_type) {
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0240_NAMESPACE_NOT_REACHABLE,
@@ -2624,9 +2702,8 @@ type struct NameResolver {
                 // The import names the WHOLE namespace: what makes the path
                 // unreachable is that its first segment binds to nothing here,
                 // and only the full path fixes that.
-                d = d.with_note(fmt::format("`%s` is the module it would name", owner));
-                d = this.with_import_alias_note(d, use_module, any);
-                this.ctx.diagnostics.emit(this.with_module_import_fix(d, scope_span, owner));
+                const member: string = node.member_name.text(this.resolver.intern_table, this.pass);
+                this.ctx.diagnostics.emit(this.with_unreachable_module(d, use_module, any, node.member_name.spelling(this.pass), written, member, scope_span));
                 this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
             } else {
                 // Binds in the type namespace: a declaration wearing a
@@ -2665,7 +2742,7 @@ type struct NameResolver {
                 this.ctx.resolutions.answer(this.pass.of(e.id), Res::TypeRelative(ResBase::PrimTy(canon), trailing));
                 return;
             }
-            if (this.refuse_unbound_type(&node.scope, scope_span)) {
+            if (this.refuse_unbound_scope(&node.scope, node.member_name.text(this.resolver.intern_table, this.pass), scope_span)) {
                 this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
             }
             return;
