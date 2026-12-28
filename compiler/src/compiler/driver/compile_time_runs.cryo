@@ -1,11 +1,13 @@
 /// The code a program runs while it is compiled: each call the check comes to
 /// is built with what it uses, out of what the program itself is built of,
-/// and run by an interpreter of its own.
+/// and run by an interpreter of its own.  What one run had built is kept for
+/// the next, until something more is declared.
 
 namespace compiler::driver::compile_time_runs;
 
 import compiler::compile_time::{ FailedRun, FunctionRun };
-import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::ast::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::driver::{ HostProgram, HostReader, InterpretedProgram };
 import compiler::hir::{ HirExpressionId, OwnerId };
 import compiler::interpret::{ KeptTypes, Machine, MirInterpreter };
@@ -14,6 +16,8 @@ import compiler::options::{ CompileMode };
 import compiler::thir::{ ThirBody, ThirBuilder };
 import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, GivenText, TypeckResults };
 import compiler::types::{ StaticData, TypeRef };
+import compiler::utils::{ OrderedJobs };
+import std::alloc::box::{ Box };
 import std::collections::string::{ String };
 
 /// Code to run, and the program it is a part of: the one being built, or the
@@ -22,6 +26,14 @@ type struct RunnableCode {
     ctx:     mut CompilationContext*;
     program: mut MirProgram*;
     source:  ThirBody*;
+}
+
+/// What runs before had built, for the next to go on with.
+type struct BuiltForRuns {
+    /// On the heap, since what runs it points at it.
+    program:  Box<MirProgram>;
+    /// `CompilationContext.declared_times` as it was built.
+    declared: i64;
 }
 
 /// What is told of each piece of code that runs while compiling, as it begins
@@ -42,6 +54,11 @@ type struct CompileTimeRuns {
     is_held_back: boolean;
     /// Whether what runs decides what the files declare.
     is_declaring: boolean = false;
+    /// Whether what a run had built is there for the next.
+    keeps_built: boolean = true;
+    /// None before the first run, while one is under way, and once something
+    /// was found missing or refused.
+    built: Option<BuiltForRuns> = Option::None;
     /// None for the program of this machine a build for another reads.
     host:    Option<HostReader>;
     /// Null unless something watches what runs.
@@ -54,6 +71,9 @@ type struct CompileTimeRuns {
     private answer<T>(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan, keeps: (MirInstance*) -> [TypeRef],
                       given: (mut CompilationContext*, mut MirInterpreter*, MirInstance*, KeptTypes*, SourceSpan) -> Result<T, FailedRun>) -> Option<T> {
         const ctx: mut CompilationContext* = this.ctx;
+        // What is kept for the next run is what the runs before had built, in
+        // the order of the program.
+        OrderedJobs::take_turn();
         const source: ThirBody* = match (ThirBuilder::run(ctx, &ctx.program, results, called)) {
             Result::Ok(body)    => { this.program.thir.add_run(results.owner, body) }
             Result::Err(failed) => {
@@ -62,8 +82,10 @@ type struct CompileTimeRuns {
             }
         };
         const code: RunnableCode = this.runnable(source, results.owner, span)?;
-        mut asked: MirProgram = MirProgram::of_asked(code.ctx, code.program);
-        const body: MirInstance* = match (MirBuilding::alone(code.ctx, &asked, code.source)) {
+        const before: DiagnosticSnapshot = code.ctx.diagnostics.snapshot();
+        mut building: BuiltForRuns = this.take_built(&code);
+        const asked: mut MirProgram* = building.program.get_mutable();
+        const body: MirInstance* = match (MirBuilding::alone(code.ctx, asked, code.source)) {
             Result::Ok(built) => { built }
             Result::Err(part) => {
                 this.refuse_missing(code.ctx, part, span);
@@ -71,8 +93,8 @@ type struct CompileTimeRuns {
             }
         };
         mut held: [TypeRef] = keeps(body);
-        held.append(&FunctionRun::types_remembered(code.ctx, &asked, body));
-        const keeping: Result<KeptTypes, MissingPart> = KeptTypes::of(code.ctx, &asked, &held);
+        held.append(&FunctionRun::types_remembered(code.ctx, asked, body));
+        const keeping: Result<KeptTypes, MissingPart> = KeptTypes::of(code.ctx, asked, &held);
         const kept: KeptTypes = match (keeping) {
             Result::Ok(found) => { found }
             Result::Err(part) => {
@@ -80,7 +102,7 @@ type struct CompileTimeRuns {
                 return Option::None;
             }
         };
-        mut program: InterpretedProgram = InterpretedProgram::new(code.ctx, &asked, Machine::NO_STEP_LIMIT);
+        mut program: InterpretedProgram = InterpretedProgram::new(code.ctx, asked, Machine::NO_STEP_LIMIT);
         if (this.watch != null) { this.watch.begins(span); }
         const ended: Result<T, FailedRun> = given(code.ctx, program.interpreter(), body, &kept, span);
         if (this.watch != null) { this.watch.ends(); }
@@ -88,6 +110,7 @@ type struct CompileTimeRuns {
             Option::Some(host) => { host.note_reads(); }
             Option::None       => { }
         }
+        if (code.ctx.diagnostics.errors_since(before) == 0) { this.keep_built(code.ctx, building); }
         return match (ended) {
             Result::Ok(read)    => { Option::Some(read) }
             Result::Err(failed) => {
@@ -96,6 +119,34 @@ type struct CompileTimeRuns {
             }
         };
     }
+
+    /// What the runs before had built, for the run of `code`: nothing where that
+    /// is not kept, or something was declared since.
+    private take_built(mut &this, code: &RunnableCode) -> BuiltForRuns {
+        const declared: i64 = code.ctx.declared_times;
+        match (this.built.take()) {
+            Option::Some(kept) if (kept.declared == declared) => { return kept; }
+            _                                                 => { }
+        }
+        // It outlives the run, and the arena gives nothing back before the
+        // target ends.
+        const is_routed: boolean = cryo_alloc_arena_is_active();
+        cryo_alloc_arena_set_active(false);
+        const made: BuiltForRuns = BuiltForRuns { program: Box::new(MirProgram::of_asked(code.ctx, code.program)), declared: declared };
+        cryo_alloc_arena_set_active(is_routed);
+        return made;
+    }
+
+    /// Keep `built` for the next run, unless something of it is missing or was
+    /// refused, which each run that comes to it has to find for itself, or
+    /// something was declared meanwhile.  No test shows the part about what was
+    /// refused: once there is an error, what follows from it is not reported.
+    private keep_built(mut &this, ctx: CompilationContext*, built: BuiltForRuns) -> void {
+        if (this.keeps_built && built.declared == ctx.declared_times && built.program.get_reference().instances.is_whole()) { this.built = Option::Some(built); }
+    }
+
+    /// Let go of what the runs so far had built.
+    let_go(mut &this) -> void { this.built = Option::None; }
 
     /// The program this machine has of the one being built, where that is for
     /// another.

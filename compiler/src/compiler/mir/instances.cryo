@@ -24,6 +24,7 @@ import compiler::thir::{
     WhileCompiling,
     BodyInstance, BodyOwner, FunctionInstance, FunctionInstances, GivenImplementation, ThirBody, ThirBuilder, ThirFunctionUse, ThirProgram, UsedFunction,
 };
+import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::collections::str::{ Str };
 import std::core::intrinsics;
@@ -130,6 +131,9 @@ type struct MirInstances {
     /// Every function and every table asked for, in the order they were.
     placed:    [PlacedFunction];
     tables:    [PlacedTable];
+    /// Whether something asked for has no body though it is written with one:
+    /// it was refused, or its check has not ended.
+    lacks_body: boolean;
 private:
     /// Whether each function that runs as it is written, and each global, is
     /// asked for where it is met: the program is of what it is asked for and
@@ -146,6 +150,8 @@ private:
     /// The instances whose types do not meet a where-clause.
     unmet:     HashSet<u64>;
     refused:   boolean;
+    /// Where each table is among them, by its symbol.
+    table_positions: HashMap<u32, i64>;
     /// The types released and the trait objects made so far.
     asked:     HashSet<u64>;
     /// The copies linked under a name written for them.
@@ -160,7 +166,7 @@ public:
             ctx: ctx, program: &shared.thir, entries: &shared.entries, bodies: bodies, functions: FunctionInstances::new(ctx), depth: 0,
             takes_written: takes_written, begun: HashSet::<u64>::new(), called: HashSet::<u64>::new(), polled: HashSet::<u64>::new(), read: HashSet::<DefKey>::new(),
             waiting: [], unmet: HashSet::<u64>::new(), refused: false, asked: HashSet::<u64>::new(),
-            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [], reached: HashSet::<OverloadId>::new(),
+            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], lacks_body: false, table_positions: HashMap::<u32, i64>::new(), named: [], reached: HashSet::<OverloadId>::new(),
         };
     }
 
@@ -265,7 +271,10 @@ public:
         this.take_name(entry);
         if (body == null) {
             // One whose body the check left waiting is defined all the same.
-            if (this.program.program.owner(found.function).body.is_some()) { this.place(found, entry, is_shared); }
+            if (this.program.program.owner(found.function).body.is_some()) {
+                this.lacks_body = true;
+                this.place(found, entry, is_shared);
+            }
             return entry;
         }
         // A method of a type that is refused has nothing to run on, and the
@@ -354,7 +363,10 @@ public:
         const entry: OverloadId = this.place_poll(made, owner);
         const source: ThirBody* = this.program.future_body(made, owner, SourceSpan::none());
         // One whose body was refused before this has none.
-        if (source == null) { return entry; }
+        if (source == null) {
+            this.lacks_body = true;
+            return entry;
+        }
         const waiting: InstanceOfWritten = InstanceOfWritten {
             owner: BodyOwner::Function(entry), source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner),
         };
@@ -390,7 +402,10 @@ public:
     /// nothing, so it starts a chain of them.
     private wait_written(mut &this, function_: OwnerId, entry: OverloadId, part: MirPart) -> void {
         const source: ThirBody* = this.program.body_of(function_);
-        if (source == null) { return; }
+        if (source == null) {
+            this.lacks_body = true;
+            return;
+        }
         this.waiting.push(WaitingInstance {
             source: InstanceSource::Written(InstanceOfWritten { owner: BodyOwner::Function(entry), source: source, part: part, bindings: TypeSubstitution::empty() }),
             emitted_in: this.ctx.names.declaring_module(this.program.program.owner(function_).item.definition), depth: 0,
@@ -431,7 +446,10 @@ public:
         const key: DefKey = this.ctx.defs.table_key(definition);
         if (!this.takes_written || !this.read.insert(key)) { return; }
         const source: ThirBody* = this.program.value_of(definition);
-        if (source == null) { return; }
+        if (source == null) {
+            this.lacks_body = this.lacks_body || this.program.has_value(definition);
+            return;
+        }
         this.waiting.push(WaitingInstance {
             source: InstanceSource::Written(InstanceOfWritten { owner: source.owner, source: source, part: MirPart::Own, bindings: TypeSubstitution::empty() }),
             emitted_in: this.ctx.names.declaring_module(definition), depth: 0,
@@ -577,6 +595,16 @@ public:
     /// Whether a chain of instances was refused for having no end.
     is_endless(&this) -> boolean { return this.refused; }
 
+    /// Whether everything asked for so far was built and nothing of it was
+    /// refused.
+    is_whole(&this) -> boolean {
+        return !this.refused && !this.lacks_body && this.waiting.is_empty() && this.unusable.is_empty() && this.unmet.is_empty();
+    }
+
+    /// Where the table linked under `symbol` is among `tables`; none for one
+    /// nothing asked for.
+    position_of_table(&this, symbol: SymbolStr) -> Option<i64> { return this.table_positions.get(&symbol.id); }
+
     /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, one
     /// past the limit.  The first is reported; those after it follow from it.
     refuse_endless_chain(mut &this, asking: DefId, asked: DefId) -> void {
@@ -592,6 +620,7 @@ public:
     place_table(mut &this, table: ObjectTable, by: &GivenImplementation) -> void {
         mut among: InstanceOwner = InstanceOwner::new();
         const placed_in: ModulePath = this.module_of_implementation(among, table.owner, by.for_every_type, by.written_as, table.trait_);
+        this.table_positions.insert(table.symbol.id, this.tables.length());
         this.tables.push(PlacedTable { module_index: this.ctx.module_graph.find_module_index(placed_in), table: table });
     }
 

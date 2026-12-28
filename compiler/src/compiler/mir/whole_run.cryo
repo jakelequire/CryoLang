@@ -6,9 +6,7 @@ namespace compiler::mir::whole_run;
 
 import compiler::declarations::{ InstanceTypes };
 import compiler::hir::{ OwnerId };
-import compiler::mir::{
-    MirBody, MirFunction, MirInstance, MirLocalId, MirProgram, NotedUses, ObjectTable, UnnamedUse, UsedCallee,
-};
+import compiler::mir::{ BodyUse, MirInstance, MirProgram, ObjectTable };
 import compiler::names::{ DefId, SymbolStr };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{ OverloadId, TypeArena, TypeRef };
@@ -67,7 +65,7 @@ implement enum MissingPart {
 
 type struct WholeRun {
     private ctx:      mut CompilationContext*;
-    private program:  MirProgram*;
+    private program:  mut MirProgram*;
     private seen:     HashSet<u64>;
     private reached:  [MirInstance*];
     /// The types met, by their keys.
@@ -77,7 +75,7 @@ type struct WholeRun {
 
     /// Whether `entry` and all it uses are among the bodies of `program`,
     /// linked, but for what is written in no Cryo.
-    static of(ctx: mut CompilationContext*, program: MirProgram*, entry: OverloadId) -> boolean {
+    static of(ctx: mut CompilationContext*, program: mut MirProgram*, entry: OverloadId) -> boolean {
         mut run: WholeRun = WholeRun::new(ctx, program);
         run.function_(entry);
         return run.first_missing().is_none();
@@ -85,29 +83,28 @@ type struct WholeRun {
 
     /// What `instance`, one of those bodies, uses that is not; none where all
     /// of it is.
-    static missing_from(ctx: mut CompilationContext*, program: MirProgram*, instance: MirInstance*) -> Option<MissingPart> {
+    static missing_from(ctx: mut CompilationContext*, program: mut MirProgram*, instance: MirInstance*) -> Option<MissingPart> {
         mut run: WholeRun = WholeRun::new(ctx, program);
         run.body(instance, true, MissingPart::Itself);
         return run.first_missing();
     }
 
     /// The bodies `instance`, one of those of `program`, comes to, its own first.
-    static reached_from(ctx: mut CompilationContext*, program: MirProgram*, instance: MirInstance*) -> [MirInstance*] {
+    static reached_from(ctx: mut CompilationContext*, program: mut MirProgram*, instance: MirInstance*) -> [MirInstance*] {
         mut run: WholeRun = WholeRun::new(ctx, program);
         run.body(instance, true, MissingPart::Itself);
         run.first_missing();
         return run.reached;
     }
 
-    private static new(ctx: mut CompilationContext*, program: MirProgram*) -> WholeRun {
+    private static new(ctx: mut CompilationContext*, program: mut MirProgram*) -> WholeRun {
         return WholeRun { ctx: ctx, program: program, seen: HashSet::<u64>::new(), reached: [], types: HashSet::<u64>::new(), missing: Option::None };
     }
 
     private first_missing(mut &this) -> Option<MissingPart> {
         for (mut i: i64 = 0; i < this.reached.length() && this.missing.is_none(); i++) {
-            this.named(this.reached[i], &NotedUses::of(this.reached[i]));
-            this.unnamed(&UnnamedUse::of(this.reached[i]));
-            this.typed(this.reached[i]);
+            const uses: [BodyUse]* = this.program.bodies.uses_of(this.ctx, this.reached[i]);
+            for (mut k: i64 = 0; k < uses.length() && this.missing.is_none(); k++) { this.use_((*uses)[k]); }
         }
         return this.missing;
     }
@@ -130,46 +127,17 @@ type struct WholeRun {
         if (this.seen.insert(found as u64)) { this.reached.push(found); }
     }
 
-    private named(mut &this, instance: MirInstance*, noted: &NotedUses) -> void {
-        for (mut i: i64 = 0; i < noted.functions.length(); i++) {
-            if (!noted.functions[i]) { continue; }
-            match (instance.callee_found(MirFunction::At(i as u32))) {
-                Option::Some(UsedCallee::Entry(entry)) => { this.function_(entry); }
-                _                                      => { }
-            }
-        }
-        for (mut i: i64 = 0; i < noted.declared.length(); i++) { this.function_(noted.declared[i]); }
-        for (mut i: i64 = 0; i < noted.made.length(); i++) {
-            if (this.program.thir.closure_body(noted.made[i]) != null) { this.function_(this.ctx.closure_call(this.ctx.type_arena.concrete(noted.made[i]))); }
-        }
-        for (mut i: i64 = 0; i < noted.globals.length(); i++) { this.global(noted.globals[i]); }
-        for (mut i: i64 = 0; i < noted.lambdas.length(); i++) { this.named(instance.lambda(i), &noted.lambdas[i]); }
-    }
-
-    private global(mut &this, definition: DefId) -> void {
-        this.body(this.program.bodies.global_body(definition), this.program.thir.has_value(definition), MissingPart::Value(definition));
-    }
-
-    private unnamed(mut &this, uses: &[UnnamedUse]) -> void {
-        for (mut i: i64 = 0; i < uses.length(); i++) {
-            match (uses[i]) {
-                UnnamedUse::Release(released)    => {
-                    if (this.ctx.needs_release(released)) { this.body(this.program.bodies.release_body(released), true, MissingPart::Type(released)); }
-                }
-                UnnamedUse::Table(value, object) => { this.table(this.ctx.object_table_symbol(object, value)); }
-            }
+    private use_(mut &this, used: BodyUse) -> void {
+        match (used) {
+            BodyUse::Function(entry)   => { this.function_(entry); }
+            BodyUse::Global(global)    => { this.body(this.program.bodies.global_body(global), this.program.thir.has_value(global), MissingPart::Value(global)); }
+            BodyUse::Release(released) => { this.release(released); }
+            BodyUse::Table(symbol)     => { this.table(symbol); }
+            BodyUse::Held(t)           => { this.type_(t); }
         }
     }
 
-    /// Meet the types `instance` and the lambdas written in it hold values of,
-    /// lead to and measure.
-    private typed(mut &this, instance: MirInstance*) -> void {
-        const body: MirBody* = instance.body;
-        for (mut i: i64 = 0; i < body.locals.length(); i++) { this.type_(instance.local_type(MirLocalId { index: i as u32 })); }
-        const measured: [TypeRef] = instance.measured();
-        for (mut i: i64 = 0; i < measured.length(); i++) { this.type_(measured[i]); }
-        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.typed(instance.lambda(i)); }
-    }
+    private release(mut &this, released: TypeRef) -> void { this.body(this.program.bodies.release_body(released), true, MissingPart::Type(released)); }
 
     /// Meet `used` and every type it is written with or holds.  One whose
     /// declaration was refused has not the parts it is written with.
@@ -193,15 +161,17 @@ type struct WholeRun {
     }
 
     private table(mut &this, symbol: SymbolStr) -> void {
-        for (mut i: i64 = 0; i < this.program.instances.tables.length(); i++) {
-            const table: &ObjectTable = &this.program.instances.tables[i].table;
-            if (table.symbol != symbol) { continue; }
-            for (mut m: i64 = 0; m < table.methods.length(); m++) {
-                if (table.methods[m].entry.is_valid()) { this.function_(table.methods[m].entry); }
+        const position: i64 = match (this.program.instances.position_of_table(symbol)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.miss(MissingPart::Itself);
+                return;
             }
-            this.unnamed(&[UnnamedUse::Release(table.owner)]);
-            return;
+        };
+        const table: ObjectTable* = &this.program.instances.tables[position].table;
+        for (mut m: i64 = 0; m < table.methods.length(); m++) {
+            if (table.methods[m].entry.is_valid()) { this.function_(table.methods[m].entry); }
         }
-        this.miss(MissingPart::Itself);
+        if (this.ctx.needs_release(table.owner)) { this.release(table.owner); }
     }
 }
