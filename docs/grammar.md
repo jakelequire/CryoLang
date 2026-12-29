@@ -662,12 +662,16 @@ FormFor            ::= "#" "for" "("? (BindingName | TuplePattern) "in" Expr ")"
 (* A function run while compiling.  A Run is an expression or a type; followed
    by `;` it stands for declarations, members or statements, and so does a
    macro's call.  `error`, `warning` and
-   `original` right after the `#` are the language's own, and so is a kind of
-   code before `::`; a function that has one of those names is called by a path
+   `original` right after the `#` are the language's own, and so are `execute`
+   before a `{` and a kind of code before `::`; a function that has one of those names is called by a path
    (`#checks::error()`).                                                   *)
 Run                ::= "#" ("error" | "warning") "(" MacroArgs? ")"
                      | "#" "original" "(" ")"            (* in the braces of a function's
                                                             `#replace` alone (E0111) *)
+                     | "#" "execute" Block               (* `return` leaves the Block and
+                                                            gives its value; no `;` follows
+                                                            one that stands for declarations,
+                                                            members or a statement    *)
                      | "#" QualName TurbofishArgs? "(" MacroArgs? ")"
 
 (* A piece of code as a value: an expression.                               *)

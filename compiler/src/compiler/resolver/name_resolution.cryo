@@ -142,6 +142,27 @@ type enum CodeReturns with [Eq] {
     FromMacro;
     /// A piece of code that is a value, and is placed somewhere later.
     FromPlaced;
+    /// The block of `#execute`.
+    FromExecuted;
+}
+
+/// Whether a block of `#execute` returns a value.
+type struct GivesValue {
+    is_found: boolean;
+
+    static is_in(block: Stmt*) -> boolean {
+        mut looked: GivesValue = GivesValue { is_found: false };
+        looked.walk_stmt(block);
+        return looked.is_found;
+    }
+}
+
+implement trait Walk for GivesValue {
+    walk_return(mut &this, s: Stmt*, node: ReturnStmt*) -> void { if (node.expression != null) { this.is_found = true; } }
+
+    /// What these return is their own.
+    walk_lambda(mut &this, e: ExpressionNode*, node: LambdaExpr*) -> void { }
+    walk_run(mut &this, e: ExpressionNode*, node: RunExpr*) -> void { }
 }
 
 type struct NameResolver {
@@ -4245,6 +4266,21 @@ type struct NameResolver {
         }
     }
 
+    /// The block `block` of `#execute`, which `code` is.  It may give code, whose
+    /// names are known only once it has run.
+    private walk_executed(mut &this, code: ExpressionNode*, block: Stmt*) -> void {
+        this.runs_here(code);
+        const count: i64 = this.ctx.resolutions.given_in_trial();
+        const (outside, repeated): (CodeReturns, boolean) = (this.returns, this.in_loop);
+        this.returns = CodeReturns::FromExecuted;
+        this.in_loop = false;
+        this.walk_stmt(block);
+        this.returns = outside;
+        this.in_loop = repeated;
+        this.made_by_code(count);
+        if (this.is_in_body() && GivesValue::is_in(block)) { this.ctx.resolutions.name_later(); }
+    }
+
     /// Resolve the names of `body`, a function's, written at `place`: the
     /// function's own scope, which holds its parameters.
     resolve_body(mut &this, place: &SourcePlace, body: Stmt*) -> void {
@@ -5815,11 +5851,18 @@ implement trait Walk for struct NameResolver {
 
     /// A `#` runs a function: a macro has no code of its own to run.
     walk_run(mut &this, e: ExpressionNode*, node: RunExpr*) -> void {
-        const callee: ExpressionNode* = ExpressionNode::call_of(node.call).callee;
+        match (node.code.kind) {
+            ExprKind::Executed(block) => {
+                this.walk_executed(node.code, block);
+                return;
+            }
+            _                         => { }
+        }
+        const callee: ExpressionNode* = ExpressionNode::call_of(node.code).callee;
         this.run_callee = callee;
         if (node.reports().is_some()) {
             this.walk_expr(callee);
-            const written: &[ExpressionNode*] = &ExpressionNode::call_of(node.call).arguments;
+            const written: &[ExpressionNode*] = &ExpressionNode::call_of(node.code).arguments;
             for (mut i: i64 = 0; i < written.length(); i++) {
                 const given: ExpressionNode* = NamedArgumentExpr::value_of(written[i]);
                 this.runs_here(given);
@@ -5827,7 +5870,7 @@ implement trait Walk for struct NameResolver {
             }
             return;
         }
-        this.runs_here(node.call);
+        this.runs_here(node.code);
         const count: i64 = this.ctx.resolutions.given_in_trial();
         RunExpr::walk_children(node, this);
         this.made_by_code(count);
@@ -6131,7 +6174,7 @@ implement trait Walk for struct NameResolver {
     /// Nor is code that is a value.
     walk_return(mut &this, s: Stmt*, node: ReturnStmt*) -> void {
         match (this.returns) {
-            CodeReturns::FromFunction => { }
+            CodeReturns::FromFunction | CodeReturns::FromExecuted => { }
             CodeReturns::FromMacro    => {
                 mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro has no `return` of its own");
                 d = d.at_with_label(s.span, "in a macro's code");
@@ -6158,6 +6201,11 @@ implement trait Walk for struct NameResolver {
                 this.ctx.diagnostics.emit(d.help(if (is_in_lambda) { "write `return` to give the lambda's value; the lambda may run after the function has returned" } else {
                     "it returns from the function the macro is called in; everywhere else, write `return`"
                 }));
+            }
+            CompileTimeForm::Return(_) if (this.returns == CodeReturns::FromExecuted) => {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`#return` cannot leave a function from `#execute`");
+                d = d.at_with_label(span, "this runs in the compiler");
+                this.ctx.diagnostics.emit(d.help("write `return` to leave the block and give its value; the function around it runs only later"));
             }
             CompileTimeForm::If(choice) => {
                 this.walk_condition(choice.condition);

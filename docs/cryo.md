@@ -1312,6 +1312,7 @@ function main() -> i32 {
 | Written | What it does | Described in |
 |---|---|---|
 | `#f(x)` | calls the function `f` while the program is compiled, and stands for what it gave | [3.1](#31-running-code-while-compiling) |
+| `#execute { ... }` | runs a block of code while the program is compiled, and stands for what the block returned | [3.1](#31-running-code-while-compiling) |
 | `#const n = ...;` | names a value that is worked out while compiling | [3.2](#32-choosing-code) |
 | `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
 | `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
@@ -1352,6 +1353,30 @@ function size_for(items: i64) -> i64 { return items * 16; }
 ```
 
 **Where it stands.** Wherever a value does: in a body, as the initializer of a global, of a type's constant or of a field's default, in a `static_assert`, as the value of an enum's variant, and, giving an integer, as the length or the repeat count of an array. A constant made of one is a constant like any other: a pattern may name it and an array may be sized by it, wherever the constant is declared. In the body of a generic function code runs for each set of types the function is used with ([section 3.2](#32-choosing-code)).
+
+**Code written where it runs.** `#execute { ... }` runs a block while the program is compiled, with no function to write for it:
+
+```cryo
+import std::fmt;
+
+#execute { fmt::println("building the game"); }     // printed by the build
+
+const SQUARES: [i32; 5] = #execute {
+    mut made: [i32; 5] = [0; 5];
+    for (mut i: i64 = 0; i < 5; i++) { made[i] = (i * i) as i32; }
+    return made;
+};
+
+function main() -> i32 {
+    #execute { fmt::println("Hello comp time!"); }  // printed by the build too
+    fmt::println("Hello runtime!");                 // printed by the program
+    return SQUARES[4] - 16;
+}
+```
+
+It stands where `#f()` does and keeps the rules of this section, as if the block were the body of a function called there. `return` leaves the block, not the function around it, and gives the block its value. The first value returned says what type that is and the others are of the same (`E0200`), each path returns one where any does (`E0403`), and a block that returns none gives none. A last line without `;` is no value here (`E0100`). A `?` leaves the block as well, and needs to be told the type: by a value returned before it, or by what is wanted where the block stands (`E0235`). `break` and `continue` reach no loop around the block (`E0400`, `E0401`), `await` waits for nothing in it (`E0600`), and it reads the locals around it that an argument of `#f()` may read (`E0650`).
+
+As a statement, and among the declarations of a file or the members of a type, its `}` is its end and no `;` follows (`E0102`). Among declarations it only runs where it returns nothing, and declares what is in the code it returns, `#execute { return #block { ... }; }`, as a call does ([section 3.3](#33-looking-at-the-program)); any other value is refused there (`E0111`). A `#` in the block runs before the block does. What the block prints is printed whenever the program is compiled, and not by a `cryo build` that finds it up to date. Followed by anything but `{`, `execute` is a name like any other, and `#execute()` calls a function of the program.
 
 **In what a declaration is made of.** The length of an array in a field, in what a function takes or returns or in the type of a global, and the value of a variant, are part of a declaration, and so is a type that code gives there ([section 3.3](#33-looking-at-the-program)):
 
@@ -3406,7 +3431,7 @@ function main() -> i32 {
 }
 ```
 
-The type expected where the block stands is expected of its last line. What the block owns is dropped once the value is made, in the order the locals of any block are, and a local that is the value is moved out. `return`, `break`, `continue`, `?` and `await` in it mean what they do around it: `return` leaves the function, and gives the block no value.
+The type expected where the block stands is expected of its last line. What the block owns is dropped once the value is made, in the order the locals of any block are, and a local that is the value is moved out. `return`, `break`, `continue`, `?` and `await` in it mean what they do around it: `return` leaves the function, and gives the block no value. The block of an `#execute` is the exception: `return` leaves that block and gives its value ([section 3.1](#31-running-code-while-compiling)).
 
 The last line may itself be a block, a `match`, or an `if` with an `else`, which gives its value in the same way. A block whose last line ends with `;`, whose last line is a declaration or a loop, or that is empty gives no value, and is refused where one is used (`E0200`, or `E0238` for a branch).
 
@@ -9498,7 +9523,7 @@ Running `cryo <file.cryo>` with no command compiles that file directly.
 
 **Macros filled in.** `cryo expand <file>` prints the file with its macro calls filled in, as a program that builds in the file's place and does the same. It analyses the file as `cryo check` does, in the project whose cryoconfig is in a directory above it (on its own where there is none); a file below the project's `tests/` is analysed with the sources `cryo test` builds. The text goes to the standard output, laid out as `cryo fmt` lays a file out, and warnings and errors, with whatever code that runs while compiling prints, to the standard error; a file with errors is not printed, and neither is one that no file of the project imports.
 
-Each call is replaced by the macro's expression where it is given no value and is one expression, and otherwise by a block that names each value the call gives, in the order the call is written, and then holds the macro's code. Where such a value borrows one that nothing names, that one is named before it: `show!(&greeting())` has `const given: String = greeting();` and then `const text: &String = &given;`. Code the call gives stands where the macro pastes it, a type parameter is written as the type the call gives it, and `#return` as `return`. An `#if` is replaced by the code it chose and a `#for` by the code of each pass, one after another, in the macro and in the file; a pass that declares something keeps its braces. A name that `$` inserts is written as that name, and a type as that type. A name the text has nothing for - the item of a `#for`, a parameter that takes code, a constant that holds code - is written as what each expression that reads it gave: `$field.name` in an f-string as the letters, `field.offset` as the number. A number has a suffix, `8i64`, only where nothing else says its type; one written in the file that changes nothing is left out too. A statement that only ran while compiling and read such a name, and a constant that holds code, are left out. A macro's declaration is printed as it is written.
+Each call is replaced by the macro's expression where it is given no value and is one expression, and otherwise by a block that names each value the call gives, in the order the call is written, and then holds the macro's code. Where such a value borrows one that nothing names, that one is named before it: `show!(&greeting())` has `const given: String = greeting();` and then `const text: &String = &given;`. Code the call gives stands where the macro pastes it, a type parameter is written as the type the call gives it, and `#return` as `return`. An `#if` is replaced by the code it chose and a `#for` by the code of each pass, one after another, in the macro and in the file; a pass that declares something keeps its braces. A name that `$` inserts is written as that name, and a type as that type. A name the text has nothing for - the item of a `#for`, a parameter that takes code, a constant that holds code - is written as what each expression that reads it gave: `$field.name` in an f-string as the letters, `field.offset` as the number. A number has a suffix, `8i64`, only where nothing else says its type; one written in the file that changes nothing is left out too. A statement that only ran while compiling and read such a name, a constant that holds code, and an `#execute` among declarations that declares nothing, are left out. A macro's declaration is printed as it is written.
 
 What differs between the types a generic function is used with has no one text: an `#if`, a `#for` or an insertion that asks about them is printed as it is written, and so is a macro call whose code does. So is an attribute whose code asks about them, with those below it that give its target other contents or another body: it sees what was there before them. The same goes for code where `$` inserts a function or a method and its name alone may mean another: `value.$each()` calls the method that was found, and `value.level()` would call the type's own `level`. Where the code as written would mean something else in its new place, it is changed so that it does not:
 

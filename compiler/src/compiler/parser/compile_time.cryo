@@ -1050,7 +1050,7 @@ implement struct Parser {
 
     /// Parse what stands in place of declarations of `list`, with the
     /// directives and the documentation written above it: `$name;`,
-    /// `#name(...);`, `name!(...);`, or a form.
+    /// `#name(...);`, `#execute { ... }`, `name!(...);`, or a form.
     parse_declaration_form(mut &this, list: ListKind, directives: &[DirectiveNode*], doc: string) -> DeclarationNode* {
         const start: Token = this.current();
         if (list.is_items() && this.at_form() && this.peek_at(1).lexeme == "replace") { return this.parse_declared_replacement(directives); }
@@ -1065,7 +1065,11 @@ implement struct Parser {
             form = new CompileTimeForm::Code(null, list);
         } else {
             mut given: ExpressionNode* = null;
-            if (this.insertion_length(0) == 0) {
+            const is_execute: boolean = this.at_execute();
+            if (is_execute) {
+                given = this.parse_run(true);
+                this.refuse_end_after_execute();
+            } else if (this.insertion_length(0) == 0) {
                 given = this.parse_expression();
                 if (given != null && !ExpressionNode::may_declare(given)) { this.refuse_value_declared(given); }
             } else {
@@ -1075,7 +1079,7 @@ implement struct Parser {
             }
             // Nothing is read, nor passed, where a mistake before it was not
             // got over.
-            if (given == null || this.panic_mode) { this.synchronize(); } else { this.consume_end(); }
+            if (given == null || this.panic_mode) { this.synchronize(); } else if (!is_execute) { this.consume_end(); }
             form = new CompileTimeForm::Code(given, list);
         }
         if (marked) {
@@ -1794,7 +1798,7 @@ implement struct Parser {
             if (!this.opens_members() && this.refuse_unnamed_literal()) { return null; }
             // A block that more of a value follows is no argument by itself.
             const next: TokenType = this.peek_at(this.after_group(0)).kind;
-            if (next == TokenType::Comma || next == TokenType::RParen || !this.is_block_continued()) {
+            if (next == TokenType::Comma || next == TokenType::RParen || !this.is_block_continued(0)) {
                 return this.parse_block_value([], false, false, start);
             }
             return this.parse_expression();
@@ -2005,7 +2009,7 @@ implement struct Parser {
         const word: Token = this.peek_at(1);
         const named: Option<CodeKind> = CodeKind::named(word.lexeme);
         const after: TokenType = this.peek_at(2).kind;
-        if (after == TokenType::ColonColon || (named.is_none() && after == TokenType::LParen)) {
+        if (after == TokenType::ColonColon || (named.is_none() && after == TokenType::LParen) || this.at_execute()) {
             const run: ExpressionNode* = this.parse_run(false);
             if (run == null) { return null; }
             return new TypeAnnotation::Pasted(new PastedAnnotation { inserted: run, span: run.span });
@@ -2170,12 +2174,62 @@ implement struct Parser {
         this.code_outside_bodies.push(CodeOutsideBodies { code: code, names_parameter: names_parameter });
     }
 
+    /// Whether `#execute { ... }` is at the cursor.  A function may have the name
+    /// too: `#execute()` calls it.
+    at_execute(&this) -> boolean {
+        return this.check(TokenType::Hash) && this.peek_at(1).lexeme == RunExpr::EXECUTE && this.peek_at(2).kind == TokenType::LBrace;
+    }
+
+    /// Whether the `#execute { ... }` at the cursor is the last statement of its
+    /// block.
+    is_last_execute(&this) -> boolean { return this.at_execute() && this.ends_block(this.after_group(2)); }
+
+    /// Parse the `#execute { ... }` at the cursor as a statement, which its `}`
+    /// ends as it ends any block.
+    parse_execute_statement(mut &this) -> Stmt* {
+        if (this.is_block_continued(2)) {
+            this.refuse_block_continued(2);
+            return this.parse_expression_statement();
+        }
+        const running: ExpressionNode* = this.parse_run(true);
+        this.refuse_end_after_execute();
+        return Stmt::expr_stmt(running, running.span);
+    }
+
+    /// Refuse the `;` at the cursor, if one is, after an `#execute { ... }` that its
+    /// `}` ended.
+    private refuse_end_after_execute(mut &this) -> void {
+        if (this.panic_mode || !this.check(TokenType::Semicolon)) { return; }
+        const at: SourceSpan = this.span_from_token(this.advance());
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"no `;` follows `#{RunExpr::EXECUTE} {{ ... }}` here")
+            .at_with_label(at, "the `}` before this is the end already");
+        this.ctx.diagnostics.emit(refusal.suggest(Suggestion::machine_applicable(at, "", "remove the `;`")));
+    }
+
+    /// Parse the `execute { ... }` that the `#` at `start` runs.
+    private parse_execute(mut &this, start: Token) -> mut ExpressionNode* {
+        this.advance();
+        const outside: boolean = this.in_execute;
+        this.in_execute = true;
+        const block: Stmt* = this.parse_block_statement();
+        this.in_execute = outside;
+        const span: SourceSpan = this.span_from(start);
+        return ExpressionNode::of(ExprKind::Run(new RunExpr { code: ExpressionNode::of(ExprKind::Executed(block), span) }), span);
+    }
+
     /// Parse `#name(arguments)`: a call of a function named by a path, or of
-    /// one that a word of the language names.  It `gives_value` where a value
-    /// is, and stands for a type otherwise.
+    /// one that a word of the language names; or `#execute { ... }`.  It
+    /// `gives_value` where a value is, and stands for a type otherwise.
     private parse_run(mut &this, gives_value: boolean) -> mut ExpressionNode* {
         const (code, first): (i64, i64) = (this.code_outside_bodies.length(), this.pos);
+        const is_execute: boolean = this.at_execute();
         const start: Token = this.advance(); // consume '#'
+        if (is_execute) {
+            const executed: mut ExpressionNode* = this.parse_execute(start);
+            this.note_code_outside_bodies(executed, first, code);
+            return executed;
+        }
         if (this.is_statement_keyword()) {
             this.refuse_marked_statement(start);
             this.pass_statement();
@@ -2217,7 +2271,7 @@ implement struct Parser {
             return this.refuse_not_called(start, called);
         }
         const span: SourceSpan = this.span_from(start);
-        const run: RunExpr* = new RunExpr { call: called };
+        const run: RunExpr* = new RunExpr { code: called };
         match (run.reports()) {
             Option::Some(reported) if (gives_value) => { this.require_message(call, reported, span); }
             _ if (is_word) => { this.note_unavailable(f"`#{ExpressionNode::spell(call.callee, this.ctx.intern_table)}`".into_raw(), span, head); }
@@ -2299,13 +2353,14 @@ implement struct Parser {
             this.parse_generic_args();
             const called: mut ExpressionNode* = if (this.check(TokenType::LParen) && !this.panic_mode) { this.parse_call_args(named) } else { null };
             if (called == null) { return this.nothing_run(start); }
-            return ExpressionNode::of(ExprKind::Run(new RunExpr { call: called }), this.span_from(start));
+            return ExpressionNode::of(ExprKind::Run(new RunExpr { code: called }), this.span_from(start));
         }
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"`#` runs a function, and `{written}` is not called")
             .at_with_label(this.span_from(start), "no `(...)` after the name");
-        this.ctx.diagnostics.emit(refusal.help(f"call it: `#{written}()`, with what it takes in the parentheses"));
+        const is_execute: boolean = written == RunExpr::EXECUTE;
+        this.ctx.diagnostics.emit(refusal.help(if (is_execute) { f"to run code that is written here, put it in braces: `#{written} {{ ... }}`" } else { f"call it: `#{written}()`, with what it takes in the parentheses" }));
         this.told_at_end();
-        return ExpressionNode::of(ExprKind::Run(new RunExpr { call: ExpressionNode::call_expr(named, named.span) }), this.span_from(start));
+        return ExpressionNode::of(ExprKind::Run(new RunExpr { code: ExpressionNode::call_expr(named, named.span) }), this.span_from(start));
     }
 
     /// Whether the `#` at the cursor, where a statement or a declaration begins,

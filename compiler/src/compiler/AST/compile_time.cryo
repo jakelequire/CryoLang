@@ -7,7 +7,7 @@
 namespace compiler::ast::compile_time;
 
 import compiler::ast::{
-    annotation_span, AppliedAttribute, BlockStmt, CodePass, cryo_ast_arena_alloc, DeclarationNode, DeclKind, Expansion, ExpressionNode, ExprKind, ImplBlock, ImportDecl, ImportStyle, MatchArmNode, MemberAccessExpr, NamedAnnotation, NameOfPass,
+    annotation_span, AppliedAttribute, BlockStmt, CallExpr, CodePass, cryo_ast_arena_alloc, DeclarationNode, DeclKind, Expansion, ExpressionNode, ExprKind, ImplBlock, ImportDecl, ImportStyle, MatchArmNode, MemberAccessExpr, NamedAnnotation, NameOfPass,
     Node, NodeId, NodeRun, Pattern, PatternElement, PatternKind, Stmt, StmtKind, TraitBound, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
@@ -328,11 +328,14 @@ implement enum PieceOfCode {
     is_type(&this) -> boolean { return match (this) { PieceOfCode::Type(_) => { true } _ => { false } }; }
 }
 
-/// `#name(arguments)`: a call made while compiling.
+/// `#name(arguments)` or `#execute { ... }`: what runs while compiling.
 type struct RunExpr {
-    /// An expression whose kind is `ExprKind::Call`.  What it calls is a
-    /// name, a path, or an `ExprKind::CompileTimeFunction`.
-    call: ExpressionNode*;
+    /// An expression whose kind is `ExprKind::Call`, of a name, a path, or an
+    /// `ExprKind::CompileTimeFunction`; or `ExprKind::Executed`.
+    code: ExpressionNode*;
+
+    /// The word before the block of code that runs while compiling.
+    const EXECUTE: string = "execute";
 
     /// What the arguments after the message of `#error` or `#warning` are
     /// called.
@@ -341,7 +344,9 @@ type struct RunExpr {
 
     /// Whether it is `#error` or `#warning`, and which.
     reports(&this) -> Option<ReportedAs> {
-        return match (&ExpressionNode::call_of(this.call).callee.kind) {
+        const call: CallExpr* = ExpressionNode::call_of(this.code);
+        if (call == null) { return Option::None; }
+        return match (&call.callee.kind) {
             ExprKind::CompileTimeFunction(called) => {
                 match (*called) {
                     CompileTimeFunction::Error   => { Option::Some(ReportedAs::Error) }
@@ -353,7 +358,7 @@ type struct RunExpr {
         };
     }
 
-    static walk_children<V>(n: RunExpr*, v: mut &V) -> void where V: Walk { v.walk_expr(n.call); }
+    static walk_children<V>(n: RunExpr*, v: mut &V) -> void where V: Walk { v.walk_expr(n.code); }
 }
 
 /// What `#error` or `#warning` makes of its message.
@@ -1021,7 +1026,7 @@ type struct CodeShape {
             declaration: SourceSpan::none(), of_file: SourceSpan::none(), statement: SourceSpan::none(), only_in_body: SourceSpan::none(), named: SourceSpan::none(),
         };
         shape.add(&block.statements);
-        if (block.ends_in_value) { shape.note_statement(block.statements[block.statements.length() - 1].span); }
+        if (block.ends_in_value) { shape.note_value(block.statements[block.statements.length() - 1]); }
         if (!shape.declaration.has_location() && !shape.statement.has_location()) { shape.declaration = shape.named; }
         return shape;
     }
@@ -1081,7 +1086,7 @@ type struct CodeShape {
             mut held: [Stmt*] = [];
             for (entry in list.entries.iter()) { held.push(entry.as_stmt()); }
             this.add(&held);
-            if (list.ends_in_value) { this.note_statement(held[held.length() - 1].span); }
+            if (list.ends_in_value) { this.note_value(held[held.length() - 1]); }
         }
     }
 
@@ -1090,6 +1095,15 @@ type struct CodeShape {
     private note_of_file(mut &this, span: SourceSpan) -> void {
         CodeShape::note(&this.declaration, span);
         CodeShape::note(&this.of_file, span);
+    }
+
+    /// Note `last`, which ends the code with no `;`: a value, but for an
+    /// `#execute { ... }`, whose `}` ends it among declarations too.
+    private note_value(mut &this, last: Stmt*) -> void {
+        match (last.kind) {
+            StmtKind::Expr(value) if (ExpressionNode::is_executed(value.expression)) => { }
+            _                                                                        => { this.note_statement(last.span); }
+        }
     }
 
     private note_statement(mut &this, span: SourceSpan) -> void {

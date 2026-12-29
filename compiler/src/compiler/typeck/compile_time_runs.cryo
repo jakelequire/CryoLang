@@ -107,6 +107,13 @@ type struct AroundRun {
     running: Option<RunningCode>;
 }
 
+/// What a run puts among the declarations it is written with.
+type enum PutAmongItems {
+    Code(HirGivenCode);
+    /// It only ran.
+    Nothing;
+}
+
 /// Code that runs while compiling, its types decided.
 type struct CheckedCode {
     given:  TypeRef;
@@ -277,7 +284,7 @@ implement struct BodyChecker {
         const held: string = this.ctx.type_arena.resolve_display_name(given);
         const gives_nothing: boolean = this.ctx.type_arena.kind_of(given) == TypeKind::Void;
         this.ctx.const_table.record_no_constant(this.owner.id, id);
-        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{what} stands here, and `{this.ctx.source_text(this.owner.expression(written).span)}` gives {if (gives_nothing) { "no value" } else { f"a value of type `{held}`".into_raw() }}")
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"{what} stands here, and `{this.shown_run(written)}` gives {if (gives_nothing) { "no value" } else { f"a value of type `{held}`".into_raw() }}")
             .at_with_label(this.owner.expression(id).span, if (gives_nothing) { "no value, where a whole number stands" } else { f"`{held}`, not a whole number".into_raw() }));
     }
 
@@ -336,12 +343,12 @@ implement struct BodyChecker {
     /// is refused, or nothing runs in this build.
     private code_put(mut &this, id: HirExpressionId, called: HirExpressionId, place: HirChoiceId, is_object: boolean, code: &CheckedCode, expected: TypeRef) -> Option<HirExpressionId> {
         const span: SourceSpan = this.owner.expression(id).span;
-        const shown: string = this.ctx.source_text(this.owner.expression(called).span);
+        const shown: string = this.shown_run(called);
         if (expected.is_valid() && this.ctx.type_arena.holds_code(expected)) {
             mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"`#` puts the code that `{shown}` gives here, and the code itself is wanted");
             refusal = refusal.at_with_label(span, f"expected `{this.ctx.type_arena.resolve_display_name(expected)}`");
             const mark: SourceSpan = span.part(span.start_line, span.start_col, span.start_line, span.start_col + 1);
-            this.ctx.emit_diagnostic(if (this.checker.is_same_type(expected, code.given)) {
+            this.ctx.emit_diagnostic(if (this.checker.is_same_type(expected, code.given) && !this.is_executed(called)) {
                 refusal.suggest(Suggestion::machine_applicable(mark, "", "leave out the `#`"))
             } else { refusal });
             return Option::None;
@@ -360,26 +367,36 @@ implement struct BodyChecker {
         return this.choose(id, place);
     }
 
-    /// The code that `run`, written in `list`, a list of declarations, gives; none
+    /// What `run`, written in `list`, a list of declarations, puts there; none
     /// where it is refused, or nothing runs in this build.
-    code_among_items(mut &this, run: HirExpressionId, list: ListKind) -> Option<HirGivenCode> {
+    code_among_items(mut &this, run: HirExpressionId, list: ListKind) -> Option<PutAmongItems> {
         const called: HirExpressionId = this.owner.run_at(run)?.called;
         const span: SourceSpan = this.owner.expression(run).span;
         const code: CheckedCode = this.check_code(this.owner.run_at(run)?, span, TypeRef::invalid());
         if (code.runner.is_none()) { return Option::None; }
-        const shown: string = this.ctx.source_text(this.owner.expression(called).span);
+        const shown: string = this.shown_run(called);
+        const is_nothing: boolean = this.is_void(code.given);
+        const is_executed: boolean = this.is_executed(called);
+        if (is_executed && (is_nothing || this.is_never(code.given))) {
+            this.run_checked(run, called, &code, span);
+            return if (this.ctx.const_table.is_decided(this.owner.id, run)) { Option::Some(PutAmongItems::Nothing) } else { Option::None };
+        }
         if (this.ctx.type_arena.lookup(code.given).code_kind().is_none()) {
             if (this.ctx.type_arena.holds_code(code.given)) { this.refuse_several_put(shown, false, "$part;", span); } else {
                 const held: string = this.ctx.type_arena.resolve_display_name(code.given);
-                const is_nothing: boolean = this.ctx.type_arena.kind_of(code.given) == TypeKind::Void;
-                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{list.named()} stand here, and `{shown}` gives {if (is_nothing) { "nothing" } else { f"a value of type `{held}`".into_raw() }}")
-                    .at_with_label(span, if (is_nothing) { "gives no code" } else { f"`{held}`, not code".into_raw() })
-                    .help(f"a function that declares something gives it as code: its type is `#block`, and it returns `#block {{ ... }}`{if (this.ctx.type_arena.kind_of(code.given) == TypeKind::String) { ", or `#block::parse(text)` for what a text says" } else { "" }}"));
+                const parsed: string = if (this.ctx.type_arena.kind_of(code.given) == TypeKind::String) { ", or `#block::parse(text)` for what a text says" } else { "" };
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{list.named()} stand here, and `{shown}` gives {if (is_nothing) { "nothing" } else { f"a value of type `{held}`".into_raw() }}")
+                    .at_with_label(span, if (is_nothing) { "gives no code" } else { f"`{held}`, not code".into_raw() });
+                refusal = if (is_executed) {
+                    refusal.help(f"to declare something, return it as code, `return #block {{ ... }};`{parsed}").help("to run the block and declare nothing, return no value")
+                } else { refusal.help(f"a function that declares something gives it as code: its type is `#block`, and it returns `#block {{ ... }}`{parsed}") };
+                if (is_nothing) { refusal = refusal.help(f"to run it and declare nothing, write `#{RunExpr::EXECUTE} {{ {shown}; }}`"); }
+                this.ctx.emit_diagnostic(refusal);
             }
             return Option::None;
         }
         this.run_checked(run, called, &code, span);
-        return this.code_given(run, called, Option::Some(list), span);
+        return Option::Some(PutAmongItems::Code(this.code_given(run, called, Option::Some(list), span)?));
     }
 
     /// Say that `called` runs for `span` until `end_run`, and may ask this check
@@ -534,7 +551,7 @@ implement struct BodyChecker {
         const called: HirExpressionId = running.called;
         const code: CheckedCode = this.check_code(running, span, TypeRef::invalid());
         const runner: virtual mut &CompileTimeRunner = code.runner?;
-        const shown: string = this.ctx.source_text(this.owner.expression(called).span);
+        const shown: string = this.shown_run(called);
         if (this.is_inserted(code.given) && !this.has_elements(runner, called, span)) { return Option::None; }
         const held: TypeRef = this.behind_references(code.given);
         if (this.ctx.type_arena.lookup(held).code_kind().is_some()) {
@@ -851,7 +868,7 @@ implement struct BodyChecker {
         };
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"running code that depends on `{parameter}` is not available yet {place}");
         this.ctx.emit_diagnostic(refusal.at_with_label(at, "written correctly, but this runs once, before any type is given")
-            .help(f"code runs for each type in the body of a generic function and in the fields of a generic type: declare a struct with a field that `{this.ctx.source_text(this.owner.expression(run.called).span)}` makes, and use that struct here"));
+            .help(f"code runs for each type in the body of a generic function and in the fields of a generic type: declare a struct with a field that `{this.shown_run(run.called)}` makes, and use that struct here"));
     }
 
     /// Check what `run`, which code at `span` runs while compiling, calls, where a

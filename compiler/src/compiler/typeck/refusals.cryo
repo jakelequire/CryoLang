@@ -48,6 +48,10 @@ type enum PastedValue {
     Empty;
     /// None, since it is an `if` with no `else`; with the place of the `if`.
     NoElse(SourceSpan);
+    /// What a block of `#execute` returns first.
+    Returned(SourceSpan);
+    /// None, since a block of `#execute` returns nothing.
+    NothingReturned;
 }
 
 /// What the last statement of a body that must return drops.
@@ -70,6 +74,8 @@ type enum GivenTo {
     /// The function's caller; and where what the function is declared to return only says
     /// what that does, why it is of the type.
     Return(Option<string>);
+    /// What a block of `#execute` gives, whose first value says the type.
+    Executed;
     Assignment;
     /// An element of an array or a tuple, whose type is declared.
     Element;
@@ -92,6 +98,7 @@ implement enum GivenTo {
             GivenTo::Block        => { "the macro says the block is given a value of this type" }
             GivenTo::Destructure  => { "destructure pattern's declared type must match the initializer" }
             GivenTo::Return(why)  => { why.unwrap_or("the function's declared return type doesn't match the value returned here") }
+            GivenTo::Executed     => { "each value that `#execute` returns is of one type, that of the first" }
             GivenTo::Assignment   => { "the value assigned here doesn't match the type of the assignment target" }
             GivenTo::Element | GivenTo::FirstElement => { "array elements must all have the same type" }
             GivenTo::Field(name)  => { fmt::format("field `%s` expects this type", name).into_raw() }
@@ -105,7 +112,7 @@ implement enum GivenTo {
         return match (&this) {
             GivenTo::Local(_, _) | GivenTo::Destructure      => { "a variable" }
             GivenTo::Block                                   => { "a value a block is given" }
-            GivenTo::Return(_)                               => { "a returned value" }
+            GivenTo::Return(_) | GivenTo::Executed           => { "a returned value" }
             GivenTo::Assignment                              => { "an assigned place" }
             GivenTo::Element | GivenTo::FirstElement         => { "an array element" }
             GivenTo::Field(_) | GivenTo::Default(_)          => { "a field" }
@@ -284,6 +291,8 @@ type struct BodyRefusals {
                 diag.with_note_at("this `if` gives no value where its condition is not met", choice)
                     .help("write an `else` that ends in a value too")
             }
+            Option::Some(PastedValue::Returned(value)) => { diag.with_note_at("`#execute` gives this, the first value it returns", value) }
+            Option::Some(PastedValue::NothingReturned) => { diag.help("`#execute` gives a value with `return`, and this block returns none") }
             Option::None                               => { diag }
         };
     }
@@ -442,9 +451,15 @@ type struct BodyRefusals {
         this.ctx.emit_diagnostic(BodyRefusals::explain_pasted_value(this.explain_owning_assignment(diag, value.owned), &value.pasted));
     }
 
-    /// Refuse (E0400) the `break` at `span`, which no loop is around.
-    break_outside_loop(&this, span: SourceSpan) -> void {
-        this.ctx.emit_error_at(ErrorCode::E0400_INVALID_BREAK, "`break` outside of a loop", span);
+    /// Refuse (E0400) the `break` at `span`, which no loop is around; `is_executed`
+    /// where it is in the block of `#execute`.
+    break_outside_loop(&this, is_executed: boolean, span: SourceSpan) -> void {
+        this.outside_loop(ErrorCode::E0400_INVALID_BREAK, "break", is_executed, span);
+    }
+
+    private outside_loop(&this, code: ErrorCode, word: string, is_executed: boolean, span: SourceSpan) -> void {
+        const refusal: Diagnostic = Diagnostic::error(code, f"`{word}` outside of a loop");
+        this.ctx.emit_diagnostic(if (is_executed) { refusal.at_with_label(span, "`#execute` has no loop here, and runs before any loop around it") } else { refusal.at(span) });
     }
 
     /// Refuse (E0111) the `asm` block at `span`, which no directive says the
@@ -461,9 +476,10 @@ type struct BodyRefusals {
             "module-level `asm` block cannot bind `{...}` operands (naked/global asm only)", span);
     }
 
-    /// Refuse (E0401) the `continue` at `span`, which no loop is around.
-    continue_outside_loop(&this, span: SourceSpan) -> void {
-        this.ctx.emit_error_at(ErrorCode::E0401_INVALID_CONTINUE, "`continue` outside of a loop", span);
+    /// Refuse (E0401) the `continue` at `span`, which no loop is around, as
+    /// `break_outside_loop` does.
+    continue_outside_loop(&this, is_executed: boolean, span: SourceSpan) -> void {
+        this.outside_loop(ErrorCode::E0401_INVALID_CONTINUE, "continue", is_executed, span);
     }
 
     /// Refuse (E0111) the `return` at `span`, which is in no function.
