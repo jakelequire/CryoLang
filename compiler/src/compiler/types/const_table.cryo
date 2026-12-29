@@ -201,6 +201,64 @@ type struct ConstantTable {
         return CompileTimeConstant { value: value, primitive: primitive };
     }
 
+    /// The blocks that the value in the block `first` is made of: that one, and those its
+    /// addresses lead to.
+    private blocks_of(&this, first: StaticBlockId) -> [StaticBlockId] {
+        mut met: HashSet<i64> = HashSet::<i64>::new();
+        met.insert(first.index);
+        mut found: [StaticBlockId] = [first];
+        for (mut i: i64 = 0; i < found.length(); i++) {
+            for (address in this.blocks[found[i].index].contents.addresses.iterate_references()) {
+                match (&address.data) {
+                    StaticData::Block(next, _) if (met.insert(next.index)) => { found.push(next); }
+                    _                                                      => { }
+                }
+            }
+        }
+        return found;
+    }
+
+    /// The numbers of the pieces of the program that the value in `block` holds, each once.
+    pieces_in(&this, block: StaticBlockId) -> [u64] {
+        mut met: HashSet<u64> = HashSet::<u64>::new();
+        mut found: [u64] = [];
+        for (part in this.blocks_of(block).iterate_references()) {
+            const contents: &StaticBytes = &this.blocks[part.index].contents;
+            for (at in contents.pieces.iterate_references()) {
+                const number: u64 = contents.number_at(*at);
+                // Storage that nothing was put in names no piece.
+                if (number != 0 && met.insert(number)) { found.push(number); }
+            }
+        }
+        return found;
+    }
+
+    /// The value in `block` with the pieces of the program that `others` names by their
+    /// numbers in place of those it holds, in a block of its own.
+    with_pieces(mut &this, block: StaticBlockId, others: &HashMap<u64, u64>) -> StaticBlockId {
+        const parts: [StaticBlockId] = this.blocks_of(block);
+        mut made: HashMap<i64, StaticBlockId> = HashMap::<i64, StaticBlockId>::new();
+        for (mut i: i64 = 0; i < parts.length(); i++) { made.insert(parts[i].index, StaticBlockId { index: this.blocks.length() + i }); }
+        for (part in parts.iterate_references()) {
+            const written: &StaticBlock = &this.blocks[part.index];
+            mut contents: StaticBytes = written.contents.clone();
+            for (mut i: i64 = 0; i < contents.addresses.length(); i++) {
+                match (&contents.addresses[i].data) {
+                    StaticData::Block(next, offset) => { contents.addresses[i].data = StaticData::Block(made.get(&next.index).unwrap(), offset); }
+                    _                               => { }
+                }
+            }
+            for (at in written.contents.pieces.iterate_references()) {
+                match (others.get(&written.contents.number_at(*at))) {
+                    Option::Some(number) => { contents.put_number(*at, number); }
+                    Option::None         => { }
+                }
+            }
+            this.blocks.push(StaticBlock { contents: contents, alignment: written.alignment, text: written.text });
+        }
+        return made.get(&block.index).unwrap();
+    }
+
     /// Record that the expression `id` of `owner` gives no constant, which is
     /// reported, or is no error of the program's.
     record_no_constant(mut &this, owner: OwnerId, id: HirExpressionId) -> void {
@@ -343,7 +401,7 @@ type struct ConstantTable {
 /// 128 bits and `negative` its sign.  Every operation answers None when its
 /// result would leave that range, so a fold never carries a value no integer
 /// type holds.
-type struct FoldedInteger with [Eq] {
+type struct FoldedInteger with [Eq, Clone] {
     bits: u128;
     negative: boolean;
 
@@ -1003,7 +1061,7 @@ implement enum StaticForm {
 }
 
 /// What a global starts from, as the program image carries it.
-type enum StaticData {
+type enum StaticData with [Clone] {
     Integer(FoldedInteger);
     Real(f64);
     Null;
@@ -1035,15 +1093,17 @@ type enum StaticData {
 
 /// The bytes of a value or of storage, padding zero, and the addresses among
 /// them, whose own bytes are zero here and which no two share.
-type struct StaticBytes {
+type struct StaticBytes with [Clone] {
     bytes:     [u8];
     /// In the order they lie.
     addresses: [StaticAddress];
+    /// Where the number of a piece of the program lies.
+    pieces:    [i64];
 
     static zeroed(count: i64) -> StaticBytes {
         mut bytes: [u8] = [];
         bytes.resize(count, 0);
-        return StaticBytes { bytes: bytes, addresses: [] };
+        return StaticBytes { bytes: bytes, addresses: [], pieces: [] };
     }
 
     /// Those of the one address `data`.
@@ -1064,6 +1124,11 @@ type struct StaticBytes {
         mut number: u64 = 0;
         for (mut i: i64 = 7; i >= 0; i--) { number = number << 8 | this.bytes[offset + i] as u64; }
         return number;
+    }
+
+    /// Have the eight bytes from `offset` on be `number`.
+    put_number(mut &this, offset: i64, number: u64) -> void {
+        for (mut i: i64 = 0; i < 8; i++) { this.bytes[offset + i] = (number >> (i * 8) as u64 & 255) as u8; }
     }
 
     /// The bytes in the runs they are made of: each address, and what lies
@@ -1092,7 +1157,7 @@ type enum StaticRun {
 
 /// An address among the bytes of a constant: where its first byte lies, and
 /// what it is the address of.
-type struct StaticAddress {
+type struct StaticAddress with [Clone] {
     offset: i64;
     data:   StaticData;
 
@@ -1111,7 +1176,7 @@ type struct StaticBlock {
 }
 
 /// A block's position in `ConstantTable.blocks`.
-type struct StaticBlockId { index: i64; }
+type struct StaticBlockId with [Clone] { index: i64; }
 
 /// What an expression that ran while compiling gave.
 type enum CompileTimeValue {
