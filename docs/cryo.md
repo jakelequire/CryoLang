@@ -1402,7 +1402,7 @@ The trait's one method, `prepare_constant(mut &this)`, runs while compiling on e
 
 **Each call starts afresh.** Globals have their first values at the start of each `#` call, and what the call leaves in them is seen by nothing, the running program included.
 
-**When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more. There is no limit on how long the code runs: once it has run for three seconds the build says which it is, on standard error. Nothing runs in a program whose names or declarations are refused. An editor runs the code of a project after a save, once its user has allowed that for the folder, and stops it after 5 seconds, or what `cryo.languageServer.codeRunLimit` says.  Before that, while the user types, it works out what declares something, such as a `#for` in an attribute, only where that asks about the program and calls nothing but the standard library, for a short time and with no way to reach a file, a process or the network: `#for (field in target.fields)` is known at once, and one that calls a function of the project is known after the save.
+**When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more. There is no limit on how long the code runs: once it has run for three seconds the build says which it is, on standard error. Each such piece of code may take 1 GB of memory at one time, with the items a `#for` goes through and the pieces of code it makes, and is refused (`E0650`) where it would take more, as one with a loop that never ends soon does. `compile_time_memory` in `cryoconfig` gives it more or less ([section 23.2](#232-compiler)). Nothing runs in a program whose names or declarations are refused. An editor runs the code of a project after a save, once its user has allowed that for the folder, and stops it after 5 seconds, or what `cryo.languageServer.codeRunLimit` says.  Before that, while the user types, it works out what declares something, such as a `#for` in an attribute, only where that asks about the program and calls nothing but the standard library, for a short time and with no way to reach a file, a process or the network: `#for (field in target.fields)` is known at once, and one that calls a function of the project is known after the save.
 
 **What cannot run while compiling.** A function gives the value it gives in the running program, and may use whatever that program could: files, other processes, threads, `async` functions, C libraries. The exceptions are few. Code that comes to one of them stops the build at the call (`E0650`, "the compiler cannot run this code"), and code that has one and does not come to it runs:
 
@@ -2028,7 +2028,7 @@ function main() -> i32 {
 }
 ```
 
-What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. All the items are worked out before the code is written once, so a range needs an end: the build never gets past `#for (slot in 0..)`, and warns of it as it begins (`W0026`). A `#for` stands where an `#if` does: among the declarations of a file, the members of a type and of the blocks that hold some, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call. A `match` with an arm for every variant needs no `_`.
+What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. All the items are worked out before the code is written once, so a range needs an end: `#for (slot in 0..)` goes on until it has taken all the memory it may (`E0650`), and the build warns of it as it begins (`W0026`). A `#for` stands where an `#if` does: among the declarations of a file, the members of a type and of the blocks that hold some, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call. A `match` with an arm for every variant needs no `_`.
 
 Each time the code is written, called a pass, the name after `#for` is that item. It is a value known while compiling: `#if`, `#const`, a `#` call and a `#for` inside may read it, and the program that runs may where the item is a value it can hold. A piece of the program is none, so there only what the piece says of itself is read, such as `field.name`. Each pass is a block of its own: what it declares is not seen by the next one, and different passes may give the same name another type. A `#for` is no loop of the program: a `break` or `continue` in it is of the loop around it, and is refused where there is none (`E0400`). An error in one pass says which pass it is and what the item is there.
 
@@ -8783,8 +8783,15 @@ emit_llvm  = false                  # also write LLVM IR (.ll) beside the object
 no_std     = false                  # build without linking the standard library
 no_runtime = false                  # freestanding: no crt0 / libc; the runtime's own entry
 panic      = "unwind"               # unwind | abort (see Panic strategies below)
+compile_time_memory = 1024          # megabytes each piece of code run while compiling may take
 args       = ["emit=hir"]           # command-line options with no key of their own
 ```
+
+**`compile_time_memory`** is how much memory each piece of code that runs while
+compiling may take at one time, in megabytes, from 1 to 1048576. The interpreter
+keeps three bytes for each byte of the code's own values, so the 1024 it has
+without the key are enough for some forty million `i64` at once. Only the project
+being built is asked.
 
 **`args`** lists options of the command line that every `cryo build`, `cryo run`
 and `cryo test` of the project takes, one an entry, with or without the dashes:
