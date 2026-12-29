@@ -7894,7 +7894,7 @@ Where a C API documents an *optional* callback, a typed `null` is a valid value:
 
 ### 17.5 Compile-time layout assertions (`static_assert`)
 
-When binding a C library, a Cryo struct must match the C struct's layout exactly. `static_assert` checks a constant condition at compile time and fails the build (E0237) if it is false - so a binding can verify its own layout against the numbers the C side guarantees, rather than miscompiling silently.
+When binding a C library, a Cryo struct must match the C struct's layout exactly. `static_assert` checks a condition at compile time and fails the build (E0237) if it is false - so a binding can verify its own layout against the numbers the C side guarantees, rather than miscompiling silently.
 
 ```cryo
 type struct Color { r: u8; g: u8; b: u8; a: u8; }
@@ -7904,7 +7904,7 @@ static_assert(alignof(Color) == 1);
 static_assert(sizeof(Color) == 4, "Color must be 4 bytes to match the C ABI");
 ```
 
-`static_assert` is a module-scope declaration: `static_assert(cond)` or `static_assert(cond, "message")`. The condition is folded after layouts are computed and may use anything that is a compile-time integer in an array size ([section 2.4](#24-array-types)) - integer/boolean literals, named constants, enum variants, integer casts, and the arithmetic, comparison, logical, and bitwise operators - plus `sizeof(T)` and `alignof(T)`, which only this position can see. A condition that is false - or that is not a compile-time constant - is a compile error. (It is a general feature, not FFI-only, but layout verification is its primary use.)
+`static_assert` is a module-scope declaration: `static_assert(cond)` or `static_assert(cond, "message")`. It takes every condition that `#if` takes ([section 3.2](#32-choosing-code)). What is a compile-time integer in an array size ([section 2.4](#24-array-types)), with `sizeof(T)` and `alignof(T)` beside it, is worked out as a constant once layouts are computed; any other condition is code that runs while the program is compiled, with no `#` before it. A condition that is false is a compile error (E0237), and so is one that gives no `boolean` (E0200); a compile-time integer is taken too, and 0 is false. (It is a general feature, not FFI-only, but layout verification is its primary use.)
 
 ```cryo
 const CAPACITY: i64 = 512;
@@ -7912,6 +7912,15 @@ type struct Grid { cells: [u8; CAPACITY]; }
 
 static_assert(CAPACITY == 512, "the wire format fixes the capacity");
 static_assert(sizeof(Grid) == CAPACITY);
+```
+
+```cryo
+type struct Message { kind: u32; length: u32; body: u64; }
+
+function room_for(messages: i64) -> i64 { return messages * sizeof(Message) as i64; }
+
+static_assert(fields_of(Message).length() == 3, "the other end reads three fields");
+static_assert(room_for(4) == 64, "four messages fill one block");
 ```
 
 ---
