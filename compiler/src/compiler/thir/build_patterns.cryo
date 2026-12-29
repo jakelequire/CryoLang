@@ -5,7 +5,7 @@ namespace compiler::thir::build_patterns;
 
 import compiler::ast::{ LiteralKind, LiteralPattern };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirArm, HirExpressionId, HirLiteral, HirLocal, HirLocalId, HirPath, HirPattern, HirPatternId, HirPatternKind, HirStaticMatch };
+import compiler::hir::{ HirArm, HirExpressionId, HirLiteral, HirLocal, HirLocalId, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind, HirStaticMatch };
 import compiler::lex::{ Lexer };
 import compiler::names::{ DefId, ResBase };
 import compiler::thir::{
@@ -24,30 +24,36 @@ type struct TestedValue {
 }
 
 implement struct ThirBuilder {
-    /// A `match` whose arms give values of type `result`, `void` for one
-    /// that stands as a statement.
-    match_of(mut &this, matched: HirExpressionId, written: &[HirArm], result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+    /// The `match` `id`, whose arms give values of type `result`, `void` for
+    /// one that stands as a statement.
+    match_of(mut &this, id: HirExpressionId, matched: HirExpressionId, written: &[HirArm], result: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        const is_condition: boolean = this.owner.expression(id).origin == HirOrigin::PatternTest;
+        const outer: ScopeId = if (is_condition) { this.enter(ScopeKind::Condition, this.span_of(matched)) } else { this.temporaries };
+        const subject_scope: Option<ScopeId> = if (is_condition) { Option::Some(this.temporaries) } else { Option::None };
         mut subject: ExpressionId = this.adjusted(matched)?;
         const given_as: TypeRef = this.type_of(subject);
         const borrowed: boolean = this.arena.pointee_of(given_as).is_valid();
         if (borrowed) { subject = this.followed(subject, DereferenceOrigin::Implied, this.span_of(matched))?; }
         const tested: TestedValue = TestedValue { value_type: this.type_of(subject), borrowed: borrowed };
         mut arms: [ThirArm] = [];
-        for (mut i: i64 = 0; i < written.length(); i++) { arms.push(this.arm(&written[i], subject, &tested, given_as, result)?); }
-        return Result::Ok(this.chosen_among(subject, arms, result, span));
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            arms.push(this.arm(&written[i], subject, &tested, given_as, result)?);
+            this.temporaries = outer;
+        }
+        return Result::Ok(this.chosen_among(subject, arms, subject_scope, result, this.span_of(id)));
     }
 
     /// The `match` on `subject` of `arms`.  Where an arm gives away some of
     /// the subject, a subject that is itself a name a pattern gave is given
     /// away too.
-    private chosen_among(mut &this, subject: ExpressionId, arms: [ThirArm], result: TypeRef, span: SourceSpan) -> ExpressionId {
+    private chosen_among(mut &this, subject: ExpressionId, arms: [ThirArm], subject_scope: Option<ScopeId>, result: TypeRef, span: SourceSpan) -> ExpressionId {
         match (this.name_given(subject)) {
             Option::Some(name) => {
                 for (mut i: i64 = 0; i < arms.length(); i++) { if (!arms[i].given.is_empty()) { this.given.push(name); } }
             }
             Option::None       => { }
         }
-        return this.add(ThirExpressionKind::Match(ThirMatch { subject: subject, arms: arms }), result, span);
+        return this.add(ThirExpressionKind::Match(ThirMatch { subject: subject, arms: arms, subject_scope: subject_scope }), result, span);
     }
 
     /// The arm `written` of a `match` on a value of type `given_as`, whose patterns
@@ -384,7 +390,7 @@ implement struct ThirBuilder {
         const split: ExpressionId = this.call_method(id, receiver, [], split_into, span)?;
         const kept: ThirArm = this.split_arm(split_into, "Continue", 1, Option::None, goes_on, span)?;
         const left: ThirArm = this.split_arm(split_into, "Break", 0, Option::Some(early), goes_on, span)?;
-        return Result::Ok(this.chosen_among(split, [kept, left], goes_on, span));
+        return Result::Ok(this.chosen_among(split, [kept, left], Option::None, goes_on, span));
     }
 
     /// The arm of a `?` for the variant `name` of `split_into`, which holds

@@ -3036,7 +3036,7 @@ function main() -> i32 {
 
 ### 6.1 If / Else
 
-Conditions are parenthesised and bodies are always braced; there is no single-statement form.
+Bodies are always braced; there is no single-statement form. The parentheses around a condition may be left out. A condition may also test a pattern, `if const Option::Some(n) = find() { ... }` ([section 7.8](#78-patterns-in-conditions)).
 
 ```cryo
 import std::fmt::{ println };
@@ -3088,6 +3088,8 @@ function main() -> i32 {
     return 0;
 }
 ```
+
+A `while` runs its body as long as its condition holds. It may test a pattern as an `if` does, on a new value before each pass ([section 7.8](#78-patterns-in-conditions)).
 
 ### 6.3 For Loops
 
@@ -3768,6 +3770,68 @@ function width(shape: &Shape) -> i32 {
 - A private field is named only where it can be read (`E0353`). `..` covers the ones that cannot.
 - A value behind a reference or a pointer is taken apart in place, as an enum's is: a `mut` name changes the field it stands for, and a name that owns something cannot be given away (`E0453`). Neither can a field of a struct that implements `Drop`, whose `drop` runs over the whole value.
 - A union is not taken apart (`E0113`), since nothing in it says which field it holds.
+
+### 7.8 Patterns in Conditions
+
+The condition of an `if` or a `while` may test a value against a pattern. It is written as a declaration is: `const` or `mut`, the pattern, `=` and the value. The branch runs when the value fits the pattern, and may use the names the pattern gives.
+
+```cryo
+import std::fmt::{ println };
+
+type struct Player { name: string; health: i32; }
+
+function find_player(id: i32) -> Option<Player> {
+    return if (id == 1) { Option::Some(Player { name: "Ann", health: 3 }) } else { Option::None };
+}
+
+function main() -> i32 {
+    if const Option::Some(player) = find_player(1) && player.health > 0 {
+        println(player.name);
+    } else {
+        println("nobody");
+    }
+
+    mut waiting: [i32] = [1, 2, 3];
+    while const Option::Some(next) = waiting.pop() {
+        println(f"{next}");
+    }
+
+    const health: i32 = if const Option::Some(player) = find_player(2) { player.health } else { 0 };
+    return health;
+}
+```
+
+- Every pattern of a `match` arm may stand there, several with `|` between them included. A pattern that every value fits tests nothing and is refused (`E0408`): declare the names before the `if`, or write `loop`.
+- Plain conditions may follow the value, each after `&&`. They run only when the value fits, and may use the names. The whole condition may stand in parentheses, `if (const Option::Some(n) = find() && n > 2)`.
+- The value ends before the first `&&`, and what follows ends before any operator that binds looser than `&&`. Where the value or a condition after it holds such an operator (`||`, `??`, `?:`) or an `&&` of its own, put it in parentheses: `if const true = (ready && open) { ... }`. Without them it is refused (`E0111`).
+- The names are known after the value and in the branch, or the body of the `while`. The value itself, an `else` and what follows the statement do not see them, so `if const Option::Some(id) = id { ... }` tests the `id` outside and names its content `id` inside.
+- A name after `const` is not assigned to (`E0218`), unless the pattern writes `mut` before that name. After `mut`, every name may be. As in a `match`, such a name stands for the part of the value where it lies, so `if mut Option::Some(n) = slot { n = 5; }` changes `slot`, which has to be `mut` itself.
+- One pattern stands in a condition, and it comes first. A second one is tested by an `if` inside the first. The condition of a `do`-`while`, of a `for`, of `? :`, of `#if` and of an arm's guard takes no pattern (`E0111`).
+
+What the value makes is released when the branch ends, on whichever path it ends, and before an `else` begins. A lock taken to test a value is therefore held in the branch and free again in the `else`:
+
+```cryo
+import std::sync::{ Mutex };
+
+function start(count: &Mutex<i32>) -> i32 {
+    if const 0 = *count.lock().as_pointer() {
+        return 0;                                   // the lock is held until here
+    } else {
+        mut held = count.lock();                    // it was released before
+        *held.as_mutable_pointer() -= 1;
+    }
+    return 1;
+}
+
+function main() -> i32 {
+    const count: Mutex<i32> = Mutex::<i32>::new(2);
+    return start(&count) - 1;
+}
+```
+
+A `while` makes the value again for each pass and releases it after each. An `if` that gives a value cannot give a borrow of what its condition made (`E0460`), since that is gone when the value is used.
+
+A branch that gives away what the pattern names takes the value apart as an arm does ([section 7.2](#72-enum-destructuring)). A `while` that takes a variable apart assigns it a new value before the next pass (`E0452`).
 
 ---
 
@@ -6584,7 +6648,7 @@ Implementing `Drop` declares "I own resources that must be released." The compil
 - **Scope exit**, in reverse declaration order, at every exit from the declaring scope (block end, early `return`, `break`, `continue`). Within one value the parts are released in order: a struct's fields as its type declares them, a fixed-size array's elements by index. A local declared without an initialiser and given its fields or elements one at a time is released in that same order, whatever order they were given in.
 - **Assignment over a live value**: `x = new_value` releases whatever `x` held. Without this every reassignment of an owning type leaks the previous value, without bound in a loop.
 - **A discarded result**: an expression statement whose value is owning - a call result nobody binds, such as the option `o.replace(v)` hands back - releases it at the end of the statement.
-- **A borrowed temporary**: a call result or struct literal that is only borrowed - `f(&make())`, `make()` passed to a `&T` parameter, `make().len()` with a borrowing receiver, an f-string hole `f"{make()}"`, a `Copy` field read off it through any number of fields `make().inner.tag` - releases it at the end of the statement that made it, after every call that borrows it has returned. The condition of an `if`, `while`, `do`-`while` or `for` is a statement of its own for this rule: its temporaries are released before the branch, at every test of a loop. So is each arm of a `match` or `static match`, as an expression as well as a statement: the temporaries an arm's value borrows are released when the arm ends, before the arm's own locals (a temporary may borrow one) and before the statement holding the `match` goes on, so in `take(match (k) { A => { peek(&make()) } ... })` the temporary is released before `take` runs. An `if` expression's branch is not a statement: its value's temporaries are released with the enclosing statement's, after `take(if (c) { peek(&make()) } else { 0 })` has called `take`. A `match` statement keeps its subject's temporaries until the whole `match` ends, a macro's code keeps those of the values it is given until it ends ([section 4.7](#47-macros)), and a `for (x in <expr>)` loop keeps its iterable's until the loop ends: the iterator may borrow one (`for (word in make().iterate_references())`), so they are released after the loop, on every way out of it - in an `async` function too, where a body that suspends runs the loop across several polls and the function's frame holds them until the loop ends. A `return`, `break` or `continue` that leaves a statement early releases the temporaries made so far, and one made on a path that was not taken (`ready && f(&make())`) is not released at all.
+- **A borrowed temporary**: a call result or struct literal that is only borrowed - `f(&make())`, `make()` passed to a `&T` parameter, `make().len()` with a borrowing receiver, an f-string hole `f"{make()}"`, a `Copy` field read off it through any number of fields `make().inner.tag` - releases it at the end of the statement that made it, after every call that borrows it has returned. The condition of an `if`, `while`, `do`-`while` or `for` is a statement of its own for this rule: its temporaries are released before the branch, at every test of a loop. A condition that tests a pattern keeps them until the end of the branch it chooses, and releases them before an `else` ([section 7.8](#78-patterns-in-conditions)). So is each arm of a `match` or `static match`, as an expression as well as a statement: the temporaries an arm's value borrows are released when the arm ends, before the arm's own locals (a temporary may borrow one) and before the statement holding the `match` goes on, so in `take(match (k) { A => { peek(&make()) } ... })` the temporary is released before `take` runs. An `if` expression's branch is not a statement: its value's temporaries are released with the enclosing statement's, after `take(if (c) { peek(&make()) } else { 0 })` has called `take`. A `match` statement keeps its subject's temporaries until the whole `match` ends, a macro's code keeps those of the values it is given until it ends ([section 4.7](#47-macros)), and a `for (x in <expr>)` loop keeps its iterable's until the loop ends: the iterator may borrow one (`for (word in make().iterate_references())`), so they are released after the loop, on every way out of it - in an `async` function too, where a body that suspends runs the loop across several polls and the function's frame holds them until the loop ends. A `return`, `break` or `continue` that leaves a statement early releases the temporaries made so far, and one made on a path that was not taken (`ready && f(&make())`) is not released at all.
 
 The last three are released at the statement that performs them, and every statement counts as one wherever it stands: a braceless loop body or `if` branch, and a `for` loop's update clause, release exactly as they would inside braces.
 

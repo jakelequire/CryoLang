@@ -19,7 +19,7 @@ import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, ResBase, SymbolStr };
 import compiler::types::{ EnumType, OverloadId, TupleType, TypeArena, TypeKind, TypeRef };
 import compiler::typeck::{
-    Alternative, BodyChecker, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
+    Alternative, BodyChecker, BodyRefusals, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
     TestedPattern, TraitAnswer, WrittenConstant, WrittenValue,
 };
 import std::fmt;
@@ -53,7 +53,9 @@ implement struct BodyChecker {
         match (&written.kind) {
             HirPatternKind::Binding(local) => {
                 this.results.locals[local.index as i64] = value;
-                this.written_through[local.index as i64] = writable;
+                // A name in a condition is `const` unless `mut` is written.
+                const is_const: boolean = this.owner.expression(at).origin == HirOrigin::PatternTest && !this.owner.local(local).mutable;
+                this.written_through[local.index as i64] = writable && !is_const;
             }
             HirPatternKind::Constant(path)          => {
                 this.know_given(&path, path.name_span);
@@ -427,7 +429,8 @@ implement struct BodyChecker {
     }
 
     /// Refuse each of `arms` after the first that takes every value by `_`.
-    private refuse_second_default(&this, arms: &[HirArm]) -> void {
+    private refuse_second_default(&this, id: HirExpressionId, arms: &[HirArm]) -> void {
+        if (this.owner.expression(id).origin == HirOrigin::PatternTest) { return; }
         mut is_taken: boolean = false;
         for (mut i: i64 = 0; i < arms.length(); i++) {
             if (arms[i].guard.is_some()) { continue; }
@@ -544,8 +547,9 @@ implement struct BodyChecker {
             this.arm_head(id, &arms[i], tested, writable);
             if (this.comes_out(arms[i].body)) { completes = true; }
         }
-        this.refuse_second_default(arms);
+        this.refuse_second_default(id, arms);
         this.check_tests(id, subject, arms, tested);
+        this.refuse_no_test(id, arms, tested);
         return this.completed(!this.covers(id, subject, arms, tested) || completes);
     }
 
@@ -619,7 +623,22 @@ implement struct BodyChecker {
         return false;
     }
 
+    /// Refuse the pattern of the condition that the `match` `id` stands for
+    /// where it takes every value of type `tested`.
+    private refuse_no_test(&this, id: HirExpressionId, arms: &[HirArm], tested: TypeRef) -> void {
+        if (this.owner.expression(id).origin != HirOrigin::PatternTest || !tested.is_valid() || this.results.waits_for(id).is_some() || this.any_refused(arms)) { return; }
+        if (this.lacks_variants(this.checker.behind_indirections(tested))) { return; }
+        const alone: [HirArm] = [HirArm { patterns: arms[0].patterns.clone(), guard: Option::None, body: arms[0].body, span: arms[0].span }];
+        if (this.missing_patterns(&alone).is_empty()) { this.patterns().always_fits(arms[0].span); }
+    }
+
     // ---- As a value ----
+
+    /// Why the arms of the `match` `id` agree on their type: those of one that
+    /// stands for an `if` are its branches.
+    private agree_as(&this, id: HirExpressionId, arms: string) -> string {
+        return if (this.owner.expression(id).origin == HirOrigin::PatternTest) { BodyRefusals::branches_must_agree() } else { arms };
+    }
 
     /// Check a `match` that gives a value where one of type `expected` is
     /// expected: its arms' values, which agree on their type.  A number made
@@ -628,7 +647,7 @@ implement struct BodyChecker {
     match_value(mut &this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], expected: TypeRef) -> TypeRef {
         const tested: TypeRef = this.expression(subject, TypeRef::invalid());
         const writable: boolean = this.binds_writable(subject);
-        this.refuse_second_default(arms);
+        this.refuse_second_default(id, arms);
         mut given: [Option<HirExpressionId>] = [];
         mut constants: [Option<WrittenConstant>] = [];
         mut any_typed: boolean = false;
@@ -652,7 +671,7 @@ implement struct BodyChecker {
                 match (given[i]) {
                     Option::Some(value) => {
                         const sibling: Option<WrittenConstant> = if (waits) { constants[i] } else { Option::None };
-                        this.arm_value(arms[i].body, value, &sibling, beside, expected, &made);
+                        this.arm_value(id, arms[i].body, value, &sibling, beside, expected, &made);
                     }
                     Option::None => {
                         if (!this.is_never(this.expression(arms[i].body, TypeRef::invalid()))) {
@@ -665,13 +684,14 @@ implement struct BodyChecker {
         const agreed: TypeRef = this.agreed_type(id, &made);
         this.covers(id, subject, arms, tested);
         this.check_tests(id, subject, arms, tested);
+        this.refuse_no_test(id, arms, tested);
         return agreed;
     }
 
-    /// Check the arm whose body `body` gives `value`, and add that to `made`.
+    /// Check the arm of the `match` `id` whose body `body` gives `value`, and add that to `made`.
     /// `constant` is the number it is where it is typed beside the type
     /// `beside` that the other arms agree on.
-    private arm_value(mut &this, body: HirExpressionId, value: HirExpressionId, constant: &Option<WrittenConstant>, beside: TypeRef,
+    private arm_value(mut &this, id: HirExpressionId, body: HirExpressionId, value: HirExpressionId, constant: &Option<WrittenConstant>, beside: TypeRef,
                       expected: TypeRef, made: mut &ArmValues) -> void {
         const entered: boolean = this.reached;
         match (&this.owner.expression(body).kind) {
@@ -697,7 +717,7 @@ implement struct BodyChecker {
         }
         if (!this.checker.branches_agree(this.as_bounds_give(made.agreed), this.as_bounds_give(typed))) {
             this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, this.owner.expression(value).span, made.agreed,
-                this.ctx.type_resolver.message_display(made.agreed), typed, PatternRefusals::arms_must_agree(),
+                this.ctx.type_resolver.message_display(made.agreed), typed, this.agree_as(id, PatternRefusals::arms_must_agree()),
                 this.owner.expression(made.agreed_by).span, &Option::Some(this.written_value(value)));
         }
         const unified: TypeRef = this.checker.branch_type(made.agreed, this.owner.is_null(made.agreed_by), typed);
@@ -736,7 +756,7 @@ implement struct BodyChecker {
         if (this.is_never(agreed) || agreed == nothing) { return nothing; }
         for (mut i: i64 = 0; i < made.valueless.length(); i++) {
             this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, made.valueless[i], agreed, this.ctx.type_resolver.message_display(agreed),
-                nothing, PatternRefusals::arms_must_give(), this.owner.expression(made.agreed_by).span, &no_value);
+                nothing, this.agree_as(id, PatternRefusals::arms_must_give()), this.owner.expression(made.agreed_by).span, &no_value);
         }
         return agreed;
     }

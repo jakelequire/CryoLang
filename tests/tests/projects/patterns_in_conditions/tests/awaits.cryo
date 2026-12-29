@@ -1,0 +1,90 @@
+///! A pattern in a condition of an `async` function: `await` stands in the
+///! value, in what follows it and in each branch, and a function that is
+///! dropped while it waits releases what the condition holds.
+
+![config(testing)]
+namespace PatternsInConditions::Awaits;
+
+import std::core::result::{ Result };
+import std::core::option::{ Option };
+import std::test::error::{ TestError };
+import std::test::assert::{ expect, expect_equal };
+import std::test::pending::{ PendingThenReady };
+import std::future::{ block_on };
+import std::future::poll::{ Poll };
+import std::future::waker::{ Context, Waker };
+
+![thread_local]
+mut released: i32 = 0;
+
+type struct Counted { id: i32; }
+implement trait Drop for struct Counted { drop(mut &this) -> void { released = released * 10 + this.id; } }
+
+async function later(n: i32) -> i32 { return await PendingThenReady::<i32>::new(1, n); }
+async function found(n: i32) -> Option<Counted> {
+    const id: i32 = await later(n);
+    return if (id > 0) { Option::Some(Counted { id: id }) } else { Option::None };
+}
+
+async function branches(n: i32) -> i32 {
+    if const Option::Some(held) = await found(n) && await later(held.id) < 5 {
+        const more: i32 = await later(10);
+        return held.id + more + released;
+    } else {
+        return await later(released + 100);
+    }
+}
+
+![test]
+function test_each_part_of_a_condition_waits() -> Result<(), TestError> {
+    released = 0;
+    expect_equal(block_on(branches(3)), 13)?;
+    expect_equal(released, 3)?;
+    released = 0;
+    expect_equal(block_on(branches(7)), 107)?;
+    released = 0;
+    return expect_equal(block_on(branches(0)), 100);
+}
+
+async function counts(from: i32) -> i32 {
+    mut n: i32 = from;
+    while const Option::Some(held) = await found(n) {
+        n -= 1;
+        if (held.id == 2) { continue; }
+        await later(1);
+    }
+    return n;
+}
+
+![test]
+function test_a_while_waits_for_each_value() -> Result<(), TestError> {
+    released = 0;
+    expect_equal(block_on(counts(3)), 0)?;
+    return expect_equal(released, 321);
+}
+
+async function given(n: i32) -> i32 { return if const Option::Some(held) = await found(n) { await later(held.id) } else { await later(-1) }; }
+
+![test]
+function test_an_if_gives_what_it_waited_for() -> Result<(), TestError> {
+    released = 0;
+    expect_equal(block_on(given(4)), 4)?;
+    expect_equal(released, 4)?;
+    return expect_equal(block_on(given(0)), -1);
+}
+
+async function holds() -> i32 {
+    if const Option::Some(held) = Option::Some(Counted { id: 6 }) && await later(1) == 1 { return await later(held.id); }
+    return 0;
+}
+
+![test]
+function test_a_function_dropped_while_it_waits_releases_what_it_holds() -> Result<(), TestError> {
+    mut context: Context = Context::new(Waker::noop());
+    released = 0;
+    for (mut polls: i32 = 1; polls < 3; polls++) {
+        mut waiting = holds();
+        for (mut i: i32 = 0; i < polls; i++) { if const Poll::Ready(_) = waiting.poll(&context) { return expect(false, "it waits"); } }
+    }
+    return expect_equal(released, 66);
+}

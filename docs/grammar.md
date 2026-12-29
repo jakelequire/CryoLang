@@ -488,7 +488,7 @@ NewExpr            ::= "new" Type ("(" ArgList? ")")?
                      | "new" Type "[" Expr "]"
                      | "new" Type "{" Ident ":" Expr
                                   ("," Ident ":" Expr)* ","? "}"
-IfExpr             ::= "if" Cond ValueBlock
+IfExpr             ::= "if" Test ValueBlock
                        "else" (IfExpr | ValueBlock)
                        (* the `else` is required: every branch gives a value *)
 
@@ -501,10 +501,17 @@ IfExpr             ::= "if" Cond ValueBlock
    a value - wrap either in `()` (or nest it inside a call) to use one. *)
 Cond               ::= "(" Expr ")" | Expr
 
-If                 ::= "if" Cond Block
-                       ("else" "if" Cond Block)*
+(* The condition of an `if` and of a `while` may test a pattern.  The value
+   and each condition after it hold no operator that binds looser than `&&`
+   outside parentheses, and the value no `&&`.                            *)
+Test               ::= Cond | PatternTest | "(" PatternTest ")"
+PatternTest        ::= ("const" | "mut") Pattern ("|" Pattern)* "=" Expr
+                       ("&&" Expr)*
+
+If                 ::= "if" Test Block
+                       ("else" "if" Test Block)*
                        ("else" Block)?
-While              ::= "while" Cond Block
+While              ::= "while" Test Block
 DoWhile            ::= "do" Block "while" Cond ";"
 For                ::= "for" "("? ForInit Expr ";" Expr ")"? Block   (* C-style *)
                      | "for" "("? Ident "in" Expr ")"? Block         (* for-in over an iterable *)

@@ -24,9 +24,9 @@ import compiler::ast::{
     AlignofExpr, annotation_span, AppliedAttribute, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
     CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
-    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
+    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
-    NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
+    NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
     RangeExpr, ReportedAs, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt,
     StmtKind, StructDecl, StructExpr, StructPattern, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, Walk, WhileStmt, WrittenName, WrittenPath,
@@ -3240,6 +3240,33 @@ type struct NameResolver {
         this.ctx.resolutions.defer(outside);
     }
 
+    /// Resolve the condition of what ends at the end of `chosen`.  Whether it
+    /// tests a pattern, whose names then have a scope of their own that the
+    /// caller ends: what the condition chooses sees them, and an `else` does
+    /// not.
+    private open_choice(mut &this, condition: ExpressionNode*, chosen: SourceSpan) -> boolean {
+        const test: PatternTestExpr* = ExpressionNode::pattern_test_of(condition);
+        if (test == null) {
+            this.walk_expr(condition);
+            return false;
+        }
+        this.walk_expr(test.value);
+        this.resolver.enter_scope(ScopeKind::Block, "<condition>", SourceSpan::covering(condition.span, chosen));
+        this.walk_alternatives(&test.patterns);
+        this.walk_expr(test.rest);
+        return true;
+    }
+
+    /// Resolve `patterns`, the ones a `|` stands between: each binds the same
+    /// names.
+    private walk_alternatives(mut &this, patterns: &[Pattern*]) -> void {
+        for (mut i: i64 = 0; i < patterns.length(); i++) {
+            this.in_alternative = i > 0;
+            this.walk_node(Node::Pattern(patterns[i]));
+        }
+        this.in_alternative = false;
+    }
+
     /// Resolve what `repeated` goes through, and stand where its names are seen
     /// (`close_repeated`).
     private open_repeated(mut &this, repeated: CompileTimeFor*) -> void {
@@ -6272,8 +6299,23 @@ implement trait Walk for struct NameResolver {
     walk_loop(mut &this, s: Stmt*, node: LoopStmt*) -> void { this.walk_repeated(node.body); }
 
     walk_while(mut &this, s: Stmt*, node: WhileStmt*) -> void {
-        this.walk_expr(node.condition);
+        const names: boolean = this.open_choice(node.condition, node.body.span);
         this.walk_repeated(node.body);
+        if (names) { this.resolver.exit_scope(); }
+    }
+
+    walk_if(mut &this, s: Stmt*, node: IfStmt*) -> void {
+        const names: boolean = this.open_choice(node.condition, node.then_stmt.span);
+        this.walk_stmt(node.then_stmt);
+        if (names) { this.resolver.exit_scope(); }
+        this.walk_stmt(node.else_stmt);
+    }
+
+    walk_if_expr(mut &this, e: ExpressionNode*, node: IfExpr*) -> void {
+        const names: boolean = this.open_choice(node.condition, if (node.then_expr == null) { node.condition.span } else { node.then_expr.span });
+        this.walk_expr(node.then_expr);
+        if (names) { this.resolver.exit_scope(); }
+        this.walk_expr(node.else_expr);
     }
 
     walk_do_while(mut &this, s: Stmt*, node: DoWhileStmt*) -> void {
@@ -6416,11 +6458,7 @@ implement trait Walk for struct NameResolver {
         this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", node.span);
 
         // Visit patterns (may introduce bindings)
-        for (mut i: i64 = 0; i < node.patterns.length(); i++) {
-            this.in_alternative = i > 0;
-            this.walk_node(Node::Pattern(node.patterns[i]));
-        }
-        this.in_alternative = false;
+        this.walk_alternatives(&node.patterns);
 
         // The guard is an expression of this arm's scope: it reads the
         // pattern's bindings and anything the module can see, so it is

@@ -1,0 +1,107 @@
+///! When what a condition with a pattern makes is released: at the end of the
+///! branch the pattern chooses, however that ends, and before an `else`.
+
+![config(testing)]
+namespace PatternsInConditions::Lifetimes;
+
+import std::core::result::{ Result };
+import std::core::option::{ Option };
+import std::test::error::{ TestError };
+import std::test::assert::{ expect, expect_equal };
+import std::collections::string::{ String };
+import std::sync::{ Mutex };
+
+/// What was released, one digit each, the latest last.
+![thread_local]
+mut released: i32 = 0;
+
+type struct Counted { id: i32; slot: Option<i32>;
+    static of(id: i32, slot: Option<i32>) -> Counted { return Counted { id: id, slot: slot }; }
+    view(&this) -> &Option<i32> { return &this.slot; }
+}
+implement trait Drop for struct Counted { drop(mut &this) -> void { released = released * 10 + this.id; } }
+
+type enum Held { Two(Counted, Counted); None; }
+
+function one(id: i32) -> Counted { return Counted::of(id, Option::None); }
+function take(value: Counted) -> void { const _kept: Counted = value; }
+
+![test]
+function test_the_value_is_released_after_the_branch_or_before_the_else() -> Result<(), TestError> {
+    released = 0;
+    mut seen: i32 = 0;
+    if const Option::Some(v) = Counted::of(1, Option::Some(4)).view() { seen = v + released; }
+    expect_equal(seen, 4)?;
+    expect_equal(released, 1)?;
+    if const Option::Some(_) = Counted::of(2, Option::None).view() { seen = 0; } else { seen = released; }
+    expect_equal(seen, 12)?;
+    if const Option::Some(v) = Counted::of(3, Option::Some(4)).view() && v > 9 { seen = 0; } else { seen = released; }
+    return expect_equal(seen, 123);
+}
+
+![test]
+function test_a_lock_is_free_again_in_the_else() -> Result<(), TestError> {
+    const lock: Mutex<i32> = Mutex::<i32>::new(4);
+    if const 5 = *lock.lock().as_pointer() { return expect(false, "it holds 4"); }
+    else { mut held = lock.lock(); *held.as_mutable_pointer() = 5; }
+    const now: i32 = if const 4 = *lock.lock().as_pointer() { 0 } else { *lock.lock().as_pointer() };
+    return expect_equal(now, 5);
+}
+
+function leaves(how: i32) -> i32 {
+    for (mut i: i32 = 1; i < 3; i++) {
+        while const Option::Some(v) = Counted::of(i, Option::Some(how)).view() {
+            if (v == 0) { return released; }
+            if (v == 1) { break; }
+            if (released < 100) { continue; }
+            break;
+        }
+    }
+    return released;
+}
+
+![test]
+function test_it_is_released_when_the_branch_is_left() -> Result<(), TestError> {
+    released = 0;
+    expect_equal(leaves(0), 0)?;
+    expect_equal(released, 1)?;
+    released = 0;
+    expect_equal(leaves(1), 12)?;
+    released = 0;
+    return expect_equal(leaves(2), 11112);
+}
+
+function given(from: &Counted) -> Option<i32> {
+    const v: i32 = if const Option::Some(v) = Counted::of(5, *from.view()).view() { v } else { return Option::None; };
+    return Option::Some(v + released);
+}
+
+![test]
+function test_it_is_released_where_the_value_is_given() -> Result<(), TestError> {
+    released = 0;
+    expect_equal(given(&one(1)).is_none(), true)?;
+    expect_equal(released, 51)?;
+    released = 0;
+    return expect_equal(given(&Counted::of(1, Option::Some(3))).unwrap(), 8);
+}
+
+![test]
+function test_a_part_is_given_away_and_the_rest_released() -> Result<(), TestError> {
+    released = 0;
+    if const Held::Two(first, _) = Held::Two(one(1), one(2)) { take(first); expect_equal(released, 1)?; }
+    expect_equal(released, 12)?;
+    const held: Held = Held::Two(one(3), one(4));
+    if const Held::Two(_, second) = held && second.id == 9 { take(second); }
+    else if const Held::Two(_, second) = held { take(second); }
+    return expect_equal(released, 1243);
+}
+
+function text(n: i32) -> Option<String> { return if (n > 0) { Option::Some(f"text {n}") } else { Option::None }; }
+
+![test]
+function test_an_owned_value_leaves_with_the_branch() -> Result<(), TestError> {
+    const kept: String = if const Option::Some(s) = text(1) { s } else { String::from("none") };
+    expect(kept == "text 1", "the text")?;
+    const longer: Option<String> = if const Option::Some(s) = text(2) && s.length() > 9 { Option::Some(s) } else { Option::None };
+    return expect(longer.is_none(), "it is short");
+}
