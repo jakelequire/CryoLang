@@ -8653,7 +8653,7 @@ The prelude is auto-imported into every Cryo source file. Currently:
 | `core::common`       | `Error`, the trait every error implements (`Display` for the message, `Debug`, an optional `source`); `std::core::error`'s carriers, `ErrorReport` and `BoxedError`, are imported |
 | `core::drop`, `core::marker`, `core::cmp`, `core::clone` | `Drop`, the marker traits (`Copy`, `Send`, `Sync`), `Eq` / `Ord` / `Ordering`, `Clone` |
 | `collections::array` | `Array<T>`, the type `[T]` names                                                                                       |
-| `collections::string`, `collections::str` | `String` (owned text), `Str` (a borrowed view of text) and `Utf8Error` (what `from_utf8` refuses with; `String::from_utf8_lossy` reads any bytes, each one outside well-formed UTF-8 as U+FFFD) |
+| `collections::string`, `collections::str` | `String` (owned text), `Str` (a borrowed view of text; declared in `core::str`, and `collections::str` adds what gives a new `String`) and `Utf8Error` (what `from_utf8` refuses with; `String::from_utf8_lossy` reads any bytes, each one outside well-formed UTF-8 as U+FFFD) |
 | `core::slice`        | `Slice<T>`, backing the for-in lowering over fixed-size arrays (`for (x in arr)` where `arr: [T; N]`)                 |
 | `core::ops`          | `Range` / `RangeInclusive` / `RangeFrom` / `RangeTo` / `RangeFull`, backing range literals (`a..b` desugars to `Range::new`); `RangeBounds<T>`, implemented by all five forms (`RangeFull` for every `T`), answers each end as a `Bound<&T>` (`Included`, `Excluded`, `Unbounded`) |
 | `core::iter`         | `Iterator`, the trait the for-in sugar drives the scrutinee through                                                   |
