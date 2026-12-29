@@ -207,8 +207,11 @@ implement struct Parser {
     /// the `]`.
     private parse_attribute_head(mut &this, declared: mut MacroDecl*, start: Token) -> SourceSpan {
         if (this.check(TokenType::LAngle)) { this.refuse_attribute_generics(); }
-        if (this.check(TokenType::LParen)) { this.parse_macro_parameters(declared); }
+        const has_parameters: boolean = this.check(TokenType::LParen);
+        if (has_parameters) { this.parse_macro_parameters(declared); }
+        const closing: SourceSpan = this.current_span();
         if (!this.panic_mode) { this.consume(TokenType::RSquare, "`]`"); }
+        if (!this.panic_mode && this.check(TokenType::LParen)) { this.refuse_parameters_outside(declared, closing, has_parameters); }
         const head: SourceSpan = this.span_from(start);
         if (this.match_tok(TokenType::Semicolon)) { return head; }
         const names_target: boolean = this.check(TokenType::Identifier) && this.current().lexeme == "on";
@@ -273,6 +276,23 @@ implement struct Parser {
         this.ctx.diagnostics.emit(refusal.help("write its code, or leave out the `on` and what follows it where the attribute only holds values"));
     }
 
+    /// Refuse the parameters at the cursor, written after the `]` at `closing` of the
+    /// attribute `declared`, which gets them all the same; it `has_others` inside.
+    private refuse_parameters_outside(mut &this, declared: mut MacroDecl*, closing: SourceSpan, has_others: boolean) -> void {
+        const start: Token = this.current();
+        const errors_before: i64 = this.error_count;
+        this.parse_macro_parameters(declared);
+        const written: SourceSpan = this.span_from(start);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the parameters of an attribute are written inside its brackets")
+            .at_with_label(written, "after the `]` here");
+        const is_whole: boolean = !has_others && this.error_count == errors_before;
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(if (is_whole) {
+            refusal.suggest(Suggestion::multipart([SuggestionPart::new(closing, ""), SuggestionPart::new(written.end_point(), "]")],
+                "write the `]` after them", Applicability::MachineApplicable))
+        } else { refusal.help(if (has_others) { "write them after the others, before the `]`" } else { "write the `]` after them" }) });
+    }
+
     /// Refuse the type parameters at the cursor, written after an attribute's name.
     private refuse_attribute_generics(mut &this) -> void {
         const start: Token = this.current();
@@ -310,6 +330,11 @@ implement struct Parser {
         }
         if (this.check(TokenType::Hash) && CodeKind::named(this.peek_at(1).lexeme).is_none()) {
             const start: Token = this.advance();
+            if (this.member_name_length(0) == 0) {
+                this.refuse_unsaid_target(this.span_from_token(start), "`#` does not say what the attribute is written on", "the kind of declaration goes after this",
+                    "the kinds are `#struct`, `#enum`, `#function` and `#field`");
+                return null;
+            }
             const word: Token = this.advance();
             this.refuse_attribute_kind(this.span_from(start), word.lexeme);
             return null;
@@ -974,7 +999,7 @@ implement struct Parser {
             }
             // Nothing is read, nor passed, where a mistake before it was not
             // got over.
-            if (given == null) { this.synchronize(); } else { this.consume_end(); }
+            if (given == null || this.panic_mode) { this.synchronize(); } else { this.consume_end(); }
             form = new CompileTimeForm::Code(given, list);
         }
         if (marked) {
@@ -2203,6 +2228,8 @@ implement struct Parser {
         const next: TokenType = this.peek_at(1).kind;
         if (next == TokenType::LSquare || next == TokenType::BangBracket) {
             this.refuse_marked_attribute();
+        } else if (this.attribute_target != null && next == TokenType::Identifier && this.peek_at(2).kind == TokenType::Identifier && this.peek_at(3).kind == TokenType::LBrace) {
+            this.refuse_unknown_replacement();
         } else if (!this.at_marked_word()) {
             return false;
         } else {
@@ -2210,6 +2237,19 @@ implement struct Parser {
         }
         this.told_at_end();
         return true;
+    }
+
+    /// Refuse the `#word target { ... }` at the cursor, whose word is not `replace`, and
+    /// read past what it holds.
+    private refuse_unknown_replacement(mut &this) -> void {
+        const start: Token = this.advance();
+        const written: string = f"#{this.advance().lexeme}".into_raw();
+        const word: SourceSpan = this.span_from(start);
+        this.advance();
+        this.pass_group();
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"Cryo has no `{written}`").at_with_label(word, "`#` runs a function, or begins a form such as `#replace`")
+            .help("what gives the declaration other code is written `#replace`").did_you_mean(written, ["#replace"], "form", word, true));
     }
 
     /// Refuse the attribute at the cursor, whose `[` a `#` stands before.
