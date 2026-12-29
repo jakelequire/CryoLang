@@ -10075,11 +10075,28 @@ A freestanding program gets:
   NUL-terminated strings ending in a null slot;
 - `new` and `delete`, through the allocator of section 26.5;
 - panics and failed checks, reported as in section 26.3 and ending the process with
-  101 (always the abort strategy);
+  101 (always the abort strategy); a program that defines `__cryo_panic` itself
+  handles both its own way (below);
 - `__cryo_backtrace()`, which writes `stack backtrace:` and one raw return address
   per frame to standard error;
-- `memcpy`, `memmove`, `memset` and `memcmp` (weak, so the program may define its
-  own), and on Windows the stack probe a large frame calls.
+- `memcpy`, `memmove`, `memset`, `memcmp`, `strlen` and `memchr`, each of which the
+  program may define itself, and on Windows the stack probe a large frame calls;
+- division of `i128` and `u128`, their conversions to and from floats, and `%` of
+  floats, which the processor has no instruction for.
+
+A program that defines `__cryo_panic` with `![no_mangle]` replaces the runtime's.
+Every panic and every failed check calls it, with the message and the place, and it
+must not return:
+
+```cryo
+type struct Location { file: string; line: u32; column: u32; function: string; }
+
+![no_mangle]
+function __cryo_panic(message: string, location: Location*) -> never {
+    // Write the message where this machine shows it, then stop.
+    loop { }
+}
+```
 
 It does not get the standard library (no `println`, `String`, collections or
 threads), the C library, unwinding or `catch_unwind`, the crash handling of section
