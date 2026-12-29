@@ -1,10 +1,13 @@
-/// Forms that wait for each other, by names that they make.
+/// Forms that wait for each other, by names that they make or bodies that they give.
 ///
 /// Code that decides what a form declares may run a function whose body uses a name that
 /// another form declares, and that form may run one that waits for the first.  Neither
 /// is ever decided.  Where the names are written in the forms, each one that is missing
 /// says so by itself; where code makes them, nothing in the program says who would have
 /// declared what, so the whole ring is told of as one.
+///
+/// An attribute may also give a function its body, and what runs that function waits for
+/// it.  No name is missing there, so nothing else would say that the ring is one.
 
 namespace compiler::driver::circular_waits;
 
@@ -22,14 +25,21 @@ type struct WaitingPart {
     lacks: [MissingName];
 }
 
-/// A form of a ring: what it runs, and the name that is missing there, which the next
-/// form of the ring may declare.
+/// What a form of a ring waits for, which the next form of the ring has.
+type enum RingLack with [Clone] {
+    /// A name that it may declare.
+    Name(MissingName);
+    /// The body that it gives the function in which it is missing.
+    Body;
+}
+
+/// A form of a ring: what it runs, and what is missing there.
 type struct RingStep with [Clone] {
     form:    i64;
-    /// What it runs, and what that comes to in which the name is missing.
+    /// What it runs, and what that comes to in which something is missing.
     runs:    DefId;
     holder:  DefId;
-    missing: MissingName;
+    missing: RingLack;
 }
 
 /// What is reached from a form; what it runs is invalid for the form itself.
@@ -49,12 +59,14 @@ private:
     declare: HashMap<DefKey, [i64]>;
     /// The part that each form is, by the position of its node.
     forms:   HashMap<u64, i64>;
+    /// The parts that are the forms which give each function its body.
+    giving:  HashMap<DefKey, [i64]>;
     /// Those from which no ring is reached.
     is_done: [boolean];
 
 public:
     static new(defs: DefTable*, intern: InternTable*, open: OpenNames*) -> CircularWaits {
-        return CircularWaits { defs: defs, intern: intern, open: open, parts: [], declare: HashMap::<DefKey, [i64]>::new(), forms: HashMap::<u64, i64>::new(), is_done: [] };
+        return CircularWaits { defs: defs, intern: intern, open: open, parts: [], declare: HashMap::<DefKey, [i64]>::new(), forms: HashMap::<u64, i64>::new(), giving: HashMap::<DefKey, [i64]>::new(), is_done: [] };
     }
 
     /// Add what declares `declares`, names `names` and lacks `lacks`.
@@ -72,7 +84,13 @@ public:
         this.is_done.push(false);
     }
 
-    /// The refusal of the first ring in which code makes a name that is missing.
+    /// Say that the form at `position` gives `function_` its body, where that is a function.
+    add_body_given(mut &this, position: u64, function_: DefId) -> void {
+        if (function_.is_valid() && this.defs.kind_of(function_) != DefKind::Type) { this.giving.get_or_insert(this.defs.table_key(function_), []).push(this.forms.get(&position).unwrap()); }
+    }
+
+    /// The refusal of the first ring in which code makes a name that is missing, or gives
+    /// a body.
     refusal(mut &this) -> Option<Diagnostic> {
         for (mut i: i64 = 0; i < this.parts.length(); i++) {
             if (this.parts[i].form.is_none()) { continue; }
@@ -95,7 +113,9 @@ private:
         }
         if (this.is_done[at]) { return []; }
         for (reached in this.reached_from(at).iter()) {
-            const lacks: [MissingName] = this.parts[reached.part].lacks.clone();
+            mut lacks: [RingLack] = [];
+            if (reached.holder.is_valid() && this.giving.contains_key(&this.defs.table_key(reached.holder))) { lacks.push(RingLack::Body); }
+            for (missing in this.parts[reached.part].lacks.clone()) { lacks.push(RingLack::Name(missing)); }
             for (missing in lacks) {
                 path.push(RingStep { form: at, runs: reached.runs, holder: reached.holder, missing: missing });
                 for (next in this.forms_for(path).iter()) {
@@ -112,31 +132,46 @@ private:
     /// Whether `ring` is what is wrong, and not the one name that all in it miss: that is
     /// most often declared nowhere, and its own refusal says which forms may declare it.
     static is_told_as_one(ring: &[RingStep]) -> boolean {
-        const first: SourceSpan = ring[0].missing.written;
-        return ring.iterate_references().any((step: &RingStep) -> boolean { return CircularWaits::is_made(&step.missing); })
-            && ring.iterate_references().any((step: &RingStep) -> boolean { return !step.missing.written.is_at(&first); });
+        mut written: [SourceSpan] = [];
+        mut has_made: boolean = false;
+        for (step in ring.iterate_references()) {
+            match (&step.missing) {
+                RingLack::Body          => { return true; }
+                RingLack::Name(missing) => {
+                    has_made = has_made || CircularWaits::is_made(missing);
+                    written.push(missing.written);
+                }
+            }
+        }
+        return has_made && written.iterate_references().any((each: &SourceSpan) -> boolean { return !each.is_at(&written[0]); });
     }
 
     /// Whether only what has a name that code makes may declare `missing`.
     static is_made(missing: &MissingName) -> boolean { return missing.waits_on.iter().all((coming: NameToCome) -> boolean { return coming.name == 0; }); }
 
-    /// The forms that may declare the name that is missing in the last step of `path`:
-    /// first those that `path` does not go through, so that a ring has all that are in
-    /// it.
+    /// The forms that may have what is missing in the last step of `path`: first those
+    /// that `path` does not go through, so that a ring has all that are in it.
     forms_for(&this, path: &[RingStep]) -> [i64] {
-        mut found: [i64] = [];
-        mut met: [i64] = [];
-        for (coming in (*path)[path.length() - 1].missing.waits_on.iterate_references()) {
-            for (form in this.open.forms_known_of(coming).iter()) {
-                match (this.forms.get(&form.position())) {
-                    Option::Some(at) => {
-                        const is_met: boolean = path.iterate_references().any((step: &RingStep) -> boolean { return step.form == at; });
-                        const among: mut &[i64] = if (is_met) { &met } else { &found };
-                        if (!among.contains(&at)) { among.push(at); }
+        const last: &RingStep = &(*path)[path.length() - 1];
+        mut having: [i64] = [];
+        match (&last.missing) {
+            RingLack::Body          => {
+                match (this.giving.get_reference(&this.defs.table_key(last.holder))) { Option::Some(forms) => { having.append(forms); } Option::None => { } }
+            }
+            RingLack::Name(missing) => {
+                for (coming in missing.waits_on.iterate_references()) {
+                    for (form in this.open.forms_known_of(coming).iter()) {
+                        match (this.forms.get(&form.position())) { Option::Some(at) => { having.push(at); } Option::None => { } }
                     }
-                    Option::None     => { }
                 }
             }
+        }
+        mut found: [i64] = [];
+        mut met: [i64] = [];
+        for (at in having.iter()) {
+            const is_met: boolean = path.iterate_references().any((step: &RingStep) -> boolean { return step.form == at; });
+            const among: mut &[i64] = if (is_met) { &met } else { &found };
+            if (!among.contains(&at)) { among.push(at); }
         }
         found.append(&met);
         return found;
@@ -152,7 +187,9 @@ private:
                 if (!named.is_valid() || !this.is_run(named)) { continue; }
                 for (part in this.declaring(named).iter()) {
                     if (reached.iterate_references().any((each: &ReachedPart) -> boolean { return each.part == part; })) { continue; }
-                    reached.push(ReachedPart { part: part, runs: if (from.runs.is_valid()) { from.runs } else { named }, holder: named });
+                    // What the code of a macro runs, the form that puts it there does.
+                    const is_code: boolean = !from.runs.is_valid() && this.defs.kind_of(named) == DefKind::Macro;
+                    reached.push(ReachedPart { part: part, runs: if (from.runs.is_valid() || is_code) { from.runs } else { named }, holder: if (is_code) { DefId::invalid() } else { named } });
                 }
             }
         }
@@ -160,7 +197,7 @@ private:
     }
 
     is_run(&this, named: DefId) -> boolean {
-        return match (this.defs.kind_of(named)) { DefKind::Function | DefKind::Method | DefKind::Value => { true } _ => { false } };
+        return match (this.defs.kind_of(named)) { DefKind::Function | DefKind::Method | DefKind::Value | DefKind::Macro => { true } _ => { false } };
     }
 
     declaring(&this, named: DefId) -> [i64] {
@@ -176,24 +213,36 @@ private:
     said_of(&this, ring: &[RingStep]) -> Diagnostic {
         const first: &RingStep = &ring[0];
         const what: String = this.shown(first.runs);
+        const gives_body: boolean = ring.iterate_references().any((step: &RingStep) -> boolean { return match (&step.missing) { RingLack::Body => { true } _ => { false } }; });
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"`{what}` is not known yet when this code runs")
-            .at_with_label(this.parts[first.form].form.unwrap(), f"runs `{what}` to say what is declared");
+            .at_with_label(this.parts[first.form].form.unwrap(), if (gives_body) { f"runs `{what}` first" } else { f"runs `{what}` to say what is declared" });
         for (mut i: i64 = 0; i < ring.length(); i++) {
             const step: &RingStep = &ring[i];
-            const name: string = this.intern.resolve(step.missing.name);
             const is_last: boolean = i + 1 == ring.length();
             const through: String = if (step.runs == step.holder) { String::new() } else { f", which `{this.shown(step.runs)}` comes to," };
+            const missing: MissingName = match (&step.missing) {
+                RingLack::Name(lacked) => { lacked.clone() }
+                RingLack::Body         => {
+                    const next: &RingStep = &ring[if (is_last) { 0 } else { i + 1 }];
+                    const after: String = if (is_last) { String::new() } else { f", and runs `{this.shown(next.runs)}` first" };
+                    refusal = refusal.with_note_at(f"this gives `{this.shown(step.holder)}`{through} its body{after}", this.parts[next.form].form.unwrap());
+                    continue;
+                }
+            };
+            const name: string = this.intern.resolve(missing.name);
             const where_: string = if (!is_last) { "which is not declared yet" } else if (i == 0) { "which the same code may declare" } else { "which the first code may declare" };
-            refusal = refusal.with_note_at(f"`{this.shown(step.holder)}`{through} uses `{name}`, {where_}", step.missing.written);
+            refusal = refusal.with_note_at(f"`{this.shown(step.holder)}`{through} uses `{name}`, {where_}", missing.written);
             if (!is_last) {
                 const next: &RingStep = &ring[i + 1];
                 refusal = refusal.with_note_at(f"this may declare `{name}`, and runs `{this.shown(next.runs)}` first", this.parts[next.form].form.unwrap());
             }
         }
-        return refusal.help(if (ring.length() == 1) {
-            f"what `{what}` uses has to be declared without the code that runs it"
+        return refusal.help(if (ring.length() > 1) {
+            f"each of these waits for the next, and the last for the first: give one of them a value that needs nothing the others {if (gives_body) { "decide" } else { "declare" }}"
+        } else if (gives_body) {
+            f"what decides the body of `{this.shown(first.holder)}` runs before that can be called: put what both need in a function without the attribute"
         } else {
-            String::from("each of these waits for the next, and the last for the first: give one of them a value that needs nothing the others declare")
+            f"what `{what}` uses has to be declared without the code that runs it"
         });
     }
 }
