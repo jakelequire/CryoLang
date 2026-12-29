@@ -11,9 +11,10 @@ import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan }
 import compiler::driver::{ HostProgram, HostReader, InterpretedProgram };
 import compiler::hir::{ HirExpressionId, OwnerId };
 import compiler::interpret::{ KeptTypes, Machine, MirInterpreter };
-import compiler::mir::{ MirBuilding, MirInstance, MirProgram, MissingPart };
+import compiler::mir::{ MirBuilding, MirInstance, MirProgram, MissingPart, WholeRun };
+import compiler::names::{ DefId };
 import compiler::options::{ CompileMode };
-import compiler::thir::{ ThirBody, ThirBuilder };
+import compiler::thir::{ BodyOwner, ThirBody, ThirBuilder };
 import compiler::typeck::{ CompilationContext, CompileTimeAnswer, CompileTimeRunner, GivenText, TypeckResults };
 import compiler::types::{ OwnershipAnswers, StaticData, TypeRef };
 import compiler::utils::{ OrderedJobs };
@@ -64,6 +65,10 @@ type struct CompileTimeRuns {
     /// Null unless something watches what runs.
     watch:   virtual RunWatch*;
 
+    /// How long code that is shut off from the machine runs: enough for some thousands
+    /// of passes of a loop, in no time that one who types would notice.
+    private const SHUT_OFF_STEPS: u64 = 200000;
+
     /// What `given` reads from the run of `called`, as by `answer_of`; what the run
     /// is told while not all of the program is declared is noted as asked at `span`.
     private answer<T>(mut &this, results: &TypeckResults, called: HirExpressionId, span: SourceSpan, keeps: (MirInstance*) -> [TypeRef],
@@ -101,21 +106,25 @@ type struct CompileTimeRuns {
         const body: MirInstance* = match (MirBuilding::alone(code.ctx, asked, code.source)) {
             Result::Ok(built) => { built }
             Result::Err(part) => {
-                this.refuse_missing(code.ctx, part, span);
+                if (!this.is_shut_off()) { this.refuse_missing(code.ctx, part, span); }
                 return Option::None;
             }
         };
+        if (this.is_shut_off() && !this.uses_library_alone(asked, body)) { return Option::None; }
         mut held: [TypeRef] = keeps(body);
         held.append(&FunctionRun::types_remembered(code.ctx, asked, body));
         const keeping: Result<KeptTypes, MissingPart> = KeptTypes::of(code.ctx, asked, &held);
         const kept: KeptTypes = match (keeping) {
             Result::Ok(found) => { found }
             Result::Err(part) => {
-                this.refuse_missing(code.ctx, part, span);
+                if (!this.is_shut_off()) { this.refuse_missing(code.ctx, part, span); }
                 return Option::None;
             }
         };
-        mut program: InterpretedProgram = InterpretedProgram::new(code.ctx, asked, Machine::NO_STEP_LIMIT);
+        mut program: InterpretedProgram = if (this.is_shut_off()) { InterpretedProgram::shut_off(code.ctx, asked, CompileTimeRuns::SHUT_OFF_STEPS) } else {
+            InterpretedProgram::new(code.ctx, asked, Machine::NO_STEP_LIMIT)
+        };
+        if (!this.is_shut_off()) { program.interpreter().machine.memory.allow(this.ctx.options.compile_time_memory); }
         if (this.watch != null) { this.watch.begins(span); }
         const ended: Result<T, FailedRun> = given(code.ctx, program.interpreter(), body, &kept, span);
         if (this.watch != null) { this.watch.ends(); }
@@ -127,7 +136,7 @@ type struct CompileTimeRuns {
         return match (ended) {
             Result::Ok(read)    => { Option::Some(read) }
             Result::Err(failed) => {
-                if (!failed.is_reported) { ctx.emit_diagnostic(failed.report(code.ctx, span)); }
+                if (!failed.is_reported && !this.is_shut_off()) { ctx.emit_diagnostic(failed.report(code.ctx, span)); }
                 Option::None
             }
         };
@@ -227,10 +236,30 @@ type struct CompileTimeRuns {
         }
     }
 
+    /// Whether what runs is shut off from the machine (`CompileMode::declares_shut_off`).
+    private is_shut_off(&this) -> boolean { return this.is_declaring && this.ctx.options.mode.declares_shut_off(); }
+
+    /// Whether the code `body`, one of `program`, calls nothing that the project or a
+    /// package it depends on declares.
+    private uses_library_alone(&this, program: mut MirProgram*, body: MirInstance*) -> boolean {
+        for (used in WholeRun::reached_from(this.ctx, program, body).iter()) {
+            const declared: DefId = match (used.owner) {
+                BodyOwner::Function(entry)      => { this.ctx.decl_index.entry_definition(entry) }
+                BodyOwner::TraitDefault(method) => { method }
+                BodyOwner::Global(global)       => { global }
+                // A part of the code that runs, or of a function that is met itself.
+                _                               => { continue; }
+            };
+            if (!this.ctx.module_graph.in_standard_library(this.ctx.names.declaring_module(declared))) { return false; }
+        }
+        return true;
+    }
+
     /// Whether code runs in this build.
     private runs(&this) -> boolean {
         const mode: CompileMode = this.ctx.options.mode;
-        return !this.is_held_back && (if (this.is_declaring) { mode.decides_declarations() } else { mode.runs_code() });
+        // Of what is shut off nothing is said, so it may find something it uses missing.
+        return this.is_shut_off() || (!this.is_held_back && (if (this.is_declaring) { mode.decides_declarations() } else { mode.runs_code() }));
     }
 
     /// Refuse the run of the code at `span`, which comes to `part`, that the
@@ -289,6 +318,8 @@ implement trait CompileTimeRunner for struct CompileTimeRuns {
         this.ctx.type_arena.put_aside_again(put_aside);
         return match (constant) {
             Option::Some(data) => { CompileTimeAnswer::Given(data) }
+            // Of what is shut off nothing is said, and an editor goes on without it.
+            Option::None if (this.is_shut_off()) => { CompileTimeAnswer::NotRun }
             Option::None       => { CompileTimeAnswer::Refused }
         };
     }
@@ -303,6 +334,8 @@ implement trait CompileTimeRunner for struct CompileTimeRuns {
         this.ctx.type_arena.put_aside_again(put_aside);
         return match (passes) {
             Option::Some(given) => { CompileTimeAnswer::Given(given) }
+            // Of what is shut off nothing is said, and an editor goes on without it.
+            Option::None if (this.is_shut_off()) => { CompileTimeAnswer::NotRun }
             Option::None        => { CompileTimeAnswer::Refused }
         };
     }

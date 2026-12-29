@@ -147,6 +147,8 @@ type struct Machine {
     signals:      Signals;
     /// What the program did to the process it runs in.
     process:      HostProcess;
+    /// Whether the run may do nothing but work out what it gives (`shut_off`).
+    is_shut_off:  boolean;
 
     /// A machine for the program analysed in `ctx`, stopping after
     /// `step_limit` steps.
@@ -159,10 +161,26 @@ type struct Machine {
             steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, receiver: Option::None, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
             literals: HashMap::<u64, Address>::new(), kept_texts: HashMap::<i64, string>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
-            lists: [], c: Foreign::none(), signals: Signals::new(), process: HostProcess::new(),
+            lists: [], c: Foreign::none(), signals: Signals::new(), process: HostProcess::new(), is_shut_off: false,
         };
         made.begin_share();
         return made;
+    }
+
+    /// Let the run do nothing but work out what it gives, in no more than `bytes` of
+    /// memory: it is refused as soon as it would write, wait, or ask the system.
+    shut_off(mut &this, bytes: i64) -> void {
+        this.is_shut_off = true;
+        this.memory.allow(bytes);
+    }
+
+    /// Whether the foreign function `symbol` does nothing outside the program's memory.
+    static is_of_memory(symbol: string) -> boolean {
+        return match (symbol) {
+            "malloc" | "aligned_alloc" | "_aligned_malloc" | "free" | "_aligned_free" | "realloc" | "memcpy" | "memmove" | "memset" | "memcmp"
+            | "memchr" | "strlen" | "__cryo_out_of_memory" => { true }
+            _ => { false }
+        };
     }
 
     /// The limit of a run that is stopped after no count of steps.
@@ -180,22 +198,32 @@ type struct Machine {
     /// Refuse to go on where the host had no memory for the program's own
     /// storage.
     has_storage(&this, span: SourceSpan) -> Result<(), Stop> {
+        if (this.memory.is_over) { return Result::Err(Stop::memory_limit(this.memory.limit, span)); }
         if (this.memory.exhausted) { return Result::Err(Machine::not_covered("storage the host has no memory for", span)); }
         return Result::Ok(());
     }
 
     /// Give `values` to who goes through the items of a `#for`.
-    keep(&this, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+    keep(mut &this, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
         return match (&this.receiver) {
-            Option::Some(receiver) => { receiver.keep(&this, values, span) }
+            Option::Some(receiver) => {
+                receiver.keep(&this, values, span)?;
+                this.memory.stays_within(0);
+                this.has_storage(span)
+            }
             Option::None           => { Result::Err(Machine::violation("items that nothing goes through", span)) }
         };
     }
 
     /// The piece of code that `template` makes of `values`.
-    make(&this, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<Scalar, Stop> {
+    make(mut &this, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<Scalar, Stop> {
         return match (&this.receiver) {
-            Option::Some(receiver) => { Result::Ok(Machine::code(receiver.make(&this, template, values, span)?)) }
+            Option::Some(receiver) => {
+                const made: Scalar = Machine::code(receiver.make(&this, template, values, span)?);
+                this.memory.stays_within(0);
+                this.has_storage(span)?;
+                Result::Ok(made)
+            }
             Option::None           => { Result::Err(Machine::violation("code written as a value in a program that is not being compiled", span)) }
         };
     }
@@ -738,15 +766,15 @@ type struct Machine {
     /// here, the operating system's in `system.cryo`.
     foreign(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         return match (symbol) {
-            "malloc" => { Machine::address_result(this.block(this.count_argument(values, 0, span)?, Machine::BLOCK_ALIGNMENT)) }
+            "malloc" => { Machine::address_result(this.block(this.count_argument(values, 0, span)?, Machine::BLOCK_ALIGNMENT, span)?) }
             // C11 `aligned_alloc(alignment, size)`: a heap block, released by
             // `free`.
             "aligned_alloc" => {
-                Machine::address_result(this.block(this.count_argument(values, 1, span)?, this.count_argument(values, 0, span)?))
+                Machine::address_result(this.block(this.count_argument(values, 1, span)?, this.count_argument(values, 0, span)?, span)?)
             }
             // Windows' own, `(size, alignment)`.
             "_aligned_malloc" => {
-                Machine::address_result(this.block(this.count_argument(values, 0, span)?, this.count_argument(values, 1, span)?))
+                Machine::address_result(this.block(this.count_argument(values, 0, span)?, this.count_argument(values, 1, span)?, span)?)
             }
             "free" | "_aligned_free" => {
                 this.free(this.address_argument(values, 0, span)?, span)?;
@@ -802,7 +830,7 @@ type struct Machine {
                 if (this.is_c_to_format(&made)) { return this.call_c(symbol, values, result, span); }
                 const text: String = made?;
                 this.list_is_read(values, 2, span)?;
-                const block: Address = this.block(text.length() + 1, Machine::BLOCK_ALIGNMENT);
+                const block: Address = this.block(text.length() + 1, Machine::BLOCK_ALIGNMENT, span)?;
                 Machine::checked(this.memory.put_text(block, text.as_str()), span)?;
                 this.store(this.address_argument(values, 0, span)?, Scalar::Pointer(block), span)?;
                 this.integer_result(text.length() as u64, result, span)
@@ -1051,7 +1079,10 @@ type struct Machine {
     const BLOCK_ALIGNMENT: i64 = 16;
 
     /// A heap block of `bytes` bytes, or null for more than a host can give.
-    block(mut &this, bytes: i64, alignment: i64) -> Address { return this.memory.allocate(bytes, alignment, AllocationKind::Heap); }
+    block(mut &this, bytes: i64, alignment: i64, span: SourceSpan) -> Result<Address, Stop> {
+        const made: Address = this.memory.allocate(bytes, alignment, AllocationKind::Heap);
+        return if (this.memory.is_over) { Result::Err(Stop::memory_limit(this.memory.limit, span)) } else { Result::Ok(made) };
+    }
 
     /// `free`: the start of a live heap block, or null.  A block of C's own
     /// allocator goes back to it.
@@ -1097,7 +1128,7 @@ type struct Machine {
                 _                                    => { Result::Ok(Address::null()) }
             };
         }
-        const block: Address = this.block(bytes, Machine::BLOCK_ALIGNMENT);
+        const block: Address = this.block(bytes, Machine::BLOCK_ALIGNMENT, span)?;
         if (block.is_null() || address.is_null()) { return Result::Ok(block); }
         const before: i64 = match (this.memory.allocation_at(address)) {
             Option::Some(old) => { old.bytes }
