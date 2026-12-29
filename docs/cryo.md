@@ -3564,6 +3564,33 @@ If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an ar
 
 **An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope. A value whose type implements `Drop` is never taken apart, as a field is never moved out of a struct whose type does: its `drop` runs over the whole value, so giving away a name a pattern bound inside such a value, at any depth the pattern reaches, is refused (`E0453`). Read the payload where it lies, clone it, or match on a borrow (`match (&value)`); a name that binds the whole value may still be given away.
 
+An arm that assigns the subject a new value, or assigns what the subject is a field of, leaves it with that value. What the arm did not give away is then released by the assignment, and on a path without one where the variable is released:
+
+```cryo
+import std::collections::string::{ String };
+
+type struct Job { name: String; next: i32; }
+
+function load(id: i32) -> Option<Job> {
+    return if (id > 0) { Option::Some(Job { name: String::from("job"), next: id - 1 }) } else { Option::None };
+}
+
+function run(name: String) -> void { }
+
+function run_all(first: i32) -> void {
+    mut job: Option<Job> = load(first);
+    loop {
+        match (job) {
+            Option::Some(Job { name, next }) => {
+                run(name);
+                job = load(next);
+            }
+            Option::None => { return; }
+        }
+    }
+}
+```
+
 A payload reached through a borrow or a pointer is not the arm's to give away: its owner still releases it, so moving one out is refused (`E0453`) whether the value matched is itself a borrow (`match (&value)`, `match (this)` in a `&this` method), a reference lies on the way to the name inside it, or the name is one such a pattern gave and another `match` takes apart. A payload with nothing to release may be passed on.
 
 ```cryo
