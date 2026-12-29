@@ -40,13 +40,13 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, DirectiveNode, FunctionDecl, ImplBlock, ItemsOfCode, Listed, MacroDecl, MethodDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt, TraitDecl, VarDecl };
+import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, DirectiveNode, FunctionDecl, ImplBlock, ImplementationToCome, ItemsOfCode, Listed, MacroDecl, MethodDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt, TraitDecl, VarDecl };
 import compiler::declarations::{ ContentDeclarations, FutureDeclarations };
 import compiler::diag::{ Diagnostic, DiagnosticMark, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::driver::{ CircularWaits, CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirCarriedAttribute, HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirLowering, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::modules::{ ModulePath };
-import compiler::names::{ DefId, DefKey, DefKind, DefTable, ResBase, SymbolStr };
+import compiler::names::{ DefId, DefKey, DefKind, DefTable, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, MethodsFor, MissingName, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingAttribute, WaitingBody };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::types::{ AskedEarly, ContentsAsked, OpenContents };
@@ -202,8 +202,10 @@ type struct FormPlace {
 
 /// A form that is never decided, and where it stands.
 type struct UndecidedForm {
-    form:  DeclarationNode*;
-    place: ItemPlace;
+    form:   DeclarationNode*;
+    place:  ItemPlace;
+    /// What it may declare.
+    coming: NamesToCome;
 }
 
 /// A form that waits until all of the program is known, by its node, and where it is
@@ -871,10 +873,10 @@ type struct Rounds {
             for (open in held.items.iterate_references()) {
                 const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
                 if (form == null || this.note_waiting_attribute(form, open, &held.place)) { continue; }
-                this.note_one_never_decided(open.item.as_decl(), &held.place, &open.named.all);
+                this.note_one_never_decided(open.item.as_decl(), &held.place, this.coming_from(open.item.as_decl(), &held.place, &open.named), &open.named.all);
             }
         }
-        for (left in this.undecided.iterate_references()) { this.note_one_never_decided(left.form, &left.place, &[]); }
+        for (left in this.undecided.iterate_references()) { this.note_one_never_decided(left.form, &left.place, left.coming.clone(), &[]); }
     }
 
     /// Note what the form `form`, which is `waiting` at `place`, declares, where it is
@@ -893,18 +895,21 @@ type struct Rounds {
     }
 
     /// The first attribute among `named`, what the form of one names; null for none.
-    private attribute_among(&this, named: &[DefId]) -> MacroDecl* {
+    private attribute_among(&this, named: &[DefId]) -> MacroDecl* { return DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(this.attribute_named(named))); }
+
+    /// Its definition; invalid for none.
+    private attribute_named(&this, named: &[DefId]) -> DefId {
         for (each in named.iter()) {
             const attribute: MacroDecl* = DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(each));
-            if (attribute != null && attribute.is_attribute) { return attribute; }
+            if (attribute != null && attribute.is_attribute) { return each; }
         }
-        return null;
+        return DefId::invalid();
     }
 
-    private note_one_never_decided(mut &this, form: DeclarationNode*, place: &ItemPlace, named: &[DefId]) -> void {
-        if (this.only_replaces(form, named)) { return; }
-        mut coming: NamesToCome = NamesToCome::none();
-        coming.add(Node::Decl(form), place.pass);
+    /// Note that `form`, which names `named` and may declare `to_come`, was never decided.
+    private note_one_never_decided(mut &this, form: DeclarationNode*, place: &ItemPlace, to_come: NamesToCome, named: &[DefId]) -> void {
+        mut coming: NamesToCome = to_come;
+        if (coming.is_nothing()) { return; }
         // What is written in one is known to be left out.
         coming.written = [];
         const module_: ScopeID = this.ctx.names.scope_of(this.ctx.module_graph.get_module(place.module_index as i64).path());
@@ -912,22 +917,67 @@ type struct Rounds {
         this.ctx.names.named_by_forms.insert(place.pass.of(form.id).position(), named.clone());
     }
 
-    /// Whether `form`, which names `named`, puts the code of an attribute that gives a
-    /// function another body, or a type other contents, and has nothing else in it.
-    only_replaces(&this, form: DeclarationNode*, named: &[DefId]) -> boolean {
-        if (CompileTimeForm::in_place_of(Node::Decl(form)).applied() == null) { return false; }
-        const attribute: MacroDecl* = this.attribute_among(named);
-        if (attribute == null || !attribute.replaces) { return false; }
-        const items: ItemsOfCode* = attribute.body.as_block().items;
-        return items != null && items.list.entries.iterate_references().all((entry: &Node) -> boolean { return Rounds::replaces(entry.as_decl()); });
+    /// What the form `form` at `place`, which names `named`, may declare and implement: for
+    /// one that puts the code of an attribute what that code has, once it is known which.
+    coming_from(&this, form: DeclarationNode*, place: &ItemPlace, named: &NamedDefinitions) -> NamesToCome {
+        const applied: AppliedAttribute* = CompileTimeForm::in_place_of(Node::Decl(form)).applied();
+        const attribute: DefId = if (applied == null || named.told_of.is_empty()) { DefId::invalid() } else { this.attribute_named(&named.all) };
+        mut coming: NamesToCome = NamesToCome::none();
+        if (!attribute.is_valid()) {
+            coming.add(Node::Decl(form), place.pass);
+            match (place.environment) {
+                Option::Some(environment) => {
+                    match (this.ctx.pasting.lowering.attribute_around(environment)) {
+                        Option::Some(around) => { return this.with_given_types(coming, around.0, around.1); }
+                        Option::None         => { }
+                    }
+                }
+                Option::None              => { }
+            }
+            return coming;
+        }
+        const (target, within): (DeclarationNode*, CodePass) = applied.target.at(place.pass);
+        coming = this.with_given_types(NamesToCome::of_attribute(DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(attribute))), attribute, this.ctx.resolutions.definition(within.of(target.id)));
+        // A type that the code names is one that its own module sees.
+        coming.has_given = coming.has_given || coming.given.iterate_references().any((each: &ImplementationToCome) -> boolean {
+            return !each.type_.is_valid() && !each.is_for_any && (each.target.is_empty() || !ResBase::is_primitive_spelling(this.ctx.intern_table.resolve(each.target)));
+        });
+        return coming;
+    }
+
+    /// `to_come`, from the code of the attribute `attribute`, with the type said that it is on,
+    /// which declares `on`, where something is implemented for that: another variable of the
+    /// code may have the name of its target too.
+    private with_given_types(&this, to_come: NamesToCome, attribute: DefId, on: DefId) -> NamesToCome {
+        mut coming: NamesToCome = to_come;
+        const target: DeclarationNode* = DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(attribute)).target;
+        if (target == null || !on.is_valid() || this.ctx.defs.kind_of(on) != DefKind::Type) { return coming; }
+        const written: CodePass = this.ctx.names.declared.pass_of(attribute);
+        const called: SymbolID = this.ctx.resolutions.binding(written.of(target.id));
+        if (!called.is_valid()) { return coming; }
+        for (mut i: i64 = 0; i < coming.given.length(); i++) {
+            const meant: ResSlot = match (coming.given[i].inserted) {
+                Option::Some(inserted) => { this.ctx.resolutions.name(written.of(inserted)) }
+                Option::None           => { ResSlot::Pending }
+            };
+            match (meant) {
+                ResSlot::Answered(Res::Local(local)) if (local == called) => { coming.given[i].type_ = on; }
+                _                                                          => { }
+            }
+        }
+        return coming;
     }
 
     /// Whether code that runs for `open` may call something: not for a form that puts the
-    /// code of an attribute which runs none, and is given nothing.
+    /// code of an attribute which is given nothing, and has only what gives a function
+    /// another body or a type other contents.
     may_call(&this, open: &OpenItem) -> boolean {
         const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
         const applied: AppliedAttribute* = if (form == null) { null } else { form.applied() };
-        return applied == null || !applied.written.used.arguments.is_empty() || !this.only_replaces(open.item.as_decl(), &open.named.all);
+        const attribute: MacroDecl* = if (applied == null || !applied.written.used.arguments.is_empty()) { null } else { this.attribute_among(&open.named.all) };
+        if (attribute == null || !attribute.replaces) { return true; }
+        const items: ItemsOfCode* = attribute.body.as_block().items;
+        return items == null || !items.list.entries.iterate_references().all((entry: &Node) -> boolean { return entry.as_decl() != null && DeclarationNode::is_replacement(entry.as_decl()); });
     }
 
     /// Keep what the forms not lowered yet declare as left out, for nothing
@@ -938,7 +988,7 @@ type struct Rounds {
             for (open in held.items.iterate_references()) {
                 const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
                 if (form == null) { continue; }
-                this.undecided.push(UndecidedForm { form: open.item.as_decl(), place: held.place });
+                this.undecided.push(UndecidedForm { form: open.item.as_decl(), place: held.place, coming: this.coming_from(open.item.as_decl(), &held.place, &open.named) });
                 for (list in form.lists().iter()) { this.ctx.names.leave_out(list, held.place.pass, SymbolStr::empty(), open.item.span(), LeftOutBy::Undecided(form)); }
             }
         }
@@ -1006,9 +1056,9 @@ type struct Rounds {
     private open_names(mut &this) -> void {
         for (held in this.next.iterate_references()) {
             for (open in held.items.iterate_references()) {
-                if (CompileTimeForm::in_place_of(open.item) == null || this.only_replaces(open.item.as_decl(), &open.named.all)) { continue; }
-                mut coming: NamesToCome = NamesToCome::none();
-                coming.add(open.item, held.place.pass);
+                if (CompileTimeForm::in_place_of(open.item) == null) { continue; }
+                const coming: NamesToCome = this.coming_from(open.item.as_decl(), &held.place, &open.named);
+                if (coming.is_nothing()) { continue; }
                 const form: NodeInPass = held.place.pass.of(open.item.as_decl().id);
                 this.ctx.resolver.open_names.open(this.ctx.names.scope_of(this.ctx.module_graph.get_module(held.place.module_index as i64).path()), &coming, form, open.item.span());
                 mut code: PutCode* = held.place.put;
@@ -1121,17 +1171,11 @@ type struct Rounds {
     /// The function that `open`, which stands at `place`, gives a body, or the type that
     /// it gives its contents; invalid for none.
     private replaced_by(&this, open: &OpenItem, place: &ItemPlace) -> DefId {
-        if (!Rounds::replaces(open.item.as_decl())) { return DefId::invalid(); }
+        if (!DeclarationNode::is_replacement(open.item.as_decl())) { return DefId::invalid(); }
         return match (this.ctx.pasting.lowering.attribute_of(open.item, place.pass, place.environment)) {
             Option::Some(carried) => { this.ctx.pasting.lowering.awaited_from(&carried) }
             Option::None          => { DefId::invalid() }
         };
-    }
-
-    /// Whether `declaration` is a `#replace` of a function or a type.
-    private static replaces(declaration: DeclarationNode*) -> boolean {
-        const function_: FunctionDecl* = DeclarationNode::fn_of(declaration);
-        return (function_ != null && function_.replaced != null) || HirLowering::gives_contents(declaration);
     }
 
     /// Say that the body `left` is lowered in this round.
@@ -1725,7 +1769,7 @@ type struct Rounds {
         }
         if (!is_decided) {
             this.has_undecided = true;
-            this.undecided.push(UndecidedForm { form: found.form, place: found.place });
+            this.undecided.push(UndecidedForm { form: found.form, place: found.place, coming: this.coming_from(found.form, &found.place, &NamedDefinitions::none()) });
             this.open_known(found);
         }
     }
@@ -1796,11 +1840,13 @@ type struct Rounds {
     private note_given_later(mut &this) -> void {
         const later: mut GivenLater* = &this.ctx.names.given_later;
         for (left in this.undecided.iterate_references()) {
-            mut coming: NamesToCome = NamesToCome::none();
-            coming.add(Node::Decl(left.form), left.place.pass);
-            later.is_any = later.is_any || coming.has_given;
+            later.is_any = later.is_any || left.coming.has_given;
             NameResolutionPass::enter(this.ctx.names, left.place.module_index);
-            for (implementation in coming.given.iter()) {
+            for (implementation in left.coming.given.iter()) {
+                if (implementation.type_.is_valid()) {
+                    later.types.insert(this.ctx.defs.table_key(implementation.type_));
+                    continue;
+                }
                 const target: DefId = NameResolutionPass::type_named(this.ctx.names, implementation.target, left.place.names);
                 if (implementation.is_for_any || implementation.target.is_empty() || NameResolutionPass::alias_decl(this.ctx.names, target) != null) {
                     // An alias may be of any type.
@@ -1980,6 +2026,8 @@ type struct RoundWaits {
     /// those that may implement anything, and for those that do so for any type.
     given:     HashMap<u32, i64>;
     given_any: Option<i64>;
+    /// The same for the attributes that may implement something for the type they are on.
+    given_to:  HashMap<DefKey, i64>;
     given_all: Option<i64>;
     /// What stands for the forms that may implement something for a type of the language.
     given_language: Option<i64>;
@@ -1993,7 +2041,7 @@ type struct RoundWaits {
         mut waits: RoundWaits = RoundWaits {
             order: RoundOrder::new(), blocks: HashMap::<u64, i64>::new(), bodies: [], lacking: [], runs: HashMap::<DefKey, i64>::new(), free: -1, unnamed_by: HashMap::<u32, i64>::new(), unsaid: -1, unnamed: -1, giving: HashMap::<DefKey, i64>::new(), leading: LeadingItems::new(), given_by: HashMap::<LeadingAt, i64>::new(), ahead: [], declare: HashMap::<DefKey, [i64]>::new(), extend: HashMap::<DefKey, [i64]>::new(),
             forms: HashMap::<u64, i64>::new(), coming: HashMap::<NameToCome, i64>::new(), implementing: HashMap::<u64, i64>::new(),
-            given: HashMap::<u32, i64>::new(), given_any: Option::None, given_all: Option::None, given_language: Option::None, every: Option::None, every_ahead: Option::None,
+            given: HashMap::<u32, i64>::new(), given_any: Option::None, given_to: HashMap::<DefKey, i64>::new(), given_all: Option::None, given_language: Option::None, every: Option::None, every_ahead: Option::None,
         };
         for (held in rounds.next.iterate_references()) {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
@@ -2033,10 +2081,19 @@ type struct RoundWaits {
         for (held in rounds.next.iterate_references()) {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
             for (open in held.items.iterate_references()) {
-                if (CompileTimeForm::in_place_of(open.item) != null && !rounds.only_replaces(open.item.as_decl(), &open.named.all)) {
-                    mut coming: NamesToCome = NamesToCome::none();
-                    coming.add(open.item, held.place.pass);
+                if (CompileTimeForm::in_place_of(open.item) != null) {
+                    mut coming: NamesToCome = rounds.coming_from(open.item.as_decl(), &held.place, &open.named);
                     for (implementation in coming.given.iter()) {
+                        if (implementation.type_.is_valid()) {
+                            const key: DefKey = rounds.ctx.defs.table_key(implementation.type_);
+                            const group: i64 = match (this.given_to.get(&key)) {
+                                Option::Some(known) => { known }
+                                Option::None        => { this.order.add_group() }
+                            };
+                            this.given_to.insert(key, group);
+                            this.order.wait(group, RoundNeed { on: at, kind: NeedKind::May, is_before: true });
+                            continue;
+                        }
                         const name: SymbolStr = if (implementation.target.is_empty()) { implementation.given_trait } else { implementation.target };
                         coming.has_given = coming.has_given || implementation.target.is_empty();
                         // An alias may be of any type.
@@ -2292,7 +2349,7 @@ type struct RoundWaits {
     /// Have the one at `at` wait for the forms that may implement something for the type
     /// `definition`, or implement it as a trait.
     private wait_for_given(mut &this, rounds: &Rounds, at: i64, definition: DefId, kind: NeedKind) -> void {
-        for (group in [this.given.get(&rounds.ctx.defs.leaf_of(definition).spelling().id), if (rounds.ctx.defs.kind_of(definition) == DefKind::Type) { this.given_all } else { Option::None }]) {
+        for (group in [this.given.get(&rounds.ctx.defs.leaf_of(definition).spelling().id), this.given_to.get(&rounds.ctx.defs.table_key(definition)), if (rounds.ctx.defs.kind_of(definition) == DefKind::Type) { this.given_all } else { Option::None }]) {
             match (group) {
                 Option::Some(on) => { this.order.wait(at, RoundNeed { on: on, kind: kind, is_before: true }); }
                 Option::None     => { }
