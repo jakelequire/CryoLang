@@ -1,17 +1,18 @@
 /// The check of `#execute { ... }`: a block that a `return` in it leaves, and
 /// gives a value.
 ///
-/// Nothing declares what the block gives.  The first value it returns says so,
-/// and the others are held to that.  What is wanted where the block stands says
-/// what is meant by a value that may be of several types, and is asked for only
-/// once the block has given one.
+/// The type wanted where the block stands is that of each value it returns, where
+/// the first becomes one of it.  Where none is wanted, or the first does not become
+/// one, the first says the type and the others are held to that: what is wanted may
+/// be only what is likely, as beside an operator, and what stands around the block
+/// refuses what it cannot take.
 
 namespace compiler::typeck::executed_blocks;
 
 import compiler::ast::{ RunExpr };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirTypeId };
-import compiler::typeck::{ BodyChecker, DeclaredType, GivenTo, PastedValue };
+import compiler::typeck::{ AdjustmentStep, BodyChecker, Coercion, DeclaredType, GivenTo, PastedValue };
 import compiler::types::{ TypeRef };
 
 /// The block of `#execute` that is being checked.
@@ -20,6 +21,8 @@ type struct ExecutedBlock {
     wanted:      TypeRef;
     /// The first value it returns.
     first:       Option<HirExpressionId>;
+    /// Whether what is wanted, not the first value, says the type of each.
+    is_told:     boolean;
     /// The first `return` that gives none.
     without:     Option<SourceSpan>;
 }
@@ -40,7 +43,7 @@ implement struct BodyChecker {
         this.returned_as = Option::None;
         this.decides_result = true;
         this.has_undecided_end = false;
-        this.executed = Option::Some(ExecutedBlock { wanted: wanted, first: Option::None, without: Option::None });
+        this.executed = Option::Some(ExecutedBlock { wanted: wanted, first: Option::None, is_told: false, without: Option::None });
         const completes: boolean = this.comes_out(body);
         const is_undecided: boolean = this.has_undecided_end;
         const left: ExecutedBlock = this.executed.unwrap();
@@ -83,12 +86,17 @@ implement struct BodyChecker {
         const given: TypeRef = this.value_wanted_as(returned, if (this.decides_result) { wanted } else { this.returned });
         // A `return` or a `?` in the value may have said the type.
         mut block: ExecutedBlock = this.executed.unwrap();
+        if (this.decides_result && this.becomes_wanted(returned, given)) {
+            this.returned = wanted;
+            this.decides_result = false;
+            block.is_told = true;
+        }
         if (!this.decides_result) {
             const due_to: SourceSpan = match (block.first) {
-                Option::Some(first) => { this.owner.expression(first).span }
-                Option::None        => { SourceSpan::none() }
+                Option::Some(first) if (!block.is_told) => { this.owner.expression(first).span }
+                _                                       => { SourceSpan::none() }
             };
-            this.give(returned, given, &DeclaredType { named: this.returned, written: Option::None, due_to: due_to, given_to: GivenTo::Executed(block.first.is_some()) });
+            this.give(returned, given, &DeclaredType { named: this.returned, written: Option::None, due_to: due_to, given_to: GivenTo::Executed(!block.is_told) });
         } else {
             // One that never comes to be says nothing of the others.
             if (this.is_never(given)) { return; }
@@ -98,6 +106,22 @@ implement struct BodyChecker {
         }
         if (block.first.is_none()) { block.first = Option::Some(returned); }
         this.executed = Option::Some(block);
+    }
+
+    /// Whether `value`, of type `given`, the first that the block of `#execute`
+    /// returns, becomes one of the type wanted where the block stands.  Code is what
+    /// is put there and not the value, and an address of what the block holds does
+    /// not outlive it: what stands around the block takes the address.
+    private becomes_wanted(mut &this, value: HirExpressionId, given: TypeRef) -> boolean {
+        const wanted: TypeRef = this.executed.unwrap().wanted;
+        if (!given.is_valid() || !this.checker.arg_type_names_one_type(wanted) || this.is_never(given) || this.ctx.type_arena.holds_code(given)) { return false; }
+        const made: Coercion = this.coercion(value, given, &DeclaredType { named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: GivenTo::Executed(false) });
+        return match (made) {
+            Coercion::Made(steps) => {
+                steps.is_empty() || match (steps[0].step) { AdjustmentStep::Borrow(_) => { false } _ => { true } }
+            }
+            _                     => { false }
+        };
     }
 
     /// Whether a value of type `given` is what is wanted where the block of `#execute`
@@ -112,14 +136,13 @@ implement struct BodyChecker {
     /// Whether what a `?` here returns has a type to be: that of a function, or for
     /// a block of `#execute` that has returned nothing yet, what is wanted of it.
     decides_executed(mut &this) -> boolean {
-        match (this.executed) {
-            Option::Some(block) if (this.decides_result) => {
-                if (!block.wanted.is_valid()) { return false; }
-                this.returned = block.wanted;
-                this.decides_result = false;
-            }
-            _                                            => { }
-        }
+        if (this.executed.is_none() || !this.decides_result) { return true; }
+        mut block: ExecutedBlock = this.executed.unwrap();
+        if (!block.wanted.is_valid()) { return false; }
+        this.returned = block.wanted;
+        this.decides_result = false;
+        block.is_told = true;
+        this.executed = Option::Some(block);
         return true;
     }
 
