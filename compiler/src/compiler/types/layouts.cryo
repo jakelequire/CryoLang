@@ -15,7 +15,7 @@
 namespace compiler::types::layouts;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::typeck::{ CompilationContext };
+import compiler::typeck::{ CompilationContext, InstantiationDepth };
 import compiler::types::{
     ArrayType, EnumType, EnumVariantInfo, InstantiatedType, OptionalType, StructType, TupleType, Type, TypeAliasType, TypeArena, TypeKind, TypeKey, TypeRef,
 };
@@ -28,6 +28,19 @@ import std::math;
 /// An enum's tag is an `i32` unless its declaration says otherwise.
 const ENUM_TAG_SIZE:  u64 = 4;
 const ENUM_TAG_ALIGN: u64 = 4;
+
+/// How many types one may hold by value, one inside another, before it is
+/// taken to have no end: each instance of `Nest<T> { inside: Nest<T[2]> }`
+/// holds another.
+const DEEPEST_NESTING: i64 = 128;
+
+/// Types that each hold the next by value, without end.
+type struct HeldWithoutEnd {
+    through: [TypeRef];
+    /// What the last of them holds: the first again, or a larger instance of the same
+    /// generic type.
+    next:    TypeRef;
+}
 
 type struct TypeLayouts {
     /// Lay out every type added to the arena since this last ran, then refuse
@@ -110,24 +123,29 @@ type struct TypeLayouts {
     /// another are one mistake, said of the same one of them whichever is judged.
     static refuse_endless(ctx: mut CompilationContext*, judged: TypeRef) -> boolean {
         const arena: TypeArena* = ctx.type_arena;
-        mut cycle: [TypeRef] = TypeLayouts::cycle_of(arena, judged);
-        if (cycle.is_empty()) { return false; }
-        const said_of: TypeRef = TypeLayouts::declared_among(ctx, &cycle)[0];
-        cycle = TypeLayouts::cycle_of(arena, said_of);
-        const declared: [TypeRef] = TypeLayouts::declared_among(ctx, &cycle);
+        mut chain: HeldWithoutEnd = match (TypeLayouts::held_without_end(arena, judged)) { Option::Some(found) => { found } Option::None => { return false; } };
+        const grows: boolean = chain.next != chain.through[0];
+        if (!grows) { chain = TypeLayouts::held_without_end(arena, TypeLayouts::declared_among(ctx, &chain)[0]).unwrap(); }
+        const declared: [TypeRef] = TypeLayouts::declared_among(ctx, &chain);
         mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0236_RECURSIVE_TYPE, f"recursive type `{arena.resolve_display_name(said_of)}` has infinite size");
+            ErrorCode::E0236_RECURSIVE_TYPE, f"recursive type `{arena.resolve_display_name(declared[0])}` has infinite size");
         mut at: i64 = 0;
         for (mut i: i64 = 0; i < declared.length(); i++) {
             const holder: TypeRef = declared[i];
-            const held: TypeRef = declared[(i + 1) % declared.length()];
-            while (cycle[at] != holder) { at++; }
-            const within: TypeRef = cycle[(at + 1) % cycle.length()];
+            const held: TypeRef = if (i + 1 < declared.length()) { declared[i + 1] } else { chain.next };
+            while (chain.through[at] != holder) { at++; }
+            const within: TypeRef = if (at + 1 < chain.through.length()) { chain.through[at + 1] } else { chain.next };
             const span: SourceSpan = ctx.defs.span_of(ctx.decl_index.def_of(holder, arena));
             const place: string = TypeLayouts::place_of(ctx, holder, within);
             const holds: String = f"holds {TypeLayouts::shown(ctx, held)} by value" + if (within == held) { String::new() } else { f", in {TypeLayouts::shown(ctx, within)}" };
             diag = if (i == 0) { diag.at_with_label(span, f"its {place} {holds}") }
                 else { diag.with_note_at(f"the {place} of `{ctx.type_resolver.message_display(holder)}` {holds}", span) };
+        }
+        if (grows) {
+            const first: string = ctx.type_resolver.message_display(declared[0]);
+            diag = diag.with_note("each of them holds a larger one, so there is no last");
+            ctx.emit_diagnostic(diag.help(f"give it the type arguments that the type around it has, and hold it by a pointer, which has a size of its own: `{first}*` or `Box<{first}>`"));
+            return true;
         }
         const held: string = ctx.type_resolver.message_display(declared[1 % declared.length()]);
         ctx.emit_diagnostic(diag.help(f"a pointer has a size of its own: hold `{held}*` or `Box<{held}>` there"));
@@ -160,13 +178,22 @@ type struct TypeLayouts {
         panic("a type that holds another by value has no place for it", intrinsics::location());
     }
 
-    /// Those of `cycle` that a message names, in its order from the one made first: the
-    /// types declared as they are, or in a cycle of instances alone, those.  A tuple or
-    /// an instance beside a declared type is what that one is written with.
-    private static declared_among(ctx: CompilationContext*, cycle: &[TypeRef]) -> [TypeRef] {
+    /// Those of `chain` that a message names, in its order from the one made first: the
+    /// types declared as they are, or where all are instances, those.  A tuple, an
+    /// instance beside a declared type and one that holds a type argument of its own,
+    /// as an `Option` does, are what the one before is written with.
+    private static declared_among(ctx: CompilationContext*, chain: &HeldWithoutEnd) -> [TypeRef] {
         const arena: TypeArena* = ctx.type_arena;
+        const cycle: &[TypeRef] = &chain.through;
         mut declared: [TypeRef] = cycle.iter().filter((ty: &TypeRef) -> boolean { return ctx.decl_index.registered_def(*ty).is_valid() && !arena.inst_generic_base(*ty).is_valid(); }).collect();
-        if (declared.is_empty()) { declared = cycle.iter().filter((ty: &TypeRef) -> boolean { return arena.inst_generic_base(*ty).is_valid(); }).collect(); }
+        if (declared.is_empty()) {
+            for (mut i: i64 = 0; i < cycle.length(); i++) {
+                const next: TypeRef = if (i + 1 < cycle.length()) { cycle[i + 1] } else { chain.next };
+                mut holds_argument: boolean = false;
+                for (mut k: i64 = 0; k < arena.inst_type_arg_count(cycle[i]); k++) { holds_argument = holds_argument || arena.concrete(arena.inst_type_arg_at(cycle[i], k)) == next; }
+                if (arena.inst_generic_base(cycle[i]).is_valid() && !holds_argument) { declared.push(cycle[i]); }
+            }
+        }
         mut first: i64 = 0;
         for (mut i: i64 = 1; i < declared.length(); i++) { if (declared[i].key() < declared[first].key()) { first = i; } }
         mut ordered: [TypeRef] = [];
@@ -174,30 +201,57 @@ type struct TypeLayouts {
         return ordered;
     }
 
-    /// The types from `start` back to it, each held by value in the one before it and
-    /// `start` in the last; none when no value of `start` holds another.  A type that
-    /// has its layout holds none that has not.
-    private static cycle_of(arena: TypeArena*, start: TypeRef) -> [TypeRef] {
+    /// What a value of `start` holds by value without end; none where it has one.  A type
+    /// that has its layout holds none that has not.
+    private static held_without_end(arena: TypeArena*, start: TypeRef) -> Option<HeldWithoutEnd> {
         const from: TypeRef = arena.concrete(start);
         mut reached: [TypeRef] = [from];
         mut holders: [i64] = [0];
+        mut depths: [i64] = [0];
         mut seen: HashSet<TypeKey> = HashSet::new();
         for (mut i: i64 = 0; i < reached.length(); i++) {
             const holder: Type* = arena.lookup(reached[i]);
             if (TypeLayouts::layout_settled(holder)) { continue; }
+            const is_cut: boolean = depths[i] >= DEEPEST_NESTING || (holder.kind == TypeKind::InstantiatedType && InstantiationDepth::is_too_large(arena, reached[i]));
+            if (is_cut) {
+                const found: Option<HeldWithoutEnd> = TypeLayouts::growing_in(arena, TypeLayouts::led_through(&reached, &holders, i));
+                if (found.is_some()) { return found; }
+            }
             for (held in TypeLayouts::held_by(holder).iter()) {
                 const each: TypeRef = arena.concrete(held);
-                if (each == from) {
-                    mut cycle: [TypeRef] = [];
-                    for (mut k: i64 = i; k > 0; k = holders[k]) { cycle.push(reached[k]); }
-                    cycle.push(from);
-                    cycle.reverse();
-                    return cycle;
-                }
-                if (seen.insert(each.table_key())) { reached.push(each); holders.push(i); }
+                if (each == from) { return Option::Some(HeldWithoutEnd { through: TypeLayouts::led_through(&reached, &holders, i), next: from }); }
+                if (seen.insert(each.table_key())) { reached.push(each); holders.push(i); depths.push(depths[i] + 1); }
             }
         }
-        return [];
+        return Option::None;
+    }
+
+    /// The types from the first of `reached` to the one at `last`, each held by the one
+    /// before it, at its position in `holders`.
+    private static led_through(reached: &[TypeRef], holders: &[i64], last: i64) -> [TypeRef] {
+        mut through: [TypeRef] = [];
+        for (mut k: i64 = last; k > 0; k = holders[k]) { through.push(reached[k]); }
+        through.push(reached[0]);
+        through.reverse();
+        return through;
+    }
+
+    /// Where `chain`, which was not gone down to its end, comes to larger and larger
+    /// instances of one generic type: from the first of them to the next.  None where the
+    /// last is of a type that is not larger than another before it.
+    private static growing_in(arena: TypeArena*, chain: [TypeRef]) -> Option<HeldWithoutEnd> {
+        const last: TypeRef = chain[chain.length() - 1];
+        for (mut from: i64 = 0; from < chain.length() - 1; from++) {
+            if (!arena.inst_generic_base(chain[from]).is_valid()) { continue; }
+            for (mut to: i64 = from + 1; to < chain.length(); to++) {
+                if (arena.inst_generic_base(chain[to]) != arena.inst_generic_base(chain[from])) { continue; }
+                if (arena.term_size(chain[to]) <= arena.term_size(chain[from]) || arena.term_size(last) <= arena.term_size(chain[to])) { break; }
+                mut through: [TypeRef] = [];
+                for (mut k: i64 = from; k < to; k++) { through.push(chain[k]); }
+                return Option::Some(HeldWithoutEnd { through: through, next: chain[to] });
+            }
+        }
+        return Option::None;
     }
 
     /// The types a value of `t` holds by value.

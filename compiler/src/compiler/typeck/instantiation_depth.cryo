@@ -4,6 +4,7 @@
 namespace compiler::typeck::instantiation_depth;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::names::{ DefId };
 import compiler::types::{ TypeArena, TypeRef };
 
 /// The most copies one chain of instantiations may hold: a copy asked for
@@ -22,6 +23,73 @@ const INSTANTIATION_DEPTH_LIMIT: i64 = 128;
 /// than once, as in `(T, T)`, the types are too large to name long before the
 /// chain is too long.
 const INSTANTIATION_SIZE_LIMIT: i64 = 16384;
+
+/// How often a type may lead to a larger one of the same generic before what it
+/// leads to is followed first.  A type that leads to two of them has twice as many at
+/// each level, so its chain is found by going down one of them.
+const GROWTHS_BEFORE_FOLLOWED: i64 = 8;
+
+/// An instance of a generic type that another leads to.
+type struct ReachedInstance {
+    generic:  DefId;
+    size:     i64;
+    /// The most types it, or one of the same generic that leads to it, is written with,
+    /// and how often one of those was larger than all before it.
+    largest:  i64;
+    growths:  i64;
+    /// The one that leads to it, by position; -1 for none.
+    asked_by: i64;
+}
+
+/// The instances of generic types that one type leads to, each with the one before it.
+type struct ReachedInstances {
+    private instances: [ReachedInstance];
+
+    static new() -> ReachedInstances { return ReachedInstances { instances: [] }; }
+
+    /// Add one of `generic`, written with `size` types, that the one at `asked_by` leads
+    /// to; its position.
+    add(mut &this, generic: DefId, size: i64, asked_by: i64) -> i64 {
+        mut added: ReachedInstance = ReachedInstance { generic: generic, size: size, largest: size, growths: 0, asked_by: asked_by };
+        for (mut at: i64 = asked_by; at >= 0; at = this.instances[at].asked_by) {
+            const before: &ReachedInstance = &this.instances[at];
+            if (before.generic != generic) { continue; }
+            const is_larger: boolean = size > before.largest;
+            added.largest = if (is_larger) { size } else { before.largest };
+            added.growths = before.growths + if (is_larger) { 1 } else { 0 };
+            break;
+        }
+        this.instances.push(added);
+        return this.instances.length() - 1;
+    }
+
+    /// The generic that makes the chain to the one at `last` grow, and what it asks for
+    /// there: of those since the one before of the same generic, the one that leads to
+    /// one written with the most types more than itself.  In `Tree<T>` that holds a
+    /// `Box<Tree<[T]>>`, that is `Tree` and not `Box`.
+    grown_by(&this, last: i64) -> (DefId, DefId) {
+        const end: &ReachedInstance = &this.instances[last];
+        mut found: (DefId, DefId) = (end.generic, end.generic);
+        mut most: i64 = 0;
+        mut asked: i64 = last;
+        for (mut at: i64 = end.asked_by; at >= 0; at = this.instances[at].asked_by) {
+            const more: i64 = this.instances[asked].size - this.instances[at].size;
+            if (more > most) {
+                most = more;
+                found = (this.instances[at].generic, this.instances[asked].generic);
+            }
+            if (this.instances[at].generic == end.generic) { break; }
+            asked = at;
+        }
+        return found;
+    }
+
+    /// Whether what the one at `position` leads to is followed first.
+    is_followed(&this, position: i64) -> boolean { return position >= 0 && this.instances[position].growths >= GROWTHS_BEFORE_FOLLOWED; }
+
+    /// Whether the chain to the one at `position` is taken to have no end.
+    is_endless(&this, position: i64) -> boolean { return this.instances[position].growths >= INSTANTIATION_DEPTH_LIMIT; }
+}
 
 type struct InstantiationDepth {
     /// Whether `ty` is written with more types than a copy may be given.
