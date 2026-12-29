@@ -3994,7 +3994,7 @@ A discriminant's names mean what they mean where the enum is declared, as a cons
 
 An enum value is not an integer, and an integer is not an enum value: one passed for the other's parameter is refused (E0214). `as` converts a variant to its discriminant (`Access::Read as u32`).
 
-Refused at the variant:
+A base that is no integer type is refused where it is written (E0066): `: string`, `: f64`, and `: boolean` and `: char` too. Refused at the variant:
 
 - a discriminant that is not a compile-time integer - a float literal, a call, two that name each other (E0065);
 - an operation in one that overflows its operands' type (E0465);
@@ -7467,6 +7467,7 @@ function main() -> i32 { return area(2, 3) + price(1) - 307; }
 - Statements put one by one, as in `stepped`, are each a block of their own: a variable that one of them declares is not known in the next (`E0201`). `($target.body)` keeps them together.
 - The names in the body mean what they mean where the function is written, and those of the attribute what they mean in the attribute: neither sees the variables of the other.
 - `target.body` is the body as it is written, also where an attribute above has replaced it. One that uses it in place of `#original()` would lose what the attribute above did, and is refused (`E0151`): write it above that one, so that it changes the code first. One that calls `#original()` as well, or that uses neither, is accepted.
+- `This` in the new body of a method is the type that has the method, as in the old one. In that of a function outside a type it is refused (`E0203`).
 - `target.body;` is the piece of code and does nothing. What runs is `($target.body)`, in parentheses, since `$target` alone puts the function's name.
 - A method that a trait only asks for, and a function of an `extern` block, have no body. `has_body()` says so, and `body` is refused there (`E0650`).
 - The body may be put in another function only where it names nothing of its own: a parameter has no value there (`E0201`), and a type parameter or `This` is no type there (`E0203`).
@@ -7529,7 +7530,7 @@ function code(color: Color) -> i32 {
 function main() -> i32 { return code(Color::Mixed(2, 3)) + code(Color::Unknown(4)) - 9; }
 ```
 
-**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`).
+**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
 
 **What sees which.** `target.fields` and `target.variants` are those that the type had before this attribute, also after the `#replace`. Everything else sees the new ones: the implementations of a `with` clause, `target.type.size`, and `fields_of` and `variants_of`. An attribute on a field that is kept, or on a new one, runs once for it, and one on a field that is gone does not.
 
