@@ -360,8 +360,10 @@ private:
     /// The positions among an `export`'s brace entries of those that name a
     /// declaration the module marks `private` and no sub-module, by node.
     ungrantable: HashMap<u64, [i64], GlobalAllocator, FnvHasher>;
-    /// How each node whose reading depends on a name is read, by node.
-    readings:    HashMap<u64, Reading, GlobalAllocator, FnvHasher>;
+    /// How each node whose reading depends on a name is read, and by node which of
+    /// them is its own, counted from 1: 0 for a node that is read as it is written.
+    readings:    [Reading];
+    reading_of:  [u32];
     /// Each call of a macro that is refused nowhere, by node.
     macro_calls: HashMap<u64, MacroCall, GlobalAllocator, FnvHasher>;
     /// What each attribute that is used names, its arguments included, for the second
@@ -444,7 +446,7 @@ private:
             GivenAnswer::Name(at)       => { this.names[at as i64] = ResSlot::Pending; }
             GivenAnswer::Member(at)     => { this.members[at as i64] = DefId::invalid(); }
             GivenAnswer::Refusal(at)    => { this.refusals[at as i64] = false; }
-            GivenAnswer::Reading(at)    => { this.readings.remove(&at); }
+            GivenAnswer::Reading(at)    => { this.reading_of[at as i64] = 0; }
             GivenAnswer::MacroCall(at)  => { this.macro_calls.remove(&at); }
             GivenAnswer::Argument(at)   => { this.given_to.remove(&at); }
             GivenAnswer::Sought(at)     => { this.sought.remove(&at); }
@@ -502,7 +504,7 @@ public:
             imports: HashMap::<u64, ImportedDefinitions, GlobalAllocator, FnvHasher>::new(),
             modules: HashMap::<u64, ModulePath, GlobalAllocator, FnvHasher>::new(),
             ungrantable: HashMap::<u64, [i64], GlobalAllocator, FnvHasher>::new(),
-            readings: HashMap::<u64, Reading, GlobalAllocator, FnvHasher>::new(),
+            readings: [], reading_of: [],
             macro_calls: HashMap::<u64, MacroCall, GlobalAllocator, FnvHasher>::new(),
             attribute_names: HashMap::<u64, NamedDefinitions, GlobalAllocator, FnvHasher>::new(),
             given_to: HashMap::<u64, NodeInPass, GlobalAllocator, FnvHasher>::new(),
@@ -711,6 +713,7 @@ public:
         while ((this.names.length() as u64) < count)       { this.names.push(ResSlot::Pending); }
         while ((this.members.length() as u64) < count)     { this.members.push(DefId::invalid()); }
         while ((this.refusals.length() as u64) < count)    { this.refusals.push(false); }
+        while ((this.reading_of.length() as u64) < count)  { this.reading_of.push(0); }
     }
 
     /// Record that the declaration `node` declares `d`.  An invalid `d`
@@ -1085,24 +1088,26 @@ public:
 
     /// Record that `node` is read as `reading`.
     read_as(mut &this, node: NodeInPass, reading: Reading) -> void {
-        const at: u64 = Resolutions::slot(node, this.names.length(), "a reading") as u64;
-        if (this.readings.contains_key(&at)) {
-            panic(fmt::format("node %llu was given a second reading", at).into_raw(), intrinsics::location());
+        const at: i64 = Resolutions::slot(node, this.reading_of.length(), "a reading");
+        if (this.reading_of[at] != 0) {
+            panic(fmt::format("node %llu was given a second reading", at as u64).into_raw(), intrinsics::location());
         }
         match (reading) {
             Reading::TypeValue(_) | Reading::CodeFunction(_) => { this.note_run(); }
             _                                                => { }
         }
-        this.readings.insert(at, reading);
-        this.note(GivenAnswer::Reading(at));
+        this.readings.push(reading);
+        this.reading_of[at] = this.readings.length() as u32;
+        this.note(GivenAnswer::Reading(at as u64));
         this.count();
     }
 
     /// How `node` is read, when a reading was recorded for it.
     reading(&this, node: NodeInPass) -> Option<&Reading> {
         if (!node.is_valid()) { return Option::None; }
-        const at: u64 = node.position();
-        return this.readings.get_reference(&at);
+        const at: i64 = node.position() as i64;
+        if (at >= this.reading_of.length() || this.reading_of[at] == 0) { return Option::None; }
+        return Option::Some(&this.readings[this.reading_of[at] as i64 - 1]);
     }
 
     /// Record that the call `node` is the macro's call `call`.
@@ -1450,7 +1455,7 @@ public:
             if (!this.refused[at] && at < table.refusals.length() && table.refusals[at]) {
                 return fmt::format("the refusal of node %llu", n).into_raw();
             }
-            if (!this.readings[at] && table.readings.get_reference(&n).is_some()) {
+            if (!this.readings[at] && at < table.reading_of.length() && table.reading_of[at] != 0) {
                 return fmt::format("the reading of node %llu", n).into_raw();
             }
             if (!this.imported[at] && table.imports.get_reference(&n).is_some()) {
