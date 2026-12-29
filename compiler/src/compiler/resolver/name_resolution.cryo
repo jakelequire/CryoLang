@@ -2898,8 +2898,16 @@ type struct NameResolver {
 
     /// Stamp an annotation written where a value's type goes, and refuse it
     /// when it names a trait: a trait is no type, so `p: Shape` declares
-    /// nothing a value could have.
+    /// nothing a value could have.  Nor does a generic type without its
+    /// arguments.
     stamp_annotation(mut &this, ann: TypeAnnotation*) -> void {
+        this.stamp_type_piece(ann);
+        this.refuse_arguments_left_out(ann);
+    }
+
+    /// Stamp a type written as a value or given to a macro, which may be a
+    /// generic type that is given its arguments later.
+    stamp_type_piece(mut &this, ann: TypeAnnotation*) -> void {
         this.stamp_annotation_tree(ann);
         this.refuse_trait_type(ann, SourceSpan::none(), "", "", "a trait used as a type");
     }
@@ -2928,10 +2936,12 @@ type struct NameResolver {
             TypeAnnotation::Pointer(p)     => {
                 this.stamp_annotation_tree(p.inner);
                 this.refuse_trait_type(p.inner, p.span, "", "*", "a pointer to a trait");
+                this.refuse_arguments_left_out(p.inner);
             }
             TypeAnnotation::Reference(r)   => {
                 this.stamp_annotation_tree(r.inner);
                 this.refuse_trait_type(r.inner, r.span, "&", "", "a reference to a trait");
+                this.refuse_arguments_left_out(r.inner);
             }
             // The trait under `virtual` is the one place a trait is written
             // as part of a value's type; anything else there is refused.
@@ -3487,72 +3497,103 @@ type struct NameResolver {
         this.ctx.diagnostics.emit(d);
     }
 
+    /// The definition `named` names, as the name layer answered it; invalid
+    /// when it names anything else, or nothing.
+    private definition_named(&this, named: NamedAnnotation*) -> DefId {
+        return match (this.ctx.resolutions.name(this.pass.of(named.id))) {
+            ResSlot::Answered(Res::Def(definition)) => { definition }
+            _                                       => { DefId::invalid() }
+        };
+    }
+
     /// The trait `named` names, as the name layer answered it; invalid when
     /// it names anything else, or nothing.
     trait_named(&this, named: NamedAnnotation*) -> DefId {
-        mut def: DefId = DefId::invalid();
-        match (this.ctx.resolutions.name(this.pass.of(named.id))) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Def(d) => { def = d; }
-                    _           => { }
-                }
-            }
-            _ => { }
-        }
+        const def: DefId = this.definition_named(named);
         if (!def.is_valid() || this.ctx.declared.get_trait_decl(def) == null) { return DefId::invalid(); }
         return def;
     }
 
-    /// E0307 at a generic struct, union, enum or alias written with more type
+    /// The type parameters of the struct, union, enum or alias `definition`; none
+    /// for anything else.
+    private type_parameters_of(&this, definition: DefId) -> Option<&[DeclarationNode*]> {
+        const declared: DeclarationNode* = this.ctx.declared.declaration_of(definition);
+        if (declared == null) { return Option::None; }
+        return match (declared.kind) {
+            DeclKind::Struct(s)    => { Option::Some(&s.generic_params) }
+            DeclKind::Union(u)     => { Option::Some(&u.generic_params) }
+            DeclKind::Enum(e)      => { Option::Some(&e.generic_params) }
+            DeclKind::TypeAlias(a) => { Option::Some(&a.generic_params) }
+            _                      => { Option::None }
+        };
+    }
+
+    /// How many of `parameters` a use has to give an argument for: those up to
+    /// the last that has no default.
+    private static arguments_required(parameters: &[DeclarationNode*]) -> i64 {
+        mut required: i64 = 0;
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            const parameter: GenericParamDecl* = DeclarationNode::generic_param_of(parameters[i]);
+            if (parameter != null && !parameter.has_default_annotation()) { required = i + 1; }
+        }
+        return required;
+    }
+
+    /// E0307 at a struct, union, enum or alias written with more type
     /// arguments than it has parameters, or with fewer than its parameters
-    /// that have no default (`Box<i32, i64>` for `Box<T>`): an argument with
-    /// no parameter to bind would otherwise be dropped where it is written.
+    /// that have no default (`Box<i32, i64>` for `Box<T>`), and at a type
+    /// parameter written with any: an argument with no parameter to bind
+    /// would otherwise be dropped where it is written.
     /// A trait's arguments are counted where its object type is, with its
     /// associated types.
     refuse_type_argument_count(&this, g: GenericAnnotation*) -> void {
         const named: NamedAnnotation* = match (*g.base) {
-            TypeAnnotation::Named(bn) => { bn }
-            _                         => { null }
+            TypeAnnotation::Named(bn) if (bn.inserted(this.pass) == null) => { bn }
+            _                                                             => { return; }
         };
-        if (named == null) { return; }
-        mut def: DefId = DefId::invalid();
-        match (this.ctx.resolutions.name(this.pass.of(named.id))) {
-            ResSlot::Answered(r) => {
-                match (r) {
-                    Res::Def(d) => { def = d; }
-                    _           => { }
-                }
-            }
-            _ => { }
-        }
-        const declared: DeclarationNode* = this.ctx.declared.declaration_of(def);
-        if (declared == null) { return; }
-        const none: [DeclarationNode*] = [];
-        mut params: &[DeclarationNode*] = &none;
-        match (declared.kind) {
-            DeclKind::Struct(s)    => { params = &s.generic_params; }
-            DeclKind::Union(u)     => { params = &u.generic_params; }
-            DeclKind::Enum(e)      => { params = &e.generic_params; }
-            DeclKind::TypeAlias(a) => { params = &a.generic_params; }
-            _                      => { return; }
-        }
-        if (params.length() == 0) { return; }
-        mut required: i64 = 0;
-        for (mut i: i64 = 0; i < params.length(); i++) {
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(params[i]);
-            if (gp != null && !gp.has_default_annotation()) { required = i + 1; }
-        }
         const written: i64 = g.args.length();
-        const parameters: i64 = params.length();
-        if (written >= required && written <= parameters) { return; }
+        mut parameters: i64 = 0;
+        if (!this.ctx.resolutions.name(this.pass.of(named.id)).generic_param_sym().is_valid()) {
+            const taken: &[DeclarationNode*] = match (this.type_parameters_of(this.definition_named(named))) {
+                Option::Some(found) => { found }
+                Option::None        => { return; }
+            };
+            parameters = taken.length();
+            if (written >= This::arguments_required(taken) && written <= parameters) { return; }
+        }
         this.ctx.resolutions.refuse(this.pass.of(g.id));
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("`%s` has %lld type parameter%s, and %lld type argument%s %s written",
-                this.name_shown(def), parameters, if (parameters == 1) { "" } else { "s" },
-                written, if (written == 1) { "" } else { "s" }, if (written == 1) { "is" } else { "are" }));
+        const shown: string = named.path.text(this.resolver.intern_table, this.pass);
+        mut d: Diagnostic = Diagnostic::wrong_type_argument_count(shown, parameters, written);
         d = d.at_with_label(g.span, if (written > parameters) { "too many type arguments" } else { "too few type arguments" });
+        if (parameters == 0) { d = d.help(f"`{shown}` is not generic: remove the type arguments"); }
         this.ctx.diagnostics.emit(d);
+    }
+
+    /// E0307 at `ann`, written where a value's type goes, when it is the name
+    /// of a generic type alone and a parameter of that type has no default: no
+    /// value has the type before that is given.
+    refuse_arguments_left_out(&this, ann: TypeAnnotation*) -> void {
+        if (ann == null) { return; }
+        const named: NamedAnnotation* = match (*ann) {
+            TypeAnnotation::Named(n) if (n.inserted(this.pass) == null) => { n }
+            _                                                           => { return; }
+        };
+        const definition: DefId = this.definition_named(named);
+        const parameters: &[DeclarationNode*] = match (this.type_parameters_of(definition)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const required: i64 = This::arguments_required(parameters);
+        if (required == 0) { return; }
+        this.ctx.resolutions.restate(this.pass.of(named.id), Res::Err);
+        const shown: string = named.path.text(this.resolver.intern_table, this.pass);
+        mut names: [string] = [];
+        for (mut i: i64 = 0; i < required; i++) { names.push(DeclarationNode::generic_param_of(parameters[i]).name.text(this.resolver.intern_table, this.pass)); }
+        mut d: Diagnostic = Diagnostic::wrong_type_argument_count(this.name_shown(definition), parameters.length(), 0);
+        d = d.at_with_label(annotation_span(ann), "a generic type without its type arguments");
+        const is_inside: boolean = match (this.this_means.owner) { ResBase::Def(owner) => { owner == definition } _ => { false } };
+        this.ctx.diagnostics.emit(d.help(if (is_inside) { f"write `This` for the type this stands in, or give the type arguments: `{shown}<{names.join(", ")}>`" }
+            else { f"write a type for each type parameter: `{shown}<{names.join(", ")}>`" }));
     }
 
     /// E0307 at type arguments written on any of the first `count` segments
@@ -3665,11 +3706,7 @@ type struct NameResolver {
         if (!trait_def.is_valid()) { return; }
         const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
         if (decl == null) { return; }
-        mut required: i64 = 0;
-        for (mut i: i64 = 0; i < decl.generic_params.length(); i++) {
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[i]);
-            if (gp != null && !gp.has_default_annotation()) { required = i + 1; }
-        }
+        const required: i64 = This::arguments_required(&decl.generic_params);
         const written: i64 = match (*node.trait_annotation) {
             TypeAnnotation::Generic(g) => { g.args.length() }
             _                          => { 0 }
@@ -5769,7 +5806,7 @@ implement trait Walk for struct NameResolver {
                 this.ctx.resolutions.note_run();
                 this.ctx.resolutions.give_type();
                 const before: u64 = this.ctx.resolutions.answers_recorded();
-                this.stamp_annotation(annotation);
+                this.stamp_type_piece(annotation);
                 this.ctx.resolutions.hold_type(this.pass.of(e.id), before);
             }
         }
