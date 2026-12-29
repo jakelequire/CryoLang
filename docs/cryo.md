@@ -1318,12 +1318,14 @@ function main() -> i32 {
 | `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
 | `functions_with(![name])`, `types_with(![name])`, `constants_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
 | `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
+| `#expression::parse(text)`, `#block::parse(text)` | reads a piece of code from a text | [3.3](#33-looking-at-the-program) |
 | `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
 | `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
 | `macro name(...) { ... }`, `name!(...)` | declares a macro, and calls it: it writes code where it is called | [4.7](#47-macros) |
-| `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares), [16.5](#165-attributes-that-add-code) |
+| `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares) |
+| `macro ![name] on target: #struct { ... }` | declares an attribute that adds code beside what it is written on | [16.5](#165-attributes-that-add-code) |
 | `#replace target { }`, `#original()` | gives the function an attribute is on another body, and calls it as it was | [16.6](#166-attributes-that-replace-a-body) |
-| `#replace target { }` on a type | gives the struct an attribute is on other fields, or the enum other variants | [16.7](#167-attributes-that-replace-fields-or-variants) |
+| `#replace target { }` on a type | gives the struct or the union an attribute is on other fields, or the enum other variants | [16.7](#167-attributes-that-replace-fields-or-variants) |
 
 What begins with `#` happens while the program is compiled, and `$` puts something into the code that is written there. The examples use functions, types, generics and traits, which have sections of their own further on, and some use a macro. If these are new to you, read [section 4](#4-functions), [section 8](#8-structs) and [section 10](#10-traits) first, and [section 4.7](#47-macros) before [section 3.3](#33-looking-at-the-program). A program needs none of this until it repeats itself in a way that a function cannot take away.
 
@@ -1402,7 +1404,7 @@ The trait's one method, `prepare_constant(mut &this)`, runs while compiling on e
 
 **Each call starts afresh.** Globals have their first values at the start of each `#` call, and what the call leaves in them is seen by nothing, the running program included.
 
-**When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more. There is no limit on how long the code runs: once it has run for three seconds the build says which it is, on standard error. Each such piece of code may take 1 GB of memory at one time, with the items a `#for` goes through and the pieces of code it makes, and is refused (`E0650`) where it would take more, as one with a loop that never ends soon does. `compile_time_memory` in `cryoconfig` gives it more or less ([section 23.2](#232-compiler)). Nothing runs in a program whose names or declarations are refused. An editor runs the code of a project after a save, once its user has allowed that for the folder, and stops it after 5 seconds, or what `cryo.languageServer.codeRunLimit` says.  Before that, while the user types, it works out what declares something, such as a `#for` in an attribute, only where that asks about the program and calls nothing but the standard library, for a short time and with no way to reach a file, a process or the network: `#for (field in target.fields)` is known at once, and one that calls a function of the project is known after the save.
+**When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more. There is no limit on how long the code runs: once it has run for three seconds the build says which it is, on standard error. Each such piece of code may take 1 GB of memory at one time, with the items a `#for` goes through and the pieces of code it makes, and is refused (`E0650`) where it would take more, as one with a loop that never ends soon does. `compile_time_memory` in `cryoconfig` gives it more or less ([section 23.2](#232-compiler)). Nothing runs in a program whose names or declarations are refused. An editor runs the code of a project after a save, once its user has allowed that for the folder, and stops it after 5 seconds, or what `cryo.languageServer.codeRunLimit` says. Before that, while the user types, it works out what declares something, such as a `#for` in an attribute, only where that asks about the program and calls nothing but the standard library, for a short time and with no way to reach a file, a process or the network: `#for (field in target.fields)` is known at once, and one that calls a function of the project is known after the save.
 
 **What cannot run while compiling.** A function gives the value it gives in the running program, and may use whatever that program could: files, other processes, threads, `async` functions, C libraries. The exceptions are few. Code that comes to one of them stops the build at the call (`E0650`, "the compiler cannot run this code"), and code that has one and does not come to it runs:
 
@@ -1495,29 +1497,13 @@ function main() -> i32 {
 }
 ```
 
-**Asking which system the program is for.** `target::OS` of the standard library is the operating system the program is built for, an `Os`: `Windows`, `Linux` or `Macos`. `is_unix()` holds for the last two, as `![unix]` does.
-
-```cryo
-import std::target;
-import std::target::{ Os };
-
-type struct File {
-    #if (target::OS == Os::Windows) { handle: i64; } #else { descriptor: i32; }
-}
-
-function main() -> i32 {
-    if (target::OS.is_unix()) { return sizeof(File) as i32 - 4; }
-    return sizeof(File) as i32 - 8;
-}
-```
-
-In a build for another machine, `target::OS` written in the condition is that machine's. A function the condition calls runs on the machine that compiles, and reads its own machine's there, so give it the system as an argument: `#if (is_supported(target::OS))`. The same holds for every constant that a platform gate chooses ([section 3.1](#31-running-code-while-compiling)).
-
 What is chosen is declared as though it were written there without the braces: the whole file may use it, above and below, and so may every file that imports it. A global is computed in its place among the others ([section 3](#3-variables-and-constants)), whichever way it was chosen. What is not chosen is not declared, and none of its names are looked up, so it may name what only the other case has. A name that only a branch which was not chosen declares is refused where it is used, with a note at that branch. The braces hold declarations of a file, and an `#if` in them is decided once the one around it is. An `import` in them reads its file only where it is chosen ([section 13.3](#133-imports)).
 
 The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
 
-Code that runs while compiling means by a name what the finished program means by it. So it runs once everything is declared that waits for no code itself: what an `#if`, a `#for`, a macro's call or a `#` call among declarations leaves, whichever name it declares and whichever type it implements a trait for or gives a method. That holds for all code that a declaration needs, as in the length `[u8; #size()]`, the value of a variant or a constant. `has::<Dog>()` below finds the implementation, though it is written after it.
+**What runs first.** An `#if`, a `#for`, a macro's call and a `#` call that stand among declarations are called forms here: each leaves declarations in its place. `#for` and `$`, which the examples use, are described in [section 3.4](#34-repeating-code), and `#type` in [section 3.3](#33-looking-at-the-program).
+
+Code that runs while compiling means by a name what the finished program means by it. So it runs once everything is declared that waits for no code itself, what a form leaves included, whichever name it declares and whichever type it implements a trait for or gives a method. That holds for all code that a declaration needs, as in the length `[u8; #size()]`, the value of a variant or a constant. `has::<Dog>()` below finds the implementation, though it is written after it.
 
 ```cryo
 type trait Named { name(&this) -> string; }
@@ -1537,9 +1523,9 @@ A function's body says nothing of what the program declares, so a function is de
 function first() -> i32 { return second() + 1; }
 
 function names() -> [string] { return ["second"]; }
-#for (name in #names()) { function ($name)() -> i32 { return 4; } }
+#for (name in names()) { function ($name)() -> i32 { return 4; } }
 
-#if (#first() == 5) { function third() -> i32 { return first() * 2; } }
+#if (first() == 5) { function third() -> i32 { return first() * 2; } }
 
 function main() -> i32 { return third() - 10; }
 ```
@@ -1562,6 +1548,24 @@ With the last two lines the other way around, `second_count` runs before `made1`
 
 Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is one more function or method of a name that the code already used, a method of a type whose methods were gone through, `Drop` for a type that code had a value of, and a name that code took from an `import ...::*`. The one more is refused whatever it takes: after `#if (area(2) == 4)` no second `area` is declared, not even one for another type, so that the functions of a name are all known before the first of them runs.
 
+**Asking which system the program is for.** `target::OS` of the standard library is the operating system the program is built for, an `Os`: `Windows`, `Linux` or `Macos`. `is_unix()` holds for the last two, as `![unix]` does.
+
+```cryo
+import std::target;
+import std::target::{ Os };
+
+type struct File {
+    #if (target::OS == Os::Windows) { handle: i64; } #else { descriptor: i32; }
+}
+
+function main() -> i32 {
+    if (target::OS.is_unix()) { return sizeof(File) as i32 - 4; }
+    return sizeof(File) as i32 - 8;
+}
+```
+
+In a build for another machine, `target::OS` written in the condition is that machine's. A function the condition calls runs on the machine that compiles, and reads its own machine's there, so give it the system as an argument: `#if (is_supported(target::OS))`. The same holds for every constant that a platform gate chooses ([section 3.1](#31-running-code-while-compiling)).
+
 **Among members.** An `#if` in the braces of a type says which fields, variants, methods and constants the type has; in those of a trait, an `implement` block or an `extern` block, which functions and types stand there:
 
 ```cryo
@@ -1569,7 +1573,7 @@ const KEEPS_NAMES: boolean = true;
 
 type struct Token {
     kind: i32;
-    #if KEEPS_NAMES {
+    #if (KEEPS_NAMES) {
         name: string;
         length(&this) -> i64 { return this.name.length(); }
     } #else {
@@ -1579,11 +1583,11 @@ type struct Token {
 
 type enum Step {
     Next;
-    #if KEEPS_NAMES { Named(string); }
+    #if (KEEPS_NAMES) { Named(string); }
 }
 
 implement enum Step {
-    #if KEEPS_NAMES {
+    #if (KEEPS_NAMES) {
         is_named(&this) -> boolean { return match (this) { Step::Named(_) => { true } _ => { false } }; }
     }
 }
@@ -1602,7 +1606,7 @@ The type is declared once all that its members ask is known, so the condition ca
 
 ```cryo
 macro counted(T: #type) {
-    #if ((#type $T).is_struct()) { parts: i64 = #fields_of(T).length() as i64; } #else { parts: i64 = 1; }
+    #if (T.is_struct()) { parts: i64 = #fields_of(T).length(); } #else { parts: i64 = 1; }
 }
 
 type struct Point { x: i32; y: i32; }
@@ -1724,9 +1728,13 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 | `#function` | `name`, `parameters`, `result`, `type_parameters`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `is_method()`, `owner`, the `#type` a method belongs to, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
 | `#constant` | `name`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
+| `#struct`, `#union` | `name`, `fields`, `methods`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
+| `#enum` | `name`, `variants`, `methods`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
+
+A `#struct`, a `#union` and an `#enum` are what an attribute on such a type is given ([section 16.5](#165-attributes-that-add-code)). `declaration` is all that a field or a variant is written with, as code ([section 16.7](#167-attributes-that-replace-fields-or-variants)), and `body` the statements of a function ([section 16.6](#166-attributes-that-replace-a-body)).
 
 A method's receiver is its first parameter, named `this`. `type_parameters` are those the function itself is declared with, as `#type`s, and none of its type's. `is_method()` holds for a static method too, and for what is no method `owner` has no answer. The `owner` of a method that a trait declares is the trait: it can be named with `text()`, but is no type to insert (`E0313`). `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
 
@@ -1802,7 +1810,7 @@ function main() -> i32 {
 
 The braces are a block's own; those of an expression or a type may be left out where the code ends with what follows, `#expression 12`. Such a value is used as any piece of code is: kept in a variable, a struct or an array, passed on, asked what it is made of, given to a macro and pasted, any number of times. Only code that runs while compiling has it (`E0653`), so the function that writes it is called for a `#const` or with `#`.
 
-`#` before the call of such a function puts the code it gives where the call stands: a block as a statement or as a value, an expression as a value, and a type wherever one is written. In a body it is the same as naming the code with `#const` and pasting that with `$`, and what is wrong with the code is reported at the call. To have the code itself, in a function that runs while compiling, the function is called without `#` (`E0200`). A list of pieces is gone through with `#for` (`E0111`), and code that puts more of itself each time is refused (`E0323`). In a declaration such a type is `#f()` or `$T`, where a `#for` around the declaration names `T`; the name of a trait is written, and no code gives it (`E0111`).
+`#` before the call of such a function puts the code it gives where the call stands: a block as a statement or as a value, an expression as a value, and a type wherever one is written. In a body it is the same as naming the code with `#const` and pasting that with `$`, and what is wrong with the code is reported at the call. To have the code itself, in a function that runs while compiling, the function is called without `#` (`E0200`). Code that puts more of itself each time is refused (`E0323`). In a declaration such a type is `#f()` or `$T`, where a `#for` around the declaration names `T`; the name of a trait is written, and no code gives it (`E0111`).
 
 The code remembers what it reads of the function that writes it. A variable or a parameter of that function, such as `factor`, is in the code the value it has when the code is written, whatever it becomes later, and a type parameter is the type it is then. What is remembered becomes a part of the program, so it is a value a constant may hold (`E0651`), and it has nowhere to be assigned (`E0232`). A variable that code written in the program's own function names, `#const more = #block { count += 1; };`, is that variable itself. What the code declares is its own, and is not seen where the code is put.
 
@@ -1950,6 +1958,8 @@ function main() -> i32 {
 }
 ```
 
+An `#error` in the code that a function gives back is reported where that code is put, and an ordinary `if` decides which code that is: so `sql` refuses a column it does not know.
+
 The `{user_id}` in the text is the caller's variable, for a name in a text means what it does where the code is put. A name or a type that is wrong in it is underlined there, and so is what `at:` is given:
 
 ```text
@@ -1979,31 +1989,6 @@ error[E0202]: cannot find function `shwo` where this code is put
 
 An `at:` that is given such a text has no place to show, and says so in a note.
 
-**Any number of arguments.** The last parameter of a macro may take every argument that is left. Its type is what each of them is, with `...` after it:
-
-```cryo
-import std::fmt;
-
-macro show(level: string, values: #expression...) {
-    fmt::println(f"[{level}] {values.length()}");
-    #for (value in values) { fmt::println(f"  {value.text()} = {$value}"); }
-}
-
-macro largest_of<T>(first: T, others: T...) where T: Ord {
-    mut most: T = first;
-    for (other in others) { if (other > most) { most = other; } }
-    most
-}
-
-function main() -> i32 {
-    const score: i32 = 7;
-    show!("info", score, score * 2);
-    return largest_of!(1, score, 3) - 7;
-}
-```
-
-Given no argument, it is an empty list. They are given in order, after what the other parameters take, and not by name (`E0111`); a call that lacks one of the others is refused (`E0216`), and each argument is held to the type or the kind of code (`E0214`). Where code is taken, the name is the list of its pieces, which has `length()` and is read by index, `values[0]`, while compiling: `#for` pastes each where it writes `$value`. An item of code that takes a block is handed on to another macro as a block, `run!({ $body })`. Where values are taken, each is worked out once, in order, before the macro's code, and the name is an array of them, `[T]`, that the macro owns. Code that runs while compiling may read it where every one of them is known then (`E0650`). A macro of the same name that takes exactly as many arguments as a call gives is called before one that takes any number. `this` is one value, no parameter follows one that takes what is left, and a function takes no `...` of this kind: it takes a `&Slice<T>` (`E0111`).
-
 ### 3.4 Repeating Code
 
 `#for` writes the code in its braces once for each item of what it goes through:
@@ -2030,7 +2015,7 @@ function main() -> i32 {
 }
 ```
 
-What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. All the items are worked out before the code is written once, so a range needs an end: `#for (slot in 0..)` goes on until it has taken all the memory it may (`E0650`), and the build warns of it as it begins (`W0026`). A `#for` stands where an `#if` does: among the declarations of a file, the members of a type and of the blocks that hold some, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call. A `match` with an arm for every variant needs no `_`.
+What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. All the items are worked out before the code is written once, so a range needs an end: `#for (slot in 0..)` goes on until it has taken all the memory it may (`E0650`), and the build warns of it as it begins (`W0026`). A `#for` stands wherever an `#if` does ([section 3.2](#32-choosing-code)). A `match` with an arm for every variant needs no `_`.
 
 Each time the code is written, called a pass, the name after `#for` is that item. It is a value known while compiling: `#if`, `#const`, a `#` call and a `#for` inside may read it, and the program that runs may where the item is a value it can hold. A piece of the program is none, so there only what the piece says of itself is read, such as `field.name`. Each pass is a block of its own: what it declares is not seen by the next one, and different passes may give the same name another type. A `#for` is no loop of the program: a `break` or `continue` in it is of the loop around it, and is refused where there is none (`E0400`). An error in one pass says which pass it is and what the item is there.
 
@@ -2043,7 +2028,7 @@ Each time the code is written, called a pass, the name after `#for` is that item
 | `($fields[0])` | of that item of a list, or which that text is |
 | `($"LIMIT_" + which)` | which the parts of the sum are when put together |
 
-A borrow of a piece or of a text is read through, so what `enumerate()` gives is inserted as an item of the list itself is: `#for (i, field) in fields_of(T).enumerate() { ... value.$field ... }`.
+A borrow of a piece or of a text is read through, so what `enumerate()` gives is inserted as an item of the list itself is: `#for ((i, field) in fields_of(T).enumerate()) { ... value.$field ... }`.
 
 What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
 
@@ -2082,7 +2067,7 @@ It is the file's as though it were written there: the whole file may use it, abo
 ```cryo
 function readable(names: [string]) -> #block {
     return #block {
-        #for name in names {
+        #for (name in names) {
             private ($"held_" + name): i32;
             ($name)(&this) -> i32 { return this.($"held_" + name); }
         }
@@ -2124,14 +2109,14 @@ type trait Labeled { label(&this) -> string; }
 
 const UNITS: [(string, i64); 3] = [("minutes", 60), ("hours", 3600), ("days", 86400)];
 
-#for (name, seconds) in UNITS {
+#for ((name, seconds) in UNITS) {
     /// How many seconds `count` of the unit are.
     function ($name)(count: i64) -> i64 { return count * seconds; }
 
     type struct ($name + "_left") { count: i64; }
 }
 
-#for T in [#type i32, #type i64] {
+#for (T in [#type i32, #type i64]) {
     implement trait Labeled for $T { label(&this) -> string { return T.text(); } }
 }
 
@@ -2536,7 +2521,32 @@ function main() -> i32 {
 
 The caller names the values before the block, or leaves one unread with `_`. Each value is worked out once for each paste, in order, as the type the macro says (`E0200`), and the names are as many as the values (`E0214`, `E0215`, `E0216`). Code handed on to another macro, `$body` where a parameter takes code, is of the kind that parameter takes and is given as many values (`E0214`).
 
-**Declaring with a macro.** A macro whose code is declarations is called among the declarations of a file, with a `;`, and what it declares is the file's from there on:
+**Any number of arguments.** The last parameter of a macro may take every argument that is left. Its type is what each of them is, with `...` after it:
+
+```cryo
+import std::fmt;
+
+macro show(level: string, values: #expression...) {
+    fmt::println(f"[{level}] {values.length()}");
+    #for (value in values) { fmt::println(f"  {value.text()} = {$value}"); }
+}
+
+macro largest_of<T>(first: T, others: T...) where T: Ord {
+    mut most: T = first;
+    for (other in others) { if (other > most) { most = other; } }
+    most
+}
+
+function main() -> i32 {
+    const score: i32 = 7;
+    show!("info", score, score * 2);
+    return largest_of!(1, score, 3) - 7;
+}
+```
+
+Given no argument, it is an empty list. They are given in order, after what the other parameters take, and not by name (`E0111`); a call that lacks one of the others is refused (`E0216`), and each argument is held to the type or the kind of code (`E0214`). Where code is taken, the name is the list of its pieces, which has `length()` and is read by index, `values[0]`, while compiling: `#for` pastes each where it writes `$value`. An item of code that takes a block is handed on to another macro as a block, `run!({ $body })`. Where values are taken, each is worked out once, in order, before the macro's code, and the name is an array of them, `[T]`, that the macro owns. Code that runs while compiling may read it where every one of them is known then (`E0650`). A macro of the same name that takes exactly as many arguments as a call gives is called before one that takes any number. `this` is one value, no parameter follows one that takes what is left, and a function takes no `...` of this kind: it takes a `&Slice<T>` (`E0111`).
+
+**Declaring with a macro.** A macro whose code is declarations is called among the declarations of a file, with a `;`, and what it declares is the file's:
 
 ```cryo
 type trait Named { name(&this) -> string; }
@@ -6947,7 +6957,7 @@ releases as warnings, and become errors at 2.0.
 
 ## 16. Directives and Attributes
 
-Directives are compile-time annotations attached to declarations using `![...]` syntax. They modify how the compiler treats the declaration without changing its semantic meaning at the call site.
+Directives are compile-time annotations attached to declarations using `![...]` syntax. Those of the compiler, described first, say how it treats the declaration. A program may declare attributes of its own ([section 16.4](#164-attributes-a-program-declares)), which hold values for code that asks, add code beside the declaration, or change it.
 
 ```cryo
 ![inline]
@@ -7250,14 +7260,14 @@ function main() -> i32 {
 
 **What it is given.** An attribute's parameters are a macro's ([section 4.7](#47-macros)): arguments are matched in order or by name, and the last parameter may take any number with `...`. Each is a value of a type, or a type where the parameter is a `#type`; the other kinds of code are refused (`E0111`). The values are worked out while compiling, by the rules of a `#` call's arguments, and see the names of the file and none of the declaration they are written on. An attribute without parameters is declared and written without parentheses, `macro ![saved];` and `![saved]`.
 
-**Asking for it.** A `#field`, a `#variant`, a `#function` and a `#type` answer two questions about what is written above their declaration:
+**Asking for it.** A `#field`, a `#variant`, a `#function`, a `#constant`, a `#type` and what an attribute is given as its target answer two questions about what is written above their declaration:
 
 | Question | Gives |
 |---|---|
 | `has(![name])` | whether the attribute is written there |
 | `get(![name])` | what it holds, each value under its parameter's name; one with `...` is a list |
 
-The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). Asking for one that is declared for another kind of declaration, a field for one that is `on target: #struct`, is always `false` and is warned of (`W0027`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
+The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). Asking for one that is declared for another kind of declaration, a field for one that is `on target: #struct` ([section 16.5](#165-attributes-that-add-code)), is always `false` and is warned of (`W0027`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
 
 **Where it is written.** On a type, a function, a method, a field, a variant, a trait, a constant or a macro, once on each (`E0151`). On a local (`E0102`), an import, an `implement` block, an `extern` block or another name for a type (`E0151`) it is refused, since nothing could ask for it there.
 
@@ -7317,7 +7327,7 @@ An attribute on a union may refuse one of the wrong size, and one on a variant m
 
 ```cryo
 macro ![sized(bytes: i64)] on target: #union {
-    #if ((#type $target).size != bytes) { #error(f"`{target.name}` has {(#type $target).size} bytes, not {bytes}"); }
+    #if (target.type.size != bytes) { #error(f"`{target.name}` has {target.type.size} bytes, not {bytes}"); }
 }
 
 macro ![retry(times: i32)] on target: #variant {
@@ -7345,9 +7355,9 @@ macro ![limit(low: i32, high: i32)] on target: #struct {
 type struct Dial { value: i32; }
 
 function main() -> i32 {
-    #const limit = fields_of(Dial)[0].name;
+    #const limit = (#type Dial).get(![limit]);
     const dial: Dial = Dial { value: 3 };
-    return if (dial.fits(7) && !dial.fits(11) && limit == "value") { 0 } else { 1 };
+    return if (dial.fits(7) && !dial.fits(11) && limit.high == 10) { 0 } else { 1 };
 }
 ```
 
@@ -7560,7 +7570,7 @@ function code(color: Color) -> i32 {
 function main() -> i32 { return code(Color::Mixed(2, 3)) + code(Color::Unknown(4)) - 9; }
 ```
 
-**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-everything-with-an-attribute)); one that has none in the end is refused (`E0057`), and so is a union without a field (`E0054`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
+**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-finding-everything-with-an-attribute)); one that has none in the end is refused (`E0057`), and so is a union without a field (`E0054`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
 
 **What sees which.** `target.fields` and `target.variants` are those that the type had before this attribute, also after the `#replace`. Everything else sees the new ones: the implementations of a `with` clause, `target.type.size`, and `fields_of` and `variants_of`. An attribute on a field that is kept, or on a new one, runs once for it, and one on a field that is gone does not.
 
@@ -7587,7 +7597,7 @@ type struct Counters {
 function main() -> i32 { return (sizeof(Counters) - 16) as i32; }
 ```
 
-**The order does not matter.** Code that runs while compiling and asks for the fields or the size of a type waits until its attributes have run, wherever the two are written. Only where each needs the other, such as an attribute that gives `Half` a field when the size of `Pair` is above 8, and `Pair` holds a `Half`, is there no answer, and the code that asks is refused (`E0650`).
+**Code that asks waits.** Code that runs while compiling and asks for the fields or the size of a type waits until its attributes have run, wherever the two are written. Only where each needs the other, such as an attribute that gives `Half` a field when the size of `Pair` is above 8, and `Pair` holds a `Half`, is there no answer, and the code that asks is refused (`E0650`).
 
 **Deciding.** `#if` in the attribute decides whether it replaces, and one that does not leaves the type as it is. An attribute gives a type its contents once (`E0151`). Several attributes run in the order they are written, and each is given the fields that the ones above it left. That holds for one that only adds code too, so write an attribute that lists the fields below the one that adds some:
 
@@ -7678,6 +7688,8 @@ function main() -> i32 {
 }
 ```
 
+Types are found in the same way. Each is a `#type`, which is asked about or put in place with `$`:
+
 ```cryo
 macro ![saved];
 
@@ -7698,7 +7710,7 @@ function largest() -> i64 {
 
 const LARGEST: i64 = #largest();
 
-/// A function with the name of each of them.
+/// For each of them, a function that gives its name.
 #for (kind in types_with(![saved])) {
     function ($"name_of_" + kind.text())() -> string { return kind.text(); }
 }
