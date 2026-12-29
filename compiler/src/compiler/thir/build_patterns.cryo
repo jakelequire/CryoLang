@@ -13,8 +13,8 @@ import compiler::thir::{
     ThirBlock, ThirBuilder, ThirExpressionKind, ThirLiteral, ThirMatch, ThirPattern, ThirPatternKind, ThirReturn, ThirStatement, ThirStatementKind,
     ThirStaticArm, ThirStaticMatch,
 };
-import compiler::typeck::{ BorrowOrigin, CalledFunction, ConvertedText, EarlyReturn, MemberAnswer, NarrowedArm, PatternAnswer, TypeckResults };
-import compiler::types::{ RefMutability, TraitChecker, TypeKind, TypeRef };
+import compiler::typeck::{ BorrowOrigin, CalledFunction, ConvertedText, EarlyReturn, ListedTypes, MemberAnswer, NarrowedArm, PatternAnswer, TypeckResults };
+import compiler::types::{ RefMutability, TypeKind, TypeRef };
 
 /// The value a pattern tests.
 type struct TestedValue {
@@ -109,7 +109,7 @@ implement struct ThirBuilder {
     /// `result`.  An arm the check read once for each type it lists is one
     /// for each; a body with no type parameters has its one arm's block.
     static_match(mut &this, written: &HirStaticMatch, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
-        if (!this.results.is_open) { return this.block_value(written.arms[0].body, result); }
+        if (!this.results.is_open && this.owner.version_of.is_none()) { return this.block_value(written.arms[0].body, result); }
         const subject: TypeRef = this.written_type(written.subject);
         if (!this.arena.contains_generic_param(subject)) { return this.arm_for(written, subject, result, span); }
         mut arms: [ThirStaticArm] = [];
@@ -137,31 +137,19 @@ implement struct ThirBuilder {
     /// The value, of type `result`, of the one arm of the `static match`
     /// `written` that takes `subject`: the default of a field is checked in
     /// the struct's parameters, and built where a literal says what they
-    /// are.  No arm that takes it, or several, is refused (E0645).
+    /// are, and so is a version of a function.
     private arm_for(mut &this, written: &HirStaticMatch, subject: TypeRef, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
-        mut taken: [i64] = [];
-        mut named: [TypeRef] = [];
-        mut other: Option<i64> = Option::None;
-        for (mut i: i64 = 0; i < written.arms.length() && other.is_none(); i++) {
-            if (written.arms[i].types.is_empty()) { other = Option::Some(i); }
-            for (mut k: i64 = 0; k < written.arms[i].types.length(); k++) {
-                const listed: TypeRef = this.written_type(written.arms[i].types[k]);
-                named.push(listed);
-                if (listed == subject) { taken.push(i); }
-            }
+        mut arms: [ListedTypes] = [];
+        for (arm in written.arms.iterate_references()) {
+            mut listed: ListedTypes = ListedTypes { types: [], places: [] };
+            for (type_ in arm.types.iter()) { listed.types.push(this.written_type(type_)); }
+            arms.push(listed);
         }
-        if (taken.is_empty()) {
-            match (other) {
-                Option::Some(arm) => { taken.push(arm); }
-                Option::None      => { }
-            }
-        }
-        if (taken.length() != 1) {
-            const checker: TraitChecker = this.ctx.traits();
-            this.ctx.emit_diagnostic(if (taken.is_empty()) { checker.no_arm_for(subject, &named, span) } else { checker.several_arms_for(subject, span) });
-            return Result::Err(LoweringFailure { reason: "static match that was refused", span: span, is_refused: true });
-        }
-        const body: HirExpressionId = written.arms[taken[0]].body;
+        const arm: i64 = match (ListedTypes::arm_for(this.ctx, &arms, subject, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Result::Err(LoweringFailure { reason: "static match that was refused", span: span, is_refused: true }); }
+        };
+        const body: HirExpressionId = written.arms[arm].body;
         return match (this.results.narrowed_for(body, subject)) {
             Option::Some(narrowed) => { this.narrowed_arm(narrowed, subject, result) }
             Option::None           => { this.block_value(body, result) }

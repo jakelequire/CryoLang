@@ -5,7 +5,8 @@
 /// scope, and in the one the function returns.  An arm is checked once for
 /// each type it lists, with tables of its own for each, and the `_` arm as
 /// the rest of the body is.  Which arm a copy of the body keeps is not
-/// asked here, so each is checked whichever it is.
+/// asked here, so each is checked whichever it is.  In a version of a function,
+/// made for types that are known, the one arm that takes them is checked alone.
 
 namespace compiler::typeck::narrowing;
 
@@ -21,6 +22,26 @@ import std::fmt;
 type struct ListedTypes {
     types:  [TypeRef];
     places: [SourceSpan];
+
+    /// Which of `arms`, those of the `static match` at `span`, takes the type
+    /// `subject`.  Where none does, or several, that is refused (E0645).
+    static arm_for(ctx: mut CompilationContext*, arms: &[ListedTypes], subject: TypeRef, span: SourceSpan) -> Option<i64> {
+        mut taken: [i64] = [];
+        mut named: [TypeRef] = [];
+        mut other: Option<i64> = Option::None;
+        for (mut i: i64 = 0; i < arms.length() && other.is_none(); i++) {
+            if (arms[i].types.is_empty()) { other = Option::Some(i); }
+            for (mut k: i64 = 0; k < arms[i].types.length(); k++) {
+                named.push(arms[i].types[k]);
+                if (arms[i].types[k] == subject) { taken.push(i); }
+            }
+        }
+        if (taken.length() == 1) { return Option::Some(taken[0]); }
+        if (taken.is_empty() && other.is_some()) { return other; }
+        const checker: TraitChecker = ctx.traits();
+        ctx.emit_diagnostic(if (taken.is_empty()) { checker.no_arm_for(subject, &named, span) } else { checker.several_arms_for(subject, span) });
+        return Option::None;
+    }
 }
 
 /// The refusals of a `static match` itself.
@@ -154,6 +175,7 @@ implement struct BodyChecker {
             return false;
         }
         const span: SourceSpan = this.owner.expression(id).span;
+        if (this.version.is_some()) { return this.arm_of_version(choice, given, span); }
         if (!this.is_open) {
             if (choice.arms.length() > 1) { this.narrowing().not_generic(span); }
             if (!choice.arms.is_empty()) { this.static_arm(choice.arms[0].body, given); }
@@ -183,6 +205,22 @@ implement struct BodyChecker {
             }
             if (listed[i].types.is_empty()) { this.static_arm(body, given); }
         }
+        return true;
+    }
+
+    /// Check the one arm of `choice`, written at `span`, that takes what its subject is
+    /// in this version of the function; whether there is one.
+    private arm_of_version(mut &this, choice: &HirStaticMatch, given: mut &StaticArms, span: SourceSpan) -> boolean {
+        const subject: TypeRef = this.written_type(choice.subject);
+        this.results.written.insert(choice.subject.index, subject);
+        mut listed: [ListedTypes] = [];
+        for (mut i: i64 = 0; i < choice.arms.length(); i++) { listed.push(this.listed_types(&choice.arms[i])); }
+        if (!subject.is_valid()) { return false; }
+        const arm: i64 = match (ListedTypes::arm_for(this.ctx, &listed, subject, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        this.static_arm(choice.arms[arm].body, given);
         return true;
     }
 
