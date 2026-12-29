@@ -1727,7 +1727,7 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
 | `#function` | `name`, `parameters`, `result`, `type_parameters`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `is_method()`, `owner`, the `#type` a method belongs to, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
-| `#constant` | `name`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
+| `#constant` | `name`, `type`, `documentation`, `is_private()`, `is_internal()`, `is_mutable()`, whether a program may assign to it, `has(![name])`, `get(![name])` |
 | `#struct`, `#union` | `name`, `fields`, `methods`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
 | `#enum` | `name`, `variants`, `methods`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
@@ -7852,6 +7852,30 @@ This prints:
 PLAYERS = 8: the most players in a game
 save_every = 60: how often the world is saved, in seconds
 WIDTH = 1280: how wide the window is
+```
+
+`is_mutable()` says whether it is declared `mut`. Only such a one may be assigned to, so code that changes what it finds asks first:
+
+```cryo
+macro ![setting(help: string)];
+
+![setting("the most players in a game")]
+const PLAYERS: i32 = 8;
+
+![setting("how often the world is saved, in seconds")]
+mut save_every: i32 = 60;
+
+/// Gives every setting that may change the value `to`.
+function set_all(to: i32) -> void {
+    #for (setting in constants_with(![setting])) {
+        #if (setting.is_mutable()) { $setting = to; }
+    }
+}
+
+function main() -> i32 {
+    set_all(5);
+    return save_every + PLAYERS - 13;
+}
 ```
 
 The `type` of one that is declared without a type is its value's. Where that value is worked out by the code that asks, it is not known yet, and is refused (`E0650`): write the type.
