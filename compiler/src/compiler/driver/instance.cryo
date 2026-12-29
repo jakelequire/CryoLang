@@ -28,7 +28,7 @@ import compiler::expansion::{ Pasting };
 import compiler::hir::{ HirItemList, HirModule, HirPrinter, HirProgram };
 import compiler::deps::{ DepResolver, LockedVendor, Lockfile, NativeCopy, NativeLibraries, NativeRequest, ResolveMode, ResolveOutcome };
 import compiler::vendor::{ VendorRegistry };
-import compiler::diag::{ Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, Severity, SourceSpan };
+import compiler::diag::{ ByteEdit, Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, Severity, SourceSpan, SourceText };
 import compiler::declarations::{
     CoherenceChecks, ContentDeclarations, DeclarationChecks, DeclarationPrinter, DerivationChecks, DirectiveDeclarations, FutureDeclarations, HeadDeclarations,
     LayoutDeclarations, LinkNames, RecordedHead, SignatureDeclarations, TemplateDeclarations, TraitDeclarations, TypeDeclarations,
@@ -449,6 +449,14 @@ type struct FileView {
     in_tests: boolean;
 }
 
+/// What `cryo expand` prints of a file, read as the file is.
+type struct RereadText {
+    /// The text, without the suffix of a number that has the same type without it.
+    text:     String;
+    /// What the compiler refuses in it.
+    refusals: [Diagnostic];
+}
+
 /// A compile's result and the context it ran in, which the caller owns with
 /// the program built in it; `ctx` is null when the build failed before a
 /// context was made, and `program` when it failed before one was built.
@@ -754,22 +762,32 @@ type struct CompilerInstance {
         return this.compile_project_to_context(view.config, if (view.in_tests) { CompileMode::CheckTests } else { CompileMode::Check }, []);
     }
 
-    /// What is wrong with the program `compile_for_expand` analyses for
-    /// `file`, once `file`, which the program names `named`, has `text`.
-    refusals_of_text(&this, file: string, named: string, text: string) -> [Diagnostic] {
+    /// Read the program `compile_for_expand` analyses for `file` again, once `file`,
+    /// which the program names `named`, has `text`.
+    read_again(&this, file: string, named: string, text: string) -> RereadText {
         const view: FileView = this.view_of(file);
         const sources: RunSources = if (view.in_tests) { RunSources::Tests } else { RunSources::Program };
         const build: ProjectBuild = this.compile_project_to_context(view.config, CompileMode::Reread(sources), [SourceOverride { path: named, content: text }]);
         mut refusals: [Diagnostic] = [];
-        if (build.ctx == null) { return refusals; }
+        mut suffixes: FixApplier = FixApplier::new("");
+        if (build.ctx == null) { return RereadText { text: String::from_str(text), refusals: refusals }; }
+        // Only a build knows where a number needs no suffix to say its type.  Code that
+        // is pasted may need it where it is pasted next.
+        for (found in build.ctx.diagnostics.diagnostics.iterate_references()) {
+            if (found.code != ErrorCode::W0014_REDUNDANT_NUMERIC_SUFFIX || found.span.file != named || found.span.pasted != null) { continue; }
+            for (suggested in found.suggestions.iterate_references()) { suffixes.suggestions.push(suggested.clone()); }
+        }
         const reports: [Diagnostic] = build.ctx.diagnostics.reports();
-        for (mut i: i64 = 0; i < reports.length(); i++) {
-            match (reports[i].severity) {
-                Severity::Error => { refusals.push(reports[i].clone()); }
+        for (report in reports.iterate_references()) {
+            if (report.code == ErrorCode::W0014_REDUNDANT_NUMERIC_SUFFIX) { continue; }
+            match (report.severity) {
+                Severity::Error => { refusals.push(report.clone()); }
                 _               => { }
             }
         }
-        return refusals;
+        const source: SourceText = SourceText::of(String::from_str(text));
+        const (edits, _): ([ByteEdit], i64) = suffixes.edits_in(&source, named);
+        return RereadText { text: source.edited(0, source.length(), &edits), refusals: refusals };
     }
 
     /// The project `file` is a file of, or the file on its own where no
