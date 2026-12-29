@@ -257,13 +257,13 @@ implement struct BodyChecker {
             }
         };
         if (!generic.is_valid() && this.refuse_count_for(named, path, &path.arguments)) { return TypeRef::invalid(); }
-        mut positions: [i64] = this.field_positions(values, &declared);
+        mut positions: [i64] = this.field_positions(path, values, &declared);
         const built: TypeRef = this.literal_type(id, path, named, said, &written, values, &positions, &declared);
         if (!built.is_valid()) { return built; }
         if (this.ctx.generic_registry.is_template(built)) { this.undecided.push(id); }
         match (StructShape::of(this.ctx, built)) {
             Option::Some(shape) => {
-                if (!shape.is_union) { this.omitted_fields(id, built, &shape, values, &positions); }
+                if (!shape.is_union) { this.omitted_fields(id, path, built, &shape, values, &positions); }
                 else if (values.length() != 1) { this.aggregates().union_arity(built, values.length(), span); }
             }
             Option::None => { }
@@ -320,26 +320,26 @@ implement struct BodyChecker {
         return this.written_field(shape, name).is_some() || InstanceParts::are_refused(this.ctx, shape.definition);
     }
 
-    /// The position of the field of `declared` that each of `values` sets, one
-    /// that is set twice refused.
-    private field_positions(mut &this, values: &[HirFieldValue], declared: &StructShape) -> [i64] {
+    /// The position of the field of `declared` that each of `values` sets in a literal
+    /// of what `path` names, one that is set twice refused.
+    private field_positions(mut &this, path: &HirPath, values: &[HirFieldValue], declared: &StructShape) -> [i64] {
         mut positions: [i64] = [];
         for (value in values.iterate_references()) {
-            const at: i64 = this.field_named(value, declared);
+            const at: i64 = this.field_named(path, value, declared);
             if (at >= 0 && positions.contains(&at)) { this.aggregates().field_set_twice(value.name, value.span); }
             positions.push(at);
         }
         return positions;
     }
 
-    /// The position of the field `value` sets, recorded for what builds it;
+    /// The position of the field `value` sets in a literal of `path`, recorded for what builds it;
     /// -1 for one the struct does not have.  One the body may not reach is
     /// refused.
-    private field_named(mut &this, value: &HirFieldValue, declared: &StructShape) -> i64 {
+    private field_named(mut &this, path: &HirPath, value: &HirFieldValue, declared: &StructShape) -> i64 {
         const at: i64 = declared.position(value.name);
         if (at < 0) { return at; }
         this.results.given_to.insert(value.value.index, at);
-        this.is_reachable(declared, at, value.span, false);
+        if (!this.is_by_target(path)) { this.is_reachable(declared, at, value.span, false); }
         return at;
     }
 
@@ -375,7 +375,7 @@ implement struct BodyChecker {
                          positions: mut &[i64], declared: &StructShape) -> TypeRef {
         if (!said.is_valid()) {
             if (this.writes_every(&path.arguments)) { return this.wait(id, "struct literal"); }
-            return this.inferred_literal(id, named, this.ctx.generic_registry.template_of_type(named), written, values, positions, declared);
+            return this.inferred_literal(id, path, named, this.ctx.generic_registry.template_of_type(named), written, values, positions, declared);
         }
         this.field_values(values, positions, said);
         return said;
@@ -446,7 +446,7 @@ implement struct BodyChecker {
     }
 
     /// The instance of `template`, the generic struct or union `named`, that
-    /// the literal `id` builds: the arguments `written` (invalid at each `_`),
+    /// the literal `id` of `path` builds: the arguments `written` (invalid at each `_`),
     /// then what each field's value binds, then what a callable bound says
     /// of those, then the defaults, where every parameter has one.
     ///
@@ -455,7 +455,7 @@ implement struct BodyChecker {
     /// says only what it may be, so where the parameters have defaults it is
     /// checked as the field of the instance, as a `[]`, which says nothing,
     /// always is.
-    private inferred_literal(mut &this, id: HirExpressionId, named: TypeRef, template: const TemplateEntry*, written: &[TypeRef],
+    private inferred_literal(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, template: const TemplateEntry*, written: &[TypeRef],
                              values: &[HirFieldValue], positions: mut &[i64], declared: &StructShape) -> TypeRef {
         const arena: mut TypeArena* = this.ctx.type_arena;
         // Which fields there are may depend on the arguments: one that is not
@@ -497,7 +497,7 @@ implement struct BodyChecker {
         const built: TypeRef = if (inferred.is_valid()) { inferred } else { by_default };
         match (StructShape::of(this.ctx, built)) {
             Option::Some(shape) => {
-                if (varies) { *positions = this.field_positions(values, &shape); }
+                if (varies) { *positions = this.field_positions(path, values, &shape); }
                 for (mut i: i64 = 0; i < values.length(); i++) {
                     if (!given[i].is_valid()) { continue; }
                     const wanted: TypeRef = shape.field_type(this.ctx, positions[i]);
@@ -593,17 +593,18 @@ implement struct BodyChecker {
         };
     }
 
-    /// Record the fields of `built` that the literal `id` leaves to their
+    /// Record the fields of `built` that the literal `id` of `path` leaves to their
     /// defaults, and refuse (E0355) it for those that have none.  A literal
     /// sets every field, so one the body may not reach refuses it whether it
     /// is named or not.
-    private omitted_fields(mut &this, id: HirExpressionId, built: TypeRef, shape: &StructShape, values: &[HirFieldValue],
+    private omitted_fields(mut &this, id: HirExpressionId, path: &HirPath, built: TypeRef, shape: &StructShape, values: &[HirFieldValue],
                            positions: &[i64]) -> void {
         const span: SourceSpan = this.owner.expression(id).span;
         mut defaulted: [i64] = [];
         mut missing: [NamedField] = [];
+        const reaches_all: boolean = this.is_by_target(path);
         for (mut i: i64 = 0; i < shape.fields.length(); i++) {
-            if (positions.contains(&i) || !this.is_reachable(shape, i, span, true)) { continue; }
+            if (positions.contains(&i) || (!reaches_all && !this.is_reachable(shape, i, span, true))) { continue; }
             const name: SymbolStr = shape.fields[i].decl_name().spelling();
             // A name that two fields have was refused where the second is declared.
             if (values.iterate_references().any((value: &HirFieldValue) -> boolean { return value.name == name; })) { continue; }
