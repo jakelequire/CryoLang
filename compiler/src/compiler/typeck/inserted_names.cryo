@@ -15,7 +15,7 @@ import compiler::names::{ DefId, Res, ResBase, SymbolID, SymbolStr };
 import compiler::parser::{ Parser };
 import compiler::resolver::{ InsertedAs, NamedPiece, NameOwner };
 import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, FunctionPiece, InsertedInPlace, InsertedRun, MethodHeads };
-import compiler::types::{ CompileTimeValue, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeValue, FamilyOwner, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ Keyword };
 import std::collections::string::{ String };
 
@@ -453,6 +453,43 @@ implement struct BodyChecker {
     /// name are all meant, or those that `trait_named` gives.
     method_named(&this, name: &HirSegment) -> Option<OverloadId> {
         return if (this.trait_named(name).is_valid()) { Option::None } else { this.function_given(name.inserted?) };
+    }
+
+    /// Record where `name`, a method of a value of type `value`, names one by itself
+    /// that its spelling alone may not: `value` may have another of the name.
+    note_named_alone(mut &this, name: &HirSegment, value: TypeRef) -> void {
+        if (name.inserted.is_none()) { return; }
+        const entry: OverloadId = match (this.function_given(name.inserted.unwrap())) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const required: DefId = this.trait_named(name);
+        const given_by: DefId = if (required.is_valid()) { required } else { this.ctx.decl_index.entry_trait(entry) };
+        mut is_among: boolean = false;
+        for (other in this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(this.method_owner(value)), name.name).iter()) {
+            const other_trait: DefId = this.ctx.decl_index.entry_trait(other);
+            if (if (required.is_valid()) { other_trait == required } else { other == entry }) {
+                is_among = true;
+            } else if (given_by.is_valid() || !other_trait.is_valid()) {
+                // A type's own method is the one that is meant before those of its traits.
+                this.results.named_alone.push(name.span);
+                return;
+            }
+        }
+        if (!is_among && required.is_valid() && this.has_another_of_trait(name.name, value, required)) { this.results.named_alone.push(name.span); }
+    }
+
+    /// Whether a trait other than `required`, by a bound on `value`, by the trait it is
+    /// an object of or by an implementation for every type, declares the method `name`.
+    private has_another_of_trait(&this, name: SymbolStr, value: TypeRef, required: DefId) -> boolean {
+        mut traits: [DefId] = [];
+        for (bound in this.results.bounds.iterate_references()) { if (bound.subject == value) { traits.push(bound.definition); } }
+        if (this.ctx.type_arena.kind_of(value) == TypeKind::Object) { traits.push(this.ctx.type_arena.lookup(value).as_object().trait_def); }
+        for (head in this.ctx.generic_registry.blanket_heads.iterate_references()) { traits.push(head.trait_id); }
+        for (each in traits.iter()) {
+            for (declared in this.methods_of_trait(each, name, DefId::invalid()).iterate_references()) { if (declared.declared_in != required) { return true; } }
+        }
+        return false;
     }
 
     /// The trait whose method `name` names by itself, as the trait declares it: the
