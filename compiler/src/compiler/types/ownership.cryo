@@ -31,10 +31,11 @@ namespace compiler::types::ownership;
 import compiler::diag::{ SourceSpan };
 import compiler::types::{
     ArrayType, EnumType, EnumVariantInfo, FieldInfo, GenericRegistry, InstantiatedType, OptionalType, StructType, TemplateEntry, TemplateKind, TupleType, Type,
-    TypeAliasType, TypeArena, TypeKind, TypeRef, TypeSubstitution,
+    TypeAliasType, TypeArena, TypeKey, TypeKind, TypeRef, TypeSubstitution,
 };
 import compiler::names::{ DefId, InternTable, LangItem, SymbolID };
 import compiler::utils::{ OrderedJobs };
+import std::collections::hashset::{ HashSet };
 import std::sync::atomic::{ Atomic, MemoryOrder };
 
 
@@ -118,7 +119,8 @@ type struct OwnershipQuery {
     static is_copy(arena: mut TypeArena*, registry: GenericRegistry*,
                    intern: mut InternTable*, ty: TypeRef) -> boolean {
         const none: [SymbolID] = [];
-        return OwnershipQuery::is_copy_at_depth(arena, registry, intern, ty, &none, 0);
+        mut asked: HashSet<TypeKey> = HashSet::new();
+        return OwnershipQuery::is_copy_at_depth(arena, registry, intern, ty, &none, 0, &asked);
     }
 
     /// `is_copy` in a generic body whose bounds make the type parameters
@@ -126,19 +128,21 @@ type struct OwnershipQuery {
     /// type built of Copy parts that names it (`(T, T)` under `T: Copy`).
     static is_copy_given(arena: mut TypeArena*, registry: GenericRegistry*,
                          intern: mut InternTable*, ty: TypeRef, copy_params: &[SymbolID]) -> boolean {
-        return OwnershipQuery::is_copy_at_depth(arena, registry, intern, ty, copy_params, 0);
+        mut asked: HashSet<TypeKey> = HashSet::new();
+        return OwnershipQuery::is_copy_at_depth(arena, registry, intern, ty, copy_params, 0, &asked);
     }
 
-    /// Worker for `is_copy` carrying recursion depth.  A struct that
-    /// contains itself by value is rejected during type resolution, so
-    /// we expect to never hit the depth cap on well-formed input; it
-    /// exists strictly so a malformed arena doesn't loop forever.
+    /// Worker for `is_copy` carrying recursion depth and the types met on the
+    /// way, as each of the questions below does.  A type met again adds nothing
+    /// to the answer.  One that holds itself by value twice is refused, but may be
+    /// asked about before that, and each level would double the walk.  The depth
+    /// ends the walk of a generic type that holds ever larger instances of itself.
     /// Treats unresolved or out-of-budget types as non-Copy
     /// (conservative: false negatives only enable extra drop calls,
     /// never UAF).
     static is_copy_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
                              intern: mut InternTable*, ty: TypeRef,
-                             copy_params: &[SymbolID], depth: i32) -> boolean {
+                             copy_params: &[SymbolID], depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         if (depth >= 32) { return false; }
         if (arena == null) { return false; }
         const t: Type* = arena.lookup(ty);
@@ -161,22 +165,24 @@ type struct OwnershipQuery {
             return true;
         }
 
+        if (!asked.insert(ty.table_key())) { return true; }
+
         // Compound: a fixed array, optional, tuple are Copy if their
         // components are Copy.
         if (k == TypeKind::Array) {
             const at: ArrayType* = t.as_array();
             return OwnershipQuery::is_copy_at_depth(arena, registry, intern,
-                                                     at.element, copy_params, depth + 1);
+                                                     at.element, copy_params, depth + 1, asked);
         }
         if (k == TypeKind::Optional) {
             const ot: OptionalType* = t.as_optional();
             return OwnershipQuery::is_copy_at_depth(arena, registry, intern,
-                                                     ot.wrapped, copy_params, depth + 1);
+                                                     ot.wrapped, copy_params, depth + 1, asked);
         }
         if (k == TypeKind::Tuple) {
             const tt: TupleType* = t.as_tuple();
             return OwnershipQuery::all_copy(arena, registry, intern,
-                                             tt.elements, copy_params, depth + 1);
+                                             tt.elements, copy_params, depth + 1, asked);
         }
 
         // User-defined aggregates: Copy if (a) no `Drop` implementation
@@ -195,7 +201,7 @@ type struct OwnershipQuery {
                 return true;
             }
             return OwnershipQuery::all_fields_copy(arena, registry, intern,
-                                                    st.fields, copy_params, depth + 1);
+                                                    st.fields, copy_params, depth + 1, asked);
         }
         if (k == TypeKind::Enum) {
             const et: EnumType* = t.as_enum();
@@ -203,7 +209,7 @@ type struct OwnershipQuery {
                 return false;
             }
             return OwnershipQuery::all_variants_copy(arena, registry, intern,
-                                                      et.variants, copy_params, depth + 1);
+                                                      et.variants, copy_params, depth + 1, asked);
         }
 
         // Aliases delegate to the target type.
@@ -211,7 +217,7 @@ type struct OwnershipQuery {
             const al: TypeAliasType* = t.as_alias();
             if (!al.target.is_valid()) { return false; }
             return OwnershipQuery::is_copy_at_depth(arena, registry, intern,
-                                                     al.target, copy_params, depth + 1);
+                                                     al.target, copy_params, depth + 1, asked);
         }
 
         // InstantiatedType wrappers route Drop lookup through the trait-impl
@@ -224,12 +230,12 @@ type struct OwnershipQuery {
             }
             if (inst.has_resolved_type()) {
                 return OwnershipQuery::is_copy_at_depth(arena, registry, intern,
-                                                         inst.resolved_type, copy_params, depth + 1);
+                                                         inst.resolved_type, copy_params, depth + 1, asked);
             }
             if (OwnershipQuery::instance_of_union(registry, inst)) { return true; }
             match (OwnershipQuery::instance_components(arena, registry, inst)) {
                 Option::Some(components) => {
-                    return OwnershipQuery::all_copy(arena, registry, intern, &components, copy_params, depth + 1);
+                    return OwnershipQuery::all_copy(arena, registry, intern, &components, copy_params, depth + 1, asked);
                 }
                 Option::None => { return false; }
             }
@@ -251,10 +257,10 @@ type struct OwnershipQuery {
     /// True when every TypeRef in `tys` is Copy. Empty list trivially yes.
     static all_copy(arena: mut TypeArena*, registry: GenericRegistry*,
                     intern: mut InternTable*, tys: &[TypeRef],
-                    copy_params: &[SymbolID], depth: i32) -> boolean {
+                    copy_params: &[SymbolID], depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < tys.length(); i++) {
             if (!OwnershipQuery::is_copy_at_depth(arena, registry, intern,
-                                                   tys[i], copy_params, depth)) {
+                                                   tys[i], copy_params, depth, asked)) {
                 return false;
             }
         }
@@ -264,10 +270,10 @@ type struct OwnershipQuery {
     /// True when every FieldInfo in `fields` has a Copy field type.
     static all_fields_copy(arena: mut TypeArena*, registry: GenericRegistry*,
                             intern: mut InternTable*, fields: &[FieldInfo],
-                            copy_params: &[SymbolID], depth: i32) -> boolean {
+                            copy_params: &[SymbolID], depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < fields.length(); i++) {
             if (!OwnershipQuery::is_copy_at_depth(arena, registry, intern,
-                                                   fields[i].field_type, copy_params, depth)) {
+                                                   fields[i].field_type, copy_params, depth, asked)) {
                 return false;
             }
         }
@@ -278,10 +284,10 @@ type struct OwnershipQuery {
     /// enums (no payloads) trivially qualify.
     static all_variants_copy(arena: mut TypeArena*, registry: GenericRegistry*,
                               intern: mut InternTable*, variants: &[EnumVariantInfo],
-                              copy_params: &[SymbolID], depth: i32) -> boolean {
+                              copy_params: &[SymbolID], depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < variants.length(); i++) {
             if (!OwnershipQuery::all_copy(arena, registry, intern,
-                                            variants[i].payload_types, copy_params, depth)) {
+                                            variants[i].payload_types, copy_params, depth, asked)) {
                 return false;
             }
         }
@@ -318,7 +324,8 @@ type struct OwnershipQuery {
     /// True when a value of `ty` may safely transfer between threads.
     static is_send(arena: mut TypeArena*, registry: GenericRegistry*,
                    intern: InternTable*, ty: TypeRef) -> boolean {
-        return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern, ty, 0);
+        mut asked: HashSet<TypeKey> = HashSet::new();
+        return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern, ty, 0, &asked);
     }
 
     /// Worker shared by `is_send` and `is_sync`.  Tracks recursion
@@ -328,7 +335,7 @@ type struct OwnershipQuery {
     /// thread-crossings, never enable an unsound one.
     static is_thread_safe_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
                                     intern: InternTable*, ty: TypeRef,
-                                    depth: i32) -> boolean {
+                                    depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         if (depth >= 32) { return false; }
         if (arena == null) { return false; }
         const t: Type* = arena.lookup(ty);
@@ -356,24 +363,26 @@ type struct OwnershipQuery {
         // Sync share one rule, so this asks the referent's.
         if (k == TypeKind::Reference) {
             return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                            t.as_reference().referent, depth + 1);
+                                                            t.as_reference().referent, depth + 1, asked);
         }
+
+        if (!asked.insert(ty.table_key())) { return true; }
 
         // Compound aggregates: thread-safe if every component is.
         if (k == TypeKind::Array) {
             const at: ArrayType* = t.as_array();
             return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                            at.element, depth + 1);
+                                                            at.element, depth + 1, asked);
         }
         if (k == TypeKind::Optional) {
             const ot: OptionalType* = t.as_optional();
             return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                            ot.wrapped, depth + 1);
+                                                            ot.wrapped, depth + 1, asked);
         }
         if (k == TypeKind::Tuple) {
             const tt: TupleType* = t.as_tuple();
             return OwnershipQuery::all_thread_safe(arena, registry, intern,
-                                                    tt.elements, depth + 1);
+                                                    tt.elements, depth + 1, asked);
         }
 
         // User aggregates: deny-list first (Rc and friends), then
@@ -384,7 +393,7 @@ type struct OwnershipQuery {
                 return false;
             }
             return OwnershipQuery::all_fields_thread_safe(arena, registry, intern,
-                                                           st.fields, depth + 1);
+                                                           st.fields, depth + 1, asked);
         }
         if (k == TypeKind::Enum) {
             const et: EnumType* = t.as_enum();
@@ -392,14 +401,14 @@ type struct OwnershipQuery {
                 return false;
             }
             return OwnershipQuery::all_variants_thread_safe(arena, registry, intern,
-                                                             et.variants, depth + 1);
+                                                             et.variants, depth + 1, asked);
         }
 
         if (k == TypeKind::TypeAlias) {
             const al: TypeAliasType* = t.as_alias();
             if (!al.target.is_valid()) { return false; }
             return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                            al.target, depth + 1);
+                                                            al.target, depth + 1, asked);
         }
 
         if (k == TypeKind::InstantiatedType) {
@@ -411,14 +420,14 @@ type struct OwnershipQuery {
             }
             if (inst.has_resolved_type()) {
                 return OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                                inst.resolved_type, depth + 1);
+                                                                inst.resolved_type, depth + 1, asked);
             }
             // The instantiation has no instance yet: walk the template's
             // declared components with the instantiation's type args
             // substituted in, so `Atomic<u32>` (field `value: T` with T=u32)
             // is Send even before its concrete struct exists.
             return OwnershipQuery::inst_template_thread_safe(arena, registry,
-                                                              intern, inst, depth + 1);
+                                                              intern, inst, depth + 1, asked);
         }
 
         // Generic params, traits, function templates: not concrete
@@ -435,11 +444,11 @@ type struct OwnershipQuery {
     /// conservative-false policy of the rest of this query).
     static inst_template_thread_safe(arena: mut TypeArena*, registry: GenericRegistry*,
                                       intern: InternTable*, inst: InstantiatedType*,
-                                      depth: i32) -> boolean {
+                                      depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         if (depth >= 32) { return false; }
         match (OwnershipQuery::instance_components(arena, registry, inst)) {
             Option::Some(components) => {
-                return OwnershipQuery::all_thread_safe(arena, registry, intern, &components, depth);
+                return OwnershipQuery::all_thread_safe(arena, registry, intern, &components, depth, asked);
             }
             Option::None => { return false; }
         }
@@ -501,10 +510,10 @@ type struct OwnershipQuery {
     /// True when every element type in `tys` is Send/Sync.
     static all_thread_safe(arena: mut TypeArena*, registry: GenericRegistry*,
                             intern: InternTable*, tys: &[TypeRef],
-                            depth: i32) -> boolean {
+                            depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < tys.length(); i++) {
             if (!OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                          tys[i], depth)) {
+                                                          tys[i], depth, asked)) {
                 return false;
             }
         }
@@ -514,10 +523,10 @@ type struct OwnershipQuery {
     /// True when every field's type is Send/Sync.
     static all_fields_thread_safe(arena: mut TypeArena*, registry: GenericRegistry*,
                                     intern: InternTable*, fields: &[FieldInfo],
-                                    depth: i32) -> boolean {
+                                    depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < fields.length(); i++) {
             if (!OwnershipQuery::is_thread_safe_at_depth(arena, registry, intern,
-                                                          fields[i].field_type, depth)) {
+                                                          fields[i].field_type, depth, asked)) {
                 return false;
             }
         }
@@ -527,10 +536,10 @@ type struct OwnershipQuery {
     /// True when every variant payload list is all-Send/Sync.
     static all_variants_thread_safe(arena: mut TypeArena*, registry: GenericRegistry*,
                                       intern: InternTable*, variants: &[EnumVariantInfo],
-                                      depth: i32) -> boolean {
+                                      depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < variants.length(); i++) {
             if (!OwnershipQuery::all_thread_safe(arena, registry, intern,
-                                                   variants[i].payload_types, depth)) {
+                                                   variants[i].payload_types, depth, asked)) {
                 return false;
             }
         }
@@ -599,7 +608,8 @@ type struct OwnershipQuery {
     /// is its own; none where `needs_drop` is not so.
     static released_in(arena: mut TypeArena*, registry: GenericRegistry*,
                        intern: mut InternTable*, ty: TypeRef) -> Option<TypeRef> {
-        return OwnershipQuery::released_at_depth(arena, registry, intern, ty, 0);
+        mut asked: HashSet<TypeKey> = HashSet::new();
+        return OwnershipQuery::released_at_depth(arena, registry, intern, ty, 0, &asked);
     }
 
     /// True when a value of `ty` has no room to store an address, so it
@@ -613,13 +623,14 @@ type struct OwnershipQuery {
     /// answer false.
     static cannot_hold_address(arena: mut TypeArena*, registry: GenericRegistry*,
                                ty: TypeRef) -> boolean {
-        return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, ty, false, 0);
+        mut asked: HashSet<TypeKey> = HashSet::new();
+        return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, ty, false, 0, &asked);
     }
 
     /// The same, or with `but_text`, that every address it has room for is a
     /// `string`'s.
     private static cannot_hold_address_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
-                                        ty: TypeRef, but_text: boolean, depth: i32) -> boolean {
+                                        ty: TypeRef, but_text: boolean, depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         if (depth >= 32 || !ty.is_valid()) { return false; }
         const t: Type* = arena.lookup(ty);
         if (t == null) { return false; }
@@ -629,19 +640,20 @@ type struct OwnershipQuery {
             return true;
         }
         if (k == TypeKind::String) { return but_text; }
+        if (!asked.insert(ty.table_key())) { return true; }
         if (k == TypeKind::Array) {
-            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_array().element, but_text, depth + 1);
+            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_array().element, but_text, depth + 1, asked);
         }
         if (k == TypeKind::Optional) {
-            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_optional().wrapped, but_text, depth + 1);
+            return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, t.as_optional().wrapped, but_text, depth + 1, asked);
         }
         if (k == TypeKind::Tuple) {
-            return OwnershipQuery::no_part_can_hold_address(arena, registry, &t.as_tuple().elements, but_text, depth + 1);
+            return OwnershipQuery::no_part_can_hold_address(arena, registry, &t.as_tuple().elements, but_text, depth + 1, asked);
         }
         if (k == TypeKind::Struct) {
             const fields: &[FieldInfo] = &t.as_struct().fields;
             for (mut i: i64 = 0; i < fields.length(); i++) {
-                if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, fields[i].field_type, but_text, depth + 1)) {
+                if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, fields[i].field_type, but_text, depth + 1, asked)) {
                     return false;
                 }
             }
@@ -650,7 +662,7 @@ type struct OwnershipQuery {
         if (k == TypeKind::Enum) {
             const et: EnumType* = t.as_enum();
             for (mut i: i64 = 0; i < et.variants.length(); i++) {
-                if (!OwnershipQuery::no_part_can_hold_address(arena, registry, &et.variants[i].payload_types, but_text, depth + 1)) {
+                if (!OwnershipQuery::no_part_can_hold_address(arena, registry, &et.variants[i].payload_types, but_text, depth + 1, asked)) {
                     return false;
                 }
             }
@@ -659,11 +671,11 @@ type struct OwnershipQuery {
         if (k == TypeKind::InstantiatedType) {
             const inst: InstantiatedType* = t.as_instantiated();
             if (inst.has_resolved_type()) {
-                return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, inst.resolved_type, but_text, depth + 1);
+                return OwnershipQuery::cannot_hold_address_at_depth(arena, registry, inst.resolved_type, but_text, depth + 1, asked);
             }
             match (OwnershipQuery::instance_components(arena, registry, inst)) {
                 Option::Some(components) => {
-                    return OwnershipQuery::no_part_can_hold_address(arena, registry, &components, but_text, depth + 1);
+                    return OwnershipQuery::no_part_can_hold_address(arena, registry, &components, but_text, depth + 1, asked);
                 }
                 Option::None => { return false; }
             }
@@ -672,9 +684,9 @@ type struct OwnershipQuery {
     }
 
     private static no_part_can_hold_address(arena: mut TypeArena*, registry: GenericRegistry*,
-                                    parts: &[TypeRef], but_text: boolean, depth: i32) -> boolean {
+                                    parts: &[TypeRef], but_text: boolean, depth: i32, asked: mut &HashSet<TypeKey>) -> boolean {
         for (mut i: i64 = 0; i < parts.length(); i++) {
-            if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, parts[i], but_text, depth)) { return false; }
+            if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, parts[i], but_text, depth, asked)) { return false; }
         }
         return true;
     }
@@ -683,7 +695,8 @@ type struct OwnershipQuery {
     /// type `into`, or to what that leads to: a `string` leads to characters
     /// alone, so one never leads into a value that has none.
     static can_point_into(arena: mut TypeArena*, registry: GenericRegistry*, held: TypeRef, into: TypeRef) -> boolean {
-        if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, held, true, 0)) { return true; }
+        mut addressed: HashSet<TypeKey> = HashSet::new();
+        if (!OwnershipQuery::cannot_hold_address_at_depth(arena, registry, held, true, 0, &addressed)) { return true; }
         mut asked: [TypeRef] = [];
         return !OwnershipQuery::has_no_text(arena, registry, into, &asked);
     }
@@ -736,7 +749,7 @@ type struct OwnershipQuery {
 
     private static released_at_depth(arena: mut TypeArena*, registry: GenericRegistry*,
                                intern: mut InternTable*, ty: TypeRef,
-                               depth: i32) -> Option<TypeRef> {
+                               depth: i32, asked: mut &HashSet<TypeKey>) -> Option<TypeRef> {
         if (depth >= 32) { return Option::None; }
         if (arena == null) { return Option::None; }
         const t: Type* = arena.lookup(ty);
@@ -753,6 +766,8 @@ type struct OwnershipQuery {
             return Option::None;
         }
 
+        if (!asked.insert(ty.table_key())) { return Option::None; }
+
         // Self-contained: the parts are not asked.
         if (OwnershipQuery::releases_itself(arena, registry, intern, ty)) {
             return Option::Some(ty);
@@ -762,17 +777,17 @@ type struct OwnershipQuery {
             const at: ArrayType* = t.as_array();
             // A fixed array `[E; N]` drops if its element does.
             return OwnershipQuery::released_at_depth(arena, registry, intern,
-                                                       at.element, depth + 1);
+                                                       at.element, depth + 1, asked);
         }
         if (k == TypeKind::Optional) {
             const ot: OptionalType* = t.as_optional();
             return OwnershipQuery::released_at_depth(arena, registry, intern,
-                                                       ot.wrapped, depth + 1);
+                                                       ot.wrapped, depth + 1, asked);
         }
         if (k == TypeKind::Tuple) {
             const tt: TupleType* = t.as_tuple();
             return OwnershipQuery::released_in_any(arena, registry, intern,
-                                                  tt.elements, depth + 1);
+                                                  tt.elements, depth + 1, asked);
         }
         if (k == TypeKind::Struct) {
             const st: StructType* = t.as_struct();
@@ -783,29 +798,29 @@ type struct OwnershipQuery {
                 return Option::None;
             }
             return OwnershipQuery::released_in_fields(arena, registry, intern,
-                                                        st.fields, depth + 1);
+                                                        st.fields, depth + 1, asked);
         }
         if (k == TypeKind::Enum) {
             const et: EnumType* = t.as_enum();
             return OwnershipQuery::released_in_variants(arena, registry, intern,
-                                                          et.variants, depth + 1);
+                                                          et.variants, depth + 1, asked);
         }
         if (k == TypeKind::TypeAlias) {
             const al: TypeAliasType* = t.as_alias();
             if (!al.target.is_valid()) { return Option::None; }
             return OwnershipQuery::released_at_depth(arena, registry, intern,
-                                                       al.target, depth + 1);
+                                                       al.target, depth + 1, asked);
         }
         if (k == TypeKind::InstantiatedType) {
             const inst: InstantiatedType* = t.as_instantiated();
             if (inst.has_resolved_type()) {
                 return OwnershipQuery::released_at_depth(arena, registry, intern,
-                                                           inst.resolved_type, depth + 1);
+                                                           inst.resolved_type, depth + 1, asked);
             }
             if (OwnershipQuery::instance_of_union(registry, inst)) { return Option::None; }
             match (OwnershipQuery::instance_components(arena, registry, inst)) {
                 Option::Some(components) => {
-                    return OwnershipQuery::released_in_any(arena, registry, intern, &components, depth + 1);
+                    return OwnershipQuery::released_in_any(arena, registry, intern, &components, depth + 1, asked);
                 }
                 Option::None => { return Option::None; }
             }
@@ -818,10 +833,10 @@ type struct OwnershipQuery {
     /// The first part to release among values of the types `tys`.
     private static released_in_any(arena: mut TypeArena*, registry: GenericRegistry*,
                           intern: mut InternTable*, tys: &[TypeRef],
-                          depth: i32) -> Option<TypeRef> {
+                          depth: i32, asked: mut &HashSet<TypeKey>) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < tys.length(); i++) {
             const part: Option<TypeRef> = OwnershipQuery::released_at_depth(arena, registry, intern,
-                                                    tys[i], depth);
+                                                    tys[i], depth, asked);
             if (part.is_some()) { return part; }
         }
         return Option::None;
@@ -830,10 +845,10 @@ type struct OwnershipQuery {
     /// The first part to release among `fields`.
     private static released_in_fields(arena: mut TypeArena*, registry: GenericRegistry*,
                                 intern: mut InternTable*, fields: &[FieldInfo],
-                                depth: i32) -> Option<TypeRef> {
+                                depth: i32, asked: mut &HashSet<TypeKey>) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < fields.length(); i++) {
             const part: Option<TypeRef> = OwnershipQuery::released_at_depth(arena, registry, intern,
-                                                    fields[i].field_type, depth);
+                                                    fields[i].field_type, depth, asked);
             if (part.is_some()) { return part; }
         }
         return Option::None;
@@ -842,10 +857,10 @@ type struct OwnershipQuery {
     /// The first part to release among what `variants` hold.
     private static released_in_variants(arena: mut TypeArena*, registry: GenericRegistry*,
                                   intern: mut InternTable*, variants: &[EnumVariantInfo],
-                                  depth: i32) -> Option<TypeRef> {
+                                  depth: i32, asked: mut &HashSet<TypeKey>) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < variants.length(); i++) {
             const part: Option<TypeRef> = OwnershipQuery::released_in_any(arena, registry, intern,
-                                               variants[i].payload_types, depth);
+                                               variants[i].payload_types, depth, asked);
             if (part.is_some()) { return part; }
         }
         return Option::None;

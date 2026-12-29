@@ -14,14 +14,14 @@
 
 namespace compiler::types::layouts;
 
-import compiler::diag::{ Diagnostic, ErrorCode };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::names::{ QualifiedName };
 import compiler::types::{
-    ArrayType, EnumType, EnumVariantInfo, InstantiatedType, OptionalType, StructType, TupleType, Type, TypeAliasType, TypeArena, TypeKind, TypeRef,
+    ArrayType, EnumType, EnumVariantInfo, InstantiatedType, OptionalType, StructType, TupleType, Type, TypeAliasType, TypeArena, TypeKind, TypeKey, TypeRef,
 };
 import compiler::utils::{ Log, LogArea, LogLevel };
-import std::collections::str::{ Str };
+import std::collections::hashset::{ HashSet };
+import std::core::intrinsics;
 import std::fmt;
 import std::math;
 
@@ -31,7 +31,7 @@ const ENUM_TAG_ALIGN: u64 = 4;
 
 type struct TypeLayouts {
     /// Lay out every type added to the arena since this last ran, then refuse
-    /// a struct among them that contains itself by value and report a type
+    /// those among them that hold themselves by value and report a type
     /// whose member does not resolve.  What is laid out or refused already
     /// does not depend on a type added later.  A future whose fields are not
     /// known is left, as is a type that waits for an attribute, and what holds
@@ -98,63 +98,106 @@ type struct TypeLayouts {
         arena.mark_lowered();
     }
 
-    /// Refuse (E0236) each struct of the arena from `first` on that contains
-    /// itself by value, whose layout therefore never settled.
+    /// Refuse (E0236) each type of the arena from `first` on whose values hold one
+    /// another by value without end, and so have no size: `struct Node { next: Node; }`,
+    /// where `next: Node*` has one.
     static refuse_endless_types(ctx: mut CompilationContext*, first: i64) -> void {
-        const arena: TypeArena* = ctx.type_arena;
-        // Reject infinitely-sized recursive value types.  Any struct
-        // the fixpoint could not settle which contains itself by value
-        // (directly or transitively, through non-pointer fields) has no
-        // finite size; the front end otherwise accepted it and left it at
-        // size 0, miscompiling downstream.  Pointer/reference fields break
-        // the chain, so `struct Node { next: Node* }` stays legal.
-        for (mut ri: i64 = first; ri < arena.type_count(); ri++) {
-            if (arena.types[ri] != null) { TypeLayouts::refuse_endless(ctx, arena.types[ri]); }
-        }
+        const every: [TypeRef] = ctx.type_arena.every_type();
+        for (mut i: i64 = first; i < every.length(); i++) { TypeLayouts::refuse_endless(ctx, every[i]); }
     }
 
-    /// `refuse_endless_types`, of the type `rty`: whether it is refused.
-    static refuse_endless(ctx: mut CompilationContext*, rty: Type*) -> boolean {
-        if (rty.kind != TypeKind::Struct || TypeLayouts::layout_settled(rty)
-                || !TypeLayouts::reaches_by_value(ctx.type_arena, rty, rty.id, 0)) { return false; }
-        const tname: string = rty.as_struct().display_name();
+    /// `refuse_endless_types`, of `judged`: whether it is refused.  Types that hold one
+    /// another are one mistake, said of the same one of them whichever is judged.
+    static refuse_endless(ctx: mut CompilationContext*, judged: TypeRef) -> boolean {
+        const arena: TypeArena* = ctx.type_arena;
+        mut cycle: [TypeRef] = TypeLayouts::cycle_of(arena, judged);
+        if (cycle.is_empty()) { return false; }
+        const said_of: TypeRef = TypeLayouts::declared_among(ctx, &cycle)[0];
+        cycle = TypeLayouts::cycle_of(arena, said_of);
+        const declared: [TypeRef] = TypeLayouts::declared_among(ctx, &cycle);
         mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0236_RECURSIVE_TYPE,
-            fmt::format("recursive type `%s` has infinite size", tname));
-        const leaf: Str = QualifiedName::leaf_of(tname);
-        // An attribute may have given the field, so the declaration need not show it.
-        const struct_: StructType* = rty.as_struct();
-        for (field in struct_.fields.iter()) {
-            if (!TypeLayouts::by_value_child_reaches(ctx.type_arena, field.field_type, rty.id, 0)) { continue; }
-            diag = diag.at_with_label(struct_.declared_at, f"its field `{field.display_name(ctx.intern_table)}` holds {Diagnostic::article(leaf.to_string().into_raw())} `{leaf}` by value");
-            break;
+            ErrorCode::E0236_RECURSIVE_TYPE, f"recursive type `{arena.resolve_display_name(said_of)}` has infinite size");
+        mut at: i64 = 0;
+        for (mut i: i64 = 0; i < declared.length(); i++) {
+            const holder: TypeRef = declared[i];
+            const held: TypeRef = declared[(i + 1) % declared.length()];
+            while (cycle[at] != holder) { at++; }
+            const within: TypeRef = cycle[(at + 1) % cycle.length()];
+            const span: SourceSpan = ctx.defs.span_of(ctx.decl_index.def_of(holder, arena));
+            const place: string = TypeLayouts::place_of(ctx, holder, within);
+            const holds: String = f"holds {TypeLayouts::shown(ctx, held)} by value" + if (within == held) { String::new() } else { f", in {TypeLayouts::shown(ctx, within)}" };
+            diag = if (i == 0) { diag.at_with_label(span, f"its {place} {holds}") }
+                else { diag.with_note_at(f"the {place} of `{ctx.type_resolver.message_display(holder)}` {holds}", span) };
         }
-        diag = diag.help_with_example(
-            "break the cycle with a pointer or `Box` indirection (store the self-referential field behind a `*`)",
-            f"type struct {leaf} {{\n    next: {leaf}*;\n    ...\n}}");
-        ctx.emit_diagnostic(diag);
+        const held: string = ctx.type_resolver.message_display(declared[1 % declared.length()]);
+        ctx.emit_diagnostic(diag.help(f"a pointer has a size of its own: hold `{held}*` or `Box<{held}>` there"));
         return true;
     }
 
-    /// Resolve `ty` past type aliases and instantiated-type wrappers to the
-    /// underlying concrete type.  Depth-guarded against malformed chains.
-    static lowering_resolve_concrete(arena: TypeArena*, ty: Type*) -> Type* {
-        mut c: Type* = ty;
-        mut d: i32 = 0;
-        while (c != null && d < 16) {
-            if (c.kind == TypeKind::TypeAlias) {
-                const al: TypeAliasType* = c.as_alias();
-                if (al.has_target()) { c = arena.lookup(al.target); d += 1; continue; }
-                return c;
+    /// `ty` for a message, after its article.
+    private static shown(ctx: CompilationContext*, ty: TypeRef) -> String {
+        const name: string = ctx.type_resolver.message_display(ty);
+        return f"{Diagnostic::article(name)} `{name}`";
+    }
+
+    /// The field or the variant of `holder` that holds `held` by value.  An attribute
+    /// may have given it, so the declaration need not show it.
+    private static place_of(ctx: CompilationContext*, holder: TypeRef, held: TypeRef) -> string {
+        const arena: TypeArena* = ctx.type_arena;
+        const of: Type* = arena.lookup(holder);
+        if (of.kind == TypeKind::Struct) {
+            for (field in of.as_struct().fields.iter()) {
+                if (arena.concrete(field.field_type) == held) { return f"field `{field.display_name(ctx.intern_table)}`".into_raw(); }
             }
-            if (c.kind == TypeKind::InstantiatedType) {
-                const it: InstantiatedType* = c.as_instantiated();
-                if (it.has_resolved_type()) { c = arena.lookup(it.resolved_type); d += 1; continue; }
-                return c;
-            }
-            return c;
         }
-        return c;
+        if (of.kind == TypeKind::Enum) {
+            for (variant in of.as_enum().variants.iterate_references()) {
+                if (variant.payload_types.iter().any((ty: TypeRef) -> boolean { return arena.concrete(ty) == held; })) {
+                    return f"variant `{variant.display_name(ctx.intern_table)}`".into_raw();
+                }
+            }
+        }
+        panic("a type that holds another by value has no place for it", intrinsics::location());
+    }
+
+    /// Those of `cycle` that a message names, in its order from the one made first: the
+    /// types declared as they are, or in a cycle of instances alone, those.  A tuple or
+    /// an instance beside a declared type is what that one is written with.
+    private static declared_among(ctx: CompilationContext*, cycle: &[TypeRef]) -> [TypeRef] {
+        const arena: TypeArena* = ctx.type_arena;
+        mut declared: [TypeRef] = cycle.iter().filter((ty: &TypeRef) -> boolean { return ctx.decl_index.registered_def(*ty).is_valid() && !arena.inst_generic_base(*ty).is_valid(); }).collect();
+        if (declared.is_empty()) { declared = cycle.iter().filter((ty: &TypeRef) -> boolean { return arena.inst_generic_base(*ty).is_valid(); }).collect(); }
+        mut first: i64 = 0;
+        for (mut i: i64 = 1; i < declared.length(); i++) { if (declared[i].key() < declared[first].key()) { first = i; } }
+        mut ordered: [TypeRef] = [];
+        for (mut i: i64 = 0; i < declared.length(); i++) { ordered.push(declared[(first + i) % declared.length()]); }
+        return ordered;
+    }
+
+    /// The types from `start` back to it, each held by value in the one before it and
+    /// `start` in the last; none when no value of `start` holds another.  A type that
+    /// has its layout holds none that has not.
+    private static cycle_of(arena: TypeArena*, start: TypeRef) -> [TypeRef] {
+        const from: TypeRef = arena.concrete(start);
+        mut reached: [TypeRef] = [from];
+        mut holders: [i64] = [0];
+        mut seen: HashSet<TypeKey> = HashSet::new();
+        for (mut i: i64 = 0; i < reached.length(); i++) {
+            const holder: Type* = arena.lookup(reached[i]);
+            if (TypeLayouts::layout_settled(holder)) { continue; }
+            for (held in TypeLayouts::held_by(holder).iter()) {
+                const each: TypeRef = arena.concrete(held);
+                if (each == from) {
+                    mut cycle: [TypeRef] = [];
+                    for (mut k: i64 = i; k > 0; k = holders[k]) { cycle.push(reached[k]); }
+                    cycle.push(from);
+                    cycle.reverse();
+                    return cycle;
+                }
+                if (seen.insert(each.table_key())) { reached.push(each); holders.push(i); }
+            }
+        }
+        return [];
     }
 
     /// The types a value of `t` holds by value.
@@ -179,54 +222,6 @@ type struct TypeLayouts {
         for (held in TypeLayouts::held_by(ty).iter()) {
             const each: Type* = arena.lookup(arena.concrete(held));
             if (each != null && each.is_wide_reference() && arena.kind_of(arena.concrete(each.as_reference().referent)) == TypeKind::InstantiatedType) { return true; }
-        }
-        return false;
-    }
-
-    /// Follow one by-value child type-ref.  If the child concretely *is*
-    /// `target_id`, that closes a containment cycle; otherwise recurse when
-    /// the child is another by-value aggregate.  Pointer / reference children
-    /// break the chain (a pointer to a type is finite-size).
-    static by_value_child_reaches(arena: TypeArena*, child_ref: TypeRef,
-                                    target_id: u64, depth: i32) -> boolean {
-        const child: Type* = TypeLayouts::lowering_resolve_concrete(arena, arena.lookup(child_ref));
-        if (child == null) { return false; }
-        if (child.kind == TypeKind::Pointer || child.kind == TypeKind::Reference) {
-            return false;
-        }
-        if (child.id == target_id) { return true; }
-        return TypeLayouts::reaches_by_value(arena, child, target_id, depth + 1);
-    }
-
-    /// True if `target_id` is reachable from `container` through by-value
-    /// containment (struct fields, tuple elements, fixed-array
-    /// elements).  Detects infinitely-sized recursive value types.  Depth
-    /// guarded so a cyclic graph terminates even before the target is found.
-    static reaches_by_value(arena: TypeArena*, container: Type*,
-                              target_id: u64, depth: i32) -> boolean {
-        if (container == null || depth > 128) { return false; }
-
-        if (container.kind == TypeKind::Struct) {
-            const st: StructType* = container.as_struct();
-            for (mut i: i64 = 0; i < st.fields.length(); i++) {
-                if (TypeLayouts::by_value_child_reaches(arena, st.fields[i].field_type, target_id, depth)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (container.kind == TypeKind::Tuple) {
-            const tt: TupleType* = container.as_tuple();
-            for (mut i: i64 = 0; i < tt.elements.length(); i++) {
-                if (TypeLayouts::by_value_child_reaches(arena, tt.elements[i], target_id, depth)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (container.kind == TypeKind::Array) {
-            const at: ArrayType* = container.as_array();
-            return TypeLayouts::by_value_child_reaches(arena, at.element, target_id, depth);
         }
         return false;
     }

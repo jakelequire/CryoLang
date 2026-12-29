@@ -3629,6 +3629,13 @@ type struct Point {
 }
 ```
 
+A value has a size, so neither a struct nor an enum may hold itself by value (`E0236`), whatever the value lies in: another type of the program, a tuple, an array or an `Option`. Hold it behind an address, which has a size of its own:
+
+```cryo
+type struct Node { value: int; next: Node?; }        // E0236: an `Option<Node>` holds a `Node`
+type struct Link { value: int; next: Box<Link>?; }   // fine
+```
+
 ### 8.2 Fields and Visibility
 
 Struct fields are **public by default** - readable and writable wherever the struct itself is visible. Restrict a field with `private`; a private field is then accessible only from the **module that declares the struct** (enforced as `E0353`). Calling a function-typed field, `h.run(1)`, reads it, so a private one is refused outside that module as reading it is. Which module code is in is the module whose file it is written in, not the type it belongs to: a free function beside the struct may read the field, and an `implement` block written in another module may not, however it names the type. Visibility blocks group fields that share an access level:
