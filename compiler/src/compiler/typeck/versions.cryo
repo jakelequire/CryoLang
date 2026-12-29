@@ -20,9 +20,12 @@ namespace compiler::typeck::versions;
 
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ SourceSpan, UsedVersion };
-import compiler::hir::{ HirGenerated, HirGenericParameter, HirOwner, HirProgram, OwnerId };
-import compiler::typeck::{ BodyChecker, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstanceParts, InstantiationDepth };
-import compiler::types::{ ResolutionContext, TypeArena, TypeRef, TypeSubstitution };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirGenerated, HirGenericParameter, HirOwner, HirProgram, OwnerId };
+import compiler::names::{ SymbolStr };
+import compiler::typeck::{
+    BodyChecker, CodeQuestions, CodeValue, CompilationContext, FunctionPiece, INSTANTIATION_DEPTH_LIMIT, InstanceParts, InstantiationDepth, StructShape,
+};
+import compiler::types::{ EnumVariantInfo, ResolutionContext, TemplateEntry, TypeArena, TypeRef, TypeSubstitution };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
@@ -170,7 +173,19 @@ implement struct BodyChecker {
     /// `form` of it that takes closures, is checked once for each set of types it is
     /// used with.
     static has_versions(ctx: CompilationContext*, program: &HirProgram, owner: &HirOwner, form: Option<u32>) -> boolean {
-        return ctx.versions.is_reading(owner.id) || (owner.runs_code && owner.version_of.is_none() && (form.is_some() || program.has_type_parameters(owner.id)));
+        if (ctx.versions.is_reading(owner.id)) { return true; }
+        return owner.version_of.is_none() && (form.is_some() || program.has_type_parameters(owner.id)) && (owner.runs_code || BodyChecker::asks_of_pieces(ctx, owner));
+    }
+
+    /// Whether the function `owner`, which a macro or an attribute made, names a piece of
+    /// the program that its code was given: what that says is asked while compiling.
+    private static asks_of_pieces(ctx: CompilationContext*, owner: &HirOwner) -> boolean {
+        return owner.runs.iterate_references().any((run: &HirExpressionId) -> boolean {
+            return match (&owner.expression(*run).kind) {
+                HirExpressionKind::Captured(value) => { ctx.type_arena.holds_code(ctx.code_values.captured[value.index as i64].held) }
+                _                                  => { false }
+            };
+        });
     }
 
     /// Whether the function `owner` may be found to have versions by its check.
@@ -270,6 +285,77 @@ implement struct BodyChecker {
             Option::Some(version) if (t.is_valid()) => { this.ctx.type_arena.concrete(this.ctx.type_resolver.apply_reduced(&version.bindings, t)) }
             _                                       => { t }
         };
+    }
+
+    /// Whether the body being checked is for one set of types: a version, or a method of
+    /// a generic type at arguments that are written.
+    is_for_types(&this) -> boolean { return this.version.is_some() || this.ctx.type_arena.is_whole_instance(this.scope.this_type); }
+
+    /// The number of the piece `number` of this program as the body being checked has
+    /// it: a generic type is there what its type parameters make it, and its fields,
+    /// its variants and its methods are that type's.  `number` itself where nothing
+    /// of the piece depends on them.
+    piece_here(&this, number: u64) -> u64 {
+        if (!this.is_for_types()) { return number; }
+        const here: CodeValue = match (this.ctx.code_values.at(number)) {
+            Option::Some(CodeValue::Type(held))                  => {
+                const known: TypeRef = this.in_version(held);
+                if (known == held) { return number; }
+                CodeValue::Type(known)
+            }
+            Option::Some(CodeValue::Declared(declared, seen))    => {
+                const known: TypeRef = this.declared_here(declared);
+                if (known == declared) { return number; }
+                // What the type was before an attribute replaced it is given the same.
+                const before: TypeRef = if (seen == declared) { known } else { this.ctx.type_arena.create_instantiation(seen, &this.ctx.type_arena.inst_type_args(known)) };
+                CodeValue::Declared(known, before)
+            }
+            Option::Some(CodeValue::Field(owner, position))      => {
+                const known: TypeRef = this.declared_here(owner);
+                if (known == owner) { return number; }
+                // A type whose parts depend on what it is given may have others before it.
+                const name: SymbolStr = StructShape::of(this.ctx, owner).unwrap().fields[position].decl_name().spelling();
+                CodeValue::Field(known, StructShape::of(this.ctx, known).unwrap().position(name))
+            }
+            Option::Some(CodeValue::Variant(owner, position))    => {
+                const known: TypeRef = this.declared_here(owner);
+                if (known == owner) { return number; }
+                const questions: CodeQuestions = CodeQuestions { ctx: this.ctx };
+                const name: SymbolStr = questions.variants_in(owner)[position].decl_name().spelling();
+                CodeValue::Variant(known, questions.variants_in(known).iterate_references().position((each: &EnumVariantInfo) -> boolean { return each.decl_name().spelling() == name; }).unwrap())
+            }
+            Option::Some(CodeValue::Function(piece))             => { CodeValue::Function(this.function_here(&piece)) }
+            Option::Some(CodeValue::Parameter(piece, position))  => { CodeValue::Parameter(this.function_here(&piece), position) }
+            Option::Some(CodeValue::Row(pieces))                 => {
+                mut known: [u64] = [];
+                for (mut i: i64 = 0; i < pieces.length(); i++) { known.push(this.piece_here(pieces[i])); }
+                CodeValue::Row(known)
+            }
+            _                                                    => { return number; }
+        };
+        return this.ctx.code_values.held(here);
+    }
+
+    /// `declared`, a type that an item declares, with the arguments it has in the body
+    /// being checked; itself where the body does not say them.
+    private declared_here(&this, declared: TypeRef) -> TypeRef {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(declared);
+        if (template == null) { return declared; }
+        const own: TypeRef = this.scope.this_type;
+        if (this.ctx.type_arena.is_whole_instance(own) && this.ctx.type_arena.inst_generic_base(own) == declared) { return own; }
+        const given: TypeRef = this.in_version(this.ctx.type_arena.create_instantiation(declared, &template.param_types));
+        return if (this.ctx.type_arena.contains_generic_param(given)) { declared } else { given };
+    }
+
+    /// `piece` as the body being checked has it.
+    private function_here(&this, piece: &FunctionPiece) -> FunctionPiece {
+        mut here: FunctionPiece = piece.copied();
+        here.had_by = this.declared_here(piece.owner);
+        match (this.version) {
+            Option::Some(version) => { here.given = version.bindings.copied(); }
+            Option::None          => { }
+        }
+        return here;
     }
 
     /// What the body of `version` is read in: every type parameter that may be

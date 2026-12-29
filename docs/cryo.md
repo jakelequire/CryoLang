@@ -1740,6 +1740,26 @@ A method's receiver is its first parameter, named `this`. `type_parameters` are 
 
 A generic type may be asked about before it is given anything, as `#type Pair`. Its `arguments` are then its own parameters, `implements` says whether it has the trait whatever it is given, and as what `is` takes, it stands for all that is made from it: `#type Pair<i32, i64>` answers `is(Pair)` with `true`. It has no `size`, and its fields no `offset`, since those depend on what it is given (`E0650`); `#type Pair<i32, i64>` has both.
 
+The same goes for a type that is written with a type parameter, as the `type` of a field `first: A` is: a question whose answer depends on what `A` is given has none before that (`E0650`), be it its `size`, whether it `is(i32)` or `implements(Copy)`, or which fields it has. Whatever is the same for every type is answered: `Array<A>` is no `i32`. In the body of a function or a method, code that runs while compiling is made for each set of types that the function is used with, and is answered there for the types it has:
+
+```cryo
+type struct Pair<A, B> {
+    first: A;
+    second: B;
+    numbers(&this) -> i32 {
+        mut count: i32 = 0;
+        #for (field in fields_of(This)) { #if (field.type.is(i32)) { count += 1; } }
+        return count;
+    }
+}
+
+function main() -> i32 {
+    const one: Pair<i32, string> = Pair::<i32, string> { first: 1, second: "b" };
+    const two: Pair<i32, i32> = Pair::<i32, i32> { first: 1, second: 2 };
+    return one.numbers() + two.numbers() - 3;
+}
+```
+
 None of it is there when the program runs. A function that asks about the program or holds a piece of it is no part of the program built, so code that runs in the program can only call it with `#`, and a global that asks is refused as well (`E0653`); so is a trait's method that asks, unless its parameters or result are pieces of the program, since a program may call it through the trait. A `const` that names a piece already known while compiling, such as `const kind = field.type;` in a `#for`, holds none: the program has no variable for it, and what is asked of it is answered in its place. In a build for another machine the answers are those of the program being built: its fields, their offsets and its sizes.
 
 **Looking at code.** In a macro, the name of a parameter that is given code is that code as a value, where `$name` pastes it. It may be asked how it is written and what it is made of, handed to a function that `#` runs, and each part of it may be pasted:
@@ -7303,6 +7323,35 @@ function main() -> i32 {
 ```
 
 **What it is written on.** `#struct`, `#union`, `#enum`, `#function`, `#field` or `#variant`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union, and a `#variant` one of an enum. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
+
+**On a generic type.** What an attribute adds is declared once for the generic type, so what decides which declarations and which members there are cannot ask what a type parameter is given (`E0650`). In the bodies that it adds, `target` is the type with what it is given, and so are its fields, its variants and its methods:
+
+```cryo
+import std::fmt;
+
+/// Gives a type a method that says how each of its fields is typed.
+macro ![described] on target: #struct {
+    implement struct $target {
+        describe(&this) -> void {
+            #for (field in target.fields) {
+                #if (field.type.implements(Copy)) { fmt::println(f"{field.name}: {field.type.text()}, copied"); }
+                #else { fmt::println(f"{field.name}: {field.type.text()}"); }
+            }
+        }
+    }
+}
+
+![described]
+type struct Held<T> { item: T; count: i32; }
+
+function main() -> i32 {
+    Held::<i64> { item: 6, count: 1 }.describe();       // item: i64, copied; count: i32, copied
+    Held::<[i32]> { item: [6], count: 1 }.describe();   // item: Array<i32>; count: i32, copied
+    return 0;
+}
+```
+
+The same holds for the body that an attribute gives a generic function: `target.parameters[0].type` is there what the function is used with.
 
 **What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field, a variant or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
 
