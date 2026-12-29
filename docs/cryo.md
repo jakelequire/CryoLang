@@ -1470,7 +1470,7 @@ const SIZES: [i32; 3] = [1, #if (POINTER_BITS == 64) { 8, 16 } #else { 4, 8 }];
 function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i32 - 5; }
 ```
 
-An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array and the arguments of a call, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
+An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array, the arguments of a call and the fields of a struct literal, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
 
 A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function, and they run in their place among the other tests of the file. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
 
@@ -2151,6 +2151,34 @@ function main() -> i32 {
 A name that is put together stands wherever a declaration writes one: as the name of a function, a constant, a global, a type, a trait or a macro, of a parameter's or a field's type, of what an `implement` block is for, and of a trait. A word of the language is such a name only where a written one may be: a member may be called `type`, and a constant may not (`E0111`). In a declaration a type may be named by a text too, as `($name + "_left")` is one. `$T` is the type itself, and an `implement` block for it is written as one for that type is, with `struct`, `enum` or `union` before one that is declared so.
 
 All that a pass declares may be used by the whole file, above and below, by the other passes and by every file that imports it, and what is written in the declaration, the bodies of its functions included, reads the item of its pass. A name that is the same in two passes is declared twice, and is refused as two such declarations are (`E0205`, `E0206`, `E0207`, `E0308`). The items may be other `#for`s and `#if`s, decided in each pass, and `import`s, whose paths and names a pass may put together ([section 13.3](#133-imports)). What a `#for` goes through may call the program's own functions and read its constants, as the condition of an `#if` there may, and not what the `#for` itself declares. An error in what a pass declares says which pass it is.
+
+**Repeating the fields of a literal.** A `#for` among the fields of a struct literal gives one for each item, so a value of a type can be made whatever its fields are. An `#if` in it leaves some to their defaults:
+
+```cryo
+type struct Settings { width: i32; height: i32; depth: i32 = 24; }
+
+macro ![scaled] on target: #struct {
+    implement struct $target {
+        scaled(&this, by: i32) -> $target {
+            return $target { #for (field in target.fields) { #if (!field.has_default()) { $field: this.$field * by } } };
+        }
+    }
+}
+
+![scaled]
+type struct Window { width: i32; height: i32; border: i32 = 1; }
+
+function square<T>(side: i32) -> T {
+    return T { #for (field in fields_of(T)) { $field: side } };
+}
+
+function main() -> i32 {
+    const window: Window = Window { width: 2, height: 3, border: 9 }.scaled(10);     // 20, 30, 1
+    return window.width + window.height + window.border - square::<Settings>(17).depth * 3;
+}
+```
+
+No `,` is needed after such a `#for` or `#if`. A macro's call gives no fields (`E0111`): it gives the value of one, `width: size!()`, or the whole literal.
 
 **Repeating members.** A `#for` stands among the members of a type, a trait, an `implement` block or an `extern` block too, and leaves there what its braces hold once for each item:
 
@@ -3843,6 +3871,8 @@ type struct Point { x: int; y: int; }
 
 const p: Point = Point { y: 20, x: 10 };
 ```
+
+An `#if` or a `#for` among the fields gives those in its braces, and `$` inserts the name of one ([section 3.4](#34-repeating-code)). The fields that are given are held to the same rules: each once, each declared, and every one that has no default.
 
 ### 8.6 Generic Structs
 

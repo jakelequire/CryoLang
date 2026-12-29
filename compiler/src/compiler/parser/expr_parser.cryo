@@ -1283,9 +1283,9 @@ implement struct Parser {
         if (this.peek_at(1).kind == TokenType::RBrace) {
             return true;
         }
-        // Nothing else that begins with a name has a block, so a form there is
-        // meant to give fields.
-        if (this.is_field_form(1)) { return true; }
+        // Nothing else that begins with a name has a block, so what chooses or
+        // repeats code there is meant to give fields, and so is a macro's call.
+        if (this.is_form(1) || this.is_unmarked_field_form(1) || this.is_macro_call(1)) { return true; }
         // A keyword can name a field (`type: 1`), so it opens a literal too.
         // Only the `keyword :` form: a keyword binds no local, so the
         // shorthand below could never refer to one, and leaving it out keeps
@@ -1303,16 +1303,15 @@ implement struct Parser {
         return (this.peek_at(at).kind == TokenType::Hash && (word == TokenType::KwFor || word == TokenType::KwIf)) || this.is_macro_call(at);
     }
 
-    /// Refuse the form or the macro's call at the cursor, among the fields of a
-    /// struct literal, and go on at the end of the literal.
-    private refuse_field_form(mut &this) -> void {
+    /// Refuse the macro's call at the cursor, among the fields of a struct literal, and
+    /// go on at the end of the literal.
+    private refuse_field_macro(mut &this) -> void {
         const start: Token = this.current();
-        const gives: string = if (start.kind == TokenType::Hash) { f"`#{this.peek_at(1).lexeme}`".into_raw() } else { "a macro" };
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{gives} gives no fields of a struct literal");
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a macro gives no fields of a struct literal");
         refusal = refusal.at_with_label(this.span_from_token(start), "a field and its value stand here");
         refusal = refusal.help_with_example(
-            "make the value first, where each field left out has a default, and set its fields in the form after it",
-            "mut made = Name { };\n#for (field in fields_of(Name)) { made.($field.name) = 1; }");
+            "a macro can give the value of one field, `name: a_macro!()`, or the whole literal; to give several fields, write `#for` or `#if` here",
+            "Name { #for (field in fields_of(Name)) { $field: a_macro!() } }");
         this.error_count += 1;
         this.ctx.diagnostics.emit(refusal);
         mut depth: i64 = 0;
@@ -1321,6 +1320,34 @@ implement struct Parser {
             if (this.check(TokenType::RBrace)) { depth -= 1; }
             this.advance();
         }
+    }
+
+    /// Parse the fields that a struct literal, or a form among its fields, gives, up to
+    /// the `}`.
+    parse_fields_given(mut &this) -> [FieldInit] {
+        mut fields: [FieldInit] = [];
+        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
+            if (this.at_form() || this.is_unmarked_field_form(0)) {
+                const form: ExpressionNode* = (if (this.at_form()) { this.parse_form_entry(ListKind::Fields) } else { this.parse_unmarked_field_form() }).as_expr();
+                fields.push(FieldInit { field_name: WrittenName::spelled(SymbolStr::empty()), name_span: form.span, value: form, span: form.span });
+                this.match_tok(TokenType::Comma);
+                continue;
+            }
+            if (this.is_macro_call(0)) {
+                this.refuse_field_macro();
+                break;
+            }
+            // A field may be named by a keyword (`type: 1`), because a bound C
+            // struct's member names are not the language's to choose.  Inside
+            // a literal body the token is unambiguously a field name, which is
+            // the same reason `.` and `::` already accept one.
+            const field: ReadName = this.read_member_name_or_code("field name");
+            // Shorthand field init: { field } is sugar for { field: field }
+            const value: ExpressionNode* = if (this.match_tok(TokenType::Colon)) { this.parse_expression() } else { ExpressionNode::named(this.read_again(&field.name), field.span) };
+            fields.push(FieldInit { field_name: field.name, name_span: field.span, value: value, span: this.span_from(field.token) });
+            if (!this.match_tok(TokenType::Comma)) { break; }
+        }
+        return fields;
     }
 
     /// Parse the body of a struct literal after the name and optional generic args.
@@ -1333,40 +1360,7 @@ implement struct Parser {
 
         this.consume(TokenType::LBrace, "`{`");
 
-        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
-            if (this.is_field_form(0)) {
-                this.refuse_field_form();
-                break;
-            }
-            // A field may be named by a keyword (`type: 1`), because a bound C
-            // struct's member names are not the language's to choose.  Inside
-            // a literal body the token is unambiguously a field name, which is
-            // the same reason `.` and `::` already accept one.
-            const field: ReadName = this.read_member_name("field name", InsertedPart::Member);
-
-            // Shorthand field init: { field } is sugar for { field: field }
-            mut value: mut ExpressionNode* = null;
-            if (this.check(TokenType::Colon)) {
-                this.advance(); // consume ':'
-                value = this.parse_expression();
-            } else {
-                // Shorthand: an expression that is the same name
-                value = ExpressionNode::named(this.read_again(&field.name), field.span);
-            }
-
-            const field_span: SourceSpan = this.span_from(field.token);
-            const init: FieldInit = FieldInit {
-                field_name: field.name,
-                value:      value,
-                span:        field_span,
-            };
-            lit.add_field_init(init);
-
-            if (!this.match_tok(TokenType::Comma)) {
-                break;
-            }
-        }
-
+        for (field in this.parse_fields_given()) { lit.add_field_init(field); }
         this.consume(TokenType::RBrace, "`}`");
         lit_e.span = this.span_from(start);
         return lit_e;
@@ -1837,8 +1831,6 @@ implement struct Parser {
             // holds, which is written with the type's arguments; the `new`
             // has none of its own, so each argument is one node.
             node.struct_init = this.parse_struct_literal_body(path.leading(path.length()), gen_args, start);
-            new_e.span = this.span_from_token(start);
-            return new_e;
         } else if (this.check(TokenType::LSquare)) {
             // Array allocation: new Type[size]
             node.set_generic_args(gen_args);

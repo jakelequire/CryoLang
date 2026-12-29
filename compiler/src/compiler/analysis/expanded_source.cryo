@@ -17,7 +17,7 @@ import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
     CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumDecl, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldDecl,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, Listed, ListKind, LoopStmt, MacroDecl,
-    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
+    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NamedArgumentExpr, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
     ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructDecl, StructExpr, TraitBound, TypeAnnotation, UnaryExpr, UnionDecl, VarDecl, Visibility, Walk, WhileStmt, WrittenName,
     WrittenPath,
 };
@@ -1862,6 +1862,50 @@ type struct CodeFiller {
         }
     }
 
+    /// Fill in the field `name`, written at `at`, of a struct literal, and `value`, which it
+    /// is given: the two are one where only the name is written.
+    private fill_field(mut &this, name: &WrittenName, at: &SourceSpan, value: ExpressionNode*) -> void {
+        if (this.start(&value.span) == this.start(at)) { this.shorthand = name.text(this.program.ctx.intern_table, this.place.nodes); }
+        else { this.walk_name(name); }
+        this.alone.push(value.id);
+        this.walk_expr(value);
+        this.shorthand = "";
+    }
+
+    /// Write the fields of a struct literal anew, `fields`, which hold an `#if` or a
+    /// `#for`: what those leave says where the commas are.
+    private fill_fields(mut &this, fields: &[FieldInit]) -> void {
+        const before: i64 = this.program.undecided;
+        mut texts: [[TextPiece]] = [];
+        for (field in fields.iterate_references()) {
+            if (!field.is_form()) {
+                mut filler: CodeFiller = this.filler(field.span.file, this.place);
+                filler.fill_field(&field.field_name, &field.name_span, field.value);
+                texts.push(filler.edited(filler.start(&field.span), filler.end(&field.span)));
+                continue;
+            }
+            match (this.listed(&[Node::Expr(field.value)], this.place.pass)) {
+                Option::Some(given) => {
+                    for (each in given.iterate_references()) {
+                        const written: ExpressionNode* = each.node.as_expr();
+                        mut filler: CodeFiller = this.filler(written.span.file, this.place.in_pass(each.pass, this.place.nodes));
+                        filler.walk_expr(written);
+                        texts.push(filler.edited(filler.start(&written.span), filler.end(&written.span)));
+                    }
+                }
+                Option::None        => { this.program.undecided += 1; }
+            }
+        }
+        // It stays as it is written.
+        if (this.program.undecided != before) { return; }
+        mut list: [TextPiece] = [];
+        for (mut i: i64 = 0; i < texts.length(); i++) {
+            if (i > 0) { list.push(TextPiece::Text(", ")); }
+            list.append(&texts[i]);
+        }
+        this.put(this.start(&fields[0].span), this.end(&fields[fields.length() - 1].span), list);
+    }
+
     /// Fill in what the macro's call `call` is given.
     private fill_arguments(mut &this, call: &MacroCall) -> void {
         for (argument in call.arguments.iterate_references()) {
@@ -3360,14 +3404,14 @@ implement trait Walk for CodeFiller {
             _                                            => { }
         }
         this.walk_annotations(&n.generic_args);
-        for (mut i: i64 = 0; i < n.field_inits.length(); i++) {
-            const field: &FieldInit = &n.field_inits[i];
-            if (this.start(&field.value.span) == this.start(&field.span)) { this.shorthand = field.field_name.text(this.program.ctx.intern_table, this.place.nodes); }
-            this.alone.push(field.value.id);
-            this.walk_expr(field.value);
-            this.shorthand = "";
+        if (n.field_inits.iterate_references().any((field: &FieldInit) -> boolean { return field.is_form(); })) {
+            this.fill_fields(&n.field_inits);
+            return;
         }
+        for (field in n.field_inits.iterate_references()) { this.fill_field(&field.field_name, &field.name_span, field.value); }
     }
+
+    walk_named_argument(mut &this, e: ExpressionNode*, n: NamedArgumentExpr*) -> void { this.fill_field(&n.name, &n.name_span, n.value); }
 
     walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
         const name: string = this.name_text(n.name);
