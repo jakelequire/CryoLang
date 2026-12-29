@@ -23,7 +23,7 @@
 /// Scope of stripping:
 ///   * top-level declarations (functions, structs, enums,
 ///     traits, type aliases, impl/extern blocks, ...) via their attached
-///     directives;
+///     directives, and a `static_assert` by those written above it;
 ///   * whole `![target(...)]`-gated METHODS and CONSTANTS inside struct, union
 ///     and impl bodies, and what stands there in place of members;
 ///   * `![dir] { stmt; ... }` blocks wherever a statement stands (see
@@ -39,7 +39,7 @@ namespace compiler::passes::config_gating;
 
 import compiler::ast::{
     BlockStmt, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries,
-    Listed, ListKind, LiteralExpr, LiteralKind, Node, PieceOfCode, ProgramNode, Stmt, StmtKind, Walk,
+    Listed, ListKind, LiteralExpr, LiteralKind, Node, PieceOfCode, ProgramNode, StaticAssertItem, Stmt, StmtKind, Walk,
 };
 import compiler::diag::{ ErrorCode, PassResult, SourceSpan };
 import compiler::modules::{ SourceContext };
@@ -303,7 +303,8 @@ type struct ConfigGatingPasses {
     }
 
     /// The gate predicate for a statement: a `![dir] { ... }` block's or an
-    /// `asm { ... }` block's directives; any other statement carries none.
+    /// `asm { ... }` block's directives, or a `static_assert`'s in code; any other
+    /// statement carries none.
     static statement_active(stmt: Stmt*, env: CfgEnv) -> boolean {
         mut active: boolean = true;
         match (stmt.kind) {
@@ -313,11 +314,26 @@ type struct ConfigGatingPasses {
             StmtKind::Asm(asm_block) => {
                 active = ConfigGatingPasses::directives_active(&asm_block.attached_directives, env);
             }
+            StmtKind::StaticAssertion(assertion) => {
+                active = ConfigGatingPasses::directives_active(&assertion.attached_directives, env);
+            }
             _ => {}
         }
         return active;
     }
 
+
+    /// Keep those of a file's `assertions` whose gates hold.
+    private static gate_assertions(assertions: mut &[StaticAssertItem*], blocks: mut &GatedBlocks) -> void {
+        assertions.retain((assertion: &StaticAssertItem*) -> boolean { return ConfigGatingPasses::is_assertion_active(*assertion, blocks); });
+    }
+
+    /// Whether the gates of `assertion` hold.
+    private static is_assertion_active(assertion: StaticAssertItem*, blocks: mut &GatedBlocks) -> boolean {
+        if (ConfigGatingPasses::directives_active(&assertion.attached_directives, blocks.env)) { return true; }
+        blocks.ctx.note_inactive(assertion.outer_span());
+        return false;
+    }
 
     /// Keep those of `members`, the methods, the constants or the functions of
     /// an item, whose gates hold.  A form among them stays (`gate_forms`).
@@ -411,6 +427,7 @@ type struct ConfigGatingPasses {
         mut blocks: GatedBlocks = GatedBlocks { env: env, ctx: ctx };
         const written: i64 = root.statements.length();
         root.statements = ConfigGatingPasses::active_items(&root.statements, &blocks);
+        ConfigGatingPasses::gate_assertions(&root.static_asserts, &blocks);
         if (Log::enabled(LogArea::Expand, LogLevel::Debug) && root.statements.length() < written) {
             Log::debug(LogArea::Expand, f"config gating stripped {written - root.statements.length()} declarations; {root.statements.length()} remain");
         }
@@ -432,6 +449,14 @@ type struct ConfigGatingPasses {
         for (mut i: i64 = 0; i < items.length(); i++) {
             const item: Node = items[i];
             if (item.is_null()) { continue; }
+
+            match (item) {
+                Node::StaticAssertion(assertion) => {
+                    if (ConfigGatingPasses::is_assertion_active(assertion, blocks)) { kept.push(item); }
+                    continue;
+                }
+                _ => { }
+            }
 
             // Declarations and module-level `asm { ... }` blocks carry
             // attached directives.  Everything else passes through.
