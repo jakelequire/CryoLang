@@ -384,7 +384,7 @@ Results appear in the normal `cryo test` output under `compile-fail result:`.
 
 A case fails the suite - honestly, as a red test - if the file compiles
 cleanly or emits a different code.  Each check runs under the same limits
-as a project's commands (below): 300 seconds and 8192 MiB.  A check that
+as a project's commands (below): 300 seconds and 2048 MiB.  A check that
 reaches one is stopped and fails its file alone.  A check whose output lacks
 the code names how it exited, so a crash is told from a check that found
 nothing:
@@ -460,15 +460,15 @@ for any package: `[link]`, `[dependencies]`, target type), and `test.json` is
 | `"expect"` | per-outcome assertions (below) |
 | `"steps"` | commands of the compiler, and files the runner writes, before the outcome's own command (below) |
 | `"time_limit"` | the seconds each command the project runs (a step, the outcome's own command) may take; default 300 |
+| `"memory_limit"` | the MiB each of those commands may hold; default 2048, which a project that builds the compiler as a library needs more than |
 
 The runner starts each command itself, with no shell between, and watches
-it.  A command past its project's time limit, or one holding more than 8192
-MiB, is stopped with every process it started.  The project then fails,
+it.  A command past its project's time limit or its memory limit is stopped with every process it started.  The project then fails,
 whatever it expects:
 
 ```
 test (project) p ... FAILED (stopped after 30 s, its time limit)
-test (project) q ... FAILED (stopped holding more than 8192 MiB, its memory cap)
+test (project) q ... FAILED (stopped holding more than 2048 MiB, its memory limit)
 ```
 
 Without these limits, a build or program that never ends would hold the
