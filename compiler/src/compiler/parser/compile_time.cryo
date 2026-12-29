@@ -2268,9 +2268,12 @@ implement struct Parser {
         const call: CallExpr* = ExpressionNode::call_of(called);
         if (call == null) {
             if (this.check(TokenType::Period) || this.check(TokenType::LSquare)) { return this.refuse_run_of_part(called); }
-            return this.refuse_not_called(start, called);
+            return this.refuse_not_called(start, called, gives_value);
         }
         const span: SourceSpan = this.span_from(start);
+        if (gives_value && this.check(TokenType::LBrace) && this.written_text_of(call.callee.span) == RunExpr::EXECUTE) {
+            return this.refuse_called_block(start, span);
+        }
         const run: RunExpr* = new RunExpr { code: called };
         match (run.reports()) {
             Option::Some(reported) if (gives_value) => { this.require_message(call, reported, span); }
@@ -2280,6 +2283,17 @@ implement struct Parser {
         const running: mut ExpressionNode* = ExpressionNode::of(ExprKind::Run(run), span);
         this.note_code_outside_bodies(running, first, code);
         return running;
+    }
+
+    /// Refuse `#execute()`, written at `span` from the `#` at `start`, before the block at
+    /// the cursor, and pass over that.
+    private refuse_called_block(mut &this, start: Token, span: SourceSpan) -> mut ExpressionNode* {
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"`#{RunExpr::EXECUTE}` takes no `()` before its block")
+            .at_with_label(span, "this calls a function of that name")
+            .help(f"to run the block that follows, write `#{RunExpr::EXECUTE} {{ ... }}`"));
+        this.pass_group();
+        return this.nothing_run(start);
     }
 
     /// Parse the `original()` of the `#` at `start`, and refuse it where it is given
@@ -2341,8 +2355,10 @@ implement struct Parser {
     }
 
     /// Refuse `named`, the function that the `#` at `start` is to run, which is not
-    /// called, and give the run that is meant.  The cursor is after it.
-    private refuse_not_called(mut &this, start: Token, named: mut ExpressionNode*) -> mut ExpressionNode* {
+    /// called, and give the run that is meant.  The cursor is after it.  A block follows
+    /// no call that `gives_value`, so one there is what is meant to run; after a type it is
+    /// a function's body.
+    private refuse_not_called(mut &this, start: Token, named: mut ExpressionNode*, gives_value: boolean) -> mut ExpressionNode* {
         const written: string = this.written_text_of(named.span);
         this.error_count += 1;
         if (this.check(TokenType::LAngle)) {
@@ -2355,9 +2371,22 @@ implement struct Parser {
             if (called == null) { return this.nothing_run(start); }
             return ExpressionNode::of(ExprKind::Run(new RunExpr { code: called }), this.span_from(start));
         }
+        // A value in braces, `Point { x: 1 }`; and `run { }`, where nothing tells it from a
+        // block.
+        if (this.tokens[this.last_consumed_index()].kind == TokenType::RBrace) {
+            this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "`#` runs a function or a block, and this is neither")
+                .at_with_label(this.span_from(start), "a value with its type before it")
+                .help(f"to run a block, write `#{RunExpr::EXECUTE} {{ ... }}`; it gives a value with `return`"));
+            return this.nothing_run(start);
+        }
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, f"`#` runs a function, and `{written}` is not called")
             .at_with_label(this.span_from(start), "no `(...)` after the name");
         const is_execute: boolean = written == RunExpr::EXECUTE;
+        if (gives_value && this.check(TokenType::LBrace)) {
+            this.ctx.diagnostics.emit(refusal.help(f"to run the block that follows, write `#{RunExpr::EXECUTE} {{ ... }}`"));
+            this.pass_group();
+            return this.nothing_run(start);
+        }
         this.ctx.diagnostics.emit(refusal.help(if (is_execute) { f"to run code that is written here, put it in braces: `#{written} {{ ... }}`" } else { f"call it: `#{written}()`, with what it takes in the parentheses" }));
         this.told_at_end();
         return ExpressionNode::of(ExprKind::Run(new RunExpr { code: ExpressionNode::call_expr(named, named.span) }), this.span_from(start));
