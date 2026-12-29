@@ -16,11 +16,11 @@
 
 namespace compiler::hir::replacement;
 
-import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, ExpressionNode, FunctionDecl, ItemInPass, Node, NodeInPass, ReceiverForm, StructDecl };
+import compiler::ast::{ AppliedAttribute, CodeKind, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, EnumDecl, ExpressionNode, FunctionDecl, ItemInPass, Node, NodeInPass, ReceiverForm };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
     CodeLooking, HirAttribute, HirCarriedAttribute, HirChoiceId, HirContents, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirField, HirGivenCode, HirItem, HirItemKind, HirLocalId, HirLowering, HirMemberCode, HirMethodCall, HirNodes, HirOrigin, HirOriginal, HirOwner, HirPath, HirPlace, HirSegment,
-    HirSignature, HirStruct, HirTypeId, HirTypeKind, HirVariant, LoweredFunction, LoweredPiece, OwnerId,
+    HirSignature, HirTypeId, HirTypeKind, HirVariant, LoweredFunction, LoweredPiece, OwnerId,
 };
 import compiler::names::{ DefId, DefKey, DefKind, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ NamedParameter };
@@ -123,30 +123,20 @@ implement struct HirLowering {
     }
 
     /// Whether `d` is a type that an attribute may give other contents.
-    static has_contents(d: DeclarationNode*) -> boolean { return DeclarationNode::struct_of(d) != null || DeclarationNode::enum_of(d) != null; }
+    static has_contents(d: DeclarationNode*) -> boolean { return DeclarationNode::fields_of(d).is_some() || DeclarationNode::enum_of(d) != null; }
 
     /// Whether `d` is a `#replace` that gives a type its contents.
-    static gives_contents(d: DeclarationNode*) -> boolean {
-        const (given, listed): (StructDecl*, EnumDecl*) = (DeclarationNode::struct_of(d), DeclarationNode::enum_of(d));
-        return (given != null && given.replaced != null) || (listed != null && listed.replaced != null);
-    }
+    static gives_contents(d: DeclarationNode*) -> boolean { return DeclarationNode::given_contents_to(d) != null; }
 
-    /// Lower the struct or the enum `d`, with what it was before each attribute that gives
-    /// it other contents, into `owners`.
+    /// Lower the struct, the union or the enum `d`, with what it was before each attribute
+    /// that gives it other contents, into `owners`.
     lower_type_into(mut &this, d: DeclarationNode*, owners: mut &[OwnerId]) -> void {
-        const s: StructDecl* = DeclarationNode::struct_of(d);
-        const e: EnumDecl* = DeclarationNode::enum_of(d);
-        const name: SymbolStr = if (s != null) { s.name.spelling(this.pass()) } else { e.name.spelling(this.pass()) };
+        const name: SymbolStr = DeclarationNode::name_of(d).unwrap().spelling(this.pass());
         const replacing: [HirCarriedAttribute] = this.replacing(d, this.pass());
         const named: DefId = this.answers.table().definition(this.node(d.id));
         mut original: Option<HirOriginal> = Option::None;
         for (mut i: i64 = 0; i < replacing.length(); i++) {
-            const held: HirItemKind = if (e != null) { HirItemKind::Enum(this.lower_enum_holding(e, i == 0)) } else {
-                HirItemKind::Struct(HirStruct {
-                    generics: this.lower_generics(&s.generic_params), fields: if (i == 0) { this.lower_fields(&s.fields) } else { [] },
-                    bounds: this.lower_bounds(&s.where_bounds), members: [], visibility: s.visibility,
-                })
-            };
+            const held: HirItemKind = this.lower_type_holding(d, i == 0, []);
             const before: HirItem = HirItem {
                 definition: this.define_original(named, name, this.declared_at(d.span)), name: name, kind: held, directives: [], attributes: [],
                 documentation: d.documentation, span: this.declared_at(d.span), name_span: this.declared_at(d.name_span), original_of: Option::Some(named), original: original,
@@ -156,7 +146,7 @@ implement struct HirLowering {
             owners.push(owner);
             if (i > 0) { this.await_body(replacing[i - 1], owner); }
         }
-        const owner: OwnerId = if (e != null) { this.lower_enum(d, e, original) } else { this.lower_struct(d, s, original) };
+        const owner: OwnerId = this.lower_type_declared(d, original);
         owners.push(owner);
         if (original.is_some()) { this.await_body(replacing[replacing.length() - 1], owner); }
     }
@@ -201,8 +191,7 @@ implement struct HirLowering {
             }
         };
         // What is replaced is what the attribute is on, whatever it is called.
-        const replaced: ExpressionNode* = if (DeclarationNode::enum_of(d) != null) { DeclarationNode::enum_of(d).replaced } else { DeclarationNode::struct_of(d).replaced };
-        this.answers.name(this.node(replaced.id));
+        this.answers.name(this.node(DeclarationNode::given_contents_to(d).id));
         this.given.insert(carried, this.here(d.name_span));
         const place: HirPlace = this.place;
         this.follow(this.program.owner(awaited.owner), &place);
@@ -265,7 +254,7 @@ implement struct HirLowering {
             if (is_enum) {
                 for (variant in this.lower_variants(&enum_.variants, Option::None)) { if (names.insert(variant.name.id)) { variants.push(variant); } }
             } else {
-                for (field in this.lower_fields_with(&DeclarationNode::struct_of(written.source).fields, Option::None)) { if (names.insert(field.name.id)) { fields.push(field); } }
+                for (field in this.lower_fields_with(DeclarationNode::fields_of(written.source).unwrap(), Option::None)) { if (names.insert(field.name.id)) { fields.push(field); } }
             }
         }
         this.program.give_contents(awaited.owner, this.take_nodes(), if (is_enum) { HirContents::Variants(variants) } else { HirContents::Fields(fields) });
@@ -315,9 +304,9 @@ implement struct HirLowering {
     /// Those on each field or variant of `owner`.
     private attributes_in(&this, owner: OwnerId) -> [[HirAttribute]] {
         return match (&this.program.owner(owner).item.kind) {
-            HirItemKind::Struct(declared) => { declared.fields.iterate_references().map((field: &HirField) -> [HirAttribute] { return field.attributes.clone(); }).collect() }
-            HirItemKind::Enum(declared)   => { declared.variants.iterate_references().map((variant: &HirVariant) -> [HirAttribute] { return variant.attributes.clone(); }).collect() }
-            _                             => { panic("the contents of what is no struct and no enum", intrinsics::location()) }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { declared.fields.iterate_references().map((field: &HirField) -> [HirAttribute] { return field.attributes.clone(); }).collect() }
+            HirItemKind::Enum(declared)                                  => { declared.variants.iterate_references().map((variant: &HirVariant) -> [HirAttribute] { return variant.attributes.clone(); }).collect() }
+            _                                                            => { panic("the contents of what is no type that has any", intrinsics::location()) }
         };
     }
 
@@ -326,7 +315,7 @@ implement struct HirLowering {
     private close_contents(mut &this, owner: OwnerId, source: DeclarationNode*, attributes: Option<[[HirAttribute]]>) -> void {
         const written: EnumDecl* = DeclarationNode::enum_of(source);
         const contents: HirContents = if (written != null) { HirContents::Variants(this.lower_variants(&written.variants, attributes)) } else {
-            HirContents::Fields(this.lower_fields_with(&DeclarationNode::struct_of(source).fields, attributes))
+            HirContents::Fields(this.lower_fields_with(DeclarationNode::fields_of(source).unwrap(), attributes))
         };
         this.program.give_contents(owner, this.take_nodes(), contents);
         this.contents_given.push(owner);
@@ -341,7 +330,8 @@ implement struct HirLowering {
     }
 
     private refuse_second_contents(mut &this, d: DeclarationNode*, carried: &HirCarriedAttribute) -> void {
-        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"an attribute gives {if (DeclarationNode::enum_of(d) != null) { "an enum its variants" } else { "a struct its fields" }} once, and this is a second time").at_with_label(this.here(d.name_span), "replaced again");
+        const kind: CodeKind = d.kind_as_code().unwrap();
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"an attribute gives {kind.named_as_one()} its {kind.contents().unwrap()}s once, and this is a second time").at_with_label(this.here(d.name_span), "replaced again");
         this.ctx.diagnostics.emit(match (this.given.get(carried)) {
             Option::Some(first) => { refusal.also_at(first, "what it holds is given here") }
             Option::None        => { refusal }
@@ -609,20 +599,24 @@ implement struct HirLowering {
         return this.changed_by(definition, (held: &HirItem) -> boolean { return !HirLowering::holds(held, name); });
     }
 
-    /// The attribute that left the enum `definition` none of the variants it had, where it
-    /// is written; none where it never had one.
+    /// The attribute that left the union or the enum `definition` nothing of what it held,
+    /// where it is written; none where it never held anything.
     emptied_by(&this, definition: DefId) -> Option<SourceSpan> {
         return this.changed_by(definition, (held: &HirItem) -> boolean {
-            return match (&held.kind) { HirItemKind::Enum(declared) => { !declared.variants.is_empty() } _ => { false } };
+            return match (&held.kind) {
+                HirItemKind::Union(declared) => { !declared.fields.is_empty() }
+                HirItemKind::Enum(declared)  => { !declared.variants.is_empty() }
+                _                            => { false }
+            };
         });
     }
 
     /// Whether the type `held` has a field or a variant `name`.
     private static holds(held: &HirItem, name: SymbolStr) -> boolean {
         return match (&held.kind) {
-            HirItemKind::Struct(declared) => { declared.fields.iterate_references().any((field: &HirField) -> boolean { return field.name == name; }) }
-            HirItemKind::Enum(declared)   => { declared.variants.iterate_references().any((variant: &HirVariant) -> boolean { return variant.name == name; }) }
-            _                             => { false }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { declared.fields.iterate_references().any((field: &HirField) -> boolean { return field.name == name; }) }
+            HirItemKind::Enum(declared)                                  => { declared.variants.iterate_references().any((variant: &HirVariant) -> boolean { return variant.name == name; }) }
+            _                                                            => { false }
         };
     }
 
@@ -798,9 +792,9 @@ implement struct HirLowering {
         const of: string = this.intern.shown(this.defs.leaf_of(function_));
         const into: &HirItem = &this.program.owner(within).item;
         const member: string = match (&this.program.owner(this.program.owner_of(this.defs.table_key(function_)).unwrap()).item.kind) {
-            HirItemKind::Struct(_) => { "field" }
-            HirItemKind::Enum(_)   => { "variant" }
-            _                      => { "" }
+            HirItemKind::Struct(_) | HirItemKind::Union(_) => { "field" }
+            HirItemKind::Enum(_)                           => { "variant" }
+            _                                              => { "" }
         };
         if (member != "") {
             this.ctx.diagnostics.emit(Diagnostic::error(code, f"{is} `{of}`, and a {member} of `{of}` is put in `{this.intern.resolve(into.name)}`").at_with_label(this.here(span), lacks)

@@ -1316,7 +1316,7 @@ function main() -> i32 {
 | `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
 | `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
 | `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
-| `functions_with(![name])`, `types_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
+| `functions_with(![name])`, `types_with(![name])`, `constants_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
 | `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
 | `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
 | `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
@@ -1680,7 +1680,7 @@ After the message, `at:` names what the report is about, which is then underline
 
 ### 3.3 Looking at the Program
 
-Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
+Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter`, `#constant`, `#type`, `#expression`, `#block` and `#loop`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
 
 ```cryo
 type struct Player {
@@ -1702,7 +1702,7 @@ function main() -> i32 {
 }
 ```
 
-Five functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
+Six functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
 
 | Function | Gives |
 |---|---|
@@ -1711,8 +1711,9 @@ Five functions are there in every program, with nothing to import and without th
 | `methods_of(T)` | the methods `T` is declared with and those of its `implement` blocks that implement no trait, as `#function`s |
 | `functions_with(![name])` | the functions and methods of the whole program with the attribute `![name]`, as `#function`s |
 | `types_with(![name])` | the structs, unions and enums of the whole program with the attribute `![name]`, as `#type`s |
+| `constants_with(![name])` | the constants and global variables of the whole program with the attribute `![name]`, as `#constant`s |
 
-Each lists them in the order they are written, private ones among them. The last two are described in [section 16.8](#168-finding-everything-with-an-attribute). `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
+Each lists them in the order they are written, private ones among them. The last three are described in [section 16.8](#168-finding-everything-with-an-attribute). `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
 
 A piece answers these questions. A fact is asked without parentheses; what is done, and whether something is so, with them (`E0204`):
 
@@ -1720,13 +1721,14 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 |---|---|
 | `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
-| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
+| `#function` | `name`, `parameters`, `result`, `type_parameters`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `is_method()`, `owner`, the `#type` a method belongs to, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
+| `#constant` | `name`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
 
-A method's receiver is its first parameter, named `this`. `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
+A method's receiver is its first parameter, named `this`. `type_parameters` are those the function itself is declared with, as `#type`s, and none of its type's. `is_method()` holds for a static method too, and for what is no method `owner` has no answer. The `owner` of a method that a trait declares is the trait: it can be named with `text()`, but is no type to insert (`E0313`). `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
 
 A generic type may be asked about before it is given anything, as `#type Pair`. Its `arguments` are then its own parameters, `implements` says whether it has the trait whatever it is given, and as what `is` takes, it stands for all that is made from it: `#type Pair<i32, i64>` answers `is(Pair)` with `true`. It has no `size`, and its fields no `offset`, since those depend on what it is given (`E0650`); `#type Pair<i32, i64>` has both.
 
@@ -7255,7 +7257,7 @@ function main() -> i32 {
 | `has(![name])` | whether the attribute is written there |
 | `get(![name])` | what it holds, each value under its parameter's name; one with `...` is a list |
 
-The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
+The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). Asking for one that is declared for another kind of declaration, a field for one that is `on target: #struct`, is always `false` and is warned of (`W0027`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
 
 **Where it is written.** On a type, a function, a method, a field, a variant, a trait, a constant or a macro, once on each (`E0151`). On a local (`E0102`), an import, an `implement` block, an `extern` block or another name for a type (`E0151`) it is refused, since nothing could ask for it there.
 
@@ -7290,9 +7292,9 @@ function main() -> i32 {
 }
 ```
 
-**What it is written on.** `#struct`, `#enum`, `#function` or `#field`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
+**What it is written on.** `#struct`, `#union`, `#enum`, `#function`, `#field` or `#variant`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union, and a `#variant` one of an enum. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
 
-**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field, a variant or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
 
 What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything. Nor may a body that says what the function is: one whose result is `implement Trait`, which hides the type that the body returns, or one that is `asm` alone. The refusal of such a name says which attribute would declare it.
 
@@ -7309,6 +7311,25 @@ type struct Player {
 }
 
 function main() -> i32 { return Player { health: 1, armor: 2 }.size() - 2; }
+```
+
+An attribute on a union may refuse one of the wrong size, and one on a variant may declare what belongs to it:
+
+```cryo
+macro ![sized(bytes: i64)] on target: #union {
+    #if ((#type $target).size != bytes) { #error(f"`{target.name}` has {(#type $target).size} bytes, not {bytes}"); }
+}
+
+macro ![retry(times: i32)] on target: #variant {
+    function ($f"retries_{target.name}")() -> i32 { return times; }
+}
+
+![sized(8)]
+type union Packet { whole: u64; bytes: [u8; 8]; }
+
+type enum Fault { ![retry(3)] Timeout; Missing; }
+
+function main() -> i32 { return retries_Timeout() - 3; }
 ```
 
 **What it is given.** An attribute with a body has parameters as one without has, and the body reads each by its name. What it is given is held as well: `has` and `get` ask for it as for any other.
@@ -7483,7 +7504,7 @@ A stack trace and a debugger show both functions, the one that was as `f$origina
 
 ### 16.7 Attributes That Replace Fields or Variants
 
-In an attribute on a struct, `#replace target { ... }` gives the struct other fields. `($field.declaration);` in it keeps a field as it is written:
+In an attribute on a struct or a union, `#replace target { ... }` gives the type other fields. `($field.declaration);` in it keeps a field as it is written:
 
 ```cryo
 /// Gives a type a number of its own, after the fields it has.
@@ -7537,11 +7558,11 @@ function code(color: Color) -> i32 {
 function main() -> i32 { return code(Color::Mixed(2, 3)) + code(Color::Unknown(4)) - 9; }
 ```
 
-**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-everything-with-an-attribute)); one that has none in the end is refused (`E0057`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
+**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-everything-with-an-attribute)); one that has none in the end is refused (`E0057`), and so is a union without a field (`E0054`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
 
 **What sees which.** `target.fields` and `target.variants` are those that the type had before this attribute, also after the `#replace`. Everything else sees the new ones: the implementations of a `with` clause, `target.type.size`, and `fields_of` and `variants_of`. An attribute on a field that is kept, or on a new one, runs once for it, and one on a field that is gone does not.
 
-**Only some fields.** An attribute on a field cannot replace that field (`E0111`). Write the attribute on the struct, and mark the fields with a tag, which `has` asks for:
+**Only some fields.** An attribute on a field or a variant cannot replace it (`E0111`). Write the attribute on the type, and mark the fields or the variants with a tag, which `has` asks for:
 
 ```cryo
 macro ![wide];
@@ -7593,7 +7614,7 @@ function main() -> i32 {
 
 ### 16.8 Finding Everything With an Attribute
 
-`functions_with(![name])` gives every function and method of the program that the attribute is written on, and `types_with(![name])` every struct, union and enum. So a program can list its commands, its tests or its event handlers without a table that someone has to keep up to date:
+`functions_with(![name])` gives every function and method of the program that the attribute is written on, `types_with(![name])` every struct, union and enum, and `constants_with(![name])` every constant and global variable. So a program can list its commands, its settings or its event handlers without a table that someone has to keep up to date:
 
 ```cryo
 import std::fmt;
@@ -7625,9 +7646,35 @@ function main() -> i32 { return run("greet") + run("count") + run("list") + run(
 
 A new command is a function with `![command(...)]` above it, in any file of the program, and `run` finds it.
 
-**What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. A type whose parameters all have defaults is listed with those, as its name alone means, and any other generic type before it is given anything ([section 3.3](#33-looking-at-the-program)). The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list.
+**What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. A type whose parameters all have defaults is listed with those, as its name alone means, and any other generic type before it is given anything ([section 3.3](#33-looking-at-the-program)). The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list. One whose code is for another kind of declaration, `functions_with(![name])` where `name` is declared `on target: #struct`, can be on none of them, and is warned of (`W0027`).
 
-**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. One that a trait declares is called on any value that has the trait, and is the one it has by that trait, also where the type has a method of its own by the name; a value without the trait is refused (`E0306`). `#if` leaves out what does not fit: `#if (!each.is_private() && each.parameters.is_empty()) { ... }`.
+**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. One that a trait declares is called on any value that has the trait, and is the one it has by that trait, also where the type has a method of its own by the name; a value without the trait is refused (`E0306`). `#if` leaves out what does not fit, or tells whoever wrote it:
+
+```cryo
+import std::fmt;
+
+/// A page of the site, found at `path`.
+macro ![handles(path: string)];
+
+![handles("/home")]
+function home() -> i32 { return 1; }
+
+type struct Site {
+    name: string;
+    ![handles("/about")]
+    about(&this) -> i32 { return 2; }
+}
+
+function main() -> i32 {
+    #for (each in functions_with(![handles])) {
+        #if (each.is_method()) {
+            #warning(f"`{each.name}` is a method of `{each.owner.text()}`, and a page is a function");
+        }
+        #else { fmt::println(f"{each.get(![handles]).path} {$each()}"); }
+    }
+    return 0;
+}
+```
 
 ```cryo
 macro ![saved];
@@ -7675,6 +7722,44 @@ function main() -> i32 {
     return if (sum == 12) { 0 } else { 1 };
 }
 ```
+
+A constant that is found is a `#constant`, and `$setting` is that very one: its value where a value stands, and for a global variable the place that `$setting = 3;` changes. Those that a type declares are in the list too, and are put there with their type before them. A constant that is private to another module is refused where it is put (`E0353`), as it is by its name; `is_private()` leaves it out:
+
+```cryo
+import std::fmt;
+
+/// A value that the program is set up with.
+macro ![setting(help: string)];
+
+![setting("the most players in a game")]
+const PLAYERS: i32 = 8;
+
+![setting("how often the world is saved, in seconds")]
+mut save_every: i64 = 60;
+
+type struct Window {
+    title: string;
+    ![setting("how wide the window is")]
+    const WIDTH: i32 = 1280;
+}
+
+function main() -> i32 {
+    #for (setting in constants_with(![setting])) {
+        fmt::println(f"{setting.name} = {$setting}: {setting.get(![setting]).help}");
+    }
+    return 0;
+}
+```
+
+This prints:
+
+```text
+PLAYERS = 8: the most players in a game
+save_every = 60: how often the world is saved, in seconds
+WIDTH = 1280: how wide the window is
+```
+
+The `type` of one that is declared without a type is its value's. Where that value is worked out by the code that asks, it is not known yet, and is refused (`E0650`): write the type.
 
 **It is always the whole list.** Code that asks waits until all other code that is made while compiling is there, wherever in the program it is written: a function that a `#for`, a macro or another attribute declares is found like any other. The code that asks runs last, so it cannot add to what it asked for. A declaration that would have been in a list after code has read it is refused (`E0654`), at the declaration and with a note where the list was read:
 

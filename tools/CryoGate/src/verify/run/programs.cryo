@@ -22,6 +22,7 @@ import cryogate::baseline::keys::{ HostToolchain, Program, ProgramKeys, Programs
 import cryogate::core::child::{ Completion, Job };
 import cryogate::core::git::{ Git };
 import cryogate::core::text::{ Text };
+import cryogate::corpus::census::{ CensusReading };
 import cryogate::verify::declarations::{ DeclarationKind, Declarations };
 import cryogate::verify::gates::{ GateCommand };
 import cryogate::verify::hashing::{ ObjectHashes };
@@ -156,6 +157,9 @@ public type struct BaselinePlan {
         mut refusal: Option<String> = Option::None;
         mut first_error: Array<String> = Array::<String>::new();
         for (index in 0..lines.length()) {
+            // The unit tests are built before any project or compile-fail file, whose
+            // output may hold the same lines.
+            if (CensusReading::verdict(lines[index].as_str()).is_some()) { break; }
             const line: Str = lines[index].as_str().trim();
             if (refusal.is_none() && line.starts_with("Test build failed")) { refusal = Option::Some(String::from_str(line)); }
             if (first_error.is_empty() && line.starts_with("error[")) {
@@ -166,7 +170,22 @@ public type struct BaselinePlan {
         const refused: String = match (refusal) {
             Option::Some(line) => { line }
             Option::None       => {
-                return if (lines.is_empty()) { f"the baseline run gave {count.as_str()}" } else { f"the baseline run gave {count.as_str()}; see its census log, {log}" };
+                if (lines.is_empty()) { return f"the baseline run gave {count.as_str()}"; }
+                mut said: String = f"the baseline run gave {count.as_str()}; see its census log, {log}";
+                mut has_exhausted: boolean = false;
+                for (name in shown.iterate_references()) {
+                    match (BaselineRecord::exhausted_by(lines, name.as_str())) {
+                        Option::Some(line) => {
+                            has_exhausted = true;
+                            said.append(f"\n  {name} ended as a program does when the machine has no memory or disk space left: {line}".as_str());
+                        }
+                        Option::None       => { }
+                    }
+                }
+                if (has_exhausted) {
+                    said.append("\n  help: free some, or set CRYO_TEST_JOBS to run fewer at once, and run this again; the programs that gave a verdict are not run again");
+                }
+                return said;
             }
         };
         mut text: String = f"the baseline's census could not build the tree's unit tests ({refused.as_str()}) and stopped there, so it gave {count.as_str()}; see {log}";
@@ -411,21 +430,6 @@ public type struct BaselinePrograms {
             linked.rows = RuntimeArchives::rows(baseline.runtime_archives.as_path())?;
             fresh.push(linked);
         }
-        mut unanswered: Array<String> = Array::<String>::new();
-        for (name in plan.missing.iterate_references()) {
-            mut answered: boolean = false;
-            for (record in fresh.iterate_references()) { if (record.name.as_str() == name.as_str()) { answered = true; } }
-            if (!answered) { unanswered.push(name.clone()); }
-        }
-        if (!unanswered.is_empty()) {
-            const census_log: PathBuf = directory.join(Str::new("census.log"));
-            const log_text: String = match (File::read_text(census_log.as_path())) {
-                Result::Ok(text) => { text }
-                Result::Err(_)   => { String::new() }
-            };
-            return Result::Err(BaselinePlan::no_verdict(&unanswered, &Text::lines(log_text.as_str()),
-                PopulationRun::relative(repository, census_log.as_path().as_str()).as_str(), baseline.stdlib.from_baseline, baseline.commit.as_str()));
-        }
         for (index in 0..fresh.length()) {
             const name: Str = fresh[index].name.as_str();
             for (record in held.iterate_references()) {
@@ -444,6 +448,21 @@ public type struct BaselinePrograms {
                 if (key.first.as_str() != record.name.as_str()) { continue; }
                 store.save(key.second.as_str(), record)?;
             }
+        }
+        mut unanswered: Array<String> = Array::<String>::new();
+        for (name in plan.missing.iterate_references()) {
+            mut answered: boolean = false;
+            for (record in fresh.iterate_references()) { if (record.name.as_str() == name.as_str()) { answered = true; } }
+            if (!answered) { unanswered.push(name.clone()); }
+        }
+        if (!unanswered.is_empty()) {
+            const census_log: PathBuf = directory.join(Str::new("census.log"));
+            const log_text: String = match (File::read_text(census_log.as_path())) {
+                Result::Ok(text) => { text }
+                Result::Err(_)   => { String::new() }
+            };
+            return Result::Err(BaselinePlan::no_verdict(&unanswered, &Text::lines(log_text.as_str()),
+                PopulationRun::relative(repository, census_log.as_path().as_str()).as_str(), baseline.stdlib.from_baseline, baseline.commit.as_str()));
         }
         mut every: Array<BaselineRecord> = Array::<BaselineRecord>::new();
         for (record in held.iterate_references()) {

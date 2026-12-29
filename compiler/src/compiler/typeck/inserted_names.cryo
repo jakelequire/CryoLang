@@ -33,7 +33,8 @@ implement struct BodyChecker {
         const called: HirExpressionId = running.called;
         const stands_as: InsertedAs = sought.stands_as();
         const stands_alone: boolean = stands_as == InsertedAs::Value;
-        const inserted: InsertedRun = this.inserted_run(run, running, stands_as, span)?;
+        const among: Option<ListKind> = if (stands_alone) { this.ctx.pasting.lowering.list_put_in(choice) } else { Option::None };
+        const inserted: InsertedRun = this.inserted_run(run, running, stands_as, among, span)?;
         match (inserted) {
             InsertedRun::Piece         => {
                 match (sought) {
@@ -47,19 +48,20 @@ implement struct BodyChecker {
                 match (piece) {
                     CodeValue::Code(code) if (may_be_code) => { return Option::Some(InsertedInPlace::Other(HirStanding::Code(this.placed(&code)))); }
                     given                                   => {
-                        match (this.ctx.pasting.lowering.list_put_in(choice)) {
-                            Option::Some(list) if (stands_alone) => {
+                        match (among) {
+                            Option::Some(list) => {
                                 this.refuse_as_declaration(piece, called, list, span);
                                 return Option::None;
                             }
-                            _                                    => { }
+                            Option::None       => { }
                         }
                         const name: SymbolStr = this.name_of_piece(run, called, stands_alone, span)?;
                         match (given) {
                             CodeValue::Parameter(function_, position) if (stands_alone) => {
                                 return Option::Some(InsertedInPlace::Piece(NamedPiece::Parameter(this.ctx.pasting.lowering.parameter_at(choice, function_.definition, position)), name));
                             }
-                            CodeValue::Function(function_) if (stands_alone) => { return Option::Some(InsertedInPlace::Piece(NamedPiece::Function(this.path_alone(&function_).unwrap()), name)); }
+                            CodeValue::Function(function_) if (stands_alone) => { return Option::Some(InsertedInPlace::Piece(NamedPiece::Declaration(this.path_alone(&function_).unwrap()), name)); }
+                            CodeValue::Constant(definition) if (stands_alone) => { return Option::Some(InsertedInPlace::Piece(NamedPiece::Declaration(this.path_of_constant(definition)), name)); }
                             _                                                           => { }
                         }
                         if (!this.is_name(&String::from(this.ctx.resolve_str(name)), sought, span)) { return Option::None; }
@@ -118,7 +120,7 @@ implement struct BodyChecker {
     /// code, or what is written there.  None where it is refused.
     settled(mut &this, run: HirExpressionId) -> Option<HirStanding> {
         const span: SourceSpan = this.owner.expression(run).span;
-        match (this.inserted_run(run, this.owner.run_at(run)?, InsertedAs::Value, span)?) {
+        match (this.inserted_run(run, this.owner.run_at(run)?, InsertedAs::Value, Option::None, span)?) {
             InsertedRun::Piece         => {
                 const number: u64 = this.piece_number(run)?;
                 return Option::Some(match (this.ctx.code_values.at(number)?) {
@@ -139,7 +141,7 @@ implement struct BodyChecker {
             Option::Some(found) => { found }
             Option::None        => { return TypeRef::invalid(); }
         };
-        return match (this.inserted_run(run, running, InsertedAs::Type, span)) {
+        return match (this.inserted_run(run, running, InsertedAs::Type, Option::None, span)) {
             Option::Some(inserted) => { this.type_inserted(run, running.called, &inserted) }
             Option::None           => { TypeRef::invalid() }
         };
@@ -166,7 +168,7 @@ implement struct BodyChecker {
         this.ctx.emit_diagnostic(match (this.piece_given(run)) {
             Option::Some(CodeValue::Code(code)) if (is_called && code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"for the type of the value it puts, write `typeof(#{written})`") }
             _ if (is_called) => { refusal }
-            Option::Some(CodeValue::Field(_, _)) | Option::Some(CodeValue::Parameter(_, _)) => { refusal.help(f"its type is `(${written}.type)`") }
+            Option::Some(CodeValue::Field(_, _)) | Option::Some(CodeValue::Parameter(_, _)) | Option::Some(CodeValue::Constant(_)) => { refusal.help(f"its type is `(${written}.type)`") }
             Option::Some(CodeValue::Code(code)) if (code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"the type of the value it gives is `(${written}.type)`") }
             // Among a file's items a text would name one.
             Option::None => { refusal.help(f"take the type itself, as `#type`, in place of its name") }
@@ -221,8 +223,16 @@ implement struct BodyChecker {
     }
 
     /// `named`, which `run` inserts and `called` gives; invalid, and refused, where it is
-    /// written with a type parameter that is not in force here.
+    /// written with a type parameter that is not in force here, or is the trait that
+    /// declares a method.
     private type_in_force(&this, named: TypeRef, run: HirExpressionId, called: HirExpressionId) -> TypeRef {
+        if (this.ctx.type_arena.kind_of(named) == TypeKind::Trait) {
+            const given: string = this.ctx.source_text(this.owner.expression(called).span);
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0313_TRAIT_AS_TYPE, f"`{given}` is `{this.ctx.type_resolver.message_display(named)}`, which is a trait and not a type")
+                .at_with_label(this.owner.expression(run).span, "a trait inserted as a type")
+                .help("a method that a trait declares belongs to the trait, and to no type"));
+            return TypeRef::invalid();
+        }
         const unknown: SymbolStr = match (this.parameter_elsewhere(named, &this.scope.in_force())) {
             Option::Some(found) => { found }
             Option::None        => { return named; }
@@ -294,11 +304,26 @@ implement struct BodyChecker {
         if (!function_.entry.is_valid()) { return Option::None; }
         if (!function_.owner.is_valid()) { return Option::Some(Res::Def(function_.definition)); }
         if (!MethodHeads::new(this.ctx, this.program).owner_defining(function_.definition)?.item.signature()?.is_static) { return Option::None; }
-        const primitive: SymbolStr = this.ctx.type_arena.primitive_key_of(function_.owner, this.ctx.intern_table);
+        return this.member_of(function_.owner);
+    }
+
+    /// What a member of the type `owner` is, named after it; none for a type with arguments.
+    private member_of(&this, owner: TypeRef) -> Option<Res> {
+        const primitive: SymbolStr = this.ctx.type_arena.primitive_key_of(owner, this.ctx.intern_table);
         if (primitive.is_valid()) { return Option::Some(Res::TypeRelative(ResBase::PrimTy(primitive), 1)); }
-        const declared: DefId = this.ctx.decl_index.registered_def(function_.owner);
-        if (!declared.is_valid() || this.ctx.type_arena.inst_generic_base(function_.owner).is_valid()) { return Option::None; }
+        const declared: DefId = this.ctx.decl_index.registered_def(owner);
+        if (!declared.is_valid() || this.ctx.type_arena.inst_generic_base(owner).is_valid()) { return Option::None; }
         return Option::Some(Res::TypeRelative(ResBase::Def(declared), 1));
+    }
+
+    /// The type whose constant `definition` is; invalid for one of a module.
+    private type_with(&this, definition: DefId) -> TypeRef { return this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(definition)); }
+
+    /// What the constant `definition` is where it is named by itself.  No type with
+    /// arguments declares one.
+    private path_of_constant(&this, definition: DefId) -> Res {
+        const owner: TypeRef = this.type_with(definition);
+        return if (owner.is_valid()) { this.member_of(owner).unwrap() } else { Res::Def(definition) };
     }
 
     /// The name of the piece of the program that `called` is, which `run`
@@ -357,11 +382,12 @@ implement struct BodyChecker {
     private what_it_is(&this, piece: &CodeValue) -> string {
         return match (piece) {
             CodeValue::Type(_)            => { "a type" }
-            CodeValue::Declared(declared, _) => { if (CodeQuestions { ctx: this.ctx }.is_enum(declared)) { "an enum" } else { "a struct" } }
+            CodeValue::Declared(declared, _) => { CodeQuestions { ctx: this.ctx }.kind_declared(declared).named_as_one() }
             CodeValue::Field(_, _)        => { "a field" }
             CodeValue::Variant(_, _)      => { "a variant" }
             CodeValue::Function(function_) => { if (function_.owner.is_valid() || !function_.entry.is_valid()) { "a method" } else { "a function" } }
             CodeValue::Parameter(_, _)    => { "a parameter" }
+            CodeValue::Constant(definition) => { f"a {CodeQuestions { ctx: this.ctx }.word_for(definition)}".into_raw() }
             CodeValue::Code(code)         => { code.given.taken.kind.named_as_one() }
             CodeValue::Row(_)             => { "a list" }
         };
@@ -419,12 +445,18 @@ implement struct BodyChecker {
 
     private short_name(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
 
+    /// Whether `text` is spelled as a name is.
+    private static is_spelled_as_name(text: Str) -> boolean {
+        if (text.is_empty() || !Lexer::is_identifier_start(text.byte_at(0).unwrap() as char)) { return false; }
+        for (mut i: i64 = 1; i < text.length(); i++) { if (!Lexer::is_identifier_continue(text.byte_at(i).unwrap() as char)) { return false; } }
+        return true;
+    }
+
     /// Whether `text`, which `$` at `span` inserts as a name, can be one that is
     /// looked up as `sought` says; refused where it cannot.
     private is_name(&this, text: &String, sought: &NameOwner, span: SourceSpan) -> boolean {
         const written: string = text.as_c_string();
-        mut fits: boolean = written.length() as i64 == text.length() as i64 && written.length() > 0 && Lexer::is_identifier_start(written[0]);
-        for (mut i: i64 = 1; i < written.length() as i64; i++) { fits = fits && Lexer::is_identifier_continue(written[i]); }
+        const fits: boolean = BodyChecker::is_spelled_as_name(text.as_str());
         // What a word of the language may name is what it may where it is written.
         const word: TokenType = if (fits) { TokenType::from_keyword(Keyword::new(written)) } else { TokenType::Unknown };
         const is_word: boolean = word != TokenType::Unknown && match (sought) {
@@ -439,11 +471,19 @@ implement struct BodyChecker {
         refusal = refusal.at_with_label(span, "the name is made here");
         const opens: Option<i64> = text.as_str().find(Str::new("{"));
         const is_unread: boolean = opens.is_some() && text.as_str().find(Str::new("}")).unwrap_or(-1) > opens.unwrap_or(0);
-        this.ctx.emit_diagnostic(refusal.help(if (is_word) { f"make another name here, such as `{written}_`" } else {
+        mut help: String = if (is_word) { f"make another name here, such as `{written}_`" } else {
             if (is_unread) { f"what is in the braces is put into a text that has an `f` before its quotes: `f\"{written}\"`" } else {
                 String::from("a name is made of letters, digits and `_`, and does not start with a digit")
             }
-        }));
+        };
+        const inserted: Str = Str::new(this.ctx.source_text(span));
+        const constant: Str = inserted.strip_prefix("$").unwrap_or(inserted);
+        const is_value: boolean = match (sought) {
+            NameOwner::AroundIt(_) => { true }
+            _                      => { false }
+        };
+        if (is_value && BodyChecker::is_spelled_as_name(constant)) { help.append(f"; where the text itself is meant, write `{constant}` without the `$`"); }
+        this.ctx.emit_diagnostic(refusal.help(help));
         return false;
     }
 
@@ -573,7 +613,12 @@ implement struct BodyChecker {
                 code = ErrorCode::E0358_UNDEFINED_METHOD_IMPL;
                 declared_in = function_.owner;
             }
-            _                                 => { help = "a member is named by a field, a method or a variant"; }
+            CodeValue::Constant(definition)   => {
+                declared_in = this.type_with(definition);
+                help = if (!declared_in.is_valid()) { f"it is named by itself: `{inserted}`".into_raw() }
+                    else if (by_path) { "" } else { f"a constant is written after its type: `{this.short_name(declared_in)}::{inserted}`".into_raw() };
+            }
+            _                                 => { help = "a member is named by a field, a method, a variant or a constant"; }
         }
         const is_of_owner: boolean = declared_in.is_valid() && owner.is_valid()
             && (this.checker.is_same_type(declared_in, owner) || by_path && this.template_or_own(declared_in) == this.template_or_own(owner));

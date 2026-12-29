@@ -4,7 +4,7 @@
 
 namespace compiler::typeck::code_questions;
 
-import compiler::ast::{ AskedOfCode, CodeFunction, CodeKind, CodeQuestion, CodeQuestionForm, LiteralKind, ObjectForm };
+import compiler::ast::{ AskedOfCode, CodeFunction, CodeKind, CodeQuestion, CodeQuestionForm, DeclarationNode, LiteralKind, MacroDecl, ObjectForm };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirMethodCall, HirNamedAttribute, HirSegment, HirTypeValue };
 import compiler::names::{ DefId };
@@ -100,7 +100,7 @@ implement struct BodyChecker {
         };
         refusal = match (this.ctx.type_arena.lookup(value).code_kind()) {
             Option::Some(CodeKind::Field) | Option::Some(CodeKind::Parameter) => { refusal.help(f"its type is `{this.ctx.source_text(span)}.type`") }
-            Option::Some(CodeKind::Struct) | Option::Some(CodeKind::Enum) if (is_named) => { refusal.help(f"the type it declares is `#type ${this.ctx.source_text(span)}`") }
+            Option::Some(kind) if (is_named && kind.is_declared_type()) => { refusal.help(f"the type it declares is `#type ${this.ctx.source_text(span)}`") }
             _ if (this.ctx.type_arena.holds_code(value)) => { refusal }
             _ if (is_quoted) => {
                 const quoted: Str = Str::new(this.ctx.source_text(span));
@@ -123,7 +123,10 @@ implement struct BodyChecker {
                 return this.ctx.type_arena.get_code(kind, false);
             }
             _ if (question.is_of_program()) => {
-                this.about_attribute(subject, question.name());
+                match (this.about_attribute(subject, question.name())) {
+                    Option::Some(HirNamedAttribute::Declared(attribute)) => { this.warn_of_none_with(attribute, question, CodeFunction::gives(question), subject); }
+                    _                                                    => { }
+                }
                 return this.ctx.type_arena.get_row_of_code(CodeFunction::gives(question));
             }
             _                         => { }
@@ -179,7 +182,7 @@ implement struct BodyChecker {
         const answered: [AskedOfCode] = this.asked_of(value);
         const found: Option<AskedOfCode> = AskedOfCode::named(&answered, this.ctx.resolve_str(name.name));
         if (found.is_some()) { return found; }
-        this.members().unknown_question(name.name, this.ctx.type_arena.resolve_display_name(value), &answered, span, this.owner.expression(object).span);
+        this.members().unknown_question(name.name, value, &answered, span, this.owner.expression(object).span);
         return Option::None;
     }
 
@@ -219,7 +222,9 @@ implement struct BodyChecker {
                     Option::Some(HirNamedAttribute::Declared(attribute)) if (question == CodeQuestion::Get) => {
                         given = this.ctx.type_arena.get_reference_to(this.ctx.decl_index.type_of_def(attribute), RefMutability::Immutable);
                     }
-                    Option::Some(HirNamedAttribute::Declared(_)) => { }
+                    Option::Some(HirNamedAttribute::Declared(attribute)) => {
+                        this.warn_of_none_with(attribute, question, this.ctx.type_arena.lookup(receiver.value).code_kind().unwrap(), call.arguments[0]);
+                    }
                     Option::Some(HirNamedAttribute::BuiltIn(_)) if (question == CodeQuestion::Get) => {
                         this.refuse_built_in_held(call.arguments[0], this.owner.expression(call.receiver).span);
                         return given;
@@ -259,6 +264,28 @@ implement struct BodyChecker {
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"what `{name}` takes is an attribute, and this is a value of type `{this.ctx.type_arena.resolve_display_name(given)}`");
         this.ctx.emit_diagnostic(refusal.at_with_label(span, "a value, not an attribute").help(f"write the attribute as it is above a declaration, by its name alone: `.{name}(![range])`"));
         return Option::None;
+    }
+
+    /// Warn where nothing of the kind `asked_of`, which `question` is about, can have
+    /// `attribute`, named at `subject`: its code runs for declarations of another kind.
+    /// A tag may be on any.
+    private warn_of_none_with(&this, attribute: DefId, question: CodeQuestion, asked_of: CodeKind, subject: HirExpressionId) -> void {
+        const declared: MacroDecl* = DeclarationNode::macro_of(this.ctx.declared.declaration_of(attribute));
+        if (declared == null || declared.target == null) { return; }
+        const wanted: CodeKind = DeclarationNode::var_of(declared.target).code_kind().unwrap();
+        if (wanted == asked_of || (asked_of == CodeKind::Type && wanted.is_declared_type())) { return; }
+        const span: SourceSpan = this.owner.expression(subject).span;
+        const written: string = this.ctx.source_text(span);
+        const warning: Diagnostic = Diagnostic::warning(ErrorCode::W0027_ATTRIBUTE_OF_ANOTHER_KIND, f"no {asked_of.word()} has the attribute `{written}`, which is for {wanted.named_as_one()}")
+            .at_with_label(span, if (question.is_of_program()) { "the list is always empty" } else { "the answer is always `false`" })
+            .also_at(this.ctx.declared.name_span_of(attribute), f"declared for {wanted.named_as_one()}");
+        this.ctx.emit_diagnostic(match (wanted) {
+            CodeKind::Function                    => { warning.help(f"the functions that have it are `functions_with({written})`") }
+            CodeKind::Field                       => { warning.help(f"ask each field of a type: `#for (field in fields_of(T)) {{ #if (field.has({written})) {{ ... }} }}`") }
+            CodeKind::Variant                     => { warning.help(f"ask each variant of an enum: `#for (variant in variants_of(T)) {{ #if (variant.has({written})) {{ ... }} }}`") }
+            _ if (wanted.is_declared_type())      => { warning.help(f"the types that have it are `types_with({written})`") }
+            _                                     => { warning }
+        });
     }
 
     /// Refuse to give what the attribute `asked` of the compiler's holds, which
