@@ -9,7 +9,7 @@
 
 namespace compiler::typeck::type_arguments;
 
-import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::typeck::{ BoundPlace, BoundRefusals, CompilationContext, GenericFunction };
 import compiler::names::{ DefId };
 import compiler::types::{ FunctionType, TraitChecker, Type, TypeArena, TypeKind, TypeRef };
@@ -119,6 +119,27 @@ type struct GenericUse {
 
     /// Its type parameters as a type argument list writes them, `T, U`.
     parameter_list(&this) -> String { return this.parameters.join(", "); }
+}
+
+/// A call of a method through the path of a generic type, which does not say
+/// which instance of the type is meant.
+type struct OwnerUse {
+    /// The type and the method as messages write them.
+    name:       string;
+    method:     string;
+    /// The trait's head where the path writes one, `(Head for Type)::method`;
+    /// empty where it does not.
+    head:       string;
+    /// The whole call, and the type's name in it.
+    span:       SourceSpan;
+    name_span:  SourceSpan;
+    /// The names of the type's parameters that nothing says the types of, and
+    /// of those with no default.
+    open:       [string];
+    required:   [string];
+    /// The `_` written for each of `open`; none where the path writes no type
+    /// arguments.
+    left:       [SourceSpan];
 }
 
 /// A bound of a generic function that a use of it does not meet.
@@ -248,42 +269,47 @@ type struct TypeArgumentRefusals {
         this.ctx.emit_diagnostic(diag);
     }
 
-    /// Refuse (E0307) the call `use`, none of whose arguments fixes a type
-    /// parameter.
-    unbound_by_arguments(&this, use: &GenericUse) -> void {
-        const names: string = use.parameter_list().into_raw();
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer the type argument for `%s` from its arguments", use.name));
-        diag = diag.at(use.span);
-        diag = diag.help(fmt::format("write the type arguments explicitly, `%s::<%s>(...)`", use.called_as, names));
-        this.ctx.emit_diagnostic(diag.suggest(TypeArgumentRefusals::written_after(use.callee, names)));
-    }
-
-    /// Refuse (E0307) the call at `span` of `method` through the path to the
-    /// generic type `owner`, written at `owner_span`, where nothing says
-    /// which instance is meant, or, with `is_guessed`, only the type a number
-    /// with no suffix is by default would.  `parameters` are those of the
-    /// type's parameters that have no default: the fix writes them after the
-    /// type, for the author to replace.
-    unsaid_owner(&this, owner: string, method: string, parameters: string, is_guessed: boolean, span: SourceSpan, owner_span: SourceSpan) -> void {
-        mut diag: Diagnostic = if (is_guessed) {
-            Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-                fmt::format("cannot infer the owner type argument for `%s::%s` from a polymorphic literal", owner, method))
+    /// Refuse (E0307) the call `use`, where nothing says which instance of
+    /// its generic type is meant, or, with `is_guessed`, only the type a number
+    /// with no suffix is by default would.  The fix writes the parameters where
+    /// the types belong, for the author to replace.
+    unsaid_owner(&this, use: &OwnerUse, is_guessed: boolean) -> void {
+        const open: String = use.open.join(", ");
+        const required: String = use.required.join(", ");
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG, if (is_guessed) {
+            f"cannot infer the owner type argument for `{use.name}::{use.method}` from a polymorphic literal"
         } else {
-            Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-                fmt::format("cannot infer the owner type arguments for `%s::%s`", owner, method))
-        };
-        diag = diag.at(span);
+            f"cannot infer the owner type arguments for `{use.name}::{use.method}`"
+        });
+        diag = diag.at(use.span);
         diag = if (is_guessed) {
             diag.with_note("the owner type argument would default to `i32` from an unsuffixed literal; a bare literal is no longer accepted as the only source for a generic owner's type argument")
         } else {
-            diag.with_note(fmt::format("nothing at the call binds `%s`: no argument names it, and the call has no expected type", parameters))
+            diag.with_note(f"nothing at the call binds `{open}`: no argument names it, and the call has no expected type")
         };
-        diag = diag.help(fmt::format("write the owner's type arguments, `%s::<%s>::%s(...)` with each parameter replaced by the type meant, or give the call an expected type",
-            owner, parameters, method));
-        if (owner_span.has_location() && !Str::new(parameters).is_empty()) {
-            diag = diag.suggest(Suggestion::single(owner_span.end_point(), fmt::format("::<%s>", parameters).into_raw(),
-                "write the owner's type arguments, replacing each parameter with the type meant", Applicability::HasPlaceholders));
+        mut parts: [SuggestionPart] = [];
+        if (use.left.is_empty()) {
+            const arguments: String = if (use.head.length() == 0) { f"::<{required}>" } else { f"<{required}>" };
+            const called: String = if (use.head.length() == 0) {
+                f"{use.name}{arguments}::{use.method}(...)"
+            } else {
+                f"({use.head} for {use.name}{arguments})::{use.method}(...)"
+            };
+            diag = diag.help(f"write the owner's type arguments, `{called}` with each parameter replaced by the type meant, or give the call an expected type");
+            if (use.name_span.has_location()) { parts.push(SuggestionPart::new(use.name_span.end_point(), arguments.into_raw())); }
+        } else {
+            diag = diag.help(if (use.left.length() == 1) {
+                f"write the type `{open}` stands for in place of `_`, or give the call an expected type"
+            } else {
+                f"write the types `{open}` stand for in place of the `_`s, or give the call an expected type"
+            });
+            for (mut i: i64 = 0; i < use.left.length(); i++) { parts.push(SuggestionPart::new(use.left[i], use.open[i])); }
+        }
+        if (!parts.is_empty()) {
+            mut written: Suggestion = Suggestion::multipart(parts, "write the owner's type arguments, replacing each parameter with the type meant",
+                Applicability::HasPlaceholders);
+            written.is_told = true;
+            diag = diag.suggest(written);
         }
         this.ctx.emit_diagnostic(diag);
     }
@@ -318,8 +344,10 @@ type struct TypeArgumentRefusals {
         if (open < use.written.length()) {
             diag = diag.at_with_label(use.written[open], "nothing in the call says which type this is");
             diag = diag.help(fmt::format("%s; write the type in place of `_`", reason));
-            diag = diag.suggest(Suggestion::single(use.written[open], parameter,
-                fmt::format("write the type `%s` stands for", parameter), Applicability::HasPlaceholders));
+            mut written: Suggestion = Suggestion::single(use.written[open], parameter,
+                fmt::format("write the type `%s` stands for", parameter), Applicability::HasPlaceholders);
+            written.is_told = true;
+            diag = diag.suggest(written);
         } else {
             const names: string = use.parameter_list().into_raw();
             diag = diag.at_with_label(use.span, "nothing in the call says which type it is");

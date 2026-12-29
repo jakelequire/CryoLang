@@ -34,7 +34,7 @@ import compiler::types::{
 };
 import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
-    BodyChecker, CalledFunction, GenericFunction, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, SignatureRules,
+    BodyChecker, CalledFunction, GenericFunction, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, OwnerUse, SignatureRules,
     TraitMethod, TypeArguments, WrittenCall,
 };
 import std::collections::string::{ String };
@@ -68,6 +68,8 @@ type struct PathCall {
     owner:     string;
     shown:     string;
     owner_span: SourceSpan;
+    /// The type arguments written after the type.
+    owner_written: [HirTypeId];
     name_span:  SourceSpan;
     /// The type arguments written after the method.
     written:   [HirTypeId];
@@ -115,18 +117,21 @@ type struct TraitMethodOn {
 /// Which instance of its generic type a path means.
 type enum OwnerAnswer {
     Found(TypeRef);
-    /// Only the default type of a number made of literals gives it.
-    Guessed(TypeRef);
+    /// Only the default type of a number made of literals gives it.  The
+    /// types are those the call does say of the parameters, invalid at each it
+    /// does not.
+    Guessed(TypeRef, [TypeRef]);
     Waits;
-    None;
+    /// Nothing gives it; the types are as of a guess.
+    None([TypeRef]);
 }
 
 implement struct BodyChecker {
     // ---- The type ----
 
     /// The type `path` names a member of; none for a trait and an alias with
-    /// parameters of its own, and where its type arguments are not as many as
-    /// the type has.
+    /// parameters of its own, where its type arguments are not as many as the
+    /// type has, and where one of them is not known.
     path_owner(&this, path: &HirPath) -> Option<PathOwner> {
         const arena: mut TypeArena* = this.ctx.type_arena;
         mut owner: PathOwner = PathOwner { value: TypeRef::invalid(), declared: TypeRef::invalid(), template: null, written: [] };
@@ -153,7 +158,11 @@ implement struct BodyChecker {
                     for (mut i: i64 = path.arguments.length(); i < template.param_count && !path.arguments.is_empty(); i++) {
                         if (!template.defaults[i].is_valid()) { return Option::None; }
                     }
-                    for (mut i: i64 = 0; i < path.arguments.length(); i++) { owner.written.push(this.written_argument(path.arguments[i])); }
+                    for (mut i: i64 = 0; i < path.arguments.length(); i++) {
+                        const written: TypeRef = this.written_argument(path.arguments[i]);
+                        if (!written.is_valid() && !this.is_inferred(path.arguments[i])) { return Option::None; }
+                        owner.written.push(written);
+                    }
                     owner.value = arena.create_instantiation(template.base_type, &template.param_types);
                     owner.template = template;
                 }
@@ -227,7 +236,7 @@ implement struct BodyChecker {
     path_call(&this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, arguments: &[HirExpressionId], expected: TypeRef) -> PathCall {
         return PathCall {
             id: id, callee: callee, name: path.relative[0].name, owner: this.head_text(path), shown: this.path_text(path), owner_span: path.name_span,
-            name_span: path.relative[0].span, written: path.relative[0].arguments.clone(), arguments: arguments.clone(), expected: expected,
+            owner_written: path.arguments.clone(), name_span: path.relative[0].span, written: path.relative[0].arguments.clone(), arguments: arguments.clone(), expected: expected,
             required: this.trait_named(&path.relative[0]), head: "", asked: [], receiver: Option::None, method: this.method_named(&path.relative[0]),
         };
     }
@@ -246,7 +255,7 @@ implement struct BodyChecker {
         };
         return this.call_by_path(&owner, &PathCall {
             id: id, callee: callee, name: name, owner: named, shown: fmt::format("%s::%s", named, this.ctx.resolve_str(name)).into_raw(),
-            owner_span: SourceSpan::none(), name_span: SourceSpan::none(), written: [], arguments: ends.clone(), expected: expected,
+            owner_span: SourceSpan::none(), owner_written: [], name_span: SourceSpan::none(), written: [], arguments: ends.clone(), expected: expected,
             required: DefId::invalid(), head: "", asked: [], receiver: Option::None, method: Option::None,
         });
     }
@@ -542,17 +551,17 @@ implement struct BodyChecker {
         given.append(&this.own_arguments(method, call.receiver, &call.arguments, &wanted));
         mut found: TypeRef = TypeRef::invalid();
         match (this.instance_meant(owner, call, method, given)) {
-            OwnerAnswer::Found(meant)   => { found = meant; }
-            OwnerAnswer::Guessed(meant) => {
-                if (!this.is_range(owner)) { this.refuse_unsaid_owner(owner, call, true); }
+            OwnerAnswer::Found(meant)          => { found = meant; }
+            OwnerAnswer::Guessed(meant, bound) => {
+                if (!this.is_range(owner)) { this.refuse_unsaid_owner(owner, call, &bound, true); }
                 found = meant;
             }
-            OwnerAnswer::Waits => {
+            OwnerAnswer::Waits                 => {
                 return Result::Err(if (this.results.waiting.length() == waiting && this.ctx.diagnostics.errors_since(before) > 0) { TypeRef::invalid() }
                 else { this.wait(call.id, "call") });
             }
-            OwnerAnswer::None  => {
-                this.refuse_unsaid_owner(owner, call, false);
+            OwnerAnswer::None(bound)           => {
+                this.refuse_unsaid_owner(owner, call, &bound, false);
                 return Result::Err(TypeRef::invalid());
             }
         }
@@ -603,8 +612,8 @@ implement struct BodyChecker {
                     const instance: PathOwner = PathOwner { value: meant, declared: owner.declared, template: null, written: [] };
                     if (this.takes_on(&offered[i], &instance, call, &given)) { instances.push(instance); }
                 }
-                OwnerAnswer::Guessed(_) => { is_guessed = true; }
-                _                       => { }
+                OwnerAnswer::Guessed(_, _) => { is_guessed = true; }
+                _                          => { }
             }
         }
         if (instances.length() == 1) {
@@ -613,7 +622,7 @@ implement struct BodyChecker {
         }
         // No arguments fit every method, and say no instance.
         if (instances.is_empty() && !is_guessed && !given.is_empty()) { this.refuse_each(call, &NamedMethods::signatures(offered), &given); }
-        else { this.refuse_unsaid_owner(owner, call, is_guessed); }
+        else { this.refuse_unsaid_owner(owner, call, &owner.written, is_guessed); }
         return TypeRef::invalid();
     }
 
@@ -771,14 +780,19 @@ implement struct BodyChecker {
                 Option::None        => { OwnerAnswer::Waits }
             };
         }
-        if (call.is_by_head()) { return OwnerAnswer::None; }
+        mut said: [TypeRef] = [];
+        if (call.is_by_head()) {
+            said.append(&owner.written);
+            return OwnerAnswer::None(said);
+        }
         mut partly: InferCtx = this.seeded(owner);
         this.bind_by_arguments(call, method, given, &partly);
         match (&used) {
             Option::Some(result) => { partly.unify(result.given, result.expected); }
             Option::None         => { }
         }
-        const by_default: [TypeRef] = this.with_defaults(owner, &partly.bindings);
+        said.append(&partly.bindings);
+        const by_default: [TypeRef] = this.with_defaults(owner, &said);
         const defaulted: TypeRef = this.bound_instance(named, &by_default);
         if (defaulted.is_valid() && InferCtx::keeps_written(&by_default, &owner.written)) { return OwnerAnswer::Found(defaulted); }
         for (mut i: i64 = 0; i < given.length() && i < method.parameters.length(); i++) {
@@ -788,7 +802,7 @@ implement struct BodyChecker {
         }
         const by_numbers: [TypeRef] = this.with_defaults(owner, &by_arguments.bindings);
         const guessed: TypeRef = this.bound_instance(named, &by_numbers);
-        return if (guessed.is_valid() && InferCtx::keeps_written(&by_numbers, &owner.written)) { OwnerAnswer::Guessed(guessed) } else { OwnerAnswer::None };
+        return if (guessed.is_valid() && InferCtx::keeps_written(&by_numbers, &owner.written)) { OwnerAnswer::Guessed(guessed, said) } else { OwnerAnswer::None(said) };
     }
 
     /// The instance of `owner` that has the trait a bound asks for, at the
@@ -919,14 +933,24 @@ implement struct BodyChecker {
         return false;
     }
 
-    /// Refuse `call`, which does not say which instance of `owner` is meant.
-    private refuse_unsaid_owner(&this, owner: &PathOwner, call: &PathCall, is_guessed: boolean) -> void {
-        mut parameters: [string] = [];
-        for (mut i: i64 = 0; i < owner.template.param_count && !owner.template.defaults[i].is_valid(); i++) {
-            parameters.push(this.ctx.resolve_str(owner.template.param_names[i]));
+    /// Refuse `call`, which does not say which instance of `owner` is meant;
+    /// `bound` is what it does say of the type's parameters, invalid at each
+    /// it does not.
+    private refuse_unsaid_owner(&this, owner: &PathOwner, call: &PathCall, bound: &[TypeRef], is_guessed: boolean) -> void {
+        mut use: OwnerUse = OwnerUse {
+            name: call.owner, method: this.ctx.resolve_str(call.name), head: call.head, span: this.owner.expression(call.id).span, name_span: call.owner_span,
+            open: [], required: [], left: [],
+        };
+        for (mut i: i64 = 0; i < owner.template.param_count; i++) {
+            const name: string = this.ctx.resolve_str(owner.template.param_names[i]);
+            const has_default: boolean = owner.template.defaults[i].is_valid();
+            const is_written: boolean = i < call.owner_written.length();
+            if (!has_default) { use.required.push(name); }
+            if ((i < bound.length() && bound[i].is_valid()) || (has_default && !is_written)) { continue; }
+            use.open.push(name);
+            if (is_written) { use.left.push(this.owner.type_at(call.owner_written[i]).span); }
         }
-        this.type_arguments().unsaid_owner(call.owner, this.ctx.resolve_str(call.name), parameters.join(", ").into_raw(), is_guessed,
-            this.owner.expression(call.id).span, call.owner_span);
+        this.type_arguments().unsaid_owner(&use, is_guessed);
     }
 
     // ---- Several methods ----
