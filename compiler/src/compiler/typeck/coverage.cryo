@@ -9,15 +9,16 @@ namespace compiler::typeck::coverage;
 
 import compiler::ast::{ LiteralKind };
 import compiler::hir::{ HirArm, HirPatternId, HirPatternKind };
-import compiler::typeck::{ BodyChecker, MemberAnswer, PatternRefusals };
+import compiler::typeck::{ BodyChecker, MemberAnswer, PatternRefusals, StructShape };
 import compiler::types::{ EnumType };
+import std::collections::str::{ Str };
 
 /// What one position of a pattern asks of the value there.
 type enum CoverageCell {
     /// Any value: `_` or a name.
     Anything;
     /// A value made by the constructor at this position of those its type
-    /// has: a variant, the one shape of a tuple, `true` or `false`.
+    /// has: a variant, the one shape of a tuple or a struct, `true` or `false`.
     Made(HirPatternId, i64);
     /// Only some values of an open set, or none.
     Tested;
@@ -30,11 +31,27 @@ type struct ValueConstructor {
     /// How many parts it has.
     parts:    i64;
     is_tuple: boolean;
+    /// A struct's fields, each of which is one of its parts; none for anything
+    /// else.
+    fields:   Option<[string]>;
 
     /// The pattern of it whose parts are `parts`.
     pattern(&this, parts: &[string]) -> string {
+        match (&this.fields) {
+            Option::Some(fields) => { return this.struct_pattern(&fields, parts); }
+            Option::None         => { }
+        }
         if (parts.is_empty() && !this.is_tuple) { return this.written; }
         return f"{this.written}({parts.join(", ")})".into_raw();
+    }
+
+    /// The struct pattern that takes each of `fields` by the one of `parts` at
+    /// its position, and leaves out those that may be anything.
+    private struct_pattern(&this, fields: &[string], parts: &[string]) -> string {
+        mut named: [string] = [];
+        for (mut i: i64 = 0; i < fields.length(); i++) { if (Str::new(parts[i]) != "_") { named.push(f"{fields[i]}: {parts[i]}".into_raw()); } }
+        if (named.length() < fields.length()) { named.push(".."); }
+        return f"{this.written} {{ {named.join(", ")} }}".into_raw();
     }
 }
 
@@ -58,7 +75,7 @@ implement struct BodyChecker {
     private cell(&this, pattern: HirPatternId) -> CoverageCell {
         return match (&this.owner.pattern(pattern).kind) {
             HirPatternKind::Wildcard | HirPatternKind::Binding(_) => { CoverageCell::Anything }
-            HirPatternKind::Tuple(_) => { CoverageCell::Made(pattern, 0) }
+            HirPatternKind::Tuple(_) | HirPatternKind::Struct(_, _, _) => { CoverageCell::Made(pattern, 0) }
             HirPatternKind::Literal(literal) if (literal.kind == LiteralKind::Boolean) => {
                 CoverageCell::Made(pattern, if (literal.text == "true") { 0 } else { 1 })
             }
@@ -76,33 +93,48 @@ implement struct BodyChecker {
         };
     }
 
-    /// The patterns inside `pattern`.
-    private parts_of(&this, pattern: HirPatternId) -> [HirPatternId] {
-        mut parts: [HirPatternId] = [];
+    /// What `pattern` asks of each of the `count` parts of what it takes
+    /// apart, by position.
+    private cells_of(&this, pattern: HirPatternId, count: i64) -> [CoverageCell] {
+        mut cells: [CoverageCell] = [];
+        for (mut i: i64 = 0; i < count; i++) { cells.push(CoverageCell::Anything); }
         match (&this.owner.pattern(pattern).kind) {
-            HirPatternKind::Variant(_, elements) | HirPatternKind::Tuple(elements) => { parts.append(&elements); }
+            HirPatternKind::Variant(_, elements) | HirPatternKind::Tuple(elements) => {
+                for (mut i: i64 = 0; i < elements.length() && i < count; i++) { cells[i] = this.cell(elements[i]); }
+            }
+            HirPatternKind::Struct(_, fields, _) => {
+                for (field in fields.iterate_references()) {
+                    cells[this.results.patterns.get_reference(&field.pattern.index).unwrap().field.unwrap()] = this.cell(field.pattern);
+                }
+            }
             _ => { }
         }
-        return parts;
+        return cells;
     }
 
     /// Every way a value that `pattern` is one way of making is made.
     private constructors(&this, pattern: HirPatternId) -> [ValueConstructor] {
         mut made: [ValueConstructor] = [];
         match (&this.owner.pattern(pattern).kind) {
-            HirPatternKind::Tuple(elements) => { made.push(ValueConstructor { written: "", parts: elements.length(), is_tuple: true }); }
+            HirPatternKind::Tuple(elements) => { made.push(ValueConstructor { written: "", parts: elements.length(), is_tuple: true, fields: Option::None }); }
+            HirPatternKind::Struct(path, _, _) => {
+                const shape: StructShape = StructShape::of(this.ctx, this.checker.behind_indirections(this.tested_by(pattern))).unwrap();
+                made.push(ValueConstructor {
+                    written: this.head_text(&path), parts: shape.fields.length(), is_tuple: false, fields: Option::Some(this.field_names(&shape)),
+                });
+            }
             HirPatternKind::Variant(path, _) | HirPatternKind::Constant(path) => {
                 const matched: EnumType* = this.enum_matched(this.checker.behind_indirections(this.tested_by(pattern)));
                 for (mut i: i64 = 0; i < matched.variants.length(); i++) {
                     made.push(ValueConstructor {
                         written: f"{this.head_text(&path)}::{matched.variants[i].display_name(this.ctx.intern_table)}".into_raw(),
-                        parts: matched.variants[i].payload_types.length(), is_tuple: false,
+                        parts: matched.variants[i].payload_types.length(), is_tuple: false, fields: Option::None,
                     });
                 }
             }
             _ => {
-                made.push(ValueConstructor { written: "true", parts: 0, is_tuple: false });
-                made.push(ValueConstructor { written: "false", parts: 0, is_tuple: false });
+                made.push(ValueConstructor { written: "true", parts: 0, is_tuple: false, fields: Option::None });
+                made.push(ValueConstructor { written: "false", parts: 0, is_tuple: false, fields: Option::None });
             }
         }
         return made;
@@ -158,10 +190,7 @@ implement struct BodyChecker {
                     CoverageCell::Anything => { taken.push(BodyChecker::taken_apart([], made.parts, &rows[i])); }
                     CoverageCell::Made(pattern, position) => {
                         if (position != c) { continue; }
-                        const parts: [HirPatternId] = this.parts_of(pattern);
-                        mut cells: [CoverageCell] = [];
-                        for (mut k: i64 = 0; k < parts.length() && k < made.parts; k++) { cells.push(this.cell(parts[k])); }
-                        taken.push(BodyChecker::taken_apart(cells, made.parts, &rows[i]));
+                        taken.push(BodyChecker::taken_apart(this.cells_of(pattern, made.parts), made.parts, &rows[i]));
                     }
                     CoverageCell::Tested => { }
                 }

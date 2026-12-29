@@ -544,6 +544,7 @@ Pattern            ::= "_"
                                                              same kind: char or
                                                              integer literal *)
                      | MatchTuplePattern                  (* tuple *)
+                     | StructPattern                      (* struct *)
 RangeBound         ::= CharLit | "-"? IntLit
 (* A `match` arm's tuple pattern is a TuplePattern whose elements may also
    be literals, ranges, constants and variants, each testing its element;
@@ -556,13 +557,22 @@ MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
                      | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?
                      | Primitive "::" Ident
                      | MatchTuplePattern
-(* A PatElem may itself be a (qualified) enum pattern or a tuple pattern,
+                     | StructPattern
+(* A struct pattern names every field once, or ends with `..`.  A field
+   written alone binds a new local of its name, whatever else has the name;
+   after `:` a BindingName naming a constant is that constant.            *)
+StructPattern      ::= (QualName | "This") "{" (FieldPattern ("," FieldPattern)*
+                       ("," "..")? ","? | "..")? "}"
+FieldPattern       ::= "mut"? BindingName
+                     | Ident ":" (PatElem | RangeBound "..=" RangeBound)
+(* A PatElem may itself be a (qualified) enum, tuple or struct pattern,
    giving nested destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`,
    `Some((k, v))`.                                                       *)
 PatElem            ::= "_" | "mut"? Ident | Literal
                      | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
                      | MatchTuplePattern
+                     | StructPattern
 
 
 (*  Macros ===================================================== *)

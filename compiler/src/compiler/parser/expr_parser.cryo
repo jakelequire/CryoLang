@@ -15,9 +15,9 @@ import compiler::ast::{
     Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation,
     InferredAnnotation, InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr,
     NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
-    PatternBinding, PatternElement, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation, PointerMark,
+    PatternBinding, PatternElement, PatternField, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation, PointerMark,
     PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind,
-    StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenName, WrittenPath,
+    StructExpr, StructPattern, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenName, WrittenPath,
 };
 import compiler::parser::{ BlockUse, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
@@ -2316,9 +2316,10 @@ implement struct Parser {
             return Pattern::wildcard(this.span_from(start));
         }
 
-        // Enum pattern: EnumName::Variant or EnumName::Variant(bindings)
+        // A path: `EnumName::Variant`, `EnumName::Variant(bindings)` or
+        // `StructName { fields }`
         if (this.at_path_pattern()) {
-            return this.parse_enum_pattern_internal();
+            return this.parse_path_pattern();
         }
 
         if (this.insertion_length(0) > 0) {
@@ -2373,10 +2374,12 @@ implement struct Parser {
     }
 
     /// Whether a path pattern starts here: a name or a primitive type
-    /// (`u32::MAX`) followed by `::`.
+    /// (`u32::MAX`) followed by `::`, or a name followed by the fields of a
+    /// struct pattern.
     at_path_pattern(&this) -> boolean {
         const length: i64 = if (this.is_primitive_type_token() || this.check(TokenType::KwThisType)) { 1 } else { this.name_length(0) };
-        return length > 0 && this.peek_at(length).kind == TokenType::ColonColon;
+        const after: TokenType = this.peek_at(length).kind;
+        return length > 0 && (after == TokenType::ColonColon || (after == TokenType::LBrace && !this.is_primitive_type_token()));
     }
 
     /// If the next token is `..=`, extend a just-parsed literal pattern into
@@ -2466,15 +2469,18 @@ implement struct Parser {
         this.ctx.diagnostics.emit(diag);
     }
 
-    /// Parse an enum pattern: EnumName::Variant or EnumName::Variant(bindings)
+    /// Parse a pattern that begins with a path: a struct pattern where the
+    /// path is followed by `{`, and an enum pattern or a constant elsewhere,
+    /// `EnumName::Variant` or `EnumName::Variant(bindings)`.
     /// Also accepts namespace-qualified enum paths like
     /// `Protocol::JsonRpc::IncomingMessage::Request(req)`: every segment but
     /// the last is the enum's path, and the final identifier becomes the
     /// variant name.
-    parse_enum_pattern_internal(mut &this) -> mut Pattern* {
+    parse_path_pattern(mut &this) -> mut Pattern* {
         const start: Token = this.current();
         const first: ReadName = this.take_name_or_code();
         this.note_path_head(&first);
+        if (this.check(TokenType::LBrace)) { return this.parse_struct_pattern(WrittenPath::single(first.name, first.span), start); }
         this.consume(TokenType::ColonColon, "`::`");
         mut variant: ReadName = this.read_name_or_code("variant name");
 
@@ -2492,6 +2498,11 @@ implement struct Parser {
             enum_path.push(variant.name, variant.span, []);
             this.advance(); // consume '::'
             variant = this.read_name_or_code("variant name");
+        }
+        if (this.check(TokenType::LBrace)) {
+            this.note_inserted_name(&variant, InsertedPart::Member);
+            enum_path.push(variant.name, variant.span, []);
+            return this.parse_struct_pattern(enum_path, start);
         }
 
         mut node: mut Pattern* = Pattern::enum_variant(variant.name, this.span_from_token(start));
@@ -2522,7 +2533,7 @@ implement struct Parser {
                     // `Branch(Leaf(x), r)`. A qualified `Ident::...` element is
                     // itself a path pattern; recurse and store it as a Sub
                     // element.
-                    const sub: mut Pattern* = this.parse_enum_pattern_internal();
+                    const sub: mut Pattern* = this.parse_path_pattern();
                     const ps: PatternSub* = new PatternSub {
                         pattern: sub,
                         span:    sub.span,
@@ -2596,29 +2607,12 @@ implement struct Parser {
         mut trailing_comma: boolean = false;
         mut refused: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-            if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern() || this.insertion_length(0) > 0) {
-                const sub: mut Pattern* = this.parse_pattern_internal();
-                tuple_pattern.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
-            } else {
-                const element_mut: boolean = this.match_tok(TokenType::KwMut);
-                const name_tok: Token = this.current();
-                if (this.member_name_length(0) == 0) {
-                    this.refuse_tuple_pattern_element(name_tok, true);
+            match (this.parse_pattern_element()) {
+                Option::Some(element) => { tuple_pattern.add_element(element); }
+                Option::None          => {
+                    this.refuse_tuple_pattern_element(this.current(), true);
                     refused = true;
                     break;
-                }
-                if (name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_") {
-                    this.advance();
-                    tuple_pattern.add_element(PatternElement::Wildcard(new PatternWildcard { span: this.span_from_token(name_tok) }));
-                } else {
-                    this.refuse_value_name(name_tok, "a binding name");
-                    const binding: ReadName = this.take_name(InsertedPart::Value);
-                    tuple_pattern.add_element(PatternElement::Binding(new PatternBinding {
-                        id: NodeNumbering::take(),
-                        name: binding.name, span: binding.span,
-                        written_mut: element_mut,
-                        generated: false
-                    }));
                 }
             }
             trailing_comma = this.match_tok(TokenType::Comma);
@@ -2628,6 +2622,116 @@ implement struct Parser {
         const span: SourceSpan = this.span_from(start);
         if (!refused) { this.check_tuple_pattern_arity(tuple_pattern.elements.length(), trailing_comma, span); }
         return Pattern::of(PatternKind::Tuple(tuple_pattern), span);
+    }
+
+    /// Parse what takes one element of a tuple or one field of a struct: a
+    /// name, `mut` and a name, `_`, or a pattern of its own.  None where what
+    /// is there begins none of them, which the caller refuses.
+    private parse_pattern_element(mut &this) -> Option<PatternElement> {
+        if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern() || this.insertion_length(0) > 0) {
+            const nested: mut Pattern* = this.parse_pattern_internal();
+            return Option::Some(PatternElement::Sub(new PatternSub { pattern: nested, span: nested.span }));
+        }
+        const is_mut: boolean = this.match_tok(TokenType::KwMut);
+        const name: Token = this.current();
+        if (this.member_name_length(0) == 0) { return Option::None; }
+        if (name.kind == TokenType::Identifier && name.lexeme == "_") {
+            this.advance();
+            return Option::Some(PatternElement::Wildcard(new PatternWildcard { span: this.span_from_token(name) }));
+        }
+        this.refuse_value_name(name, "a binding name");
+        const binding: ReadName = this.take_name(InsertedPart::Value);
+        return Option::Some(PatternElement::Binding(new PatternBinding {
+            id: NodeNumbering::take(), name: binding.name, span: binding.span, written_mut: is_mut, generated: false,
+        }));
+    }
+
+    /// Parse the fields of a struct pattern, at its `{`: `Point { x: 0, mut y,
+    /// .. }`, whose path `path` began at `start`.  A field is its name and the
+    /// pattern that takes it, or the name alone, which binds it to a local of
+    /// that name whatever else has the name.  `..`, after the last, stands for
+    /// the fields that are not named.
+    private parse_struct_pattern(mut &this, path: WrittenPath, start: Token) -> mut Pattern* {
+        const is_of_this_type: boolean = start.kind == TokenType::KwThisType && path.length() == 1;
+        const taken: mut StructPattern* = StructPattern::new(path, is_of_this_type);
+        this.consume(TokenType::LBrace, "`{`");
+        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
+            if (this.match_tok(TokenType::DotDot)) {
+                taken.has_rest = true;
+                if (!this.check(TokenType::RBrace)) {
+                    this.refuse_in_struct_pattern("`..` is the last thing in a struct pattern", "write the fields before `..`, which stands for every one that is not named");
+                }
+                break;
+            }
+            if (!this.parse_field_pattern(taken)) { break; }
+            if (!this.match_tok(TokenType::Comma)) {
+                if (!this.check(TokenType::RBrace)) {
+                    this.refuse_in_struct_pattern(f"expected `,` or `}}` after a field of a pattern, found {this.found(this.current())}".into_raw(),
+                        "separate the fields with `,`");
+                }
+                break;
+            }
+        }
+        this.consume(TokenType::RBrace, "`}`");
+        return Pattern::of(PatternKind::Struct(taken), this.span_from(start));
+    }
+
+    /// Parse one field of a struct pattern into `taken`; whether it is one.
+    private parse_field_pattern(mut &this, taken: mut StructPattern*) -> boolean {
+        const start: Token = this.current();
+        if (this.is_field_form(0) || this.is_unmarked_field_form(0)) {
+            this.refuse_in_struct_pattern("a struct pattern holds fields only", "name each field here: what chooses or repeats code cannot stand among them");
+            return false;
+        }
+        const is_mut: boolean = this.match_tok(TokenType::KwMut);
+        if (this.member_name_length(0) == 0) {
+            this.refuse_in_struct_pattern(f"expected a field's name, found {this.found(this.current())}".into_raw(),
+                "a struct pattern names each field, `Point { x: 0, y }`, and may end with `..` for the rest");
+            return false;
+        }
+        const field: ReadName = this.take_name_or_code();
+        const is_renamed: boolean = this.match_tok(TokenType::Colon);
+        if (is_renamed && is_mut) {
+            this.refuse_in_struct_pattern("`mut` is written before the new name, and not before the field's", "write `field: mut name`");
+            return false;
+        }
+        mut element: Option<PatternElement> = Option::None;
+        if (is_renamed) {
+            element = this.parse_pattern_element();
+        } else if (field.name.inserted(CodePass::as_written()) != null) {
+            this.refuse_in_struct_pattern("a field whose name `$` inserts needs a pattern", "write the pattern that takes it, `$name: value`");
+            return false;
+        } else {
+            this.refuse_value_name(field.token, "a binding name");
+            element = Option::Some(PatternElement::Binding(new PatternBinding {
+                id: NodeNumbering::take(), name: field.name, span: field.span, written_mut: is_mut, generated: false,
+            }));
+        }
+        return match (element) {
+            Option::Some(taken_by) => {
+                taken.add_field(PatternField { name: field.name, name_span: field.span, span: this.span_from(start), is_renamed: is_renamed }, taken_by);
+                true
+            }
+            Option::None           => {
+                this.refuse_in_struct_pattern(f"expected a pattern for the field, found {this.found(this.current())}".into_raw(),
+                    "a field is taken by a name, `_`, a literal, a constant, or a pattern of its own");
+                false
+            }
+        };
+    }
+
+    /// Refuse what is at the cursor in a struct pattern, and go on at the end
+    /// of the pattern.
+    private refuse_in_struct_pattern(mut &this, message: string, help: string) -> void {
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, message)
+            .at_with_label(this.span_from_token(this.current()), "in this pattern").help(help));
+        mut depth: i64 = 0;
+        while (!this.is_at_end() && (depth > 0 || !this.check(TokenType::RBrace))) {
+            if (this.check(TokenType::LBrace)) { depth += 1; }
+            if (this.check(TokenType::RBrace)) { depth -= 1; }
+            this.advance();
+        }
     }
 
 

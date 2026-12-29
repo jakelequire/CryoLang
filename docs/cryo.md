@@ -3460,6 +3460,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
 | Range               | `'0'..='9'`                    | Any value in the range, both bounds included. |
 | Tuple               | `(a, _, (b, c))`, `(0, x)`, `(LIMIT, x)` | A tuple of that arity whose tested elements match; binds its elements. |
+| Struct              | `Point { x: 0, y }`, `Point { x, .. }` | A struct whose tested fields match; binds its fields. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
 A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`).
@@ -3698,6 +3699,48 @@ function column_of(square: (i32, i32)) -> i32 {
 ```
 
 The names bind in place as a variant's payload does ([section 7.2](#72-enum-destructuring)), each one on its own: a `Copy` element bound by a name not written `mut` is a copy taken when the arm is entered, and any other names the element where it lies in the subject. An arm that gives away an element it bound takes the subject apart, and the elements it does not give away, `_` included, are released when the arm ends, in element order.
+
+### 7.7 Struct Patterns
+
+A struct pattern takes a struct apart by its fields. It is an arm's pattern, an element of a variant's payload or of a tuple pattern, or another field's pattern.
+
+```cryo
+type struct Point { x: i32; y: i32; }
+type enum Shape { Dot(Point); Line(Point, Point); Empty; }
+
+function describe(p: Point) -> string {
+    return match (p) {
+        Point { x: 0, y: 0 }       => { "the origin" }
+        Point { x: 0, .. }         => { "on the y axis" }
+        Point { x, y } if (x == y) => { "on the diagonal" }
+        Point { .. }               => { "elsewhere" }
+    };
+}
+
+function width(shape: &Shape) -> i32 {
+    return match (shape) {
+        Shape::Line(Point { x: from, .. }, Point { x: to, .. }) => { to - from }
+        Shape::Dot(_)                                           => { 1 }
+        Shape::Empty                                            => { 0 }
+    };
+}
+```
+
+| Field               | Meaning                                                              |
+| ------------------- | -------------------------------------------------------------------- |
+| `x`, `mut x`        | Binds the field to a new local of the field's name.                  |
+| `x: left`, `x: mut left` | Binds the field to `left`.                                      |
+| `x: 0`, `x: 1..=5`, `x: LIMIT` | Tests the field.                                          |
+| `x: Point { .. }`, `x: Option::Some(n)` | Takes the field apart by a pattern of its own.   |
+| `x: _`              | Names the field and discards it.                                     |
+| `..`                | Leaves out every field not named. It is written last.                |
+
+- Every field is named once, or the pattern ends with `..`. Leaving a field out without it is an error (`E0362`), so a field added to a struct shows each pattern that has to consider it. A field named twice is `E0356`, and one the struct does not have is `E0350`.
+- A field written alone always binds a new local, also where a constant has the same name. After `:`, a name that names a constant is that constant ([section 7.1](#71-pattern-forms)).
+- The struct is written without type arguments; they are those of the value. `This` names the struct inside its own `implement` block, and an alias of the struct may be written for it. A generic alias may not (`E0233`).
+- A private field is named only where it can be read (`E0353`). `..` covers the ones that cannot.
+- A value behind a reference or a pointer is taken apart in place, as an enum's is: a `mut` name changes the field it stands for, and a name that owns something cannot be given away (`E0453`). Neither can a field of a struct that implements `Drop`, whose `drop` runs over the whole value.
+- A union is not taken apart (`E0113`), since nothing in it says which field it holds.
 
 ---
 
@@ -5360,7 +5403,7 @@ implement struct Pair<T> {
 }
 ```
 
-A pattern names the enclosing type the same way: `This::Low` is the variant or the constant `Low` of the type it is written in, and `This::High(n)` takes the variant apart. As with an enum's own name, a generic enum's arguments are those of the value matched. In a trait's own declaration `This` is no type yet, so a pattern that names a member of it is refused (`E0113`).
+A pattern names the enclosing type the same way: `This::Low` is the variant or the constant `Low` of the type it is written in, and `This::High(n)` takes the variant apart, and in a struct's own block `This { x, .. }` takes the struct apart ([section 7.7](#77-struct-patterns)). As with an enum's own name, a generic enum's arguments are those of the value matched. In a trait's own declaration `This` is no type yet, so a pattern that names a member of it is refused (`E0113`).
 
 ```cryo
 type enum Level { Low; High(i32); }
