@@ -1885,7 +1885,14 @@ type struct NameResolver {
     /// Refuse a bare identifier in expression position that names a type and
     /// no value: E0231 when a call names it, E0201 otherwise, stamped `Err`.
     refuse_type_as_value(&this, e: ExpressionNode*, node: IdentifierExpr*) -> void {
-        const name: string = this.resolver.intern_table.resolve(node.name);
+        const is_built: boolean = match (this.type_and_no_value(e)) { Option::Some(Res::PrimTy(_)) => { false } _ => { true } };
+        this.ctx.diagnostics.emit(this.type_as_value(e, this.resolver.intern_table.resolve(node.name), is_built));
+        this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
+    }
+
+    /// The refusal of `e`, written `name`, which names a type and no value; `is_built`
+    /// says that a value of the type is made by its literal or its functions.
+    private type_as_value(&this, e: ExpressionNode*, name: string, is_built: boolean) -> Diagnostic {
         const as_callee: boolean = this.callee == e;
         mut d: Diagnostic = if (as_callee) {
             Diagnostic::error(ErrorCode::E0231_NON_CALLABLE_TYPE,
@@ -1895,15 +1902,52 @@ type struct NameResolver {
                 fmt::format("expected a value, found type `%s`", name))
         };
         d = d.at_with_label(e.span, "a type, not a value");
-        d = match (this.type_and_no_value(e)) {
-            Option::Some(Res::PrimTy(_)) => { d.with_note("a bare name in an expression names a value") }
-            _                            => {
-                d.with_note(f"a bare name in an expression names a value; a type is built by a literal or one of its own functions, `{name}::new(..)`")
-            }
-        };
-        if (!as_callee) { d = d.help(f"to give code that runs while compiling the type itself, write `#type {name}`"); }
-        this.ctx.diagnostics.emit(d);
-        this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
+        const what: string = if (ExpressionNode::scope_resolution_of(e) != null) { "a path" } else { "a bare name" };
+        d = d.with_note(if (is_built) {
+            f"{what} in an expression names a value; a type is built by a literal or one of its own functions, `{name}::new(..)`"
+        } else {
+            f"{what} in an expression names a value"
+        });
+        return if (as_callee) { d } else { d.help(f"to give code that runs while compiling the type itself, write `#type {name}`") };
+    }
+
+    /// Refuse the path `e` of a value that `module_`, which all of it but its last
+    /// name `member` names, does not have, and answer it so.
+    private refuse_absent(&this, e: ExpressionNode*, member: SymbolStr, module_: DefId) -> void {
+        const home: ModulePath = this.ctx.declaring_module(module_);
+        if (this.ctx.is_of_refused(member, home)) {
+            this.ctx.diagnostics.refuse_unsaid();
+        } else if (this.resolver.export_in(home, member, Namespace::Type).is_valid()) {
+            this.ctx.diagnostics.emit(this.type_as_value(e, ExpressionNode::spell(e, this.resolver.intern_table), true));
+        } else {
+            this.ctx.diagnostics.emit(this.absent_from_module(e, member, module_));
+        }
+        this.ctx.resolutions.restate(this.pass.of(e.id), Res::Err);
+    }
+
+    /// The refusal of the path `e` of a macro, a function or a value, as it is used,
+    /// where `module_` has none that is named `member`: with where a form leaves it
+    /// out, or what the module has of a similar name.
+    absent_from_module(&this, e: ExpressionNode*, member: SymbolStr, module_: DefId) -> Diagnostic {
+        const intern: InternTable* = this.resolver.intern_table;
+        const as_macro: boolean = this.macro_callee == e;
+        const what: string = if (as_macro) { "macro" } else if (this.callee == e) { "function" } else { "value" };
+        const code: ErrorCode = if (what == "value") { ErrorCode::E0201_UNDEFINED_VARIABLE } else { ErrorCode::E0202_UNDEFINED_FUNCTION };
+        const name: string = intern.resolve(member);
+        const span: SourceSpan = ExpressionNode::name_called(e);
+        const home: ModulePath = this.ctx.declaring_module(module_);
+        const refusal: Diagnostic = Diagnostic::error(code, f"cannot find {what} `{name}` in `{intern.shown(this.resolver.defs.path_of(module_))}`")
+            .at_with_label(span, "not found in this module");
+        const left_out: Option<Diagnostic> = this.ctx.with_left_out(&refusal, member, home, span, this.code_of);
+        if (left_out.is_some()) { return left_out.unwrap(); }
+        mut near: [string] = [];
+        for (offered in this.resolver.get_exports(home).iter()) {
+            const symbol: Symbol = this.resolver.get_symbol(this.resolver.declaration_of(offered));
+            const is_meant: boolean = if (what == "value") { Namespace::Value.accepts(symbol.kind) && symbol.kind != SymbolKind::Macro }
+                else { NameResolver::is_callable(symbol.kind) && (symbol.kind == SymbolKind::Macro) == as_macro };
+            if (is_meant) { near.push(intern.resolve(this.resolver.get_symbol(offered).name)); }
+        }
+        return refusal.did_you_mean(name, near, what, span, true);
     }
 
     /// Whether the `R` of `L < R > (..)` names a type and no value.
@@ -2246,8 +2290,15 @@ type struct NameResolver {
             mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
                 fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
             d = d.at_with_label(span, "not found in this scope");
+            const last: WrittenName = path.segments[path.length() - 1].name;
+            if (mods.visible == 1) {
+                match (this.ctx.with_left_out(&d, last.spelling(this.pass), mods.found, span, this.code_of)) {
+                    Option::Some(noted) => { this.ctx.diagnostics.emit(noted); return true; }
+                    Option::None        => { }
+                }
+            }
             // `written` is the module, or its last name is one of the module before it.
-            const leaf: string = path.segments[path.length() - 1].name.text(intern, this.pass);
+            const leaf: string = last.text(intern, this.pass);
             this.ctx.diagnostics.emit(this.with_library_module(&d, written, member, span).or(this.with_library_module(&d, prefix, leaf, span)).unwrap_or(d));
             return true;
         }
@@ -2314,7 +2365,7 @@ type struct NameResolver {
                 return true;
             }
         }
-        if (this.ctx.is_of_refused(name)) {
+        if (this.ctx.is_of_refused(name, use_module)) {
             this.ctx.diagnostics.refuse_unsaid();
             return true;
         }
@@ -4314,11 +4365,12 @@ type struct NameResolver {
         inside.typed_in_macro.append(&this.typed_in_macro);
         const before: DeclaredSoFar = this.ctx.declared_so_far();
         const asked: i64 = this.resolver.open_names.asked.length();
-        const said: Option<CheckAround> = if (code.is_open()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None };
+        mut said: Option<CheckAround> = if (code.is_open()) { Option::Some(this.ctx.diagnostics.begin_check(true)) } else { Option::None };
         const deferred: boolean = this.ctx.resolutions.defer(true);
         this.resolver.enter_scope(ScopeKind::Block, "<code>", code.list.span);
         inside.walk_names_in(&code.list);
         for (item in code.list.entries.iter()) { inside.forward_declare_item(item); }
+        if (said.is_none() && inside.has_declaring_attribute(&code.list.entries)) { said = Option::Some(this.ctx.diagnostics.begin_check(true)); }
         for (item in code.list.entries.iter()) {
             const constant: VarDecl* = DeclarationNode::var_of(item.as_decl());
             // A type's constant is walked with its type.
@@ -5623,7 +5675,7 @@ implement trait Walk for struct NameResolver {
             // Refused here, as the name that does not exist that it is - a
             // function when a call names it, a value otherwise - and stamped
             // `Err` so no later stage reports it again or guesses at it.
-            if (this.ctx.is_of_refused(node.name)) { this.ctx.diagnostics.refuse_unsaid(); } else { this.ctx.diagnostics.emit(this.unbound_name(e, node)); }
+            if (this.ctx.is_of_refused(node.name, this.resolver.current_module)) { this.ctx.diagnostics.refuse_unsaid(); } else { this.ctx.diagnostics.emit(this.unbound_name(e, node)); }
             this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
             this.stamp_type_argument_list(&node.generic_args);
             return;
@@ -5728,7 +5780,14 @@ implement trait Walk for struct NameResolver {
             _                                                                                           => { NameOwner::BeforeIt }
         });
         // The member is the type check's to find: it needs the scope's type.
-        // A module's is found already, and a macro is only called.
+        // A module's is found already or is none, and a macro is only called.
+        match (this.ctx.resolutions.name(this.pass.of(e.id))) {
+            ResSlot::Answered(Res::Def(owner)) if (this.macro_callee != e && this.resolver.defs.kind_of(owner) == DefKind::Module
+                    && node.member_name.inserted(this.pass) == null && !this.ctx.resolutions.member(this.pass.of(e.id)).is_valid()) => {
+                this.refuse_absent(e, node.member_name.spelling(this.pass), owner);
+            }
+            _ => { }
+        }
         if (this.callee != e && this.names_macro(this.ctx.resolutions.member(this.pass.of(e.id)))) {
             this.refuse_macro_as_value(e, node.scope.text(this.resolver.intern_table, this.pass) + "::" + node.member_name.text(this.resolver.intern_table, this.pass));
         }

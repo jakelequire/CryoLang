@@ -7330,7 +7330,7 @@ function main() -> i32 {
 }
 ```
 
-**Several of them.** Each attribute above a declaration adds its own code, the first one first. What one adds may carry attributes in turn. One whose code writes the attribute again without end is refused (`E0323`), and an `#if` in the body ends it.
+**Several of them.** Each attribute above a declaration adds its own code, the first one first. What one adds may carry attributes in turn. An attribute may stand in the code of a macro, and the rest of that code may name what it declares; such code is checked where the macro is called. One whose code writes the attribute again without end is refused (`E0323`), and an `#if` in the body ends it.
 
 **Errors.** An error in the code an attribute adds is reported where the attribute is written, with a note that shows the line in its body. An attribute refuses what it cannot use with a message of its own, `#error`. `cryo expand` prints a file with what its attributes added. It leaves out an attribute that ran, which would add its code a second time, so a printed file that asks for one with `has` or `get` is not answered as the file is.
 
