@@ -12,7 +12,7 @@ import compiler::ast::{
     CompileTimeIf, DeclarationNode, DeclKind, DestructureDecl, Directive, DirectiveNode, EnumDecl, Expansion, ExpressionNode, ExprKind, FormEntries, FunctionDecl, IdentifierExpr, InsertedInItems,
     InsertedPart, InsertionExpr, ItemsOfCode, ListKind, MacroDecl, MadeMember, MatchArmNode, MethodDecl, NamedArgumentExpr, NameInPass, NameOfPass, NamesSpelled, Node, NodeNumbering, NodeRun, PastedAnnotation,
     Pattern, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation, StaticMatchArmNode, Stmt, StmtKind, StructDecl, TraitBound, TraitDecl,
-    TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName,
+    TupleAnnotation, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility, WrittenName,
 };
 import compiler::parser::{ BlockUse, CodeOutsideBodies, ForInHeader, GenericParameterList, ItemOpened, MembersOfCode, NameInBody, Parser, ReadName };
 import std::core::intrinsics;
@@ -93,7 +93,9 @@ implement struct Parser {
     /// that is used as an attribute.
     parse_macro_declaration(mut &this, visibility: Visibility) -> mut DeclarationNode* {
         const start: Token = this.advance(); // consume 'macro'
-        const is_attribute: boolean = this.match_tok(TokenType::BangBracket);
+        const is_unmarked: boolean = this.check(TokenType::LSquare) && this.peek_at(1).kind == TokenType::Identifier;
+        if (is_unmarked) { this.refuse_unmarked_attribute(); }
+        const is_attribute: boolean = is_unmarked || this.match_tok(TokenType::BangBracket);
         this.refuse_declaration_keyword_name(this.current(), "a macro name");
         const named: boolean = this.member_name_length(0) > 0;
         const name: ReadName = this.read_member_name("a macro name", InsertedPart::Function);
@@ -133,6 +135,15 @@ implement struct Parser {
         declaration.span = this.span_from(start);
         if (this.scope_depth > 0) { this.note_declared_in_function("declaring a macro in a function", declaration.span, head); }
         return declaration;
+    }
+
+    /// Read and refuse the `[` at the cursor, which the name of an attribute follows.
+    private refuse_unmarked_attribute(mut &this) -> void {
+        const bracket: SourceSpan = this.span_from_token(this.advance());
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "the name of an attribute stands between `![` and `]`")
+            .at_with_label(bracket, "without its `!`");
+        this.ctx.diagnostics.emit(refusal.suggest(Suggestion::machine_applicable(bracket.start_point(), "!", "write the `!`")));
     }
 
     /// Refuse each parameter of `declared`, an attribute, that takes code: what an
@@ -211,16 +222,20 @@ implement struct Parser {
         if (has_parameters) { this.parse_macro_parameters(declared); }
         const closing: SourceSpan = this.current_span();
         if (!this.panic_mode) { this.consume(TokenType::RSquare, "`]`"); }
-        if (!this.panic_mode && this.check(TokenType::LParen)) { this.refuse_parameters_outside(declared, closing, has_parameters); }
+        const is_unnamed: boolean = !this.panic_mode && this.at_target_without_on();
+        if (!this.panic_mode && !is_unnamed && this.check(TokenType::LParen)) { this.refuse_parameters_outside(declared, closing, has_parameters); }
         const head: SourceSpan = this.span_from(start);
         if (this.match_tok(TokenType::Semicolon)) { return head; }
         const names_target: boolean = this.check(TokenType::Identifier) && this.current().lexeme == "on";
-        if (!names_target && !this.panic_mode) { this.refuse_no_target(declared, head); }
+        if (!names_target && !is_unnamed && !this.panic_mode) { this.refuse_no_target(declared, head); }
         // After a mistake before it, a target that is written is still read.
-        if (this.peek_at(2).kind != TokenType::Colon && !names_target) { return head; }
+        if (this.peek_at(2).kind != TokenType::Colon && !names_target && !is_unnamed) { return head; }
         this.panic_mode = false;
-        const names: SourceSpan = this.span_from_token(this.advance()); // consume 'on'
-        declared.target = this.parse_attribute_target();
+        const names: SourceSpan = this.current_span();
+        if (is_unnamed) { declared.target = this.parse_target_without_on(); } else {
+            this.advance(); // consume 'on'
+            declared.target = this.parse_attribute_target();
+        }
         if (!this.panic_mode && this.check(TokenType::Semicolon)) {
             this.refuse_no_body(declared, names);
             return head;
@@ -238,6 +253,31 @@ implement struct Parser {
         this.attribute_target = enclosing;
         this.has_refused_target = enclosing_refused;
         return head;
+    }
+
+    /// Whether `target: #struct` is at the cursor, or that in parentheses.
+    private at_target_without_on(&this) -> boolean {
+        const first: i64 = if (this.check(TokenType::LParen)) { 1 } else { 0 };
+        if (this.peek_at(first).kind != TokenType::Identifier || this.peek_at(first + 1).kind != TokenType::Colon || this.peek_at(first + 2).kind != TokenType::Hash) { return false; }
+        const takes_attributes: boolean = match (CodeKind::named(this.peek_at(first + 3).lexeme)) { Option::Some(kind) => { kind.takes_attributes() } Option::None => { false } };
+        return takes_attributes && (first == 0 || this.peek_at(first + 4).kind == TokenType::RParen);
+    }
+
+    /// Parse and refuse the target at the cursor, of which the `on` is missing.
+    private parse_target_without_on(mut &this) -> DeclarationNode* {
+        const start: Token = this.current();
+        const is_enclosed: boolean = this.match_tok(TokenType::LParen);
+        const target: DeclarationNode* = this.parse_attribute_target();
+        const closing: SourceSpan = this.current_span();
+        if (is_enclosed) { this.advance(); } // consume ')'
+        this.error_count += 1;
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, "what an attribute is written on is said after `on`")
+            .at_with_label(this.span_from(start), "`on` goes before this");
+        const opening: SourceSpan = this.span_from_token(start);
+        this.ctx.diagnostics.emit(refusal.suggest(if (is_enclosed) {
+            Suggestion::multipart([SuggestionPart::new(opening, " on "), SuggestionPart::new(closing, "")], "write `on` instead of the parentheses", Applicability::MachineApplicable)
+        } else { Suggestion::machine_applicable(opening.start_point(), "on ", "write the `on`") }));
+        return target;
     }
 
     /// `declared`, an attribute, as it is written on a declaration, without what it
@@ -743,6 +783,8 @@ implement struct Parser {
         const start: Token = this.current();
         mut joined: String = String::from("($f\"");
         mut (has_sum, has_format, has_touching): (boolean, boolean, boolean) = (false, false, false);
+        // What a name alone stands for is known where it is what the attribute is on, or a value.
+        mut is_known: boolean = true;
         for (mut at: i64 = 0; at < length; at++) {
             const part: Token = this.peek_at(at);
             has_sum = has_sum || part.kind == TokenType::Plus;
@@ -750,11 +792,15 @@ implement struct Parser {
             has_touching = has_touching || (at > 0 && this.touches_next_mark(at));
             if (part.kind == TokenType::Dollar) {
                 joined.append("{");
+                const is_alone: boolean = at + 2 >= length || this.peek_at(at + 2).kind != TokenType::Period;
+                const is_target: boolean = is_alone && this.attribute_target != null
+                    && this.peek_at(at + 1).lexeme == DeclarationNode::var_of(this.attribute_target).name.text(this.ctx.intern_table, CodePass::as_written());
+                is_known = is_known && (is_target || !is_alone || this.named_values.contains(&this.peek_at(at + 1).lexeme));
                 while (this.peek_at(at + 2).kind == TokenType::Period && at + 2 < length) {
                     joined.append(this.peek_at(at + 1).lexeme).append(".");
                     at += 2;
                 }
-                joined.append(this.peek_at(at + 1).lexeme).append("}");
+                joined.append(this.peek_at(at + 1).lexeme).append(if (is_target) { ".name}" } else { "}" });
                 at += 1;
             } else {
                 joined.append(part.lexeme);
@@ -766,8 +812,10 @@ implement struct Parser {
         const span: SourceSpan = this.span_from(start);
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a name that is put together stands in parentheses")
             .at_with_label(span, "the name of a declaration stands here");
-        this.ctx.diagnostics.emit(if (has_touching && !has_sum && !has_format) {
+        this.ctx.diagnostics.emit(if (has_touching && !has_sum && !has_format && is_known) {
             refusal.suggest(Suggestion::machine_applicable(span, joined.into_raw(), "write the name as a text with the values in it"))
+        } else if (has_touching && !has_sum && !has_format) {
+            refusal.help(f"write the name as a text with the values in it: `{joined}`; the name of a field, a type or a function is `{{field.name}}` there")
         } else if (!has_touching && !(has_sum && has_format)) {
             refusal.suggest(Suggestion::multipart([
                 SuggestionPart::new(span.start_point(), if (start.kind == TokenType::Dollar) { "(" } else { "($" }),
@@ -826,6 +874,31 @@ implement struct Parser {
         return ExpressionNode::of(ExprKind::Insertion(new InsertionExpr {
             value: value, parenthesized: parenthesized, generic_args: [],
         }), this.span_from(start));
+    }
+
+    /// Read and refuse the parentheses at the cursor, which hold `name.member` where a type
+    /// stands: what a value says of itself is no type until `$` puts it there.
+    refuse_unmarked_type(mut &this) -> TypeAnnotation* {
+        const opened: Token = this.advance();
+        const start: Token = this.current();
+        mut is_alone: boolean = true;
+        mut depth: int = 0;
+        while (!this.is_at_end() && (depth > 0 || !this.check(TokenType::RParen))) {
+            const read: TokenType = this.advance().kind;
+            if (read == TokenType::LParen || read == TokenType::LSquare) { depth += 1; }
+            if (read == TokenType::RParen || read == TokenType::RSquare) { depth -= 1; }
+            is_alone = is_alone && (depth > 0 || read != TokenType::Comma);
+        }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a type stands here, and what a value says of itself is put here with `$`")
+            .at_with_label(this.span_from(start), "a value, not a type");
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(if (is_alone) {
+            refusal.suggest(Suggestion::machine_applicable(this.span_from_token(start).start_point(), "$", "write the `$`"))
+        } else {
+            refusal.help("write each type that a value says in parentheses of its own: `(($field.type), i32)`")
+        });
+        this.consume(TokenType::RParen, "`)`");
+        return new TypeAnnotation::Tuple(new TupleAnnotation { elements: [], span: this.span_from(opened) });
     }
 
     /// Read and refuse the parentheses at the cursor, which follow the `$` of
@@ -2748,7 +2821,15 @@ implement struct Parser {
         const around: i64 = this.names_in_bodies.length();
         // Members are in the item that has them, and wait for a name it repeats them by.
         if (!list.is_members()) { this.keep_names_of(binding); }
+        const known: i64 = this.named_values.length();
+        if (DeclarationNode::var_of(binding) != null && collection != null) {
+            match (collection.kind) {
+                ExprKind::Array(_) | ExprKind::Range(_) => { this.named_values.push(DeclarationNode::var_of(binding).name.text(this.ctx.intern_table, CodePass::as_written())); }
+                _                                       => { }
+            }
+        }
         const body: FormEntries = this.parse_form_entries(list, start);
+        this.named_values.truncate(known);
         this.names_in_bodies.truncate(around);
         return new CompileTimeForm::For(new CompileTimeFor { binding: binding, collection: collection, header: repeated, body: body });
     }
