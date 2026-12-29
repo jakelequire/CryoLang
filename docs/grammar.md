@@ -589,8 +589,8 @@ MacroDecl          ::= Visibility? "macro" MemberName Generics?
                        (* an attribute, used as `![name]` or `![name(...)]`.
                           One that ends in `;` only marks what it is written
                           on; the other names what it is written on, which is
-                          a `#struct`, an `#enum`, a `#function` or a
-                          `#field` (E0111) *)
+                          a `#struct`, a `#union`, an `#enum`, a `#function`,
+                          a `#field` or a `#variant` (E0111) *)
 MacroParams        ::= MacroParam ("," MacroParam)* ","?
 MacroParam         ::= (BindingName | "this") ":" Type "..."?
                        (* a CodeKind is a Type; with `...` the parameter takes

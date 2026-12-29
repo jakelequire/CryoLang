@@ -7290,9 +7290,9 @@ function main() -> i32 {
 }
 ```
 
-**What it is written on.** `#struct`, `#enum`, `#function` or `#field`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
+**What it is written on.** `#struct`, `#union`, `#enum`, `#function`, `#field` or `#variant`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union, and a `#variant` one of an enum. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
 
-**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field, a variant or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
 
 What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything. Nor may a body that says what the function is: one whose result is `implement Trait`, which hides the type that the body returns, or one that is `asm` alone. The refusal of such a name says which attribute would declare it.
 
@@ -7309,6 +7309,25 @@ type struct Player {
 }
 
 function main() -> i32 { return Player { health: 1, armor: 2 }.size() - 2; }
+```
+
+An attribute on a union may refuse one of the wrong size, and one on a variant may declare what belongs to it:
+
+```cryo
+macro ![sized(bytes: i64)] on target: #union {
+    #if ((#type $target).size != bytes) { #error(f"`{target.name}` has {(#type $target).size} bytes, not {bytes}"); }
+}
+
+macro ![retry(times: i32)] on target: #variant {
+    function ($f"retries_{target.name}")() -> i32 { return times; }
+}
+
+![sized(8)]
+type union Packet { whole: u64; bytes: [u8; 8]; }
+
+type enum Fault { ![retry(3)] Timeout; Missing; }
+
+function main() -> i32 { return retries_Timeout() - 3; }
 ```
 
 **What it is given.** An attribute with a body has parameters as one without has, and the body reads each by its name. What it is given is held as well: `has` and `get` ask for it as for any other.
@@ -7483,7 +7502,7 @@ A stack trace and a debugger show both functions, the one that was as `f$origina
 
 ### 16.7 Attributes That Replace Fields or Variants
 
-In an attribute on a struct, `#replace target { ... }` gives the struct other fields. `($field.declaration);` in it keeps a field as it is written:
+In an attribute on a struct or a union, `#replace target { ... }` gives the type other fields. `($field.declaration);` in it keeps a field as it is written:
 
 ```cryo
 /// Gives a type a number of its own, after the fields it has.
@@ -7537,11 +7556,11 @@ function code(color: Color) -> i32 {
 function main() -> i32 { return code(Color::Mixed(2, 3)) + code(Color::Unknown(4)) - 9; }
 ```
 
-**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-everything-with-an-attribute)); one that has none in the end is refused (`E0057`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
+**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-everything-with-an-attribute)); one that has none in the end is refused (`E0057`), and so is a union without a field (`E0054`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
 
 **What sees which.** `target.fields` and `target.variants` are those that the type had before this attribute, also after the `#replace`. Everything else sees the new ones: the implementations of a `with` clause, `target.type.size`, and `fields_of` and `variants_of`. An attribute on a field that is kept, or on a new one, runs once for it, and one on a field that is gone does not.
 
-**Only some fields.** An attribute on a field cannot replace that field (`E0111`). Write the attribute on the struct, and mark the fields with a tag, which `has` asks for:
+**Only some fields.** An attribute on a field or a variant cannot replace it (`E0111`). Write the attribute on the type, and mark the fields or the variants with a tag, which `has` asks for:
 
 ```cryo
 macro ![wide];
