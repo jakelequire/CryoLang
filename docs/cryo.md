@@ -1728,6 +1728,8 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 
 A method's receiver is its first parameter, named `this`. `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
 
+A generic type may be asked about before it is given anything, as `#type Pair`. Its `arguments` are then its own parameters, `implements` says whether it has the trait whatever it is given, and as what `is` takes, it stands for all that is made from it: `#type Pair<i32, i64>` answers `is(Pair)` with `true`. It has no `size`, and its fields no `offset`, since those depend on what it is given (`E0650`); `#type Pair<i32, i64>` has both.
+
 None of it is there when the program runs. A function that asks about the program or holds a piece of it is no part of the program built, so code that runs in the program can only call it with `#`, and a global that asks is refused as well (`E0653`); so is a trait's method that asks, unless its parameters or result are pieces of the program, since a program may call it through the trait. A `const` that names a piece already known while compiling, such as `const kind = field.type;` in a `#for`, holds none: the program has no variable for it, and what is asked of it is answered in its place. In a build for another machine the answers are those of the program being built: its fields, their offsets and its sizes.
 
 **Looking at code.** In a macro, the name of a parameter that is given code is that code as a value, where `$name` pastes it. It may be asked how it is written and what it is made of, handed to a function that `#` runs, and each part of it may be pasted:
@@ -2486,7 +2488,7 @@ macro amount(T: #type, color: #expression) { match ($color) { $T::Mixed(n) => { 
 function main() -> i32 { return total!(Point) + amount!(Color, Color::Mixed(6)) - 20; }
 ```
 
-The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. No arguments are written after it (`E0120`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
+The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. A generic type given without its arguments takes them as its name does: with `Held` given, `$T<i32>` is `Held<i32>`, `$T::<i32> { value: 3 }` is a literal of it, and `new $T<i32>` makes one. Arguments for a type that has none, that has them already, or that takes another number of them are refused where the `$` is (`E0307`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
 
 Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). An argument given by name, as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
 
@@ -5165,13 +5167,15 @@ The standard library declares `Array<T, A = GlobalAllocator>` and `HashMap<K, V,
 
 Calling `Array::<int>::new()` uses `GlobalAllocator`; calling `Array::<int, Arena>::new_in(my_arena)` parameterises the container over a custom allocator.
 
-A written type takes at most as many type arguments as its declaration has parameters, and at least as many as it has parameters without a default: with `type struct Box<T>`, `Box<i32, i64>` is refused where it is written (E0307, "`Box` has 1 type parameter, and 2 type arguments are written"), and so is `Pair<i32>` for `type struct Pair<A, B>`.  An enum and a generic alias are counted the same way.  A call writing more type arguments on a method than the method has type parameters of its own is refused the same way, `s.pick::<i32, u8>(4)` for `pick<T>`, and so is a call writing fewer, `c.map::<i64>(f)` for `map<U, F>`: a call writes every type argument, `_` for one it leaves to inference ([section 4.2](#42-generic-functions)).
+A written type takes at most as many type arguments as its declaration has parameters, and at least as many as it has parameters without a default: with `type struct Box<T>`, `Box<i32, i64>` is refused where it is written (E0307, "`Box` has 1 type parameter, and 2 type arguments are written"), and so is `Pair<i32>` for `type struct Pair<A, B>`.  An enum, a union and a generic alias are counted the same way, and so are the arguments on a literal's path, `Pair::<i32> { .. }`.  A type that has no parameters takes none (`Plain<i32>`), nor does a type parameter (`T<i32>`).  A call writing more type arguments on a method than the method has type parameters of its own is refused the same way, `s.pick::<i32, u8>(4)` for `pick<T>`, and so is a call writing fewer, `c.map::<i64>(f)` for `map<U, F>`: a call writes every type argument, `_` for one it leaves to inference ([section 4.2](#42-generic-functions)).
+
+The name of a generic type alone is no type of a value while a parameter of it has no default: `b: Box`, `sizeof(Box)` and `[Box]` are refused where they are written (E0307, "`Box` has 1 type parameter, and no type arguments are written"). The name stands alone where something else gives the arguments or none are needed: in a literal and in a path to a member, which infer them (`Box { v: 1 }`, `Box::new(1)`), and where code asks about the type or is given it (`fields_of(Box)`, `#type Box`, `made!(Box)`). What `$` inserts is held to the same rule where it stands: with `Box` given for `kind`, `$kind { v: 1 }` and `$kind<i32>` are right, and `x: $kind` is refused.
 
 A default resolves **in the module where the type is declared**, not at the use site: writing `Array<int>` fills in `GlobalAllocator` as `collections::array`'s own scope sees it, so the user never imports `GlobalAllocator` to use the default. A user who writes `Array<int, GlobalAllocator>` names `GlobalAllocator` themselves and needs it in scope, because they wrote it. This is the general rule - a name resolves in the scope where it is written - and it is also why a function body, a type alias's right-hand side and an `implement` body resolve where they are written. A name that exists nowhere is an error in every position, expression and type-argument positions included: `sizeof(Nope)`, `1 as Nope` and `Array<Nope>` are refused, not silently accepted.
 
 A use leaves out only trailing arguments, so in any list of type parameters - a type's, a trait's or a function's - a parameter with no default may not follow one with a default (`type struct Middle<T = i64, U>` is refused at `U`, `E0321`: "the type parameter `U` has no default, and follows `T`, which has one"). A default may name the parameters ahead of it (`<A, B = A>`) and no other: it is resolved without its own parameter and the ones after it in scope, so `<A = B, B = i64>` and `<T = T>` look the name up where the declaration is written, and are refused when nothing there has it (`E0203`, "cannot find type `B` in this scope"). A default is checked against the declaration's bounds where it fills a parameter, as a written argument is: with `type struct Bounded<T = String> where T: Copy`, a `Bounded` written without its argument is refused there (`E0306`).
 
-A use inside the type's own body is a use like any other, so a spelling means one thing wherever it is written: in `String<A>`'s methods a bare `String` in a signature is `String<GlobalAllocator>`, not the `String<A>` the method belongs to. A signature that means the owner itself names its arguments: `String<A>`.
+A use inside the type's own body is a use like any other, so a spelling means one thing wherever it is written: in `String<A>`'s methods a bare `String` in a signature is `String<GlobalAllocator>`, not the `String<A>` the method belongs to. A signature that means the owner itself names its arguments, `String<A>`, or writes `This`. Where the type has a parameter without a default, its bare name is refused there as it is anywhere: a node of `Node<T>` holds `next: This*;` or `next: Node<T>*;`, not `next: Node*;`.
 
 The owner of a static call written without type arguments is not such a use: its arguments are inferred at the call, and the defaults fill only the parameters nothing there decides. With `type struct Defaulted<T = i64>` and `small: i8`, `Defaulted::plain(small)` is `Defaulted<i8>` (from the argument), `const d: Defaulted<u8> = Defaulted::zero();` is `Defaulted<u8>` (from the expected type), and `Defaulted::plain(7)` and `Defaulted::zero()` with nothing expected are `Defaulted<i64>`: the default, not the literal's own type. `String::new()` is `String<GlobalAllocator>` the same way. A parameter with no default that only a numeric literal argument could decide is refused (E0307) whatever the parameters after it default to: with `type struct Box<T, A = GlobalAllocator>`, `Box::new(41)` with nothing expected is refused, and the fix writes the parameters without a default, `Box::<T>::new(41)`, `T` to be replaced by the type meant. The expected type of a method call reaches a static call written as its receiver through what the method returns on it: in `const b: Box<i64> = Box::try_new(41).unwrap();`, `unwrap` on the `Result<Box<T>, AllocationError>` that `try_new` returns gives a `Box<T>`, which the expected `Box<i64>` makes `Box<i64>`, so `T` is `i64`. The same holds for any method of the receiver's type without type parameters of its own (`expect`, `unwrap_or`, `ok`); a method whose return names none of the owner's parameters (`is_ok()`) binds nothing, and the literal alone is refused as above.
 
@@ -7614,9 +7618,9 @@ function main() -> i32 { return run("greet") + run("count") + run("list") + run(
 
 A new command is a function with `![command(...)]` above it, in any file of the program, and `run` finds it.
 
-**What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list.
+**What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. A type whose parameters all have defaults is listed with those, as its name alone means, and any other generic type before it is given anything ([section 3.3](#33-looking-at-the-program)). The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list.
 
-**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. `#if` leaves out what does not fit: `#if (!each.is_private() && each.parameters.is_empty()) { ... }`.
+**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. One that a trait declares is called on any value that has the trait, and is the one it has by that trait, also where the type has a method of its own by the name; a value without the trait is refused (`E0306`). `#if` leaves out what does not fit: `#if (!each.is_private() && each.parameters.is_empty()) { ... }`.
 
 ```cryo
 macro ![saved];
@@ -7645,6 +7649,23 @@ const LARGEST: i64 = #largest();
 
 function main() -> i32 {
     return if (LARGEST == 8 && name_of_Player() == "Player" && name_of_Color() == "Color") { 0 } else { 1 };
+}
+```
+
+A generic type is in the list once, without arguments, and is given them where it is used:
+
+```cryo
+macro ![kept];
+
+![kept]
+type struct Cell<T> { value: T; }
+![kept]
+type struct Pair<T> { left: T; right: T; }
+
+function main() -> i32 {
+    mut sum: u64 = 0;
+    #for (kind in types_with(![kept])) { sum += sizeof($kind<i32>); }
+    return if (sum == 12) { 0 } else { 1 };
 }
 ```
 
@@ -7876,7 +7897,7 @@ Where a C API documents an *optional* callback, a typed `null` is a valid value:
 
 ### 17.5 Compile-time layout assertions (`static_assert`)
 
-When binding a C library, a Cryo struct must match the C struct's layout exactly. `static_assert` checks a constant condition at compile time and fails the build (E0237) if it is false - so a binding can verify its own layout against the numbers the C side guarantees, rather than miscompiling silently.
+When binding a C library, a Cryo struct must match the C struct's layout exactly. `static_assert` checks a condition at compile time and fails the build (E0237) if it is false - so a binding can verify its own layout against the numbers the C side guarantees, rather than miscompiling silently.
 
 ```cryo
 type struct Color { r: u8; g: u8; b: u8; a: u8; }
@@ -7886,7 +7907,7 @@ static_assert(alignof(Color) == 1);
 static_assert(sizeof(Color) == 4, "Color must be 4 bytes to match the C ABI");
 ```
 
-`static_assert` is a module-scope declaration: `static_assert(cond)` or `static_assert(cond, "message")`. The condition is folded after layouts are computed and may use anything that is a compile-time integer in an array size ([section 2.4](#24-array-types)) - integer/boolean literals, named constants, enum variants, integer casts, and the arithmetic, comparison, logical, and bitwise operators - plus `sizeof(T)` and `alignof(T)`, which only this position can see. A condition that is false - or that is not a compile-time constant - is a compile error. (It is a general feature, not FFI-only, but layout verification is its primary use.)
+`static_assert` is a module-scope declaration: `static_assert(cond)` or `static_assert(cond, "message")`. It takes every condition that `#if` takes ([section 3.2](#32-choosing-code)). What is a compile-time integer in an array size ([section 2.4](#24-array-types)), with `sizeof(T)` and `alignof(T)` beside it, is worked out as a constant once layouts are computed; any other condition is code that runs while the program is compiled, with no `#` before it. A condition that is false is a compile error (E0237), and so is one that gives no `boolean` (E0200); a compile-time integer is taken too, and 0 is false. (It is a general feature, not FFI-only, but layout verification is its primary use.)
 
 ```cryo
 const CAPACITY: i64 = 512;
@@ -7894,6 +7915,15 @@ type struct Grid { cells: [u8; CAPACITY]; }
 
 static_assert(CAPACITY == 512, "the wire format fixes the capacity");
 static_assert(sizeof(Grid) == CAPACITY);
+```
+
+```cryo
+type struct Message { kind: u32; length: u32; body: u64; }
+
+function room_for(messages: i64) -> i64 { return messages * sizeof(Message) as i64; }
+
+static_assert(fields_of(Message).length() == 3, "the other end reads three fields");
+static_assert(room_for(4) == 64, "four messages fill one block");
 ```
 
 ---
@@ -8634,7 +8664,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.6](#166-attributes-that-replace-a-body). An attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
+| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.8](#168-finding-everything-with-an-attribute). An attribute whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
@@ -9252,7 +9282,7 @@ Running `cryo <file.cryo>` with no command compiles that file directly.
 
 Each call is replaced by the macro's expression where it is given no value and is one expression, and otherwise by a block that names each value the call gives, in the order the call is written, and then holds the macro's code. Where such a value borrows one that nothing names, that one is named before it: `show!(&greeting())` has `const given: String = greeting();` and then `const text: &String = &given;`. Code the call gives stands where the macro pastes it, a type parameter is written as the type the call gives it, and `#return` as `return`. An `#if` is replaced by the code it chose and a `#for` by the code of each pass, one after another, in the macro and in the file; a pass that declares something keeps its braces. A name that `$` inserts is written as that name, and a type as that type. A name the text has nothing for - the item of a `#for`, a parameter that takes code, a constant that holds code - is written as what each expression that reads it gave: `$field.name` in an f-string as the letters, `field.offset` as the number. A statement that only ran while compiling and read such a name, and a constant that holds code, are left out. A macro's declaration is printed as it is written.
 
-What differs between the types a generic function is used with has no one text: an `#if`, a `#for` or an insertion that asks about them is printed as it is written, and so is a macro call whose code does. Where the code as written would mean something else in its new place, it is changed so that it does not:
+What differs between the types a generic function is used with has no one text: an `#if`, a `#for` or an insertion that asks about them is printed as it is written, and so is a macro call whose code does. The same goes for code where `$` inserts a function or a method and its name alone may mean another: `value.$each()` calls the method that was found, and `value.level()` would call the type's own `level`. Where the code as written would mean something else in its new place, it is changed so that it does not:
 
 - a variable of the macro that would hide one the pasted code uses is renamed, `value` to `value_2`, and the value a macro is called on, `this` in the macro, is `receiver`;
 - a name of another module that the macro's own module can write short is written by its full path;

@@ -8,9 +8,17 @@ import compiler::ast::{ Visibility };
 import compiler::interpret::{ FloatValue, Layout };
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ CompileTimeValue, EnumType, StaticAddress, StaticBytes, StaticData, StructType, Type, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeValue, EnumType, StaticAddress, StaticBlockId, StaticBytes, StaticData, StructType, Type, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+
+/// A value inside one that was worked out while compiling.
+type struct PartOfValue {
+    held:     TypeRef;
+    /// What it lies in, `at` bytes from the start; none where the whole is a number.
+    contents: Option<&StaticBytes>;
+    at:       i64;
+}
 
 type struct ConstantText {
     ctx:    CompilationContext*;
@@ -24,47 +32,65 @@ type struct ConstantText {
 
     /// `known` as code; none for a value the file has no text for.
     of(&this, known: &KnownValue) -> Option<string> {
-        const (part, at): (TypeRef, i64) = this.place_of(known);
-        if (this.ctx.type_arena.holds_code(part)) { return Option::None; }
+        const part: PartOfValue = this.part_of(known)?;
+        if (this.ctx.type_arena.holds_code(part.held)) { return Option::None; }
         return match (known.constant.value) {
-            CompileTimeValue::Integer(number) => { this.number(number.bits, part, false) }
-            CompileTimeValue::Real(number)    => { this.real(number, part, false) }
-            CompileTimeValue::Stored(block)   => { this.value(&this.ctx.const_table.blocks[block.index].contents, at, part, false) }
+            CompileTimeValue::Integer(number) => { this.number(number.bits, part.held, false) }
+            CompileTimeValue::Real(number)    => { this.real(number, part.held, false) }
+            CompileTimeValue::Stored(_)       => { this.value(part.contents?, part.at, part.held, false) }
         };
     }
 
     /// `known` as a part of the text of an f-string that says it, where it is a
     /// text, a whole number or a truth; none for any other.
     in_text(&this, known: &KnownValue) -> Option<string> {
-        const (part, at): (TypeRef, i64) = this.place_of(known);
-        if (this.ctx.type_arena.holds_code(part)) { return Option::None; }
-        const kind: TypeKind = this.layout.kind_of(part);
+        const part: PartOfValue = this.part_of(known)?;
+        if (this.ctx.type_arena.holds_code(part.held)) { return Option::None; }
+        const kind: TypeKind = this.layout.kind_of(part.held);
         return match (known.constant.value) {
-            CompileTimeValue::Integer(number) if (kind != TypeKind::Char)                                  => { this.number(number.bits, part, true) }
-            CompileTimeValue::Stored(block) if (kind == TypeKind::String || part == this.formatted_type()) => {
-                const written: string = this.letters(&this.ctx.const_table.blocks[block.index].contents, at, this.layout.bytes(part))?;
+            CompileTimeValue::Integer(number) if (kind != TypeKind::Char)                                  => { this.number(number.bits, part.held, true) }
+            CompileTimeValue::Stored(_) if (kind == TypeKind::Int || kind == TypeKind::Bool)               => { this.value(part.contents?, part.at, part.held, true) }
+            CompileTimeValue::Stored(_) if (kind == TypeKind::String || part.held == this.formatted_type()) => {
+                const written: string = this.letters(part.contents?, part.at, this.layout.bytes(part.held))?;
                 Option::Some(Str::new(written).replace(Str::new("{"), Str::new("{{")).replace(Str::new("}"), Str::new("}}")).into_raw())
             }
             _                                                                                              => { Option::None }
         };
     }
 
-    /// The type of what `known` leads to, and how far into the whole it lies.
-    private place_of(&this, known: &KnownValue) -> (TypeRef, i64) {
-        mut part: TypeRef = known.held;
-        mut at: i64 = 0;
+    /// What `known` leads to: a field of what is borrowed is one of what the borrow
+    /// leads to, as `field.get(![range]).min` is.  None where an address on the way
+    /// is not that of a value the compiler keeps.
+    private part_of(&this, known: &KnownValue) -> Option<PartOfValue> {
+        mut part: PartOfValue = PartOfValue {
+            held: known.held, at: 0,
+            contents: match (known.constant.value) { CompileTimeValue::Stored(block) => { Option::Some(this.contents_of(block)) } _ => { Option::None } },
+        };
         for (position in known.path.iter()) {
-            at += this.layout.field_offset(part, position);
-            part = this.layout.field_type(part, position);
+            const whole: PartOfValue = this.borrowed_by(part)?;
+            part = PartOfValue { held: this.layout.field_type(whole.held, position), contents: whole.contents, at: whole.at + this.layout.field_offset(whole.held, position) };
         }
-        return (part, at);
+        return Option::Some(part);
     }
+
+    /// What `part` borrows, itself where it is no borrow; none where that is not
+    /// kept.
+    private borrowed_by(&this, part: PartOfValue) -> Option<PartOfValue> {
+        if (this.layout.kind_of(part.held) != TypeKind::Reference) { return Option::Some(part); }
+        const leads_to: &StaticAddress = ConstantText::address_in(part.contents?, part.at, this.layout.bytes(part.held))?;
+        return match (&leads_to.data) {
+            StaticData::Block(block, first) => { Option::Some(PartOfValue { held: this.layout.pointee(part.held), contents: Option::Some(this.contents_of(block)), at: first }) }
+            _                               => { Option::None }
+        };
+    }
+
+    private contents_of(&this, block: StaticBlockId) -> &StaticBytes { return &this.ctx.const_table.blocks[block.index].contents; }
 
     /// The position of the field `name` of what `known` leads to; none where that
     /// is no struct, or has none.
     field_named(&this, known: &KnownValue, name: SymbolStr) -> Option<i64> {
-        const (part, _): (TypeRef, i64) = this.place_of(known);
-        const shape: Type* = this.layout.type_of(part);
+        const whole: PartOfValue = this.borrowed_by(this.part_of(known)?)?;
+        const shape: Type* = this.layout.type_of(whole.held);
         if (shape == null || shape.kind != TypeKind::Struct) { return Option::None; }
         const position: i64 = shape.as_struct().field_position(name);
         return if (position < 0) { Option::None } else { Option::Some(position) };

@@ -22,7 +22,7 @@ import compiler::ast::{
     WrittenPath,
 };
 import compiler::analysis::{
-    BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, PathPlace, TextPiece,
+    BracketPairs, ConstantText, FilledText, HeldTemporaries, HeldTemporary, ItemUse, KnownName, KnownNames, KnownValue, KnownValues, LocalUse, LoopLeft, NamesInFile, BindingsRead, PastedPlace, PathPlace, TextPiece,
 };
 import compiler::diag::{ PastedFrom, SourceSpan, SourceText };
 import compiler::hir::{
@@ -267,6 +267,8 @@ type struct ExpandedSource {
     /// The places of code in which nothing was decided: none.
     nowhere: [HirDecidedPlace];
     values:  KnownValues;
+    /// Where the name of a method that `$` inserts may mean another as it is spelled.
+    spelled_apart: HashSet<PastedPlace, GlobalAllocator, FnvHasher>;
     texts:   ConstantText;
     filled: FilledText;
     /// The parts of the values being written that are variables of their own.
@@ -328,6 +330,7 @@ type struct ExpandedSource {
             ctx: ctx, file: file, names: names, asked: asked, codes: [FilledCode::of_file()],
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
             pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
+            spelled_apart: ExpandedSource::names_apart(ctx),
             texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [], imported: HashSet::<String>::new(),
             at_work: Option::None, given: [], contents: [], leaves_contents: false, emptied: [], added_by_members: [], original: Option::None, is_of_trait: false, beside: [],
         };
@@ -376,6 +379,17 @@ type struct ExpandedSource {
             Option::Some(id) => { id.index + 1 }
             Option::None     => { 0 }
         };
+    }
+
+    private static names_apart(ctx: CompilationContext*) -> HashSet<PastedPlace, GlobalAllocator, FnvHasher> {
+        mut found: HashSet<PastedPlace, GlobalAllocator, FnvHasher> = HashSet::<PastedPlace, GlobalAllocator, FnvHasher>::new();
+        for (id in ctx.program.written_owners().iter()) {
+            match (ctx.checked_bodies.of(id)) {
+                Option::Some(checked) => { for (span in checked.named_alone.iterate_references()) { found.insert(PastedPlace::of(span, span.pasted)); } }
+                Option::None          => { }
+            }
+        }
+        return found;
     }
 
     private static pasted_sites(ctx: CompilationContext*) -> HashMap<u32, FilledSite, GlobalAllocator, FnvHasher> {
@@ -1573,8 +1587,22 @@ type struct CodeFiller {
     /// What an f-string says for `e`, where that is known.
     private said_in_text(&this, e: ExpressionNode*) -> Option<string> { return this.program.texts.in_text(&this.known_here(e)?); }
 
-    /// Write the name `named` in place of the insertion `n` that `e` is.
+    /// Whether the name `named`, which `e` inserts, may mean something else as it is
+    /// spelled: it is of a function or a method that has others of its name.
+    private is_spelled_apart(&this, e: ExpressionNode*, named: &HirInsertedName) -> boolean {
+        return match (named.meant.answer) {
+            Option::Some(Res::Def(d)) => { this.program.ctx.decl_index.family_entries_of_def(d).length() > 1 }
+            _                         => { this.program.spelled_apart.contains(&PastedPlace::of(&e.span, this.pasted_by())) }
+        };
+    }
+
+    /// Write the name `named` in place of the insertion `n` that `e` is.  What that is
+    /// in stays as it is written where the name would mean something else.
     private write_name(mut &this, e: ExpressionNode*, n: InsertionExpr*, named: &HirInsertedName) -> void {
+        if (this.is_spelled_apart(e, named)) {
+            this.program.undecided += 1;
+            return;
+        }
         const name: string = this.name_text(named.name);
         const piece: TextPiece = match (named.meant.answer) {
             Option::Some(Res::Local(symbol)) => {

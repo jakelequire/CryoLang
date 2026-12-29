@@ -9,13 +9,13 @@ namespace compiler::typeck::inserted_names;
 
 import compiler::ast::{ CodeKind, CodeQuestion, InsertedPart, ListKind };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirPath, HirRun, HirSegment, HirStanding };
+import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirMethodCall, HirPath, HirRun, HirSegment, HirStanding, HirTypeId, HirTypeKind };
 import compiler::lex::{ Lexer, TokenType };
 import compiler::names::{ DefId, Res, ResBase, SymbolID, SymbolStr };
 import compiler::parser::{ Parser };
 import compiler::resolver::{ InsertedAs, NamedPiece, NameOwner };
 import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, FunctionPiece, InsertedInPlace, InsertedRun, MethodHeads };
-import compiler::types::{ CompileTimeValue, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ CompileTimeValue, FamilyOwner, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
 import compiler::utils::{ Keyword };
 import std::collections::string::{ String };
 
@@ -173,6 +173,51 @@ implement struct BodyChecker {
             _            => { refusal }
         });
         return TypeRef::invalid();
+    }
+
+    /// Refuse the type written at `id`, the type of a value, where it is a generic type that
+    /// takes arguments, given by what `$` inserts, and none are written.
+    refuse_arguments_left_out(&this, id: HirTypeId) -> void {
+        match (&this.owner.type_at(id).kind) {
+            HirTypeKind::Given(_)   => { }
+            HirTypeKind::Path(path) if (path.arguments.is_empty() && path.relative.is_empty()) => { }
+            _                       => { return; }
+        }
+        const named: TypeRef = this.written_type(id);
+        if (!named.is_valid() || !this.ctx.generic_registry.is_template(named)) { return; }
+        const (least, most): (i64, i64) = this.ctx.type_resolver.arguments_taken(this.program, named);
+        if (least == 0) { return; }
+        this.ctx.const_table.refuse_type(this.owner.id, id);
+        const span: SourceSpan = this.owner.type_at(id).span;
+        const inserted: string = this.ctx.source_text(span);
+        const shown: string = this.ctx.type_resolver.message_display(named);
+        const what: String = if (inserted.equals(shown)) { f"`{shown}` has" } else { f"`{inserted}` is `{shown}` here, which has" };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            f"{what} {most} type parameter{if (most == 1) { "" } else { "s" }}, and no type arguments are written");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, "a generic type without its type arguments").help(f"write them after it, as in `{inserted}<i32{if (least > 1) { ", ..." } else { "" }}>`"));
+    }
+
+    /// Refuse the type arguments that `path`, written at `span`, gives `named`, which `$` inserts at
+    /// its start, where that does not take them.
+    refuse_arguments_given(&this, path: &HirPath, named: TypeRef, span: SourceSpan) -> void {
+        const inserted: string = this.ctx.source_text(path.name_span);
+        const shown: string = this.ctx.type_resolver.message_display(named);
+        const generic: TypeRef = this.generic_given(path);
+        const count: i64 = path.arguments.length();
+        const written: string = f"{count} type argument{if (count == 1) { " is" } else { "s are" }} written".into_raw();
+        if (!generic.is_valid()) {
+            const is_given: boolean = this.ctx.type_arena.inst_generic_base(named).is_valid();
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG, if (is_given) { f"`{inserted}` is `{shown}` here, which has its type arguments already" }
+                else { f"`{inserted}` is `{shown}` here, which has no type parameters, and {written}" });
+            this.ctx.emit_diagnostic(refusal.at_with_label(span, if (is_given) { "given type arguments a second time" } else { "too many type arguments" })
+                .help(f"write `{inserted}` alone for the type itself"));
+            return;
+        }
+        const (least, most): (i64, i64) = this.ctx.type_resolver.arguments_taken(this.program, generic);
+        if (count >= least && count <= most) { return; }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            f"`{inserted}` is `{shown}` here, which has {most} type parameter{if (most == 1) { "" } else { "s" }}, and {written}");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, if (count > most) { "too many type arguments" } else { "too few type arguments" }));
     }
 
     /// `named`, which `run` inserts and `called` gives; invalid, and refused, where it is
@@ -405,8 +450,67 @@ implement struct BodyChecker {
     private piece_named(&this, name: &HirSegment) -> Option<&CodeValue> { return this.piece_given(name.inserted?); }
 
     /// The method that `name` names by itself; none where the methods of the
-    /// name are all meant.
-    method_named(&this, name: &HirSegment) -> Option<OverloadId> { return this.function_given(name.inserted?); }
+    /// name are all meant, or those that `trait_named` gives.
+    method_named(&this, name: &HirSegment) -> Option<OverloadId> {
+        return if (this.trait_named(name).is_valid()) { Option::None } else { this.function_given(name.inserted?) };
+    }
+
+    /// Record where `name`, a method of a value of type `value`, names one by itself
+    /// that its spelling alone may not: `value` may have another of the name.
+    note_named_alone(mut &this, name: &HirSegment, value: TypeRef) -> void {
+        if (name.inserted.is_none()) { return; }
+        const entry: OverloadId = match (this.function_given(name.inserted.unwrap())) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const required: DefId = this.trait_named(name);
+        const given_by: DefId = if (required.is_valid()) { required } else { this.ctx.decl_index.entry_trait(entry) };
+        mut is_among: boolean = false;
+        for (other in this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(this.method_owner(value)), name.name).iter()) {
+            const other_trait: DefId = this.ctx.decl_index.entry_trait(other);
+            if (if (required.is_valid()) { other_trait == required } else { other == entry }) {
+                is_among = true;
+            } else if (given_by.is_valid() || !other_trait.is_valid()) {
+                // A type's own method is the one that is meant before those of its traits.
+                this.results.named_alone.push(name.span);
+                return;
+            }
+        }
+        if (!is_among && required.is_valid() && this.has_another_of_trait(name.name, value, required)) { this.results.named_alone.push(name.span); }
+    }
+
+    /// Whether a trait other than `required`, by a bound on `value`, by the trait it is
+    /// an object of or by an implementation for every type, declares the method `name`.
+    private has_another_of_trait(&this, name: SymbolStr, value: TypeRef, required: DefId) -> boolean {
+        mut traits: [DefId] = [];
+        for (bound in this.results.bounds.iterate_references()) { if (bound.subject == value) { traits.push(bound.definition); } }
+        if (this.ctx.type_arena.kind_of(value) == TypeKind::Object) { traits.push(this.ctx.type_arena.lookup(value).as_object().trait_def); }
+        for (head in this.ctx.generic_registry.blanket_heads.iterate_references()) { traits.push(head.trait_id); }
+        for (each in traits.iter()) {
+            for (declared in this.methods_of_trait(each, name, DefId::invalid()).iterate_references()) { if (declared.declared_in != required) { return true; } }
+        }
+        return false;
+    }
+
+    /// The trait whose method `name` names by itself, as the trait declares it: the
+    /// method a type has by that trait is meant.  Invalid for any other name.
+    trait_named(&this, name: &HirSegment) -> DefId {
+        return match (this.piece_named(name)) {
+            Option::Some(CodeValue::Function(function_)) => { this.trait_declaring(&function_) }
+            _                                            => { DefId::invalid() }
+        };
+    }
+
+    /// The trait `call` is of a method of, whatever else has the name: the one its
+    /// receiver has to have, or the one whose method `$` names.
+    trait_called(&this, call: &HirMethodCall) -> DefId {
+        return if (call.required_trait.is_valid()) { call.required_trait } else { this.trait_named(&call.method) };
+    }
+
+    /// The trait that declares `function_`; invalid for a function of anything else.
+    private trait_declaring(&this, function_: &FunctionPiece) -> DefId {
+        return this.as_trait(this.ctx.defs.parent_of(function_.definition));
+    }
 
     /// The function or the method that `run` gives; none where it gives anything else.
     function_given(&this, run: HirExpressionId) -> Option<OverloadId> {
@@ -459,6 +563,8 @@ implement struct BodyChecker {
                 declared_in = declaring;
                 if (!by_path) { help = f"a variant is written after its enum: `{this.short_name(declaring)}::{inserted}`".into_raw(); }
             }
+            // Whether a type has a trait's method is what it implements.
+            CodeValue::Function(function_) if (this.trait_declaring(&function_).is_valid()) => { return false; }
             CodeValue::Function(function_)    => {
                 code = ErrorCode::E0358_UNDEFINED_METHOD_IMPL;
                 declared_in = function_.owner;

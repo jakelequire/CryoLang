@@ -203,7 +203,7 @@ type struct BodyChecker {
             }
             HirItemKind::Global(declared)                                        => { check.global(&declared); }
             HirItemKind::Struct(declared) | HirItemKind::Union(declared)         => { check.field_defaults(&declared.fields); }
-            HirItemKind::StaticAssertion(condition, _)                           => { check.run_what_makes(condition); }
+            HirItemKind::StaticAssertion(condition, _)                           => { check.assertion(condition); }
             HirItemKind::Form(choice)                                            => { check.form_among_items(choice); }
             _                                                                    => { }
         }
@@ -400,28 +400,51 @@ type struct BodyChecker {
 
     /// `measure` the types that the expression `id` writes, about to be checked.
     measure_written(mut &this, id: HirExpressionId) -> void {
-        if (this.measures) { this.measure(&this.owner.types_written_by(id)); }
+        if (this.measures) {
+            const written: [HirTypeId] = this.owner.types_written_by(id);
+            this.measure(&written);
+            match (&this.owner.expression(id).kind) {
+                // A generic type is asked about before it is given anything.
+                HirExpressionKind::TypeValue(_) => { }
+                _                               => {
+                    const head: Option<HirTypeId> = this.owner.head_given(id);
+                    for (each in written.iter()) { if (head != Option::Some(each)) { this.refuse_arguments_left_out(each); } }
+                }
+            }
+        }
         const named: HirExpressionId = match (&this.owner.expression(id).kind) {
             HirExpressionKind::Call(callee, _) => { callee }
             _                                  => { id }
         };
         match (this.owner.path_written_by(named)) {
-            Option::Some(path) => { this.know_given(path); }
+            Option::Some(path) => { this.know_given(path, path.name_span); }
             Option::None       => { }
         }
     }
 
-    /// Say what the type is that `$` inserts at the start of `path`, where it does.
-    know_given(mut &this, path: &HirPath) -> void {
+    /// Say what the type is that `$` inserts at the start of `path`, written at `span`,
+    /// where it does, and refuse type arguments after it that it does not take.
+    know_given(mut &this, path: &HirPath, span: SourceSpan) -> void {
         const written: HirTypeId = match (this.owner.type_given(path)) {
             Option::Some(given) => { given }
             Option::None        => { return; }
         };
         if (this.measures) { this.measure(&[written]); }
         match (path.base) {
-            ResBase::GenericParam(parameter) => { this.ctx.type_resolver.made_parameters.insert(parameter.table_key(), this.written_type(written)); }
+            ResBase::GenericParam(parameter) => {
+                const named: TypeRef = this.written_type(written);
+                const is_known: boolean = this.ctx.type_resolver.made_parameters.contains_key(&parameter.table_key());
+                this.ctx.type_resolver.made_parameters.insert(parameter.table_key(), named);
+                if (!is_known && named.is_valid() && !path.arguments.is_empty()) { this.refuse_arguments_given(path, named, span); }
+            }
             _                                => { }
         }
+    }
+
+    /// `measure` the types `written`, each of which is the type of a value.
+    measure_held(mut &this, written: &[HirTypeId]) -> void {
+        this.measure(written);
+        for (id in written.iter()) { this.refuse_arguments_left_out(id); }
     }
 
     /// Check the value of each `typeof` that the types `written`, about to be
@@ -437,11 +460,20 @@ type struct BodyChecker {
                 HirTypeKind::Given(run)    => {
                     if (this.ctx.const_table.type_given(this.owner.id, run).is_none()) { this.ctx.const_table.record_type(this.owner.id, run, this.inserted_type(run)); }
                 }
+                HirTypeKind::Path(path)    => {
+                    this.know_given(&path, this.owner.type_at(written[i]).span);
+                    // What the path gives its arguments to may be a generic type.
+                    match (this.owner.type_given(&path)) {
+                        Option::Some(head) => { this.measure(&[head]); }
+                        Option::None       => { }
+                    }
+                    this.measure_held(&this.owner.arguments_of(&path));
+                }
                 HirTypeKind::Array(element, HirArrayLength::Computed(size)) => {
-                    this.measure(&[element]);
+                    this.measure_held(&[element]);
                     this.run_whole_number(size, "a length");
                 }
-                _ => { this.measure(&this.owner.parts_of(written[i])); }
+                _ => { this.measure_held(&this.owner.parts_of(written[i])); }
             }
         }
     }
@@ -508,7 +540,7 @@ type struct BodyChecker {
         match (&written.kind) {
             HirStatementKind::Expression(expression) => { return this.dropped(expression); }
             HirStatementKind::Let(pattern, annotation, initializer) => {
-                if (this.measures && annotation.is_some()) { this.measure(&[annotation.unwrap()]); }
+                if (this.measures && annotation.is_some()) { this.measure_held(&[annotation.unwrap()]); }
                 return this.let_statement(written.span, written.origin, pattern, annotation, initializer);
             }
         }
