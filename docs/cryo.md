@@ -7287,7 +7287,7 @@ function main() -> i32 {
 
 **What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
 
-What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything.
+What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything. Nor may a body that says what the function is: one whose result is `implement Trait`, which hides the type that the body returns, or one that is `asm` alone. The refusal of such a name says which attribute would declare it.
 
 ```cryo
 macro ![counted] on target: #struct {

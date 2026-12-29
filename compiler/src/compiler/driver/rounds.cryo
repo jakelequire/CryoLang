@@ -47,7 +47,7 @@ import compiler::driver::{ CircularWaits, CompilerInstance, CompileTimeRuns, Nee
 import compiler::hir::{ HirCarriedAttribute, HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirLowering, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKey, DefKind, SymbolStr };
-import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, MissingName, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingBody };
+import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, MissingName, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingAttribute, WaitingBody };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::types::{ AskedEarly, ContentsAsked, OpenContents };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
@@ -745,9 +745,38 @@ type struct Rounds {
     /// Note which forms may have declared a name that code makes, and were never decided.
     private note_never_decided(mut &this) -> void {
         for (held in this.next.iterate_references()) {
-            for (open in held.items.iterate_references()) { if (CompileTimeForm::in_place_of(open.item) != null) { this.note_one_never_decided(open.item.as_decl(), &held.place, &open.named.all); } }
+            NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+            for (open in held.items.iterate_references()) {
+                const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
+                if (form == null || this.note_waiting_attribute(form, open, &held.place)) { continue; }
+                this.note_one_never_decided(open.item.as_decl(), &held.place, &open.named.all);
+            }
         }
         for (left in this.undecided.iterate_references()) { this.note_one_never_decided(left.form, &left.place, &[]); }
+    }
+
+    /// Note what the form `form`, which is `waiting` at `place`, declares, where it is
+    /// an attribute that waits for the item it is on; whether it is.
+    private note_waiting_attribute(mut &this, form: CompileTimeForm*, waiting: &OpenItem, place: &ItemPlace) -> boolean {
+        const applied: AppliedAttribute* = form.applied();
+        const is_item_open: boolean = applied != null && this.next.iterate_references().any((held: &RoundItems) -> boolean {
+            return held.items.iterate_references().any((open: &OpenItem) -> boolean { return open.item.as_decl() == applied.item; });
+        });
+        if (!is_item_open) { return false; }
+        const attribute: MacroDecl* = this.attribute_among(&waiting.named.all);
+        if (attribute == null) { return false; }
+        const items: ItemsOfCode* = if (attribute.body == null) { null } else { attribute.body.as_block().items };
+        if (items != null) { this.ctx.names.note_waiting_attribute(WaitingAttribute { applied: applied, pass: place.pass }, items, place.pass.of(waiting.item.as_decl().id)); }
+        return true;
+    }
+
+    /// The first attribute among `named`, what the form of one names; null for none.
+    private attribute_among(&this, named: &[DefId]) -> MacroDecl* {
+        for (each in named.iter()) {
+            const attribute: MacroDecl* = DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(each));
+            if (attribute != null && attribute.is_attribute) { return attribute; }
+        }
+        return null;
     }
 
     private note_one_never_decided(mut &this, form: DeclarationNode*, place: &ItemPlace, named: &[DefId]) -> void {
@@ -765,13 +794,10 @@ type struct Rounds {
     /// function another body, or a type other contents, and has nothing else in it.
     private only_replaces(&this, form: DeclarationNode*, named: &[DefId]) -> boolean {
         if (CompileTimeForm::in_place_of(Node::Decl(form)).applied() == null) { return false; }
-        for (each in named.iter()) {
-            const attribute: MacroDecl* = DeclarationNode::macro_of(this.ctx.names.declared.declaration_of(each));
-            if (attribute == null || !attribute.is_attribute || !attribute.replaces) { continue; }
-            const items: ItemsOfCode* = attribute.body.as_block().items;
-            return items != null && items.list.entries.iterate_references().all((entry: &Node) -> boolean { return Rounds::replaces(entry.as_decl()); });
-        }
-        return false;
+        const attribute: MacroDecl* = this.attribute_among(named);
+        if (attribute == null || !attribute.replaces) { return false; }
+        const items: ItemsOfCode* = attribute.body.as_block().items;
+        return items != null && items.list.entries.iterate_references().all((entry: &Node) -> boolean { return Rounds::replaces(entry.as_decl()); });
     }
 
     /// Keep what the forms not lowered yet declare as left out, for nothing
