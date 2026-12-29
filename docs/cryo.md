@@ -3632,7 +3632,7 @@ type struct Point {
 A value has a size, so neither a struct nor an enum may hold itself by value (`E0236`), whatever the value lies in: another type of the program, a tuple, an array or an `Option`. Hold it behind an address, which has a size of its own:
 
 ```cryo
-type struct Node { value: int; next: Node?; }        // E0236: an `Option<Node>` holds a `Node`
+type struct Node { value: int; next: Node?; }   // error[E0236]: an `Option<Node>` holds a `Node`
 type struct Link { value: int; next: Box<Link>?; }   // fine
 ```
 
