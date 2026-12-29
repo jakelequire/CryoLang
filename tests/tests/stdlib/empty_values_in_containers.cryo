@@ -1,0 +1,153 @@
+///! Values of a type with no fields in what keeps its values on the heap.  They
+///! take no memory, so an allocator, which refuses a request for no bytes, is
+///! never asked for any; each value is still counted, and released once.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::EmptyValuesInContainers;
+
+import std::core::intrinsics;
+import std::core::result::{ Result };
+import std::core::pointer::{ NonNull };
+import std::core::option::{ Option };
+import std::alloc::layout::{ Layout };
+import std::alloc::allocator::{ AllocationError, AllocationErrorKind, Allocator };
+import std::alloc::box::{ Box };
+import std::collections::array::{ Array };
+import std::collections::deque::{ Deque };
+import std::collections::hashmap::{ HashMap };
+import std::future::executor::{ Executor };
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context };
+import std::thread::local::{ ThreadLocal };
+import std::test::error::{ TestError };
+import std::test::assert::{ expect_equal };
+
+type struct Empty { }
+
+// Per thread, since tests run at the same time on several.
+![thread_local]
+mut released: i64 = 0;
+
+type struct Marked { }
+
+implement trait Drop for struct Marked {
+    drop(mut &this) -> void { released = released + 1; }
+}
+
+/// An allocator with no memory to give.
+type struct NoMemory { }
+
+implement trait Allocator for struct NoMemory {
+    allocate(mut &this, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
+        return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, layout));
+    }
+    deallocate(mut &this, ptr: NonNull<u8>, layout: Layout) -> void {
+        panic("nothing was allocated", intrinsics::location());
+    }
+}
+
+const KEPT: Box<Empty> = Box::new(Empty { });
+const TWO: [Empty] = [Empty { }, Empty { }];
+
+![test]
+function a_box_releases_its_value_once() -> Result<(), TestError> {
+    released = 0;
+    {
+        const first: Box<Marked> = Box::new(Marked { });
+        const _again: Box<Marked> = Box::from_raw(first.into_raw());
+        expect_equal(released, 0)?;
+    }
+    return expect_equal(released, 1);
+}
+
+![test]
+function an_array_grows_and_shrinks() -> Result<(), TestError> {
+    released = 0;
+    {
+        mut items: [Marked] = [];
+        for (_ in 0..20) { items.push(Marked { }); }
+        items.insert(3, Marked { });
+        expect_equal(items.length(), 21)?;
+        const _taken: Marked = items.remove(2);
+        items.shrink_to_fit();
+        items.push(Marked { });
+        expect_equal(items.length(), 21)?;
+        mut seen: i64 = 0;
+        for (_ in items.iterate_references()) { seen++; }
+        expect_equal(seen, 21)?;
+        expect_equal(released, 0)?;
+    }
+    return expect_equal(released, 22);
+}
+
+![test]
+function a_deque_wraps_around() -> Result<(), TestError> {
+    released = 0;
+    {
+        mut items: Deque<Marked> = Deque::new();
+        for (_ in 0..9) {
+            items.push_back(Marked { });
+            items.push_front(Marked { });
+        }
+        items.pop_front();
+        expect_equal(items.length(), 17)?;
+        expect_equal(released, 1)?;
+    }
+    return expect_equal(released, 18);
+}
+
+![test]
+function a_map_holds_them() -> Result<(), TestError> {
+    released = 0;
+    {
+        mut items: HashMap<i64, Marked> = HashMap::new();
+        for (key in 0..9) { items.insert(key, Marked { }); }
+        expect_equal(items.length(), 9)?;
+    }
+    return expect_equal(released, 9);
+}
+
+![test]
+function a_thread_has_its_own() -> Result<(), TestError> {
+    released = 0;
+    const own: ThreadLocal<Marked> = ThreadLocal::new(() -> Marked { return Marked { }; });
+    own.get();
+    own.get();
+    own.clear();
+    return expect_equal(released, 1);
+}
+
+![test]
+function an_allocator_is_not_asked() -> Result<(), TestError> {
+    released = 0;
+    {
+        const _boxed: Box<Marked, NoMemory> = Box::new_in(Marked { }, NoMemory { });
+        mut items: Array<Marked, NoMemory> = Array::new_in(NoMemory { });
+        for (_ in 0..10) { items.push(Marked { }); }
+        expect_equal(items.length(), 10)?;
+    }
+    return expect_equal(released, 11);
+}
+
+![test]
+function they_may_be_constants() -> Result<(), TestError> {
+    const _boxed: &Empty = KEPT.get_reference();
+    return expect_equal(TWO.length(), 2);
+}
+
+type struct Ready { }
+
+implement trait Future<i64> for struct Ready {
+    poll(mut &this, cx: Context*) -> Poll<i64> { return Poll::Ready(7); }
+}
+
+async function joined(executor: mut Executor*) -> i64 {
+    return (await executor.spawn(Ready { })).unwrap_or(0);
+}
+
+![test]
+function a_task_may_be_one() -> Result<(), TestError> {
+    mut executor: Executor = Executor::new();
+    return expect_equal(executor.block_on(joined(&executor)), 7);
+}
