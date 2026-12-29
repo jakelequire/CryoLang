@@ -1720,13 +1720,13 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 |---|---|
 | `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
-| `#function` | `name`, `parameters`, `result`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
+| `#function` | `name`, `parameters`, `result`, `type_parameters`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `is_method()`, `owner`, the `#type` a method belongs to, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
 
-A method's receiver is its first parameter, named `this`. `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
+A method's receiver is its first parameter, named `this`. `type_parameters` are those the function itself is declared with, as `#type`s, and none of its type's. `is_method()` holds for a static method too, and for what is no method `owner` has no answer. The `owner` of a method that a trait declares is the trait: it can be named with `text()`, but is no type to insert (`E0313`). `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
 
 A generic type may be asked about before it is given anything, as `#type Pair`. Its `arguments` are then its own parameters, `implements` says whether it has the trait whatever it is given, and as what `is` takes, it stands for all that is made from it: `#type Pair<i32, i64>` answers `is(Pair)` with `true`. It has no `size`, and its fields no `offset`, since those depend on what it is given (`E0650`); `#type Pair<i32, i64>` has both.
 
@@ -7627,7 +7627,33 @@ A new command is a function with `![command(...)]` above it, in any file of the 
 
 **What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. A type whose parameters all have defaults is listed with those, as its name alone means, and any other generic type before it is given anything ([section 3.3](#33-looking-at-the-program)). The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list. One whose code is for another kind of declaration, `functions_with(![name])` where `name` is declared `on target: #struct`, can be on none of them, and is warned of (`W0027`).
 
-**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. One that a trait declares is called on any value that has the trait, and is the one it has by that trait, also where the type has a method of its own by the name; a value without the trait is refused (`E0306`). `#if` leaves out what does not fit: `#if (!each.is_private() && each.parameters.is_empty()) { ... }`.
+**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). A method is called on a value, `value.$each()`, and a static one as it is. One that a trait declares is called on any value that has the trait, and is the one it has by that trait, also where the type has a method of its own by the name; a value without the trait is refused (`E0306`). `#if` leaves out what does not fit, or tells whoever wrote it:
+
+```cryo
+import std::fmt;
+
+/// A page of the site, found at `path`.
+macro ![handles(path: string)];
+
+![handles("/home")]
+function home() -> i32 { return 1; }
+
+type struct Site {
+    name: string;
+    ![handles("/about")]
+    about(&this) -> i32 { return 2; }
+}
+
+function main() -> i32 {
+    #for (each in functions_with(![handles])) {
+        #if (each.is_method()) {
+            #warning(f"`{each.name}` is a method of `{each.owner.text()}`, and a page is a function");
+        }
+        #else { fmt::println(f"{each.get(![handles]).path} {$each()}"); }
+    }
+    return 0;
+}
+```
 
 ```cryo
 macro ![saved];
