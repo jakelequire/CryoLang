@@ -1740,7 +1740,7 @@ A method's receiver is its first parameter, named `this`. `type_parameters` are 
 
 A generic type may be asked about before it is given anything, as `#type Pair`. Its `arguments` are then its own parameters, `implements` says whether it has the trait whatever it is given, and as what `is` takes, it stands for all that is made from it: `#type Pair<i32, i64>` answers `is(Pair)` with `true`. It has no `size`, and its fields no `offset`, since those depend on what it is given (`E0650`); `#type Pair<i32, i64>` has both.
 
-The same goes for a type that is written with a type parameter, as the `type` of a field `first: A` is: a question whose answer depends on what `A` is given has none before that (`E0650`), be it its `size`, whether it `is(i32)` or `implements(Copy)`, or which fields it has. Whatever is the same for every type is answered: `Array<A>` is no `i32`. In the body of a function or a method, code that runs while compiling is made for each set of types that the function is used with, and is answered there for the types it has:
+The same goes for a type that is written with a type parameter, as the `type` of a field `first: A` is: a question whose answer depends on what `A` is given has none before that (`E0650`), be it its `size`, whether it `is(i32)` or `implements(Copy)`, or which fields it has. Whatever is the same for every type is answered: `Array<A>` is no `i32`. A trait that is implemented under a condition is had by some types alone, as `Clone` is by `Array<A>`, unless what `A` is bounded by meets the condition. In the body of a function or a method, code that runs while compiling is made for each set of types that the function is used with, and is answered there for the types it has:
 
 ```cryo
 type struct Pair<A, B> {

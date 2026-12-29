@@ -12,12 +12,12 @@ namespace compiler::typeck::code_values;
 import compiler::ast::{ CodeFunction, CodeKind, CodeQuestion, DeclarationNode, Directive, DirectiveNode, Visibility };
 import compiler::declarations::{ InstanceTypes, ItemScope };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirGlobal, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirModule, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
-import compiler::names::{ DefId, DefKind, SymbolStr };
+import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirGlobal, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirModule, HirOwner, HirParameter, HirProgram, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
+import compiler::names::{ DefId, DefKind, LangItem, SymbolStr };
 import compiler::typeck::{ BodyChecker, CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
 import compiler::types::{
-    CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, HeadUnifier, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData,
-    TemplateEntry, Type, TypeArena, TypeChecker, TypeKind, TypeRef, TypeSubstitution,
+    CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, HeadBound, HeadUnifier, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData,
+    TemplateEntry, TraitChecker, Type, TypeArena, TypeChecker, TypeKind, TypeRef, TypeSubstitution,
 };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -692,16 +692,80 @@ type struct CodeQuestions {
 
     /// As by `may_be`, for whether `ty` has the trait that `object` is of.
     private may_implement(&this, ty: TypeRef, object: TypeRef) -> boolean {
-        if (this.implements(ty, object)) { return false; }
+        const asked: HeadBound = this.asked_trait(ty, object);
+        if (this.is_had_by_all(&asked, 0)) { return false; }
         if (this.is_any_type(ty)) { return true; }
-        const required: DefId = this.ctx.type_arena.lookup(object).as_object().trait_def;
-        if (!this.ctx.traits().is_structural_marker(required)) { return this.ctx.generic_registry.has_head_for(required, ty, this.ctx.intern_table); }
+        const arena: TypeArena* = this.ctx.type_arena;
+        const traits: TraitChecker = this.ctx.traits();
+        if (arena.kind_of(ty) == TypeKind::Array && traits.answered_through_slice(asked.definition)) { return this.may_implement(arena.lookup(ty).as_array().element, object); }
+        if (this.ctx.generic_registry.has_head_for(asked.definition, ty, this.ctx.intern_table)) { return true; }
+        if (!traits.is_structural_marker(asked.definition) && asked.definition != this.ctx.generic_registry.declared.wellknown(LangItem::Drop)) { return false; }
         // What a type is made of says whether it has one of these, and an `i32` stands in
         // the way of none: a type that lacks it with that lacks it with any other.
         mut most: TypeSubstitution = TypeSubstitution::empty();
-        for (parameter in this.parameters_in(ty, TypeRef::invalid()).iter()) { most.add(parameter, this.ctx.type_arena.get_i32()); }
-        const known: TypeRef = this.ctx.type_arena.concrete(this.ctx.type_resolver.apply_reduced(&most, ty));
-        return this.ctx.type_arena.contains_projection(known) || this.implements(known, object);
+        for (parameter in this.parameters_in(ty, TypeRef::invalid()).iter()) { most.add(parameter, arena.get_i32()); }
+        const known: TypeRef = arena.concrete(this.ctx.type_resolver.apply_reduced(&most, ty));
+        return arena.contains_projection(known) || this.implements(known, object);
+    }
+
+    /// Whether the subject of `asked` has its trait whatever the type parameters that either
+    /// is written with are given: each condition of an implementation holds by what a
+    /// parameter is bounded by where it is declared, or for every type.  `depth` counts as
+    /// `TraitChecker.type_implements_trait`'s does.
+    private is_had_by_all(&this, asked: &HeadBound, depth: i32) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const traits: TraitChecker = this.ctx.traits();
+        const subject: TypeRef = asked.subject;
+        const is_open: boolean = arena.contains_generic_param(subject) || asked.trait_arguments.iter().any((each: TypeRef) -> boolean { return arena.contains_generic_param(each); });
+        const kind: TypeKind = arena.kind_of(subject);
+        if (!is_open || kind == TypeKind::Object) { return traits.has_at(subject, asked.definition, &asked.trait_arguments, &asked.associated); }
+        if (this.is_any_type(subject)) { return kind == TypeKind::GenericParam && this.is_bounded_by(asked); }
+        if (traits.is_structural_marker(asked.definition)) { return traits.has_at(subject, asked.definition, &[], &[]); }
+        if (kind == TypeKind::Array && traits.answered_through_slice(asked.definition)) { return this.is_had_by_all(&this.asked_of(asked, arena.lookup(subject).as_array().element), depth); }
+        if (asked.definition == this.ctx.generic_registry.declared.wellknown(LangItem::Drop)) {
+            if (kind == TypeKind::Pointer) { return this.is_had_by_all(&this.asked_of(asked, arena.lookup(subject).as_pointer().pointee), depth); }
+            if (traits.has_at(subject, this.ctx.generic_registry.declared.wellknown(LangItem::Copy), &[], &[])) { return true; }
+        }
+        for (head in this.ctx.generic_registry.recorded_candidates(asked.definition, subject).iter()) {
+            if (!traits.recorded_head_applies(&head.terms, &asked.trait_arguments, &asked.associated, subject, depth)) { continue; }
+            const given: HeadUnifier = this.ctx.type_resolver.head_bound_to(&head.terms, subject, &asked.trait_arguments).unwrap();
+            if (head.terms.bounds.iterate_references().all((bound: &HeadBound) -> boolean { return this.holds_for_all(bound, &given, subject, depth); })) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether `bound`, of an implementation for `asking` whose parameters stand for what
+    /// `given` binds them to, holds as `is_had_by_all` says.
+    private holds_for_all(&this, bound: &HeadBound, given: &HeadUnifier, asking: TypeRef, depth: i32) -> boolean {
+        if (given.is_open(bound.subject)) { return true; }
+        const traits: TraitChecker = this.ctx.traits();
+        const subject: TypeRef = this.ctx.type_resolver.reduce_projections(given.resolved(bound.subject), false);
+        const step: i32 = traits.step_depth(asking, subject, depth);
+        return !traits.bound_step_spent(bound.span, step) && this.is_had_by_all(&HeadBound {
+            subject: subject, definition: bound.definition, trait_arguments: this.ctx.type_resolver.settled(&bound.trait_arguments, given),
+            associated: this.ctx.type_resolver.settled(&bound.associated, given), span: bound.span, trait_span: bound.trait_span,
+        }, step);
+    }
+
+    /// Whether the type parameter that `asked` is about is bounded by its trait, or by one
+    /// that inherits it, where it is declared.
+    private is_bounded_by(&this, asked: &HeadBound) -> boolean {
+        const program: &HirProgram = &this.ctx.program;
+        for (bound in program.bounds_of(this.ctx.type_arena.generic_param_or_null(asked.subject).param_sym).iter()) {
+            const scope: ResolutionContext = ItemScope::of(this.ctx, program, bound.owner);
+            for (given in this.ctx.type_resolver.written_bounds(program, program.owner(bound.owner), &scope).iterate_references()) {
+                if (given.subject != asked.subject || !this.ctx.traits().recorded_traits_from(given.definition).contains(&asked.definition)) { continue; }
+                const along: [TypeRef] = this.ctx.type_resolver.recorded_trait_arguments(given.definition, &given.trait_arguments, asked.subject, asked.definition);
+                if (!BodyChecker::agree(&along, &asked.trait_arguments)) { continue; }
+                if (asked.associated.is_empty() || (given.definition == asked.definition && BodyChecker::agree(&given.associated, &asked.associated))) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// What `asked` asks, of `subject`.
+    private asked_of(&this, asked: &HeadBound, subject: TypeRef) -> HeadBound {
+        return HeadBound { subject: subject, definition: asked.definition, trait_arguments: [], associated: [], span: asked.span, trait_span: asked.trait_span };
     }
 
     /// Each type parameter that `ty` or `about` is written with, once.
@@ -857,11 +921,16 @@ type struct CodeQuestions {
         return TypeChecker::new(this.ctx.type_arena, this.ctx.decl_index, this.ctx.type_resolver).is_same_type(ty, about);
     }
 
-    /// Whether `ty` has the trait that `object`, a trait object's type, is of: a generic
-    /// type itself, whatever it is given.
+    /// Whether `ty` has the trait that `object`, a trait object's type, is of: a type with
+    /// type parameters, a generic type itself among them, whatever those are given.
     private implements(&this, ty: TypeRef, object: TypeRef) -> boolean {
         const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
         if (template != null) { return this.implements(this.ctx.type_arena.create_instantiation(ty, &template.param_types), object); }
+        return this.is_had_by_all(&this.asked_trait(ty, object), 0);
+    }
+
+    /// The question whether `ty` has the trait that `object`, a trait object's type, is of.
+    private asked_trait(&this, ty: TypeRef, object: TypeRef) -> HeadBound {
         const asked: Type* = this.ctx.type_arena.lookup(object);
         const required: DefId = asked.as_object().trait_def;
         const count: i64 = this.ctx.type_resolver.trait_parameter_count(required);
@@ -871,8 +940,10 @@ type struct CodeQuestions {
             const argument: TypeRef = asked.as_object().args[i];
             if (i < count) { arguments.push(argument); } else { associated.push(argument); }
         }
-        const filled: [TypeRef] = this.ctx.type_resolver.written_trait_arguments(&this.ctx.program, required, arguments, ty);
-        return this.ctx.traits().has_at(ty, required, &filled, &associated);
+        return HeadBound {
+            subject: ty, definition: required, trait_arguments: this.ctx.type_resolver.written_trait_arguments(&this.ctx.program, required, arguments, ty),
+            associated: associated, span: SourceSpan::none(), trait_span: SourceSpan::none(),
+        };
     }
 
     private size_of(&this, ty: TypeRef) -> CodeAnswer {
